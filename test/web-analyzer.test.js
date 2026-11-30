@@ -1895,7 +1895,8 @@ function loadFixtureAsync(dir, options) {
 // opted-in surface, so it must match these exactly — same findings,
 // same grades, same SAFE sets. The counts below are the CLI's own:
 // java-basic 65 (16 SAFE / 36 REVIEW / 13 KEEP), arity 13 (2 / 11 / 0),
-// policy 35 (7 / 20 / 8).
+// policy 35 (7 / 20 / 8), fields 8 (2 / 6 / 0), gate 16 (6 / 10 / 0),
+// fj7 20 (9 / 11 / 0).
 const JAVA_FIXTURE_EXPECTATIONS = {
   'java-basic': { total: 65, safe: 16, review: 36, keep: 13, safeKeys: new Set([
     'import:src/main/java/com/example/BasicService.java:Map',
@@ -1931,6 +1932,30 @@ const JAVA_FIXTURE_EXPECTATIONS = {
   'java-batch11-fields': { total: 8, safe: 2, review: 6, keep: 0, safeKeys: new Set([
     'variable:src/SideEffectFields.java:deferred',
     'variable:src/SideEffectFields.java:pure',
+  ]) },
+  // Batch 16: the gate fixture (Gate.java:foo:15 — a dead local named
+  // after a called method) was the only Java fixture in NEITHER this
+  // table NOR the parse-drift test below, so its web/CLI parity was
+  // unguarded — a regression could ship without any test failing.
+  // fj7 was drift-tested but not exact-matched; both are pinned now.
+  'java-batch11-gate': { total: 16, safe: 6, review: 10, keep: 0, safeKeys: new Set([
+    'variable:src/Gate.java:foo',
+    'variable:src/Gate.java:shadowed',
+    'variable:src/Gate.java:deadOnlyField',
+    'method:src/Gate.java:readDeadOnly',
+    'method:src/Gate.java:genuinelyPrivate',
+    'method:src/Gate.java:constructor',
+  ]) },
+  'java-batch9-fj7': { total: 20, safe: 9, review: 11, keep: 0, safeKeys: new Set([
+    'variable:src/CallerRoots.java:deadField',
+    'variable:src/CallerRoots.java:deadOnlyField',
+    'method:src/CallerRoots.java:constructor',
+    'method:src/CallerRoots.java:deadOuter',
+    'method:src/CallerRoots.java:deadInner',
+    'method:src/CallerRoots.java:orphan',
+    'method:src/CallerRoots.java:format',
+    'method:src/CallerRoots.java:selfOnly',
+    'method:src/CallerRoots.java:serve',
   ]) },
 };
 
@@ -1980,7 +2005,7 @@ test('web java: the web parser matches the CLI parser on every Java fixture', as
     };
   }
   const files = [];
-  for (const dir of ['java-basic', 'java-batch10-arity', 'java-batch10-policy', 'java-batch11-fields', 'java-batch9-fj7']) {
+  for (const dir of ['java-basic', 'java-batch10-arity', 'java-batch10-policy', 'java-batch11-fields', 'java-batch11-gate', 'java-batch9-fj7']) {
     const base = path.join(ROOT, 'fixtures', dir);
     (function walk(d) {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {

@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (443 findings,
-0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (521 findings,
+31 SAFE / 398 REVIEW / 92 KEEP, 0 in `src/`); that is expected.
 
 ## Rules for changes
 
