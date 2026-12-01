@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 6; // v6: Python parses record match-case bindings and comprehension scoping (batch 23) — v5 caches lack them
+const FORMAT_VERSION = 7; // v7: Python parses record match value-pattern members as attribute-style refs, never bare reads (batch 24) — v6 caches keep a same-named variable alive by the bare member name
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 

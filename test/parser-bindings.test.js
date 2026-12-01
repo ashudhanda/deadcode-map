@@ -7,7 +7,9 @@
  * targets, __all__ from the AST, single string records, dynamic-call
  * callee matching, and REVIEW-at-most grading for bindings --fix
  * cannot delete alone. Batch 23 adds Python match-case bindings and
- * comprehension-target scoping to the same set.
+ * comprehension-target scoping to the same set. Batch 24 adds
+ * value-pattern dotted names (`case Color.RED:`) as attribute-style
+ * references, never bare reads.
  */
 
 const test = require('node:test');
@@ -312,6 +314,55 @@ test('py: unused match-case bindings grade REVIEW, never SAFE', () => {
   assert.ok(result.changed.some((c) => c.error && /match binding cannot be deleted alone/.test(c.error)), 'the refusal must name the binding form');
   const src = fs.readFileSync(path.join(dir, 'mod.py'), 'utf8');
   assert.ok(src.includes('case [dead1, dead2]:'), 'the case must survive intact');
+});
+
+// --- B11: Python value-pattern dotted names --------------------------------
+
+test('py: value-pattern member names are attribute-style references, never bare reads', () => {
+  const parsed = parsePy('t.py',
+    'def handle(x):\n'
+    + '    match x:\n'
+    + '        case Color.RED:\n'
+    + '            return 1\n'
+    + '        case mod.Color.GREEN:\n'
+    + '            return 2\n'
+    + '        case [Color.BLUE, y]:\n'
+    + '            return y\n'
+    + '        case z if z == Color.RED:\n'
+    + '            return 3\n'
+    + '        case mod.Point(x=px):\n'
+    + '            return px\n', 't.py');
+  // Member names still count for the cross-file attribute rule.
+  for (const name of ['RED', 'GREEN', 'BLUE', 'Point']) {
+    assert.ok(parsed.references.has(name), `${name} must be a reference`);
+    assert.ok(!parsed.bareReferences.includes(name), `${name} must not be a bare reference`);
+  }
+  // Only the first part of a dotted name is a bare read (the base object).
+  assert.ok(parsed.bareReferences.includes('Color'), 'the pattern base is a bare read');
+  assert.ok(parsed.bareReferences.includes('mod'), 'the dotted base is a bare read');
+  // A guard is a regular expression, not a pattern: its dotted name is
+  // a normal attribute node and behaves the same way.
+  assert.ok(parsed.references.has('z'), 'the guard reads the capture');
+});
+
+test('py: a local named after a value-pattern member is flagged', () => {
+  const dir = mkRepo({
+    'manage.py': 'from mod import handle\n\nprint(handle(1))\n',
+    'mod.py': 'class Color:\n'
+      + '    RED = 1\n'
+      + '\n'
+      + 'def handle(x):\n'
+      + '    RED = 5\n'
+      + '    match x:\n'
+      + '        case Color.RED:\n'
+      + '            return 1\n'
+      + '    return 0\n',
+  });
+  const before = scan(dir);
+  const f = before.findings.find((x) => x.symbol === 'RED');
+  assert.ok(f, 'the local RED must be flagged — case Color.RED reads the member, not the local');
+  assert.equal(f.grade, 'SAFE', 'the local RED must be SAFE');
+  assert.equal(before.findings.find((x) => x.symbol === 'Color'), undefined, 'Color is read as the pattern base and must not be flagged');
 });
 
 // --- B10: Python comprehension targets ---------------------------------------

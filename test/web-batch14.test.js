@@ -554,8 +554,11 @@ test('class-attrs (py): the binding = must sit at bracket depth 0 (web == CLI)',
   // Known gaps (batch 23): the web analyzer does not record match-case
   // bindings yet, and it does not scope comprehension targets — a
   // module-level `k` shadowed by `[k for k in xs]` looks used to the
-  // web. (Web work deprioritized 1 Dec 2026; port when web focus
-  // resumes. The CLI behaviour is correct on both shapes.)
+  // web. Batch 24 adds the value-pattern member distinction (`case
+  // Color.RED:` records RED as an attribute-style reference, never a
+  // bare read) to the same CLI-only list. (Web work deprioritized
+  // 1 Dec 2026; port when web focus resumes. The CLI behaviour is
+  // correct on both shapes.)
   const webMatch = parsePy('t.py', 'def f(x):\n    match x:\n        case [a, b]:\n            print(a, b)\n').definitions.map((d) => d.name);
   const cliMatch = parsePyCli('t.py', 'def f(x):\n    match x:\n        case [a, b]:\n            print(a, b)\n').definitions.map((d) => d.name);
   assert.deepEqual(webMatch, ['f'], 'web does not record match-case bindings yet');

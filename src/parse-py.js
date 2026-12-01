@@ -880,6 +880,20 @@ function parsePy(filePath, src) {
     return false;
   };
 
+  // True when a node sits inside a `match` case pattern (`case Color.RED:`,
+  // `case [Color.RED, x]:`, `case mod.Point(x=px):`). A guard's expression
+  // is a sibling of the pattern, not inside it, so it never matches.
+  const insideCasePattern = (node) => {
+    let a = node.parent;
+    let steps = 0;
+    while (a && steps < 8) {
+      if (a.type === 'case_pattern') return true;
+      a = a.parent;
+      steps++;
+    }
+    return false;
+  };
+
   // True when a string_content node is a type annotation (`ctx:
   // "Context"`, `-> "list[Buffer]"`, `y: "TypeAdapter[Any]"`) or the
   // first argument of a `cast("Context", ...)` call. Walks up the
@@ -1056,8 +1070,18 @@ function parsePy(filePath, src) {
         // attribute rule), never as a bare read, so a same-named
         // variable is not kept alive by the pattern's keyword.
         const isKeywordName = p && p.type === 'keyword_pattern' && sameNode(p.namedChild(0), node);
+        // A member of a value pattern (`case Color.RED:`, `case
+        // mod.Point(x=px):`) names a member of the base object, like an
+        // attribute name — it is not a read of a same-named variable.
+        // Only the first part of the dotted name is a bare read (the
+        // base object); later parts are attribute-style references.
+        // Scoped to dotted names inside a case_pattern: a guard's
+        // `Color.RED` is a regular attribute node, and import dotted
+        // names keep their existing handling.
+        const isPatternMemberName = p && p.type === 'dotted_name'
+          && !sameNode(p.namedChild(0), node) && insideCasePattern(p);
         if (!isDecAttr) {
-          if (isAttrName || isKeywordName) addRef(text(node, src), node);
+          if (isAttrName || isKeywordName || isPatternMemberName) addRef(text(node, src), node);
           else addBareRef(text(node, src), node);
         }
       }
