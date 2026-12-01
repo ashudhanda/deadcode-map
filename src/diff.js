@@ -43,7 +43,9 @@ function parseUnifiedDiff(diffText) {
       const lineSet = addedLines.get(currentFile);
       if (count === 0) {
         // Pure deletion hunk: mark the adjacent line so newly-orphaned imports nearby still show.
-        if (start > 0) lineSet.add(start);
+        // A deletion at the top of the file has start 0 (there is no
+        // line 0); clamp to line 1 instead of marking nothing.
+        lineSet.add(Math.max(start, 1));
       } else {
         for (let ln = start; ln < start + count; ln++) lineSet.add(ln);
       }

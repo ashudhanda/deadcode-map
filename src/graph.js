@@ -512,6 +512,22 @@ function analyze(root, discovery, opts) {
         const modName = n.kind === 'namespace' ? n.local : (n.imported || '').split('.').pop();
         if (!modName || modName === '*') continue;
         if (n.kind !== 'namespace' && modName !== moduleStem(e.target)) continue;
+        // A named re-export is a module re-export only when the name
+        // is NOT also a symbol the target file defines: `export
+        // { helper } from './helper.js'` re-exports the helper
+        // function, not the helper module — the names coincide because
+        // the function shares the file's stem. `from . import colors`
+        // still counts: colors.py defines no symbol named colors.
+        // (Trade-off: a module that defines a same-named symbol loses
+        // the re-export protection for its other symbols; that shape
+        // is rare, and the import edge itself still keeps the module
+        // reachable.) When the target failed to parse, keep the old
+        // behaviour — treat it as a module re-export.
+        if (n.kind !== 'namespace') {
+          const targetInfo = files.get(e.target);
+          if (targetInfo && targetInfo.parsed
+            && (targetInfo.parsed.definitions || []).some((d) => d.name === modName)) continue;
+        }
         if (!reExports.has(f)) reExports.set(f, new Map());
         reExports.get(f).set(modName, e.target);
         reExportedFiles.add(e.target);
@@ -725,14 +741,40 @@ function analyze(root, discovery, opts) {
       // the export name appears as a property reference in the importer.
       const importerInfo = files.get(f);
       if (importerInfo && importerInfo.parsed) {
+        // A bare reference to a name is NOT a use of the target's
+        // export: it is the importer's own local (`const bar = 99` in
+        // the importer must not keep the target's `bar` alive), a
+        // global, or an explicitly imported name (handled by the named
+        // branch above). Only a MEMBER access (`x.bar`, `obj.method()`)
+        // can reach an export through an imported object. The parsers
+        // separate the two: `bareReferences` holds identifiers used
+        // bare, so `references - bareReferences` is exactly the set of
+        // member-accessed names (Python records the same set in
+        // `attributeRefs`). A parser that records no bareReferences
+        // falls back to every reference counting, as before.
+        // Rescue for the combined shape (a local of the same name AND
+        // a member call of it): a call whose `full` form ends in
+        // `.name` is a member call even when the name is also used
+        // bare, so it still counts.
+        const bare = new Set(Array.isArray(importerInfo.parsed.bareReferences)
+          ? importerInfo.parsed.bareReferences : []);
+        const memberNames = new Set(
+          [...(importerInfo.parsed.references || [])].filter((n) => !bare.has(n)),
+        );
+        for (const n of importerInfo.parsed.attributeRefs || []) memberNames.add(n);
+        const memberCalled = (name) => (importerInfo.parsed.calls || []).some((c) => c.full
+          && c.full.endsWith(`.${name}`));
+        const isMemberUse = (name) => memberNames.has(name) || memberCalled(name);
         for (const [name, u] of targetMap) {
-          if (importerInfo.parsed.references.has(name)) u.importedBy.add(f);
+          if (isMemberUse(name)) u.importedBy.add(f);
         }
         // Re-exported modules: an importer that reaches a package
         // through its __init__ (`import typer`, `from typer import
         // colors`) and then uses `typer.colors.RED` touches colors.py's
         // RED, even though the import edge points at __init__.py, not
-        // colors.py. Same shape for JS namespace re-exports.
+        // colors.py. Same shape for JS namespace re-exports. Same
+        // member-only rule: a bare RED in the importer is its own
+        // local, not colors.py's RED.
         const reExp = reExports.get(e.target);
         if (reExp) {
           for (const [modName, subFile] of reExp) {
@@ -742,7 +784,9 @@ function analyze(root, discovery, opts) {
             const subMap = symbolUsage.get(subFile);
             if (!subMap) continue;
             for (const [name, u] of subMap) {
-              if (importerInfo.parsed.references.has(name)) u.importedBy.add(f);
+              const calledAsMember = (importerInfo.parsed.calls || []).some((c) => c.full
+                && (c.full === `${modName}.${name}` || c.full.endsWith(`.${modName}.${name}`)));
+              if (isMemberUse(name) || calledAsMember) u.importedBy.add(f);
             }
           }
         }

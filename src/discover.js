@@ -87,6 +87,21 @@ function compileGitignoreLine(rawLine) {
       }
     } else if (ch === '?') {
       re += '[^/]';
+    } else if (ch === '[') {
+      // Character class: [abc], [a-z], [!abc] (negated). An unclosed
+      // '[' is a literal '[' (git treats it as such). Ranges pass
+      // through; only backslash and ']' need escaping inside the class.
+      const close = line.indexOf(']', i + 1);
+      if (close === -1) {
+        re += '\\[';
+      } else {
+        let cls = line.slice(i + 1, close);
+        let neg = '';
+        if (cls.startsWith('!')) { neg = '^'; cls = cls.slice(1); }
+        cls = cls.replace(/[\\\]]/g, '\\$&');
+        re += `[${neg}${cls}]`;
+        i = close;
+      }
     } else if ('[\\^$.|+(){}'.includes(ch)) {
       re += '\\' + ch;
     } else {
@@ -272,11 +287,15 @@ function isManualScriptPath(rel) {
 function looksLikeEntry(rel, abs, pkgEntries) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
-  const posixAbs = toPosix(abs);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
   if (ENTRY_BASENAMES.has(base)) return { entry: true, reason: `entry basename "${base}"` };
+  // Entry patterns are tested against the repo-relative path ONLY.
+  // Testing the absolute path too matched the checkout's parent
+  // directories: a repo cloned under /app/, /examples/, /pages/,
+  // /scripts/ or /tools/ had EVERY file marked as an entry, so no
+  // dead code was ever reported for it.
   for (const re of ENTRY_PATTERNS) {
-    if (re.test(posixRel) || re.test(posixAbs)) return { entry: true, reason: `matches entry pattern ${re}` };
+    if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
   }
   let src = '';
   try { src = fs.readFileSync(abs, 'utf8'); } catch (_) { return { entry: false, reason: '' }; }

@@ -556,7 +556,21 @@ function parsePy(filePath, src) {
           // post-pass below keeps it only when the name really is one
           // of the enclosing class's own methods, so `x = imported_fn`
           // and `x = module_global` stay ordinary candidates.
-          addDef(text(left, src), kind, node, (terminal && terminal.type === 'identifier') ? { chainedAliasOf: text(terminal, src) } : undefined);
+          // Chained assignment (`a = b = value`): the assignment node
+          // is shared by the whole chain, so using it as the def range
+          // makes --fix delete too much — removing b's range (`b =
+          // value`) leaves `a = `, and removing a's range (the whole
+          // statement) deletes the live b too. Each target's deletable
+          // unit is just its name plus the following ` = `, so the def
+          // node is the left identifier, with chainAssignment and the
+          // outermost statement range for the fix.js siblings check
+          // (when every target is slated, the whole statement goes).
+          const isChain = (node.parent && node.parent.type === 'assignment') || (right && right.type === 'assignment');
+          const extra = {
+            ...((terminal && terminal.type === 'identifier') ? { chainedAliasOf: text(terminal, src) } : {}),
+            ...(isChain ? { chainAssignment: true, statementRange: rangeOf(top) } : {}),
+          };
+          addDef(text(left, src), kind, isChain ? left : node, Object.keys(extra).length ? extra : undefined);
         } else if (left && (left.type === 'pattern_list' || left.type === 'tuple' || left.type === 'list_pattern') && right) {
           // Tuple/list unpacking (`a, b = 1, 2`): every target name is
           // a definition. Without this the names are invisible to the

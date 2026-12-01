@@ -136,7 +136,6 @@ function applyFix(root, graph, findings, opts) {
     if (!fs.existsSync(abs)) continue;
     const origSrc = fs.readFileSync(abs, 'utf8');
     let src = origSrc;
-    const eol = src.includes('\r\n') ? '\r\n' : '\n';
 
     const lineStarts = [0];
     for (let i = 0; i < src.length; i++) {
@@ -158,20 +157,72 @@ function applyFix(root, graph, findings, opts) {
       return null;
     };
 
+    // Skip whitespace and comments forward from index i (a line
+    // comment runs to its newline; a block comment to its */).
+    const skipWsCommentsForward = (i) => {
+      for (;;) {
+        const c = src[i];
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i += 1; continue; }
+        if (c === '/' && src[i + 1] === '/') {
+          while (i < src.length && src[i] !== '\n') i += 1;
+          continue;
+        }
+        if (c === '/' && src[i + 1] === '*') {
+          const end = src.indexOf('*/', i + 2);
+          if (end === -1) return src.length;
+          i = end + 2;
+          continue;
+        }
+        return i;
+      }
+    };
+    // Skip whitespace and comments backward from index i. A block
+    // comment is skipped to its /*; a line comment is skipped by
+    // finding the last // on the current line (a // inside a string
+    // earlier on the line can fool this, so the scan only ever falls
+    // back to "no comma found", never to a wrong comma).
+    const skipWsCommentsBackward = (i) => {
+      for (;;) {
+        const c = src[i];
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i -= 1; continue; }
+        if (c === '/' && src[i - 1] === '*') {
+          const start = src.lastIndexOf('/*', i - 2);
+          if (start === -1) return i;
+          i = start - 1;
+          continue;
+        }
+        if (i >= 0) {
+          const lineStart = src.lastIndexOf('\n', i - 1) + 1;
+          const lineText = src.slice(lineStart, i + 1);
+          const commentAt = lineText.lastIndexOf('//');
+          if (commentAt !== -1) { i = lineStart + commentAt - 1; continue; }
+        }
+        return i;
+      }
+    };
+
     const commaRange = (start, end) => {
       let s = start;
       let e = end;
-      let after = e;
-      while (src[after] === ' ' || src[after] === '\t') after += 1;
+      let after = skipWsCommentsForward(e);
       if (src[after] === ',') {
-        e = after + 1;
-        while (src[e] === ' ' || src[e] === '\t') e += 1;
+        e = skipWsCommentsForward(after + 1);
       } else {
-        let before = s - 1;
-        while (src[before] === ' ' || src[before] === '\t') before -= 1;
+        const before = skipWsCommentsBackward(s - 1);
         if (src[before] === ',') s = before;
       }
       return [s, e];
+    };
+
+    // Remove `name = ` for a Python chained-assignment target
+    // (`a = b = f()`: deleting b leaves `a = f()`). The deletable
+    // unit is the name plus the following equals sign; when no `=`
+    // follows, the range is null and the caller must skip the finding
+    // rather than delete the wrong text.
+    const chainRange = (start, end) => {
+      let i = skipWsCommentsForward(end);
+      if (src[i] !== '=') return null;
+      return [start, skipWsCommentsForward(i + 1)];
     };
 
     const info = graph.files.get(abs);
@@ -235,6 +286,27 @@ function applyFix(root, graph, findings, opts) {
         continue;
       }
 
+      // Mixed default + named import where every named specifier is
+      // slated but the default survives (`import def, { a } from 'x'`):
+      // removing the specifiers alone leaves `import def, { } from
+      // 'x'`, so also remove the `, { ... }` (the specifier ranges
+      // overlap it and mergeRanges collapses them into one deletion).
+      const isDefaultLocal = (name) => group.records.some((rec) => (rec.names || [])
+        .some((n) => n.local === name && n.kind === 'default'));
+      const namedLocals = [...allBoundLocals].filter((name) => !isDefaultLocal(name));
+      const defaultAlive = [...allBoundLocals].some((name) => !slatedLocals.has(name) && isDefaultLocal(name));
+      if (namedLocals.length > 0 && namedLocals.every((name) => slatedLocals.has(name)) && defaultAlive) {
+        const stmtText = src.slice(group.range.startIndex, group.range.endIndex);
+        const open = stmtText.indexOf('{');
+        const close = open === -1 ? -1 : stmtText.indexOf('}', open + 1);
+        if (open !== -1 && close !== -1) {
+          const commaAt = skipWsCommentsBackward(group.range.startIndex + open - 1);
+          if (src[commaAt] === ',') {
+            ranges.push([commaAt, group.range.startIndex + close + 1]);
+          }
+        }
+      }
+
       const lineText = src.slice(group.range.startIndex, group.range.endIndex);
       for (const { finding: f, imp } of group.findings) {
         const entry = (imp.names || []).find((n) => n.local === f.symbol);
@@ -268,8 +340,43 @@ function applyFix(root, graph, findings, opts) {
       const def = info.parsed.definitions.find((d) => d.name === f.symbol && d.startLine === f.startLine);
       if (!def) continue;
 
-      if (def.isParameter || def.multiDeclarator) {
-        if (def.multiDeclarator && def.statementRange) {
+      // A binding --fix cannot delete alone (Python unpacking / walrus
+      // / for / with / except alias, JS array destructuring): removing
+      // the name would corrupt the statement. The grader caps these at
+      // REVIEW, but --fix --include-review can still select them, so
+      // refuse here and say why instead of deleting.
+      if (def.bindingForm) {
+        changed.push({ file: rel, removed: 0, error: `skipped ${f.symbol} (line ${f.startLine}): ${def.bindingForm} binding cannot be deleted alone — remove the whole statement instead` });
+        continue;
+      }
+
+      if (def.isParameter || def.multiDeclarator || def.chainAssignment) {
+        if (def.chainAssignment) {
+          // Chained assignment (`a = b = f()`): when every target in
+          // the chain is slated, delete the whole statement; otherwise
+          // remove just `name = `, leaving the rest of the chain
+          // intact. Never commaRange: a chain has no commas, and the
+          // fallback would leave `a =  = f()`.
+          let done = false;
+          if (def.statementRange) {
+            const siblings = info.parsed.definitions.filter((d) => d.statementRange
+              && d.statementRange.startIndex === def.statementRange.startIndex
+              && d.statementRange.endIndex === def.statementRange.endIndex);
+            const slated = new Set(fileFindings.map((x) => `${x.symbol}:${x.startLine}`));
+            if (siblings.length > 1 && siblings.every((s) => slated.has(`${s.name}:${s.startLine}`))) {
+              ranges.push([def.statementRange.startIndex, expandToLineEnd(src, def.statementRange.endIndex)]);
+              done = true;
+            }
+          }
+          if (!done) {
+            const cr = chainRange(def.range.startIndex, def.range.endIndex);
+            if (cr) ranges.push(cr);
+            else {
+              changed.push({ file: rel, removed: 0, error: `skipped ${f.symbol} (line ${f.startLine}): chained-assignment target has no following '=' — re-scan and retry` });
+              continue;
+            }
+          }
+        } else if (def.multiDeclarator && def.statementRange) {
           const siblings = info.parsed.definitions.filter((d) => d.statementRange
             && d.statementRange.startIndex === def.statementRange.startIndex
             && d.statementRange.endIndex === def.statementRange.endIndex);
@@ -304,11 +411,13 @@ function applyFix(root, graph, findings, opts) {
       src = src.slice(0, s) + src.slice(e);
     }
 
-    // Clean up empty named brace left behind in mixed JS imports (`import def, { } from 'x'`).
-    src = src.replace(/(import\s+[A-Za-z_$][\w$]*)\s*,\s*\{\s*\}\s*(from\s+['"])/g, '$1 $2');
-    // Collapse 3+ consecutive newlines while preserving original EOL style.
-    src = src.replace(/(\r?\n){3,}/g, eol + eol);
-
+    // No global text cleanup here: the old blank-line collapse rewrote
+    // string and template literals anywhere in the file (a literal
+    // containing 3+ blank lines came out changed), and the old
+    // empty-brace regex ran over the whole file too. The empty-brace
+    // case is handled above, in the import loop, where the statement
+    // being edited is known; a leftover extra blank line where a
+    // statement was removed is valid and harmless.
     if (src !== origSrc) {
       if (!dryRun) fs.writeFileSync(abs, src, 'utf8');
       changed.push({ file: rel, removed: fileApplied });
@@ -346,6 +455,7 @@ function applyFixCascade(root, scanFn, opts) {
 
     const res = applyFix(root, graph, candidates, {
       includeReview: Boolean(options.includeReview),
+      dryRun: Boolean(options.dryRun),
     });
 
     const madeProgress = res.appliedCount > 0 || res.deletedFiles.length > 0;
