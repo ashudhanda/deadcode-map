@@ -68,6 +68,51 @@ const DUNDER_KEEP = new Set([
   '__getitem__', '__setitem__', '__delitem__', '__contains__',
 ]);
 
+// The identifier bound by a `with ... as x` / `except E as x` clause:
+// the as_pattern's last child is an as_pattern_target wrapping it.
+function asPatternTarget(node) {
+  if (!node) return null;
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const c = node.namedChild(i);
+    if (c.type === 'as_pattern_target') return c.namedChild(0) || null;
+  }
+  return null;
+}
+
+// True when the identifier node is a binding target inside a Python
+// assignment pattern (plain name, tuple/list unpacking, as-alias).
+function isPatternTarget(node, pattern) {
+  if (!pattern) return false;
+  if (pattern.type === 'identifier') return sameNode(pattern, node);
+  if (pattern.type === 'as_pattern') {
+    const target = asPatternTarget(pattern);
+    return Boolean(target && sameNode(target, node));
+  }
+  if (pattern.type === 'pattern_list' || pattern.type === 'tuple' || pattern.type === 'list_pattern') {
+    for (let i = 0; i < pattern.namedChildCount; i++) {
+      if (isPatternTarget(node, pattern.namedChild(i))) return true;
+    }
+  }
+  return false;
+}
+
+// Target identifiers bound by a Python assignment pattern:
+// `a, b = ...` (pattern_list), `[a, b] = ...` (list_pattern),
+// `(a, b) = ...` (tuple), `with ... as x` (as_pattern). Attribute and
+// subscript targets (`a.b = ...`, `a[0] = ...`) bind nothing.
+function collectPyPatternTargets(pattern, out) {
+  if (!pattern) return;
+  if (pattern.type === 'identifier') { out.push(pattern); return; }
+  if (pattern.type === 'as_pattern') {
+    const t = asPatternTarget(pattern);
+    if (t) out.push(t);
+    return;
+  }
+  if (pattern.type === 'pattern_list' || pattern.type === 'tuple' || pattern.type === 'list_pattern') {
+    for (let i = 0; i < pattern.namedChildCount; i++) collectPyPatternTargets(pattern.namedChild(i), out);
+  }
+}
+
 function parsePy(filePath, src) {
   const tree = parseSource(getParser(), src);
   const root = tree.rootNode;
@@ -85,8 +130,35 @@ function parsePy(filePath, src) {
     unreachable: [],
     decorators: [],
     hasJsx: false,
+    // True when the parse contains ERROR / MISSING nodes: the file is
+    // treated as unparsed (see pass 0 below).
+    hasErrors: false,
     dunder: new Set(),
   };
+
+  // --- pass 0: ERROR / MISSING nodes fail the file open. ---
+  // A file with a syntax error parses partially: tree-sitter recovers
+  // after the error, so definitions/imports after it may be missing
+  // and a live symbol can look dead. Like parse-java.js, return the
+  // file with no definitions/imports and hasErrors set — the graph
+  // treats it as unparsed (its own findings are skipped) while its
+  // string literals still protect the same names elsewhere.
+  const errorStrings = [];
+  let hasError = false;
+  walk(root, (node) => {
+    if (node.type === 'ERROR' || node.isMissing) hasError = true;
+    if (node.type === 'string') errorStrings.push(text(node, src));
+  });
+  if (hasError) {
+    result.hasErrors = true;
+    result.strings = errorStrings;
+    result.topLevelUses = [];
+    result.bareReferences = [];
+    result.classes = [];
+    result.tagNames = [];
+    result.attributeRefs = [];
+    return result;
+  }
 
   const pendingDecorators = new Map();
   // Attribute-lookup names (`obj.name`, `self.name`), recorded
@@ -143,7 +215,19 @@ function parsePy(filePath, src) {
     let scope = node.parent;
     while (scope && ['expression_statement', 'decorated_definition', 'assignment',
       'block', 'if_statement', 'else_clause', 'try_statement', 'except_clause',
-      'with_statement', 'for_statement', 'while_statement'].includes(scope.type)) scope = scope.parent;
+      'with_statement', 'for_statement', 'while_statement',
+      // Pattern containers are transparent too: a binding target inside
+      // `a, b = ...` (pattern_list), `(a, b)` (tuple), `[a, b]` (list_pattern),
+      // `x as y` (as_pattern / as_pattern_target), `b = 1` inside a pattern
+      // (assignment_pattern), or `x := ...` (named_expression, possibly
+      // parenthesized) is still a module-level binding when its statement
+      // is — without these the target reported its container as its
+      // scope and lost its exported flag, while a plain for-target kept
+      // it. A definition nested in a function still stops at its
+      // function boundary, as before.
+      'pattern_list', 'tuple', 'list_pattern', 'as_pattern',
+      'as_pattern_target', 'assignment_pattern', 'named_expression',
+      'parenthesized_expression', 'with_item', 'with_clause'].includes(scope.type)) scope = scope.parent;
     const parentType = scope ? scope.type : 'module';
     // The enclosing class, if any: walk up past statement wrappers and
     // grouping statements (`if` / `try` / `with` / `for` blocks inside a
@@ -473,7 +557,43 @@ function parsePy(filePath, src) {
           // of the enclosing class's own methods, so `x = imported_fn`
           // and `x = module_global` stay ordinary candidates.
           addDef(text(left, src), kind, node, (terminal && terminal.type === 'identifier') ? { chainedAliasOf: text(terminal, src) } : undefined);
+        } else if (left && (left.type === 'pattern_list' || left.type === 'tuple' || left.type === 'list_pattern') && right) {
+          // Tuple/list unpacking (`a, b = 1, 2`): every target name is
+          // a definition. Without this the names are invisible to the
+          // grader (never flaggable). Unpacking targets are REVIEW at
+          // most (bindingForm): removing one target would change what
+          // the others receive, so --fix must never delete one alone.
+          const targets = [];
+          collectPyPatternTargets(left, targets);
+          for (const t of targets) addDef(text(t, src), 'variable', t, { bindingForm: 'unpack' });
         }
+        break;
+      }
+      case 'for_statement': {
+        // `for k in xs:` / `for k, v in xs:` — the target(s) are
+        // definitions, not references to themselves. REVIEW at most
+        // (bindingForm): removing a target alone would corrupt the
+        // loop header.
+        const left = childByField(node, 'left');
+        const targets = [];
+        collectPyPatternTargets(left, targets);
+        for (const t of targets) addDef(text(t, src), 'variable', t, { bindingForm: 'for' });
+        break;
+      }
+      case 'named_expression': {
+        // Walrus (`if (x := foo()): ...`): the bound name is a
+        // definition. REVIEW at most (bindingForm): the name is bound
+        // inside an expression, so it cannot be deleted alone.
+        const nameNode = childByField(node, 'name');
+        if (nameNode) addDef(text(nameNode, src), 'variable', nameNode, { bindingForm: 'walrus' });
+        break;
+      }
+      case 'as_pattern': {
+        // `with open(f) as fh:` / `except E as e:` — the alias is a
+        // definition, not a reference to itself. REVIEW at most
+        // (bindingForm): the alias is part of the clause.
+        const target = asPatternTarget(node);
+        if (target) addDef(text(target, src), 'variable', target, { bindingForm: 'alias' });
         break;
       }
       case 'decorator': {
@@ -590,17 +710,31 @@ function parsePy(filePath, src) {
   // listed there is USED even when it is only imported for re-export:
   // `from typing import Annotated` + `__all__ = (..., "Annotated", ...)`
   // is a live re-export, not a dead import.
-  const allMatch = src.match(/__all__\s*\+?=\s*[\[(]([\s\S]*?)[\])]/);
-  if (allMatch) {
-    // Positions are module-level by construction (__all__ is a
-    // top-level assignment), but record them like any other reference
-    // so the scope pass attributes them to the top level, not to a
-    // definition that happens to follow.
-    const groupStart = src.indexOf(allMatch[1], allMatch.index);
-    for (const m of allMatch[1].matchAll(/['"]([^'"]+)['"]/g)) {
-      result.exports.push({ name: m[1], local: m[1], kind: 'named', range: rangeOf(root), isDefault: false });
-      addRef(m[1], null, groupStart + m.index);
-    }
+  // __all__ = [...] (or (...) — typer's _typing.py uses a tuple, and
+  // either form may span lines) makes names public exports, and a name
+  // listed there is USED even when it is only imported for re-export:
+  // `from typing import Annotated` + `__all__ = (..., "Annotated", ...)`
+  // is a live re-export, not a dead import.
+  // Only a top-level assignment counts, read from the AST: the old
+  // raw-source regex also matched a docstring or comment containing
+  // `__all__ = [...]`, a second assignment later in the file, and a
+  // local `__all__` inside a function — none of which is the module's
+  // public API.
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const stmt = root.namedChild(i);
+    if (stmt.type !== 'expression_statement') continue;
+    const assign = stmt.namedChild(0);
+    if (!assign || (assign.type !== 'assignment' && assign.type !== 'augmented_assignment')) continue;
+    const left = childByField(assign, 'left');
+    if (!left || text(left, src) !== '__all__') continue;
+    const right = childByField(assign, 'right');
+    if (!right) continue;
+    walk(right, (n) => {
+      if (n.type !== 'string_content') return;
+      const name = text(n, src);
+      result.exports.push({ name, local: name, kind: 'named', range: rangeOf(root), isDefault: false });
+      addRef(name, null, n.startIndex);
+    });
   }
   // In Python every top-level public name is importable, so treat top-level
   // definitions as exports for the graph (confidence engine downgrades them).
@@ -685,6 +819,30 @@ function parsePy(filePath, src) {
     if (p.type === 'assignment' && sameNode(childByField(p, 'left'), node)) return true;
     if (p.type === 'aliased_import') return true;
     if (p.type === 'import_from_statement' || p.type === 'import_statement') return true;
+    // Binding targets are definition sites, not references: tuple/list
+    // unpacking (`a, b = ...`), for targets (`for k in ...`),
+    // with/except aliases (`with ... as fh`, `except E as e`), walrus
+    // (`x := ...`). Without this the bound name reads as a reference
+    // to itself and looks used.
+    let anc = node.parent;
+    while (anc) {
+      if (anc.type === 'assignment' || anc.type === 'augmented_assignment') {
+        const left = childByField(anc, 'left');
+        if (left && (left.type === 'identifier' || left.type === 'pattern_list' || left.type === 'tuple' || left.type === 'list_pattern') && isPatternTarget(node, left)) return true;
+      }
+      if (anc.type === 'for_statement') {
+        const left = childByField(anc, 'left');
+        if (left && isPatternTarget(node, left)) return true;
+      }
+      if (anc.type === 'as_pattern') {
+        const target = asPatternTarget(anc);
+        if (target && sameNode(target, node)) return true;
+      }
+      if (anc.type === 'named_expression') {
+        if (sameNode(childByField(anc, 'name'), node)) return true;
+      }
+      anc = anc.parent;
+    }
     return false;
   };
 
@@ -720,7 +878,9 @@ function parsePy(filePath, src) {
         attributeRefSet.add(text(attr, src));
       }
     } else if (node.type === 'string' || node.type === 'string_content') {
-      result.strings.push(text(node, src));
+      // A string literal is two nodes (string + string_content): push
+      // the text once, on the string node, or every literal counts twice.
+      if (node.type === 'string') result.strings.push(text(node, src));
       // String annotations are uses: `ctx: "Context"`,
       // `-> "Context | None"`, `x: "list[Buffer]"`,
       // `cast("Context", ctx)`. A string that is a type annotation (it
@@ -739,9 +899,14 @@ function parsePy(filePath, src) {
       // (or a variable) named in a placeholder is live — even in the
       // same file, where the plain string pass does not count. The
       // lookbehind skips `%%(name)s`, an escaped literal percent.
-      const fmt = text(node, src);
-      for (const m of fmt.matchAll(/(?<!%)%\(([A-Za-z_][A-Za-z0-9_]*)\)[sdifr%]/g)) {
-        addRef(m[1], node, node.startIndex + m.index);
+      // Scan once, on the string node: the old code ran this on both
+      // the string and its string_content child and recorded each
+      // placeholder twice.
+      if (node.type === 'string') {
+        const fmt = text(node, src);
+        for (const m of fmt.matchAll(/(?<!%)%\(([A-Za-z_][A-Za-z0-9_]*)\)[sdifr%]/g)) {
+          addRef(m[1], node, node.startIndex + m.index);
+        }
       }
     } else if (node.type === 'call') {
       const fn = childByField(node, 'function');
@@ -757,9 +922,17 @@ function parsePy(filePath, src) {
           if (fn.type === 'identifier') addBareRef(base, fn);
           else addRef(base, fn);
         }
-        if (['getattr', 'importlib', '__import__', 'eval', 'exec'].includes(base)) {
+        // Dynamic loading calls: the callee must match in full. A bare
+        // `getattr` / `eval` / `exec` / `__import__` is dynamic, but a
+        // method named `obj.getattr` is an ordinary call; conversely
+        // `importlib.import_module` is dynamic only as the full dotted
+        // path — the old base-name check missed it and flagged
+        // `obj.getattr` instead.
+        const isDynamicCall = callee === 'importlib.import_module'
+          || (fn.type === 'identifier' && ['getattr', '__import__', 'eval', 'exec'].includes(callee));
+        if (isDynamicCall) {
           result.dynamic = true;
-          result.dynamicReasons.push(`dynamic ${base}() at line ${node.startPosition.row + 1}`);
+          result.dynamicReasons.push(`dynamic ${callee}() at line ${node.startPosition.row + 1}`);
         }
       }
     }

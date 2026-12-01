@@ -1258,6 +1258,25 @@ function gradeFindings(ctx) {
         add({ ...common, grade: 'REVIEW', reason: 'method with 0 in-repo callers — could be called via an object or framework' });
         continue;
       }
+      // A name bound by unpacking / walrus / for / with / except, or a
+      // direct element of an array destructuring pattern, is REVIEW at
+      // most: deleting the name alone would corrupt the statement —
+      // unpacking counts must match, a for header needs its target, an
+      // alias is part of its clause, and removing an array element
+      // shifts the positions of later elements. A human removes the
+      // whole statement instead. (Object-pattern bindings are
+      // name-keyed and deletable, so they can still go SAFE.)
+      if (def.bindingForm) {
+        const bindingReasons = {
+          unpack: 'unused unpacking target — removing it would change what the other targets receive; remove the whole assignment instead',
+          walrus: 'unused walrus target — the name is bound by := inside an expression; removing it alone would corrupt the expression',
+          for: 'unused for-loop target — removing it alone would corrupt the loop header; remove the whole loop instead',
+          alias: 'unused with/except alias — removing it alone would corrupt the clause',
+          'array-destructure': 'unused array-destructured binding — removing it would shift the positions of later elements; remove the whole destructuring instead',
+        };
+        add({ ...common, grade: 'REVIEW', reason: bindingReasons[def.bindingForm] || 'unused binding target — removing it alone would corrupt the statement' });
+        continue;
+      }
       // Unexported, 0 references, 0 string refs, no dynamic use — or an
       // exported symbol in an app repo, where there is no published
       // public surface to protect: SAFE — unless coverage says

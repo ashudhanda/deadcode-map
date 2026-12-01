@@ -89,6 +89,65 @@ function childByField(node, field) {
   try { return node.childForFieldName(field); } catch (_) { return null; }
 }
 
+// Bound identifiers in a destructuring pattern:
+// `const { a, b: c, ...rest } = obj`, `const [a, , b = 1, ...t] = arr`.
+// Each entry is { name, node, positional }: `node` is the smallest
+// deletable unit (the pair `a: b`, the default `b = 1`, the rest
+// `...rest` — never just the bare identifier, or --fix would leave
+// `a: ` behind), and `positional` is true when the binding is a
+// direct element of an array pattern — removing it would shift the
+// positions of later elements, so it is REVIEW at most (see
+// `bindingForm` in confidence.js). Bindings nested inside an object
+// are name-keyed and safely removable.
+function collectPatternBindings(pattern, src, out, parentIsArray) {
+  if (!pattern) return;
+  if (pattern.type === 'identifier') {
+    out.push({ name: text(pattern, src), node: pattern, positional: Boolean(parentIsArray) });
+    return;
+  }
+  if (pattern.type === 'shorthand_property_identifier_pattern') {
+    out.push({ name: text(pattern, src), node: pattern, positional: false });
+    return;
+  }
+  if (pattern.type === 'rest_pattern') {
+    const arg = childByField(pattern, 'argument') || pattern.namedChild(0);
+    if (!arg) return;
+    if (arg.type === 'identifier') {
+      out.push({ name: text(arg, src), node: pattern, positional: Boolean(parentIsArray) });
+    } else {
+      collectPatternBindings(arg, src, out, parentIsArray);
+    }
+    return;
+  }
+  if (pattern.type === 'assignment_pattern') {
+    const left = childByField(pattern, 'left') || pattern.namedChild(0);
+    if (!left) return;
+    if (left.type === 'identifier') {
+      out.push({ name: text(left, src), node: pattern, positional: Boolean(parentIsArray) });
+    } else {
+      collectPatternBindings(left, src, out, parentIsArray);
+    }
+    return;
+  }
+  if (pattern.type === 'pair_pattern') {
+    const value = childByField(pattern, 'value') || pattern.namedChild(1);
+    if (!value) return;
+    if (value.type === 'identifier') {
+      out.push({ name: text(value, src), node: pattern, positional: false });
+    } else {
+      collectPatternBindings(value, src, out, false);
+    }
+    return;
+  }
+  if (pattern.type === 'object_pattern') {
+    for (let i = 0; i < pattern.namedChildCount; i++) collectPatternBindings(pattern.namedChild(i), src, out, false);
+    return;
+  }
+  if (pattern.type === 'array_pattern') {
+    for (let i = 0; i < pattern.namedChildCount; i++) collectPatternBindings(pattern.namedChild(i), src, out, true);
+  }
+}
+
 // Node wrapper identity is NOT stable across calls in this tree-sitter
 // binding: childForFieldName('name') can return a different object for
 // the same underlying node on different parses, so `===` on nodes is
@@ -168,7 +227,31 @@ function parseJsTs(filePath, src, ext) {
     // bare name from other classic scripts (Django admin JS). `export {}`
     // and `module.exports = {}` count even though they bind no names.
     hasModuleSyntax: false,
+    // True when the parse contains ERROR / MISSING nodes: the file is
+    // treated as unparsed (see pass 0 below).
+    hasErrors: false,
   };
+
+  // --- pass 0: ERROR / MISSING nodes fail the file open. ---
+  // A file with a syntax error parses partially: tree-sitter recovers
+  // after the error, so definitions/imports after it may be missing
+  // and a live symbol can look dead. Like parse-java.js, return the
+  // file with no definitions/imports and hasErrors set — the graph
+  // treats it as unparsed (its own findings are skipped) while its
+  // string literals still protect the same names elsewhere.
+  const errorStrings = [];
+  let hasError = false;
+  walk(root, (node) => {
+    if (node.type === 'ERROR' || node.isMissing) hasError = true;
+    if (node.type === 'string' || node.type === 'template_string') errorStrings.push(text(node, src));
+  });
+  if (hasError) {
+    result.hasErrors = true;
+    result.strings = errorStrings;
+    result.topLevelUses = [];
+    result.bareReferences = [];
+    return result;
+  }
 
   const definedNames = new Set();
   const addDef = (name, kind, node, extra) => {
@@ -275,6 +358,11 @@ function parseJsTs(filePath, src, ext) {
           break;
         }
         if (clause) {
+          // Names exported by this clause only. A local array, not a
+          // slice of result.exports: `export {} from './x'` has an
+          // empty clause, and slice(-0) is slice(0) in JS — it would
+          // inherit every export recorded so far as a phantom import.
+          const clauseNames = [];
           for (let i = 0; i < clause.namedChildCount; i++) {
             const s = clause.namedChild(i);
             if (s.type !== 'export_specifier') continue;
@@ -283,25 +371,48 @@ function parseJsTs(filePath, src, ext) {
             const local = nameNode ? text(nameNode, src) : '';
             const exported = aliasNode ? text(aliasNode, src) : local;
             result.exports.push({ name: exported, local, kind: 'named', range: rangeOf(node), isDefault: false });
+            clauseNames.push({ imported: local, local: exported, kind: 'named' });
           }
           const srcNode = firstNamed(node, 'string');
           if (srcNode) {
             // export ... from './x' — a re-export, not a local definition.
+            // An empty clause is a side-effect-only re-export: it binds
+            // no names, but the module is still evaluated.
             result.imports.push({
-              names: result.exports.slice(-clause.namedChildCount).map((e) => ({ imported: e.local, local: e.name, kind: 'named' })),
+              names: clauseNames,
               source: text(srcNode, src).replace(/^['"`]|['"`]$/g, ''),
-              range: rangeOf(node), sideEffect: false, reExport: true,
+              range: rangeOf(node), sideEffect: clauseNames.length === 0, reExport: true,
             });
           }
         } else if (decl) {
           // export function foo / export const foo / export class Foo
-          const nameNode = childByField(decl, 'name')
-            || (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration'
-              ? (() => { const d = firstNamed(decl, 'variable_declarator'); return d ? childByField(d, 'name') : null; })()
-              : null);
-          const name = nameNode ? text(nameNode, src) : (isDefault ? 'default' : '');
-          if (name) {
-            result.exports.push({ name, local: name, kind: isDefault ? 'default' : 'named', range: rangeOf(node), isDefault });
+          if (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration') {
+            // export const a = 1, b = 2 — every declarator is a separate
+            // export; a destructured declarator exports every bound name.
+            // (Taking only the first declarator left `b` unexported and
+            // flaggable SAFE even though it is a public export.)
+            for (let i = 0; i < decl.namedChildCount; i++) {
+              const d = decl.namedChild(i);
+              if (d.type !== 'variable_declarator') continue;
+              const nameNode = childByField(d, 'name');
+              if (!nameNode) continue;
+              if (nameNode.type === 'identifier') {
+                const name = text(nameNode, src);
+                result.exports.push({ name, local: name, kind: 'named', range: rangeOf(node), isDefault: false });
+              } else if (nameNode.type === 'object_pattern' || nameNode.type === 'array_pattern') {
+                const bound = [];
+                collectPatternBindings(nameNode, src, bound, false);
+                for (const b of bound) {
+                  result.exports.push({ name: b.name, local: b.name, kind: 'named', range: rangeOf(node), isDefault: false });
+                }
+              }
+            }
+          } else {
+            const nameNode = childByField(decl, 'name');
+            const name = nameNode ? text(nameNode, src) : (isDefault ? 'default' : '');
+            if (name) {
+              result.exports.push({ name, local: name, kind: isDefault ? 'default' : 'named', range: rangeOf(node), isDefault });
+            }
           }
         } else if (isDefault) {
           result.exports.push({ name: 'default', local: 'default', kind: 'default', range: rangeOf(node), isDefault: true });
@@ -329,12 +440,45 @@ function parseJsTs(filePath, src, ext) {
       case 'variable_declarator': {
         const nameNode = childByField(node, 'name');
         const valueNode = childByField(node, 'value');
+        const parentDecl = node.parent && (node.parent.type === 'lexical_declaration' || node.parent.type === 'variable_declaration') ? node.parent : null;
+        let declaratorCount = 1;
+        if (parentDecl) {
+          declaratorCount = 0;
+          for (let i = 0; i < parentDecl.namedChildCount; i++) {
+            if (parentDecl.namedChild(i).type === 'variable_declarator') declaratorCount += 1;
+          }
+        }
         if (nameNode && nameNode.type === 'identifier') {
           const vtype = valueNode ? valueNode.type : '';
           let kind = 'variable';
           if (vtype === 'arrow_function' || vtype === 'function_expression') kind = 'function';
           else if (vtype === 'class_expression') kind = 'class';
-          addDef(text(nameNode, src), kind, node.parent && node.parent.type === 'lexical_declaration' ? node.parent : node);
+          // `const a = 1, b = 2` — the definitions share one statement,
+          // so --fix must delete one declarator (commaRange), never the
+          // whole line. The declarator node is the definition's range;
+          // the statement range lets fix.js delete the whole statement
+          // only when every sibling is slated. (Mirrors parse-java.js.)
+          if (declaratorCount > 1 && parentDecl) {
+            addDef(text(nameNode, src), kind, node, { multiDeclarator: true, statementRange: rangeOf(parentDecl) });
+          } else {
+            addDef(text(nameNode, src), kind, node.parent && node.parent.type === 'lexical_declaration' ? node.parent : node);
+          }
+        } else if (nameNode && (nameNode.type === 'object_pattern' || nameNode.type === 'array_pattern')) {
+          // Destructured bindings (`const { dead } = obj`,
+          // `const [unused] = arr`) are definitions too: without this
+          // they are invisible to the grader and never flaggable. A
+          // bound name is never the whole statement, so it is always a
+          // multi-declarator definition — --fix removes just the
+          // deletable unit (commaRange), never the line. A direct
+          // array element is REVIEW at most (bindingForm): removing it
+          // would shift the positions of later elements.
+          const bound = [];
+          collectPatternBindings(nameNode, src, bound, false);
+          for (const b of bound) {
+            const extra = { multiDeclarator: true, statementRange: parentDecl ? rangeOf(parentDecl) : rangeOf(node) };
+            if (b.positional) extra.bindingForm = 'array-destructure';
+            addDef(b.name, 'variable', b.node, extra);
+          }
         }
         break;
       }
@@ -496,6 +640,11 @@ function parseJsTs(filePath, src, ext) {
     if (p.type === 'import_clause') return true;
     if (p.type === 'namespace_import') return true;
     if (p.type === 'property_signature' && sameNode(childByField(p, 'name'), node)) return true;
+    // Destructuring bindings (`const { a: b } = obj`, `const [c] = arr`):
+    // the bound identifier's parent is the pattern node, not the
+    // declarator — without this the binding reads as a reference to itself.
+    if (p.type === 'pair_pattern' || p.type === 'rest_pattern' || p.type === 'array_pattern') return true;
+    if (p.type === 'assignment_pattern' && sameNode(childByField(p, 'left'), node)) return true;
     return false;
   };
 
