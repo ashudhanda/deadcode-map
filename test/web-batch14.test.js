@@ -551,6 +551,19 @@ test('class-attrs (py): the binding = must sit at bracket depth 0 (web == CLI)',
   const cliWalrus = parsePyCli('t.py', 'x := 1\n').definitions.map((d) => d.name);
   assert.deepEqual(webWalrus, [], 'web does not record walrus bindings yet');
   assert.deepEqual(cliWalrus, ['x'], 'CLI records the walrus target as a definition');
+  // Known gaps (batch 23): the web analyzer does not record match-case
+  // bindings yet, and it does not scope comprehension targets — a
+  // module-level `k` shadowed by `[k for k in xs]` looks used to the
+  // web. (Web work deprioritized 1 Dec 2026; port when web focus
+  // resumes. The CLI behaviour is correct on both shapes.)
+  const webMatch = parsePy('t.py', 'def f(x):\n    match x:\n        case [a, b]:\n            print(a, b)\n').definitions.map((d) => d.name);
+  const cliMatch = parsePyCli('t.py', 'def f(x):\n    match x:\n        case [a, b]:\n            print(a, b)\n').definitions.map((d) => d.name);
+  assert.deepEqual(webMatch, ['f'], 'web does not record match-case bindings yet');
+  assert.deepEqual(cliMatch, ['f', 'a', 'b'], 'CLI records match-case captures as definitions');
+  const webComp = parsePy('t.py', 'k = 5\nys = [k for k in xs]\n');
+  const cliComp = parsePyCli('t.py', 'k = 5\nys = [k for k in xs]\n');
+  assert.ok(webComp.references.has('k'), 'web still counts comprehension reads of k as uses of module k');
+  assert.ok(!cliComp.references.has('k'), 'CLI scopes comprehension reads to the comprehension');
 });
 
 test('class-attrs (py): framework entry-pattern files keep their symbols (CLI frameworkKeepFile)', () => {

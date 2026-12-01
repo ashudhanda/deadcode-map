@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 5; // v5: Python parses carry tagNames (Django @register.tag names, batch 18) — v4 caches lack them
+const FORMAT_VERSION = 6; // v6: Python parses record match-case bindings and comprehension scoping (batch 23) — v5 caches lack them
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 

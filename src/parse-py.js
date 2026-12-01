@@ -113,6 +113,73 @@ function collectPyPatternTargets(pattern, out) {
   }
 }
 
+// Target identifiers bound by a `match` case pattern. The shapes differ
+// from assignment patterns: a bare name is a `dotted_name` with one
+// identifier (`case a:`, `case [a, b]:`), class patterns carry the class
+// name as their first child (a reference, never a binding), keyword
+// patterns bind their value (`Point(x=px)` binds px, not x), dict
+// patterns bind their values, `*rest` / `**rest` are splat_patterns,
+// and `as p` carries the alias as a bare identifier child (no
+// as_pattern_target wrapper, unlike `with ... as x`). A multi-part
+// dotted name is a value pattern (`case Color.RED:`) and binds nothing;
+// literals and `_` bind nothing.
+function collectPyCasePatternTargets(pattern, out) {
+  if (!pattern) return;
+  switch (pattern.type) {
+    case 'case_pattern':
+      for (let i = 0; i < pattern.namedChildCount; i++) collectPyCasePatternTargets(pattern.namedChild(i), out);
+      return;
+    case 'dotted_name':
+      // A single-name dotted pattern is a capture binding; a
+      // multi-part one is a value pattern.
+      if (pattern.namedChildCount === 1 && pattern.namedChild(0).type === 'identifier') out.push(pattern.namedChild(0));
+      return;
+    case 'list_pattern':
+    case 'tuple_pattern':
+    case 'union_pattern':
+      for (let i = 0; i < pattern.namedChildCount; i++) collectPyCasePatternTargets(pattern.namedChild(i), out);
+      return;
+    case 'dict_pattern':
+      // Keys are literals; values are case_patterns, and a `**rest`
+      // splat is a bare splat_pattern child.
+      for (let i = 0; i < pattern.namedChildCount; i++) {
+        const c = pattern.namedChild(i);
+        if (c.type === 'case_pattern' || c.type === 'splat_pattern') collectPyCasePatternTargets(c, out);
+      }
+      return;
+    case 'class_pattern': {
+      // First child is the class name (a reference, never a binding);
+      // the rest are positional case_patterns and keyword_patterns.
+      for (let i = 1; i < pattern.namedChildCount; i++) collectPyCasePatternTargets(pattern.namedChild(i), out);
+      return;
+    }
+    case 'keyword_pattern': {
+      // First child is the keyword name (not a binding); the rest is
+      // the value pattern.
+      for (let i = 1; i < pattern.namedChildCount; i++) collectPyCasePatternTargets(pattern.namedChild(i), out);
+      return;
+    }
+    case 'splat_pattern':
+      for (let i = 0; i < pattern.namedChildCount; i++) {
+        const c = pattern.namedChild(i);
+        if (c.type === 'identifier') out.push(c);
+      }
+      return;
+    case 'as_pattern':
+      // `case Point() as p:` — the bare identifier child is the alias
+      // binding; the other child is the pattern itself.
+      for (let i = 0; i < pattern.namedChildCount; i++) {
+        const c = pattern.namedChild(i);
+        if (c.type === 'identifier') out.push(c);
+        else collectPyCasePatternTargets(c, out);
+      }
+      return;
+    default:
+      // Literals, `_`, and value patterns bind nothing.
+      return;
+  }
+}
+
 function parsePy(filePath, src) {
   const tree = parseSource(getParser(), src);
   const root = tree.rootNode;
@@ -194,6 +261,12 @@ function parsePy(filePath, src) {
   // per class, the names defined directly in its body, whether the body
   // defines any method, and the class node itself (for its bases).
   const classInfos = [];
+  // Start indexes of identifiers bound by `match` case patterns
+  // (`case [a, b]:`, `case Point(x=px):`). Pass 1 records them so pass
+  // 2 can tell a binding site from a reference: the capture identifier
+  // is a definition, while the same name in the case's guard or body
+  // is a genuine use of it.
+  const matchBindingSites = new Set();
   // One split for the whole file: addDef reads the lines above a
   // definition (Sphinx `#:` attribute docs), pass 3 reuses it.
   const srcLines = src.split('\n');
@@ -223,11 +296,20 @@ function parsePy(filePath, src) {
       // parenthesized) is still a module-level binding when its statement
       // is — without these the target reported its container as its
       // scope and lost its exported flag, while a plain for-target kept
-      // it. A definition nested in a function still stops at its
-      // function boundary, as before.
+      // it. The match-pattern containers are transparent the same way:
+      // a capture (`case [a, b]:`, `case Point(x=px):`) sits under
+      // dotted_name / case_pattern / list_pattern / class_pattern /
+      // keyword_pattern / case_clause / match_statement, and a bare
+      // capture is a dotted_name with one identifier — without these
+      // the capture reported its pattern as its scope and lost its
+      // exported flag at module level. A definition nested in a function
+      // still stops at its function boundary, as before.
       'pattern_list', 'tuple', 'list_pattern', 'as_pattern',
       'as_pattern_target', 'assignment_pattern', 'named_expression',
-      'parenthesized_expression', 'with_item', 'with_clause'].includes(scope.type)) scope = scope.parent;
+      'parenthesized_expression', 'with_item', 'with_clause',
+      'dotted_name', 'case_pattern', 'tuple_pattern', 'dict_pattern',
+      'union_pattern', 'class_pattern', 'keyword_pattern',
+      'splat_pattern', 'case_clause', 'match_statement'].includes(scope.type)) scope = scope.parent;
     const parentType = scope ? scope.type : 'module';
     // The enclosing class, if any: walk up past statement wrappers and
     // grouping statements (`if` / `try` / `with` / `for` blocks inside a
@@ -610,6 +692,25 @@ function parsePy(filePath, src) {
         if (target) addDef(text(target, src), 'variable', target, { bindingForm: 'alias' });
         break;
       }
+      case 'case_clause': {
+        // `match x: case [a, b]: ...` — the pattern's capture names are
+        // definitions, not references to themselves. REVIEW at most
+        // (bindingForm): removing a capture alone would corrupt the
+        // pattern; remove the whole case instead. The guard (`case y
+        // if y > 0:`) is a sibling if_clause, not part of the pattern,
+        // so its identifiers stay references.
+        let pattern = null;
+        for (let i = 0; i < node.namedChildCount; i++) {
+          if (node.namedChild(i).type === 'case_pattern') { pattern = node.namedChild(i); break; }
+        }
+        const targets = [];
+        collectPyCasePatternTargets(pattern, targets);
+        for (const t of targets) {
+          addDef(text(t, src), 'variable', t, { bindingForm: 'match' });
+          matchBindingSites.add(t.startIndex);
+        }
+        break;
+      }
       case 'decorator': {
         result.decorators.push(text(node, src));
         break;
@@ -814,7 +915,77 @@ function parsePy(filePath, src) {
     return false;
   };
 
+  // True when the identifier is a read of a name bound by a comprehension
+  // it sits inside (`[k for k in xs]` reads the comprehension's `k`, not
+  // a module-level `k`). Comprehension targets are comprehension-scoped
+  // in Python 3, so neither the target nor reads of it inside the
+  // comprehension are references to an enclosing binding. The iterable
+  // of a for clause is evaluated in the enclosing scope, so a name read
+  // there is a real reference unless an EARLIER clause of the same
+  // comprehension binds it: `[x for x in xs for y in x]` — the second
+  // iterable's `x` reads the first clause's `x`; `[k for k in k]` — the
+  // iterable's `k` reads the outer `k`. Node sameness is by position
+  // (sameNode): the tree-sitter binding's wrapper identity is unstable
+  // across calls, so a clause found twice is never `===` to itself.
+  const isComprehensionLocalRead = (node) => {
+    const name = text(node, src);
+    let a = node.parent;
+    while (a) {
+      if (a.type === 'list_comprehension' || a.type === 'dictionary_comprehension'
+        || a.type === 'set_comprehension' || a.type === 'generator_expression') {
+        const clauses = [];
+        for (let i = 0; i < a.namedChildCount; i++) {
+          const c = a.namedChild(i);
+          if (c.type === 'for_in_clause') clauses.push(c);
+        }
+        // Which direct child of the comprehension contains the identifier?
+        let part = null;
+        for (let i = 0; i < a.namedChildCount; i++) {
+          const c = a.namedChild(i);
+          if (node.startIndex >= c.startIndex && node.startIndex < c.endIndex) { part = c; break; }
+        }
+        const inScope = [];
+        if (part && part.type === 'for_in_clause') {
+          // Inside clause k: only clauses before k bind here when the
+          // identifier sits in the clause's iterable; the clause's own
+          // targets bind everywhere else in the clause (its target is
+          // handled by the for_in_clause branch of isDefinitionSite).
+          const k = clauses.findIndex((c) => sameNode(c, part));
+          const right = childByField(part, 'right');
+          const inIterable = Boolean(right)
+            && node.startIndex >= right.startIndex && node.startIndex < right.endIndex;
+          const upto = inIterable ? k : k + 1;
+          for (let j = 0; j < upto; j++) {
+            const targets = [];
+            collectPyPatternTargets(childByField(clauses[j], 'left'), targets);
+            for (const t of targets) inScope.push(text(t, src));
+          }
+        } else {
+          // Element expression, if condition, or any other part: every
+          // clause's targets are in scope.
+          for (const clause of clauses) {
+            const targets = [];
+            collectPyPatternTargets(childByField(clause, 'left'), targets);
+            for (const t of targets) inScope.push(text(t, src));
+          }
+        }
+        if (inScope.includes(name)) return true;
+      }
+      a = a.parent;
+    }
+    return false;
+  };
+
   const isDefinitionSite = (node) => {
+    // A match-case capture (`case [a, b]:`, `case Point(x=px):`) binds
+    // its name at the pattern: the identifier is the definition site,
+    // not a reference to itself. The guard's identifiers are not in
+    // the set, so they stay references.
+    if (matchBindingSites.has(node.startIndex)) return true;
+    // A read of a comprehension-bound name inside its own comprehension
+    // is a read of the comprehension variable, not of an enclosing
+    // binding of the same name.
+    if (isComprehensionLocalRead(node)) return true;
     // Identifiers inside an import statement are module paths and bound
     // names, never references to other values. They sit under a
     // dotted_name / aliased_import, so the immediate parent is not the
@@ -848,6 +1019,13 @@ function parsePy(filePath, src) {
         const left = childByField(anc, 'left');
         if (left && isPatternTarget(node, left)) return true;
       }
+      if (anc.type === 'for_in_clause') {
+        // Comprehension target (`[k for k in xs]`, `{m: n for m, n
+        // in pairs}`): the target is a definition site of the
+        // comprehension, not a reference to an enclosing binding.
+        const left = childByField(anc, 'left');
+        if (left && isPatternTarget(node, left)) return true;
+      }
       if (anc.type === 'as_pattern') {
         const target = asPatternTarget(anc);
         if (target && sameNode(target, node)) return true;
@@ -871,8 +1049,15 @@ function parsePy(filePath, src) {
         const p = node.parent;
         const isDecAttr = p && p.type === 'attribute' && sameNode(childByField(p, 'attribute'), node) && insideDecorator(p);
         const isAttrName = p && p.type === 'attribute' && sameNode(childByField(p, 'attribute'), node);
+        // A keyword name in a class pattern (`case Point(x=px):`) names
+        // a field of the class, like an attribute name — it is not a
+        // read of a same-named variable. Record it as an
+        // attribute-style reference (it still counts for the cross-file
+        // attribute rule), never as a bare read, so a same-named
+        // variable is not kept alive by the pattern's keyword.
+        const isKeywordName = p && p.type === 'keyword_pattern' && sameNode(p.namedChild(0), node);
         if (!isDecAttr) {
-          if (isAttrName) addRef(text(node, src), node);
+          if (isAttrName || isKeywordName) addRef(text(node, src), node);
           else addBareRef(text(node, src), node);
         }
       }

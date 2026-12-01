@@ -6,7 +6,8 @@
  * destructured bindings, Python unpacking / walrus / for / with / except
  * targets, __all__ from the AST, single string records, dynamic-call
  * callee matching, and REVIEW-at-most grading for bindings --fix
- * cannot delete alone.
+ * cannot delete alone. Batch 23 adds Python match-case bindings and
+ * comprehension-target scoping to the same set.
  */
 
 const test = require('node:test');
@@ -214,4 +215,154 @@ test('py: dynamic calls match the full callee', () => {
   assert.ok(parsed.dynamicReasons.some((r) => r.includes('__import__')), '__import__ must count');
   assert.ok(!parsed.dynamicReasons.some((r) => r.includes('line 2')), 'obj.getattr must not count');
   assert.ok(!parsed.dynamicReasons.some((r) => r.includes('line 5')), 'obj.eval must not count');
+});
+
+// --- B9: Python match-case bindings ----------------------------------------
+
+test('py: match-case capture names are definitions, not self-references', () => {
+  const parsed = parsePy('t.py',
+    'def handle(x):\n'
+    + '    match x:\n'
+    + '        case [a, b]:\n'
+    + '            print(a, b)\n'
+    + '        case Point(alpha=px, beta=py):\n'
+    + '            print(px, py)\n'
+    + '        case {"k": v}:\n'
+    + '            print(v)\n'
+    + '        case [first, *rest]:\n'
+    + '            print(first, rest)\n'
+    + '        case Point() as p:\n'
+    + '            print(p)\n'
+    + '        case (u, v):\n'
+    + '            print(u, v)\n'
+    + '        case Color.RED:\n'
+    + '            print("red")\n'
+    + '        case y if y > 0:\n'
+    + '            print(y)\n'
+    + '        case _:\n'
+    + '            pass\n', 't.py');
+  for (const name of ['a', 'b', 'px', 'py', 'v', 'first', 'rest', 'p', 'u', 'y']) {
+    assert.ok(defNames(parsed).includes(name), `${name} must be a definition`);
+  }
+  // A value pattern binds nothing; the class name is a reference.
+  assert.ok(!defNames(parsed).includes('Color') && !defNames(parsed).includes('RED'), 'a value pattern binds nothing');
+  assert.ok(parsed.references.has('Color'), 'the class in a value pattern is a reference');
+  assert.ok(!defNames(parsed).includes('_'), 'the wildcard binds nothing');
+  // Keyword names name a field of the class, not a variable: they must
+  // never keep a same-named variable alive.
+  assert.ok(parsed.references.has('alpha') && parsed.references.has('beta'), 'keyword names are attribute-style references');
+  assert.ok(!parsed.bareReferences.includes('alpha') && !parsed.bareReferences.includes('beta'), 'keyword names must not be bare references');
+  // The guard reads the capture it guards.
+  assert.ok(parsed.references.has('y'), 'the guard reads the capture');
+  // Every capture is a local of the enclosing function, with bindingForm.
+  for (const d of parsed.definitions.filter((x) => ['a', 'px', 'v', 'p', 'y'].includes(x.name))) {
+    assert.equal(d.bindingForm, 'match', `${d.name} must carry bindingForm 'match'`);
+    assert.equal(d.local, true, `${d.name} must be a local`);
+  }
+
+  // An unread capture must not reference itself.
+  const unused = parsePy('t.py',
+    'def f(x):\n'
+    + '    match x:\n'
+    + '        case [dead1, dead2]:\n'
+    + '            print("nothing")\n'
+    + '        case Point(x=dead3):\n'
+    + '            print("nothing")\n', 't.py');
+  for (const name of ['dead1', 'dead2', 'dead3']) {
+    assert.ok(defNames(unused).includes(name), `${name} must be a definition`);
+    assert.ok(!unused.references.has(name), `${name} must not reference itself`);
+  }
+
+  // A module-level capture is a module binding.
+  const moduleLevel = parsePy('t.py', 'match x:\n    case [a, b]:\n        print(a, b)\n', 't.py');
+  const aDef = moduleLevel.definitions.find((d) => d.name === 'a');
+  assert.ok(aDef, 'module-level capture must be a definition');
+  assert.equal(aDef.exported, true, 'module-level capture is a module binding');
+  assert.equal(aDef.local, false);
+});
+
+test('py: unused match-case bindings grade REVIEW, never SAFE', () => {
+  const dir = mkRepo({
+    'manage.py': '',
+    'mod.py': 'def handle(x):\n'
+      + '    match x:\n'
+      + '        case [dead1, dead2]:\n'
+      + '            print("unused")\n'
+      + '        case Point(x=dead3):\n'
+      + '            print("unused")\n'
+      + '        case (dead4, dead5):\n'
+      + '            print("unused")\n'
+      + '        case [live1, live2]:\n'
+      + '            print(live1, live2)\n',
+  });
+  const before = scan(dir);
+  for (const symbol of ['dead1', 'dead2', 'dead3', 'dead4', 'dead5']) {
+    const f = before.findings.find((x) => x.symbol === symbol);
+    assert.ok(f, `${symbol} must be flagged`);
+    assert.equal(f.grade, 'REVIEW', `${symbol} must be REVIEW, not SAFE`);
+    assert.match(f.reason, /match-case/, `${symbol} reason must name the binding form`);
+  }
+  assert.equal(before.findings.find((x) => x.symbol === 'live1'), undefined, 'a used capture must not be flagged');
+  assert.equal(before.findings.find((x) => x.symbol === 'live2'), undefined, 'a used capture must not be flagged');
+  // --fix refuses a match binding even under --include-review: removing
+  // the name alone would corrupt the pattern.
+  const deadFinding = before.findings.find((x) => x.symbol === 'dead1');
+  const result = applyFix(dir, before.graph, [deadFinding], { includeReview: true });
+  assert.equal(result.appliedCount, 0, 'a match binding must not be deleted');
+  assert.ok(result.changed.some((c) => c.error && /match binding cannot be deleted alone/.test(c.error)), 'the refusal must name the binding form');
+  const src = fs.readFileSync(path.join(dir, 'mod.py'), 'utf8');
+  assert.ok(src.includes('case [dead1, dead2]:'), 'the case must survive intact');
+});
+
+// --- B10: Python comprehension targets ---------------------------------------
+
+test('py: comprehension targets do not shadow module names', () => {
+  const list = parsePy('t.py', 'k = 5\nxs = [1, 2]\nys = [k for k in xs]\n', 't.py');
+  assert.ok(defNames(list).includes('k'), 'module k must be a definition');
+  assert.ok(!list.references.has('k'), 'comprehension reads of k must not count as uses of module k');
+  assert.ok(list.references.has('xs'), 'the iterable is a real reference');
+
+  // The iterable is evaluated in the enclosing scope: `[k for k in k]`
+  // reads the outer k.
+  const selfIterable = parsePy('t.py', 'k = 5\nys = [k for k in k]\n', 't.py');
+  assert.ok(selfIterable.references.has('k'), 'the iterable k must count as a use of outer k');
+
+  // Dict / set / generator comprehensions, and multi-target clauses.
+  const shapes = parsePy('t.py', 'pairs = []\nzs = {m: n for m, n in pairs}\nss = {q for q in qs}\ngs = (w for w in ws)\n', 't.py');
+  for (const name of ['m', 'n', 'q', 'w']) assert.ok(!shapes.references.has(name), `${name} must not leak into references`);
+  assert.ok(shapes.references.has('pairs') && shapes.references.has('qs') && shapes.references.has('ws'), 'iterables are real references');
+
+  // An if condition and a later clause's iterable see earlier targets.
+  const cond = parsePy('t.py', 'xs = [1, 2]\nys = [x for x in xs if x > 1]\n', 't.py');
+  assert.ok(!cond.references.has('x'), 'the if condition reads the comprehension x');
+  const chained = parsePy('t.py', 'xs = [[1]]\nys = [y for x in xs for y in x]\n', 't.py');
+  assert.ok(!chained.references.has('y'), 'the element reads the comprehension y');
+  assert.ok(!chained.references.has('x'), 'the second iterable reads the first clause x');
+  assert.ok(chained.references.has('xs'), 'the first iterable is a real reference');
+
+  // Nested comprehensions: the inner iterable reads the outer target.
+  const nested = parsePy('t.py', 'xs = [1]\nys = [[y for y in x] for x in xs]\n', 't.py');
+  assert.ok(!nested.references.has('y'), 'the inner element reads the inner y');
+  assert.ok(!nested.references.has('x'), 'the inner iterable reads the outer x');
+  assert.ok(nested.references.has('xs'), 'the outer iterable is a real reference');
+});
+
+test('py: a module name shadowed by a comprehension is still flagged', () => {
+  const dir = mkRepo({
+    'manage.py': '',
+    'mod.py': 'k = 5\nxs = [1, 2]\nys = [k for k in xs]\nprint(ys)\n',
+  });
+  const { findings } = scan(dir);
+  const kFinding = findings.find((x) => x.symbol === 'k');
+  assert.ok(kFinding, 'module k must be flagged — the comprehension reads its own k, not the module k');
+  assert.equal(kFinding.grade, 'SAFE', 'an unused module variable in an app repo is SAFE to delete');
+
+  // Guard: when the comprehension's iterable really reads the module
+  // name, it stays live.
+  const dir2 = mkRepo({
+    'manage.py': '',
+    'mod.py': 'k = [1, 2]\nys = [v for v in k]\nprint(ys)\n',
+  });
+  const { findings: findings2 } = scan(dir2);
+  assert.equal(findings2.find((x) => x.symbol === 'k'), undefined, 'k read by the iterable must stay live');
 });
