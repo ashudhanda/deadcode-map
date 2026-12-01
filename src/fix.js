@@ -19,6 +19,25 @@ function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Separator-aware root-containment check (defence in depth against the
+ * workspace-traversal class behind Knip CVE-2026-120325, where a finding
+ * path escaping the scanned root could make --fix delete or overwrite
+ * files outside the repo).
+ *
+ * Findings' paths are built from walked files only, so they should never
+ * escape the root by construction — but --fix must never delete on trust
+ * alone. A bare `startsWith(root)` is NOT enough: it would admit the
+ * sibling `/data/project-evil` for root `/data/project`. The check uses
+ * `path.relative` and refuses when the target is `..` or starts with
+ * `..` + separator. A file literally named `..evil` inside the root has
+ * relative path `..evil` (no separator after `..`), so it still fixes.
+ */
+function isWithinRoot(root, abs) {
+  const rel = path.relative(root, abs);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`);
+}
+
 /** Expand an AST node end offset to include an optional trailing semicolon and newline. */
 function expandToLineEnd(src, end) {
   let e = end;
@@ -86,6 +105,15 @@ function applyFix(root, graph, findings, opts) {
 
   for (const [rel, items] of byFile) {
     const abs = path.resolve(root, rel);
+    // Refuse any write outside the scanned root, before touching the
+    // filesystem (covers both the unlink branch and in-place edits, and
+    // the MCP fix_safe tool, which shares applyFix). The refusal is
+    // reported as an error entry so the CLI prints it instead of
+    // silently skipping.
+    if (!isWithinRoot(root, abs)) {
+      changed.push({ file: rel, removed: 0, error: `refused: ${rel} resolves outside the scanned root` });
+      continue;
+    }
     const fileFindings = items.filter((f) => f.category !== 'file' && f.category !== 'dependency');
     const fileFinding = items.find((f) => f.category === 'file');
 
@@ -349,4 +377,4 @@ function applyFixCascade(root, scanFn, opts) {
   };
 }
 
-module.exports = { applyFix, applyFixCascade, mergeRanges };
+module.exports = { applyFix, applyFixCascade, mergeRanges, isWithinRoot };

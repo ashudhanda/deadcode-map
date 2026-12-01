@@ -282,6 +282,7 @@ repos only. For full accuracy, `--prove`, and `--fix`, use the CLI above.
 7. Baseline (`.deadcode-map.json`) + inline ignore (`// deadcode-map-ignore-next`, `# deadcode-map: ignore` — planned, see Roadmap).
 8. `prove` as the final arbiter: if the tests pass without it, it is dead.
 9. JSX-pragma imports: in a file that contains JSX, an imported `React`, `createElement`, `h`, `Fragment`, `jsx`, `jsxs`, or `jsxDEV` counts as used by the JSX transform — the factory is chosen at build level (`tsconfig` `jsx`/`jsxFactory`, babel preset, `@jsx` comment), which a per-file parser cannot see, so treating pragma bindings as transform-used is the only false-positive-safe rule. In a file with no JSX the same import is still flaggable. `memo`, `Component`, `Suspense`, `lazy` are not pragma names and stay flaggable.
+10. `--fix` (and the MCP `fix_safe` tool, which shares the same code) never writes outside the scanned root: every target path is checked with a separator-aware containment test (`path.relative` — `..` or `..` + separator is refused) before any delete or edit, so a finding path that somehow escaped the root is refused and reported instead of acted on. A file literally named `..evil` inside the root still fixes — the check is on the resolved path, not the name. This is defence in depth against the workspace-traversal class behind Knip CVE-2026-120325 (a malicious repo's `workspaces` field making `--fix` delete files outside the repo); deadcode-map never reads a `workspaces` field and never follows symlinks, so the guard should never fire — it exists so a future feature cannot silently break that.
 
 ## Measured results (checkable, not marketing)
 
@@ -753,6 +754,28 @@ vs 1,185, pydantic 14,819 vs 21,401) — a recall gap on REVIEW/KEEP
 grades, in the conservative direction; every SAFE the CLI finds, the
 web finds too. Full suite: 433 tests (432 pass, 1 skipped — the
 javac test). Dogfood 0 findings.
+
+### Batch 20 update (2026-12-01)
+
+Root-containment guard for `--fix` (backlog item 1 from the 1 Dec
+Knip 6.46.0 / CVE-2026-120325 research). deadcode-map was verified
+NOT exposed to the CVE's vector — it never reads the `workspaces`
+field, never follows symlinks, and findings' paths derive from walked
+files only — but `src/fix.js` had no explicit containment assertion,
+so safety rested entirely on construction. `applyFix` now refuses
+(separator-aware, `path.relative`-based, the same pattern already in
+`src/index.js:104`) any target resolving outside the scanned root,
+before touching the filesystem, and reports the refusal as an error
+entry the CLI prints. The guard covers the `--fix` unlink branch and
+in-place edits, `--fix --cascade` (which shares `applyFix`), and the
+MCP `fix_safe` tool. Tests in `test/fix.test.js` (3 tests): a
+`../victim.js` file finding is refused and the file outside the root
+survives (bite-checked — the test fails with the guard removed), and
+a file named `..evil.js` inside the root still fixes (its dead
+helper is deleted, the live one kept). Full suite: 436 tests (435
+pass, 1 skipped — the javac test). Dogfood 0 findings;
+`--include-fixtures` 537 (31 SAFE / 403 REVIEW / 103 KEEP), 0 in
+`src/`, unchanged from batch 18.
 
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write
