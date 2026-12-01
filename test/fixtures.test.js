@@ -120,6 +120,37 @@ test('js-require: a plain unused const foo = require() import is SAFE, like the 
   ]));
 });
 
+test('js-subpath-imports: only an imported #name makes its target an entry point', () => {
+  const f = findingsFor('js-subpath-imports');
+  // `#used` IS imported by main.js, so src/used.js stays an entry point
+  // and gets no file finding. `#unused` is imported nowhere, so
+  // src/unused.js grades normally instead of being silently kept (Knip
+  // 6.46.0 #2408 shape: before the fix both targets were entries).
+  assert.equal(byCategory(f, 'src/used.js', 'file'), undefined, 'an imported subpath target stays an entry point');
+  // REVIEW, not SAFE: the package.json `imports` declaration itself
+  // mentions the name, so the string pass holds the file at REVIEW —
+  // the fix surfaces the file, it does not claim the declaration is
+  // not a mention. The planted dead export inside is SAFE.
+  assert.equal(byCategory(f, 'src/unused.js', 'file').grade, 'REVIEW');
+  assert.equal(bySymbol(f, 'src/unused.js', 'unusedFn').grade, 'SAFE');
+});
+
+test('js-script-entries: --flag=path tokens in package.json scripts are entries', () => {
+  const f = findingsFor('js-script-entries');
+  // `--knexfile=./knexfile.js` and `--config=./config/app.js` name real
+  // files, so both are entry points (before the fix the whole token
+  // never existed on disk and knexfile.js graded REVIEW via the string
+  // pass). The space-separated `--input ./seed.js` and the bare
+  // `server.js` token already worked; the `--config=./missing.js`
+  // token names nothing on disk and must not break the scan.
+  for (const file of ['knexfile.js', 'config/app.js', 'seed.js', 'server.js']) {
+    assert.equal(byCategory(f, file, 'file'), undefined, `${file} must be an entry point, not a finding`);
+  }
+  // Control: a file no script names is still flagged.
+  assert.equal(byCategory(f, 'dead.js', 'file').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'dead.js', 'deadFn').grade, 'SAFE');
+});
+
 test('py-basic: live symbols are never flagged, framework kept', () => {
   const f = findingsFor('py-basic');
   for (const symbol of ['used_fn', 'format_name', '_double']) {

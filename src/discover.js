@@ -210,14 +210,35 @@ function packageJsonEntries(root, pkg) {
     };
     collect(pkg.exports);
   }
-  // package.json `imports` (subpath imports, e.g. "#utils": "./src/utils.js")
-  // are entries too: code resolves them by name, never by relative path.
-  if (pkg.imports) {
+  return out;
+}
+
+/**
+ * package.json `imports` (subpath imports, e.g. "#utils": "./src/utils.js"):
+ * each entry is a [target file, '#name'] pair. A target is an entry point
+ * only when the `#name` is actually imported somewhere in the repo — that
+ * check needs the parsed imports, so it runs in graph.js (see the
+ * subpath-entries block in analyze()), not here. An unimported target
+ * grades normally instead of being silently kept (Knip 6.46.0 #2408
+ * shape: a file that is only a subpath-import target nobody imports is
+ * KEEP, never flagged). Wildcard patterns ("#utils/*":
+ * "./src/utils/*.js") are not files and are skipped; only exact `#name`
+ * keys are collected.
+ */
+function subpathImportEntries(root, pkg) {
+  const out = [];
+  if (!pkg || !pkg.imports || typeof pkg.imports !== 'object') return out;
+  for (const [name, value] of Object.entries(pkg.imports)) {
+    if (!name.startsWith('#')) continue;
     const collect = (v) => {
-      if (typeof v === 'string') add(v);
-      else if (v && typeof v === 'object') Object.values(v).forEach(collect);
+      if (typeof v !== 'string') {
+        if (v && typeof v === 'object') Object.values(v).forEach(collect);
+        return;
+      }
+      if (v.includes('*')) return; // a pattern, not a file
+      out.push([path.resolve(root, v), name]);
     };
-    collect(pkg.imports);
+    collect(value);
   }
   return out;
 }
@@ -227,7 +248,20 @@ function scriptEntries(manifestDir, pkg) {
   if (!pkg || !pkg.scripts) return out;
   for (const script of Object.values(pkg.scripts)) {
     if (typeof script !== 'string') continue;
-    for (const token of script.split(/[\s'"]+/)) {
+    for (let token of script.split(/[\s'"]+/)) {
+      if (!token) continue;
+      // `--flag=path` forms (knex --knexfile=./knexfile.js,
+      // node --config=./config/app.js): the path is the value after
+      // `=`, not the whole token — the token as written never exists
+      // on disk, so the entry was missed (Knip 6.46.0 added the same
+      // reading for its own scripts parser). A `--flag` with no `=`
+      // carries no path; its space-separated value (if any) is caught
+      // as a bare token below.
+      if (token.startsWith('--')) {
+        const eq = token.indexOf('=');
+        if (eq === -1) continue;
+        token = token.slice(eq + 1);
+      }
       if (!token || !/\.(js|jsx|ts|tsx|mjs|cjs|py)$/.test(token)) continue;
       if (/^https?:\/\//.test(token)) continue;
       const p = path.resolve(manifestDir, token);
@@ -361,6 +395,9 @@ function discover(root, opts) {
   const pyManifests = new Map();
   const manageDirs = new Set();
   const pkgEntries = new Set();
+  // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
+  // Entry status is decided in graph.js, once the parsed imports are known.
+  const subpathEntries = new Map();
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
@@ -369,6 +406,10 @@ function discover(root, opts) {
       if (!manifest) continue;
       for (const p of packageJsonEntries(dir, manifest)) pkgEntries.add(p);
       for (const p of scriptEntries(dir, manifest)) pkgEntries.add(p);
+      for (const [target, name] of subpathImportEntries(dir, manifest)) {
+        if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
+        subpathEntries.get(target).add(name);
+      }
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
@@ -443,7 +484,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, isLibrary, entries, fileKind };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, isLibrary, entries, fileKind };
 }
 
 module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix };

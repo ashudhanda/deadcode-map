@@ -1,0 +1,11 @@
+{
+  "name": "js-script-entries",
+  "private": true,
+  "scripts": {
+    "migrate": "knex --knexfile=./knexfile.js migrate:latest",
+    "serve": "node --config=./config/app.js server.js",
+    "seed": "node --input ./seed.js",
+    "plain": "node server.js",
+    "broken": "node --config=./missing.js server.js"
+  }
+}

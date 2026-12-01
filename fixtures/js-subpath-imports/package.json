@@ -1,0 +1,8 @@
+{
+  "name": "js-subpath-imports",
+  "private": true,
+  "imports": {
+    "#used": "./src/used.js",
+    "#unused": "./src/unused.js"
+  }
+}

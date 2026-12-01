@@ -261,7 +261,7 @@ repos only. For full accuracy, `--prove`, and `--fix`, use the CLI above.
 
 ## What is never flagged SAFE
 
-- **Entry points**: `package.json` main/bin/exports, `src/index` / `src/main`, `if __name__ == "__main__"` scripts, shebang CLI scripts, framework routes (`pages/`, `app/`), tests, stories, config, migrations.
+- **Entry points**: `package.json` main/bin/exports, `src/index` / `src/main`, `if __name__ == "__main__"` scripts, shebang CLI scripts, framework routes (`pages/`, `app/`), tests, stories, config, migrations. `package.json` scripts also name entry points: a bare path token (`node server.js`) and a `--flag=path` value (`knex --knexfile=./knexfile.js`, `node --config=./config/app.js`) both count, and so does a space-separated flag value (`node --input ./seed.js`); a `--flag` with no `=` and no following path names nothing, and a token naming a file that does not exist is ignored, never an entry. A `package.json#imports` subpath target (`"#utils": "./src/utils.js"`) is an entry point only when the `#name` is actually imported somewhere in the repo — an unimported target grades normally.
 - **Framework magic**: route handlers (`@app.route`, Next.js `getServerSideProps`), decorators, dunder / protocol methods (`__init__`, `__str__`), module dunder variables (`__version__`, `__author__`, `__all__` — read by the import system / packaging tooling), `__init__.py` re-exports. Framework rules live in `frameworks/*.json` and are loaded by default. Pydantic / dataclass / TypedDict model fields, `@overload` groups, `@model_validator` / `@field_validator`, `declare module` augmentation, and decorated methods (`@contextmanager`, `@property`) are framework-invoked — KEEP, never SAFE.
 - **Re-exports are uses**: `import X as X`, `export { X }`, `# noqa: F401` imports, and compat-shim modules (`compat.py`, `_compat/`) are public API — their contents are REVIEW at most, never SAFE. A `tsconfig` / `jsconfig` `paths` alias (`@/*`) resolves like a relative import.
 - **Test code and intentional dead code**: files under `tests/` / `test/` / `__tests__/` and files literally named `test.ts` / `test.tsx` are KEEP at most, never SAFE — and so is unreachable code marked `# pragma: no cover` or `/* istanbul ignore next */`.
@@ -777,6 +777,53 @@ pass, 1 skipped — the javac test). Dogfood 0 findings;
 `--include-fixtures` 537 (31 SAFE / 403 REVIEW / 103 KEEP), 0 in
 `src/`, unchanged from batch 18.
 
+### Batch 25 update (2026-12-02)
+
+Knip 6.46.0 recall items 2–3 from the 1 Dec research (backlog):
+subpath-import targets and `--flag=path` script tokens.
+
+- **Subpath imports are entries only when imported.** `packageJsonEntries`
+  used to mark every `package.json#imports` target as an entry point, so
+  a file that was only a subpath-import target nobody imports was KEEP,
+  never flagged. Now `discover.js` collects the targets with their
+  `#name` (`subpathEntries`) and `graph.js` promotes a target to an
+  entry only when the parsers' own import records show the `#name`
+  actually imported (static, side-effect, `require()` and dynamic
+  `import()` alike; an exact-name match — `#utils/helpers` does not
+  count for `#utils`). An unimported target grades normally: in the
+  probe it surfaces as a REVIEW file finding (the `imports`
+  declaration itself is a string mention in `package.json`, so the
+  file holds at REVIEW rather than SAFE — the fix surfaces it, it
+  does not claim the declaration is not a mention). Fixture
+  `fixtures/js-subpath-imports/` + 1 test (bite-checked: fails
+  without the fix).
+- **Scripts `--flag=path` tokens are entries.** `scriptEntries` split
+  on whitespace/quotes and required the token to exist on disk, so
+  `--knexfile=./knexfile.js` / `--config=./x.js` were missed (the
+  token as written never exists). The `--<flag>=` prefix is now
+  stripped before the extension / exists check; a `--flag` with no
+  `=` carries no path and its space-separated value is still caught
+  as a bare token. Fixture `fixtures/js-script-entries/` + 1 test
+  (bite-checked). The scripts parser's evidence and boundaries are
+  documented under "What is never flagged SAFE" below.
+- **Known follow-up (not this batch):** the graph still does not
+  resolve `#` specifiers to import edges, so a symbol imported only
+  via `#name` (e.g. `usedFn` imported through `#used`) still grades
+  SAFE — a pre-existing false SAFE, unchanged by this batch. Resolving
+  `#` imports in `graph.js` (nearest-manifest `imports` map,
+  wildcard patterns) is the next item; the web checker never marked
+  subpath targets as entries and never parsed script entries, so
+  there is no web parity work for these two items.
+- Full suite: 474 tests (473 pass, 1 skipped — the javac test).
+  Dogfood 0 findings; `--include-fixtures` 542 (31 SAFE / 407 REVIEW /
+  104 KEEP), 0 in `src/`. Real-repo check: umami re-scanned
+  before/after on the same clone — 655 findings, 45 SAFE, 0 lost,
+  0 gained, 0 grade changes (umami has no `imports` map and no
+  `--flag=` script token naming a code file; no bench clone has an
+  `imports` map, and the `--flag=` tokens in bench scripts —
+  `--compare=`, `--filter=`, `--input-type=`, `--npm-tag=` — name no
+  code file, so the corpus is unaffected).
+
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write
 tracking, fail-open on parse errors; exact-16 fixture SAFE set, 0
@@ -826,7 +873,7 @@ across 3 repeat runs on flask/requests/click.
 
 The web checker (`docs/analyzer.js`, regex-based for JS/Python) reproduces the same SAFE findings on every fixture above — verified by the web test suite (96 tests). Java is tree-sitter-parsed, not regex-based (see "Java scope" below). On the 10-repo corpus it no longer crashes on any repo, emits no duplicate finding IDs, and every web SAFE is also a CLI SAFE (web-only SAFE: 0). Batch 4 fixed web multi-line `import`/`require`/re-export handling (continuation lines no longer leak into the references pass) and decided the JSX-pragma rule (see "False-positive defences" above); measured on the same clones, web SAFE is 2 vs CLI SAFE 4, at full parity on preact (1 = 1) and next-blog (0 = 0) — the only remaining gap is requests, where the web checker misses 2 CLI SAFE variables in `src/requests/_types.py`. It is also now faster than the CLI on large repos — the inverted string index was ported to it (fastapi 0.8 s web vs 12.6 s CLI; whole 10-repo corpus ~3 s web). The CLI is still the reference for the few shapes the web misses (see limitations).
 
-Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (537 findings, 31 SAFE / 403 REVIEW / 103 KEEP, 0 in `src/`), which is the point of the fixtures.
+Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (542 findings, 31 SAFE / 407 REVIEW / 104 KEEP, 0 in `src/`), which is the point of the fixtures.
 
 A real-repo check on a Python project (a Raspberry Pi / Arduino gateway script) first flagged the runnable `__main__` script as a dead file — that false positive is now a regression test (`run.py` in `py-basic`), and the same repo now reports 0 SAFE.
 

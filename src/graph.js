@@ -404,6 +404,40 @@ function analyze(root, discovery, opts) {
     });
   }
 
+  // Subpath-import entries (package.json `imports`, e.g. "#utils":
+  // "./src/utils.js"): a target is an entry point only when its `#name`
+  // is actually imported somewhere in the repo — otherwise it grades
+  // normally, so a file that is only a subpath-import target nobody
+  // imports is flagged instead of silently kept (Knip 6.46.0 #2408
+  // shape). The check uses the parsers' own import records (static
+  // imports, side-effect imports and dynamic import() alike), so a
+  // name mentioned only in a comment or a string does not count. It
+  // runs before the reachability BFS below, so both the graph and the
+  // grader see the filtered entries. An exact `#name` match is
+  // required: `#utils/helpers` does not count as an import of `#utils`.
+  // A file whose own parse failed records no imports, so a target used
+  // only from such a file can still be flagged — the string pass then
+  // holds it at REVIEW, never SAFE.
+  if (discovery.subpathEntries && discovery.subpathEntries.size > 0) {
+    const usedSubpathNames = new Set();
+    for (const [, info] of files) {
+      if (!info.parsed) continue;
+      for (const imp of info.parsed.imports || []) {
+        if (typeof imp.source === 'string' && imp.source.startsWith('#')) usedSubpathNames.add(imp.source);
+      }
+      for (const dyn of info.parsed.dynamicImports || []) {
+        if (typeof dyn === 'string' && dyn.startsWith('#')) usedSubpathNames.add(dyn);
+      }
+    }
+    for (const [target, names] of discovery.subpathEntries) {
+      if (![...names].some((n) => usedSubpathNames.has(n))) continue;
+      if (!files.has(target)) continue; // not a scanned code file
+      if (!discovery.entries.has(target)) {
+        discovery.entries.set(target, 'package.json subpath import entry point');
+      }
+    }
+  }
+
   // --- import edges ---
   const importers = new Map(); // file -> Set<file> that import it
   const importsByFile = new Map(); // file -> [{ target, source, names }]
