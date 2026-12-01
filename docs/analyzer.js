@@ -3501,6 +3501,24 @@ function parsePy(rel, raw) {
   parsed.bareCalls = bareCalls;
   parsed.attributeRefs = [...attributeRefs].sort();
 
+  // Django template-tag names registered in this file (port of
+  // src/parse-py.js tagNames): the tag names from @register.tag("name")
+  // decorators. A same-file function of that name is the tag's render
+  // function — the parser builds a template Node with func=<name> and
+  // the template engine calls it at render time. Extracted from the
+  // raw decorator texts (strings intact), never the stripped ones:
+  // the stripper blanks the tag-name string, so the stripped text
+  // carries no name to match.
+  parsed.tagNames = [];
+  var tagSeen = Object.create(null);
+  parsed.definitions.forEach(function (d) {
+    (d.decoratorsRaw || []).forEach(function (raw) {
+      var tm = /@register\.tag\(\s*(?:name\s*=\s*)?["']([A-Za-z_][A-Za-z0-9_]*)["']/.exec(raw || '');
+      if (tm && !tagSeen[tm[1]]) { tagSeen[tm[1]] = true; parsed.tagNames.push(tm[1]); }
+    });
+  });
+  parsed.tagNames.sort();
+
   return parsed;
 }
 
@@ -5432,6 +5450,18 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
       }
       if (hasFrameworkKeepDecorator(def)) {
         add(Object.assign({}, common, { grade: 'KEEP', reason: 'framework decorator on ' + def.name }));
+        return;
+      }
+      // Django template-tag render functions (port of
+      // src/confidence.js): the function named after a tag registered
+      // in this file is invoked by the template engine through the
+      // @register.tag parser — never by in-repo code. Only a
+      // module-level function counts, and only when the parse carries
+      // tagNames (stale shapes fail open). Sits after the same-file
+      // check above, so a render function that IS called or imported
+      // keeps its no-finding behaviour.
+      if (def.kind === 'function' && !def.local && parsed.tagNames && parsed.tagNames.indexOf(def.name) >= 0) {
+        add(Object.assign({}, common, { grade: 'KEEP', reason: 'framework pack django.json: template tag "' + def.name + '" render function — invoked by the template engine through the @register.tag parser' }));
         return;
       }
       if (parsed.dunder && parsed.dunder.has(def.name)) {

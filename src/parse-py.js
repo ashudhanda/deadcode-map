@@ -830,6 +830,29 @@ function parsePy(filePath, src) {
   result.topLevelUses = [...topLevelUses].sort();
   result.bareReferences = [...bareReferences].sort();
   result.attributeRefs = [...attributeRefSet].sort();
+  // Django template-tag names registered in this file: `@register.tag`
+  // decorates the parser function, which builds a template Node with
+  // func=<render fn> — the template engine calls the render function
+  // at render time, never in-repo code. A same-file function of that
+  // name is the tag's render function (django/contrib/admin
+  // templatetags: `search_form`, `admin_actions`,
+  // `prepopulated_fields_js`). Only a string-literal tag name counts:
+  // `@register.tag` with no argument registers the parser itself
+  // under its own name, and that function is already kept by its
+  // decorator. Collected from the decorators attached to definitions,
+  // so a stray decorator-like line elsewhere in the file cannot keep
+  // anything. The confidence engine reads this (tagNames) to keep the
+  // render function; the web analyzer (docs/analyzer.js parsePy)
+  // computes the same list from its raw decorator texts.
+  const tagNames = new Set();
+  const tagRe = /@register\.tag\(\s*(?:name\s*=\s*)?["']([A-Za-z_][A-Za-z0-9_]*)["']/;
+  for (const d of result.definitions) {
+    for (const dec of d.decorators || []) {
+      const m = tagRe.exec(dec);
+      if (m) tagNames.add(m[1]);
+    }
+  }
+  result.tagNames = [...tagNames].sort();
 
   return result;
 }

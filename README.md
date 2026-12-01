@@ -677,6 +677,38 @@ framework-invoked names the CLI keeps (migration classes,
 templatetag functions, management-command methods) that the web
 grades REVIEW.
 
+### Batch 18 update (2026-12-01)
+
+Closes the last batch-15 research item: Django's templatetag render
+functions (`search_form`, `admin_actions`, `prepopulated_fields_js`
+in `django/contrib/admin/templatetags/`) graded REVIEW with "0
+callers" — they are invoked by the template engine through the
+`@register.tag` parser, which builds an inclusion node with
+`func=<render fn>`. Measuring first showed the `func=` reference WAS
+tracked (the parser records it in the tag function's uses) — the gap
+was the same-file cascade deleting kept definitions from the live
+set: the render functions are exported public names, so they counted
+as kept conduits and were removed from liveness before grading.
+Rather than redesign the exported-REVIEW policy, batch 18 adds a
+targeted framework rule: the parsers record the tag names registered
+by `@register.tag("name")` decorators in each file (`tagNames`, CLI +
+web), and a same-file module-level function of that name is KEEP as
+the tag's render function. The rule is same-file only (the same name
+in another file stays REVIEW) and module-level functions only (a
+local sharing a tag name is never KEEP); a render function that IS
+called or imported keeps its no-finding behaviour, since the rule
+sits after the live checks. Verified on the django clone: CLI 39,695
+findings unchanged in total, SAFE still 2, REVIEW 4,100 → 4,097,
+KEEP 35,593 → 35,596 — exactly the three render functions moving
+grade; web unchanged (29,018 findings, SAFE 2, grade diffs 0,
+web-only SAFE 0 — the web's file-level same-file rule already sees
+the `func=` reference, so it never flagged them). New fixture
+`py-django-tags` (4 render shapes: `func=`, string-registered,
+multi-line decorator, lambda/no-render) + 3 tests; cache
+FORMAT_VERSION 4 → 5 (`tagNames` round-trips; cold/warm scans
+identical). Full suite: 433 tests (432 pass, 1 skipped — the javac
+test). Dogfood 0 findings.
+
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write
 tracking, fail-open on parse errors; exact-16 fixture SAFE set, 0
@@ -726,7 +758,7 @@ across 3 repeat runs on flask/requests/click.
 
 The web checker (`docs/analyzer.js`, regex-based for JS/Python) reproduces the same SAFE findings on every fixture above — verified by the web test suite (96 tests). Java is tree-sitter-parsed, not regex-based (see "Java scope" below). On the 10-repo corpus it no longer crashes on any repo, emits no duplicate finding IDs, and every web SAFE is also a CLI SAFE (web-only SAFE: 0). Batch 4 fixed web multi-line `import`/`require`/re-export handling (continuation lines no longer leak into the references pass) and decided the JSX-pragma rule (see "False-positive defences" above); measured on the same clones, web SAFE is 2 vs CLI SAFE 4, at full parity on preact (1 = 1) and next-blog (0 = 0) — the only remaining gap is requests, where the web checker misses 2 CLI SAFE variables in `src/requests/_types.py`. It is also now faster than the CLI on large repos — the inverted string index was ported to it (fastapi 0.8 s web vs 12.6 s CLI; whole 10-repo corpus ~3 s web). The CLI is still the reference for the few shapes the web misses (see limitations).
 
-Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (521 findings, 31 SAFE / 398 REVIEW / 92 KEEP, 0 in `src/`), which is the point of the fixtures.
+Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (537 findings, 31 SAFE / 403 REVIEW / 103 KEEP, 0 in `src/`), which is the point of the fixtures.
 
 A real-repo check on a Python project (a Raspberry Pi / Arduino gateway script) first flagged the runnable `__main__` script as a dead file — that false positive is now a regression test (`run.py` in `py-basic`), and the same repo now reports 0 SAFE.
 

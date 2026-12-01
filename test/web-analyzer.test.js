@@ -561,6 +561,46 @@ test('web py-typer: @app.command() / @app.callback() are KEEP entry points', () 
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0);
 });
 
+test('web py-django-tags: parsePy collects the registered tag names', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'fixtures', 'py-django-tags', 'templatetags.py'), 'utf8');
+  // All six registered names, including the multi-line decorator's —
+  // the raw decorator text is joined across continuation lines, so
+  // the name survives. The stripped text carries no name (the
+  // stripper blanks string contents), so this must read decoratorsRaw.
+  assert.deepEqual(parsePy('templatetags.py', src).tagNames, [
+    'admin_actions', 'change_list_object_tools', 'multi_line',
+    'no_such_render_fn', 'search_form', 'string_rendered',
+  ]);
+});
+
+test('web py-django-tags: template-tag render functions are never flagged SAFE', () => {
+  const f = loadFixture('py-django-tags').findings;
+  // The string-registered render function is KEEP in the web too —
+  // the name match fires where the file-level same-file rule cannot
+  // see a use (the name appears only as a string).
+  assert.equal(bySymbol(f, 'templatetags.py', 'string_rendered').grade, 'KEEP');
+  // The func=<name> render functions carry no finding in the web:
+  // its file-level same-file rule already sees the name referenced
+  // in the file, so they are live — never a false SAFE, and never a
+  // spurious KEEP. The CLI reports them KEEP (its scoped cascade
+  // distinguishes a use by a kept definition from a live use); the
+  // web's recall gap on same-file-used symbols is the known
+  // conservative direction, not a new divergence.
+  for (const symbol of ['search_form', 'admin_actions', 'multi_line']) {
+    assert.equal(bySymbol(f, 'templatetags.py', symbol), undefined, `${symbol} must have no finding in the web`);
+  }
+  // Same-file only: the same name in another file stays REVIEW, and a
+  // local sharing a tag name is never KEEP.
+  assert.equal(bySymbol(f, 'other.py', 'search_form').grade, 'REVIEW');
+  assert.equal(bySymbol(f, 'other.py', 'admin_actions').grade, 'REVIEW');
+  // Planted dead items are still found, SAFE FP rate 0%.
+  const safe = f.filter((x) => x.grade === 'SAFE');
+  assert.deepEqual(new Set(safe.map((s) => `${s.category}:${s.file}:${s.symbol || ''}`)), new Set([
+    'function:templatetags.py:_dead_private',
+    'function:other.py:_dead_outer',
+  ]));
+});
+
 test('web js-alias: tsconfig paths aliases (@/* and exact @util) resolve to real files', () => {
   const f = loadFixture('js-alias').findings;
   assert.equal(bySymbol(f, 'src/lib/util.ts', 'helper'), undefined, 'helper is imported through @/lib/util and @util');

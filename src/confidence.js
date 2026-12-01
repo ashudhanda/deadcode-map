@@ -928,6 +928,26 @@ function gradeFindings(ctx) {
         add({ ...common, grade: 'KEEP', reason: fwSym[0] });
         continue;
       }
+      // Django template-tag render functions: `@register.tag(name="x")`
+      // decorates the parser, which builds a template Node with
+      // func=<render fn> — the function named `x` in the same file is
+      // invoked by the template engine at render time, never by
+      // in-repo code (django/contrib/admin templatetags: `search_form`,
+      // `admin_actions`, `prepopulated_fields_js` were REVIEW before
+      // this rule — 0 callers in-repo, saved from SAFE only by the
+      // file's dynamic-getattr downgrade). Only a module-level
+      // function counts: a local or method sharing a tag name is a
+      // coincidence, not the render function. This sits after the
+      // same-file-use check above on purpose, so a render function
+      // that IS called or imported keeps its no-finding behaviour
+      // instead of gaining a KEEP finding. `parsed.tagNames` is
+      // absent on stale cache entries — then the rule silently does
+      // not fire (fail-open), and the cache version bump makes that
+      // window one run at most.
+      if (def.kind === 'function' && !def.local && parsed.tagNames && parsed.tagNames.includes(def.name)) {
+        add({ ...common, grade: 'KEEP', reason: `framework pack django.json: template tag "${def.name}" render function — invoked by the template engine through the @register.tag parser` });
+        continue;
+      }
       // Pydantic / dataclass model fields are populated by the framework
       // from external data, never read by attribute in-repo.
       if (def.frameworkField) {

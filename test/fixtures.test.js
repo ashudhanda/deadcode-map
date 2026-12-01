@@ -1233,3 +1233,33 @@ test('js-shared-name: a method and a const sharing a name are graded separately 
     'file:src/dead.js:null',
   ]));
 });
+
+test('py-django-tags: template-tag render functions are KEEP, not REVIEW (batch 18, batch-15 item 3)', () => {
+  const f = findingsFor('py-django-tags');
+  // The render functions are invoked by the template engine through
+  // the @register.tag parser (func=<name>), never by in-repo code —
+  // before this rule they graded REVIEW with "0 callers, but file
+  // uses dynamic imports/reflection". The string-registered and
+  // multi-line-decorator shapes count too.
+  for (const symbol of ['search_form', 'admin_actions', 'string_rendered', 'multi_line']) {
+    assert.equal(bySymbol(f, 'templatetags.py', symbol).grade, 'KEEP', `${symbol} must be KEEP`);
+  }
+  // The tag parsers themselves stay KEEP by their decorator.
+  for (const symbol of ['search_form_tag', 'admin_actions_tag', 'change_list_object_tools_tag', 'orphan_tag', 'string_rendered_tag', 'multi_line_tag']) {
+    assert.equal(bySymbol(f, 'templatetags.py', symbol).grade, 'KEEP', `${symbol} must be KEEP`);
+  }
+  // Same-file only: the same name in another file is an ordinary
+  // exported function, REVIEW, never KEEP.
+  assert.equal(bySymbol(f, 'other.py', 'search_form').grade, 'REVIEW');
+  // A local sharing a tag name is a coincidence, never KEEP — it
+  // grades on its own evidence (a cross-file string mention here).
+  assert.equal(bySymbol(f, 'other.py', 'admin_actions').grade, 'REVIEW');
+  // Planted dead items are still found, SAFE FP rate 0%.
+  assert.equal(bySymbol(f, 'templatetags.py', '_dead_private').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'other.py', '_dead_outer').grade, 'SAFE');
+  const safe = f.filter((x) => x.grade === 'SAFE');
+  assert.deepEqual(new Set(safe.map((s) => `${s.category}:${s.file}:${s.symbol}`)), new Set([
+    'function:templatetags.py:_dead_private',
+    'function:other.py:_dead_outer',
+  ]));
+});
