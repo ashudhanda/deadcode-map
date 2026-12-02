@@ -13,7 +13,7 @@ const { gradeFindings, loadFrameworks } = require('./confidence');
 const { BASELINE_FILE } = require('./baseline');
 const { gitInfo } = require('./git');
 const { parseCoverage } = require('./coverage');
-const { parseFilesParallel } = require('./parser-pool');
+const { parseFilesParallel, resolveWorkerCount } = require('./parser-pool');
 const { loadConfig, configToFrameworkPack } = require('./config');
 const { applyInlineIgnores } = require('./rules/ignore');
 const {
@@ -68,7 +68,16 @@ function buildCacheContext(root, discovery, packs, opts) {
     manifests: manifestHashes(discovery),
   });
   const location = resolveCacheLocation(root, opts);
-  return createCacheContext({ root, location, configHash });
+  return createCacheContext({
+    root,
+    location,
+    configHash,
+    // Worker count a cold run would use for this repo: an upper bound on
+    // the parse parallelism, so a warm run on a cache written before any
+    // run measured the real parallelism still estimates wall-clock
+    // savings — erring low, never high. A measured value always wins.
+    fallbackParallelism: resolveWorkerCount(discovery.codeFiles.length, opts && opts.workers),
+  });
 }
 
 function buildCachedParsers(cacheCtx) {
@@ -151,7 +160,7 @@ function finalizeScan(root, opts, discovery, packs, cacheCtx, graph) {
     packs,
     cache: cacheCtx
       ? cacheCtx.stats()
-      : { enabled: false, location: null, files: 0, hits: 0, misses: 0, hitRate: 0, estimatedSavedMs: 0, warnings: [] },
+      : { enabled: false, location: null, files: 0, hits: 0, misses: 0, hitRate: 0, estimatedSavedMs: 0, parseWallMs: 0, parseParallelism: 1, warnings: [] },
   };
 }
 

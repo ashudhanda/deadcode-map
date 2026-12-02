@@ -111,4 +111,4 @@ async function parseFilesParallel(root, discovery, cacheCtx, workerCountOpt) {
   }
 }
 
-module.exports = { parseFilesParallel };
+module.exports = { parseFilesParallel, resolveWorkerCount };

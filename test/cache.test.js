@@ -31,9 +31,12 @@ const { parseJsTs } = require('../src/parse-js');
 const {
   FORMAT_VERSION,
   computeConfigHash,
+  computeContentHash,
+  createCacheContext,
   deserializeParsed,
   exportSetOf,
   loadCache,
+  parserVersion,
   resolveCacheLocation,
   serializeParsed,
 } = require('../src/cache');
@@ -249,6 +252,93 @@ test('cache: corrupt cache file fails open with a full scan, no crash', () => {
   assert.equal(after.cache.misses, after.cache.files, 'corrupt cache means a full re-parse');
   assert.ok(after.cache.warnings.some((w) => /corrupt/.test(w)));
   assert.deepEqual(findingIds(after.findings), findingIds(cold.findings));
+});
+
+// --- stats: wall-clock savings, not summed CPU parse time ---
+
+/**
+ * A cache file with N hit entries, a stored average parse cost and an
+ * optional stored parallelism, built with the module's own helpers so
+ * the context accepts it as valid.
+ */
+function fabricatedCache(dir, { files, avgParseMs, parseParallelism }) {
+  const configHash = 'test-config-hash';
+  const entries = {};
+  const contents = {};
+  for (let i = 0; i < files; i++) {
+    const rel = `f${i}.js`;
+    const content = `export function fn${i}() { return ${i}; }\n`;
+    contents[rel] = content;
+    entries[rel] = {
+      hash: computeContentHash(content),
+      exportSet: [`fn${i}`],
+      parsed: { language: 'js', definitions: [], imports: [], exports: [], references: [] },
+    };
+  }
+  const data = {
+    format: FORMAT_VERSION,
+    toolVersion: TOOL_VERSION,
+    parserVersion: parserVersion(),
+    configHash,
+    avgParseMs,
+    entries,
+  };
+  if (typeof parseParallelism === 'number') data.parseParallelism = parseParallelism;
+  const loc = path.join(dir, 'cache.json');
+  fs.writeFileSync(loc, JSON.stringify(data));
+  return { loc, configHash, contents };
+}
+
+test('cache: --cache-stats estimates wall-clock savings (stored parallelism divides CPU time)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cache-wall-'));
+  const { loc, configHash, contents } = fabricatedCache(dir, { files: 20, avgParseMs: 50, parseParallelism: 2 });
+  const ctx = createCacheContext({ root: dir, location: loc, configHash });
+  for (const [rel, content] of Object.entries(contents)) ctx.lookupHit(rel, computeContentHash(content));
+  const stats = ctx.stats();
+  assert.equal(stats.hits, 20);
+  assert.equal(stats.parseParallelism, 2);
+  // Summed CPU time would be 20 x 50 = 1000ms; the wall-clock saving
+  // divides by the parallelism (2), so ~500ms. The old formula returned
+  // the 1000ms sum — wrong by 2x on every warm run (fastapi: ~60s
+  // reported for ~25s actually saved).
+  assert.ok(stats.estimatedSavedMs > 250, `saved ${stats.estimatedSavedMs}ms, expected ~500ms`);
+  assert.ok(stats.estimatedSavedMs < 750, `saved ${stats.estimatedSavedMs}ms, expected ~500ms`);
+});
+
+test('cache: --cache-stats falls back to the worker count when no parallelism is stored', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cache-wall-fb-'));
+  // No parseParallelism field: a cache written before this feature.
+  const { loc, configHash, contents } = fabricatedCache(dir, { files: 20, avgParseMs: 50 });
+  const ctx = createCacheContext({ root: dir, location: loc, configHash, fallbackParallelism: 4 });
+  for (const [rel, content] of Object.entries(contents)) ctx.lookupHit(rel, computeContentHash(content));
+  const stats = ctx.stats();
+  assert.equal(stats.parseParallelism, 4);
+  // 1000ms of CPU time across 4 workers is ~250ms of wall time.
+  assert.ok(stats.estimatedSavedMs > 125, `saved ${stats.estimatedSavedMs}ms, expected ~250ms`);
+  assert.ok(stats.estimatedSavedMs < 375, `saved ${stats.estimatedSavedMs}ms, expected ~250ms`);
+});
+
+test('cache: a cold run measures and stores parse parallelism', () => {
+  // 12 files, each big enough that the parse phase spans >1ms of wall
+  // time (Date.now() granularity would otherwise make the ratio 0/0).
+  const files = {};
+  for (let i = 0; i < 12; i++) {
+    let body = '';
+    for (let j = 0; j < 150; j++) body += `export function f${i}_${j}(x) { return x + ${j}; }\n`;
+    files[`src/m${i}.js`] = body;
+  }
+  files['package.json'] = JSON.stringify({ name: 't', private: true, main: 'src/m0.js' });
+  const dir = makeRepo(files);
+  const cold = scanCached(dir);
+  assert.equal(cold.cache.hits, 0);
+  assert.equal(cold.cache.misses, 12);
+  const stored = JSON.parse(fs.readFileSync(cachePath(dir), 'utf8'));
+  assert.equal(typeof stored.parseParallelism, 'number', 'cold run stores a measured parallelism');
+  assert.ok(stored.parseParallelism >= 1, `stored parallelism ${stored.parseParallelism}`);
+  const warm = scanCached(dir);
+  assert.equal(warm.cache.hits, 12);
+  assert.equal(warm.cache.parseParallelism, stored.parseParallelism, 'warm run reuses the stored value');
+  assert.ok(warm.cache.estimatedSavedMs >= 0);
 });
 
 // --- CLI flags ---

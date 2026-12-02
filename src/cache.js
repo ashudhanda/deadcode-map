@@ -131,7 +131,7 @@ function resolveCacheLocation(root, opts) {
 }
 
 function emptyCache() {
-  return { entries: new Map(), valid: false, warning: null, avgParseMs: 0 };
+  return { entries: new Map(), valid: false, warning: null, avgParseMs: 0, parseParallelism: 0 };
 }
 
 /**
@@ -175,6 +175,13 @@ function loadCache(location, expected) {
   }
   cache.valid = true;
   cache.avgParseMs = typeof data.avgParseMs === 'number' && data.avgParseMs > 0 ? data.avgParseMs : 0;
+  // Effective parse parallelism measured by the run that wrote the
+  // cache (CPU parse time / parse-phase wall time). A cache written
+  // before this field existed has none; the caller falls back to the
+  // worker count a cold run would use (see stats()).
+  cache.parseParallelism = typeof data.parseParallelism === 'number' && data.parseParallelism >= 1
+    ? Math.min(data.parseParallelism, 16)
+    : 0;
   return cache;
 }
 
@@ -200,8 +207,14 @@ function saveCache(location, data) {
  * A per-scan cache session: holds the loaded entries, counts hits and
  * misses, and wraps the tree-sitter parsers so the graph reuses cached
  * parses without any change to the graph itself.
+ *
+ * `fallbackParallelism` is the worker count a cold run would use for
+ * this repo (passed in by the caller, which knows the file count and
+ * the requested worker count). It is only a fallback for the
+ * time-saved estimate when no cold run since this feature landed has
+ * measured the real parallelism yet; a measured value always wins.
  */
-function createCacheContext({ root, location, configHash }) {
+function createCacheContext({ root, location, configHash, fallbackParallelism }) {
   const expected = { toolVersion: toolVersion(), parserVersion: parserVersion(), configHash };
   const loaded = loadCache(location, expected);
   const warnings = [];
@@ -220,8 +233,33 @@ function createCacheContext({ root, location, configHash }) {
   // files that fail to parse throw before any time is recorded);
   // the stored average is what makes the time-saved estimate honest.
   const storedAvgParseMs = loaded.avgParseMs || 0;
+  // Effective parallelism of the parse phase (CPU parse time / parse
+  // wall time), measured by the last fully cold run and stored in the
+  // cache file. Parses run in a parallel worker pool, so the summed
+  // CPU time is NOT the wall time a cold run would take.
+  const storedParallelism = loaded.parseParallelism || 0;
+  const fallback = typeof fallbackParallelism === 'number' && fallbackParallelism >= 1
+    ? fallbackParallelism
+    : 1;
+  // Wall-clock span of the parse phase as seen from this context: from
+  // the first cache touch (lookup or pool pre-pass) to the last. The
+  // parse loop in analyze() and the pool pre-pass are the only callers,
+  // so the span covers the parse phase and nothing after it. Used both
+  // to measure parallelism on cold runs and to subtract this run's own
+  // parse-phase cost (cache lookups, deserialisation) from the saving.
+  let parsePhaseStart = 0;
+  let parsePhaseEnd = 0;
+  function touch() {
+    const now = Date.now();
+    if (parsePhaseStart === 0) parsePhaseStart = now;
+    parsePhaseEnd = now;
+  }
+  function parseWallMs() {
+    return parsePhaseStart === 0 ? 0 : Math.max(0, parsePhaseEnd - parsePhaseStart);
+  }
 
   function lookup(rel, contentHash) {
+    touch();
     seen.add(rel);
     const entry = entries.get(rel);
     if (entry && entry.hash === contentHash) {
@@ -282,6 +320,7 @@ function createCacheContext({ root, location, configHash }) {
      * warm CLI run counted every hit twice (14 instead of 7).
      */
     peekHit(rel, contentHash) {
+      touch();
       const entry = entries.get(rel);
       if (entry && entry.hash === contentHash) return deserializeParsed(entry.parsed);
       return null;
@@ -292,6 +331,7 @@ function createCacheContext({ root, location, configHash }) {
      * worker-parsed file. Both mark the file seen so save() keeps it.
      */
     lookupHit(rel, contentHash) {
+      touch();
       seen.add(rel);
       const entry = entries.get(rel);
       if (entry && entry.hash === contentHash) {
@@ -301,6 +341,7 @@ function createCacheContext({ root, location, configHash }) {
       return null;
     },
     recordMiss(rel, contentHash, parsed, elapsedMs) {
+      touch();
       seen.add(rel);
       misses += 1;
       parseMs += elapsedMs || 0;
@@ -314,6 +355,17 @@ function createCacheContext({ root, location, configHash }) {
       for (const rel of [...entries.keys()]) {
         if (!seen.has(rel)) entries.delete(rel);
       }
+      // Measure the parse phase's effective parallelism, but only on a
+      // fully cold run: on a mixed run the wall span also covers cache
+      // lookups for the hits, which would bias the ratio low (and a
+      // low divisor over-claims savings later). A warm run keeps the
+      // stored value, like avgParseMs. parseMs is summed CPU parse
+      // time; the wall span includes file reads and worker startup, so
+      // the ratio is the parallelism the user actually experiences.
+      const wall = parseWallMs();
+      const measuredParallelism = (hits === 0 && misses >= 10 && wall > 0)
+        ? Math.min(16, Math.max(1, parseMs / wall))
+        : 0;
       const data = {
         format: FORMAT_VERSION,
         toolVersion: expected.toolVersion,
@@ -324,6 +376,7 @@ function createCacheContext({ root, location, configHash }) {
         // misses are files that fail to parse), so later runs can still
         // estimate savings.
         avgParseMs: parsedCount >= 10 ? parseMs / parsedCount : storedAvgParseMs,
+        parseParallelism: measuredParallelism > 0 ? measuredParallelism : storedParallelism,
         entries: Object.fromEntries(entries),
       };
       const result = saveCache(location, data);
@@ -338,6 +391,16 @@ function createCacheContext({ root, location, configHash }) {
       const avgMissMs = storedAvgParseMs > 0
         ? storedAvgParseMs
         : (parsedCount > 0 ? parseMs / parsedCount : 0);
+      // Wall-clock estimate, not summed CPU time: parses run in a
+      // parallel worker pool, so the summed per-file CPU time over-claims
+      // the saving by the pool's parallelism (measured ~2.2-2.6x on
+      // fastapi / date-fns: ~60 s of CPU time for ~25 s of wall time).
+      // The cold parse phase would cost files x avgMissMs of CPU time,
+      // spread across `parallelism` workers; this run already spent
+      // parseWallMs() on its own parse phase (cache lookups and
+      // deserialisation on a warm run), so only the rest was saved.
+      const parallelism = storedParallelism > 0 ? storedParallelism : fallback;
+      const coldParseWallMs = (files * avgMissMs) / parallelism;
       return {
         enabled: true,
         location,
@@ -345,10 +408,10 @@ function createCacheContext({ root, location, configHash }) {
         hits,
         misses,
         hitRate: files > 0 ? Math.round((hits / files) * 100) : 0,
-        // Estimate only: each hit skipped a parse, and a parse costs
-        // about the average miss time on this run (or the stored
-        // average from the run that populated the cache).
-        estimatedSavedMs: Math.round(hits * avgMissMs),
+        estimatedSavedMs: Math.max(0, Math.round(coldParseWallMs - parseWallMs())),
+        // The inputs to the estimate, so the number stays auditable.
+        parseWallMs: parseWallMs(),
+        parseParallelism: parallelism,
         warnings: [...warnings],
       };
     },

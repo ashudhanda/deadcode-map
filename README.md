@@ -46,7 +46,7 @@ deadcode-map ./my-app --fix                 # delete SAFE findings only
 deadcode-map ./my-app --prove               # prove SAFE deletions with your tests
 deadcode-map ./my-app --prove --test-command "pytest -q"
 deadcode-map ./my-app --include-fixtures    # also scan fixtures/ test-data dirs (excluded by default)
-deadcode-map ./my-app --cache               # cache per-file parses; repeat scans are ~8-10x faster
+deadcode-map ./my-app --cache               # cache per-file parses; repeat scans are several times faster (measured below)
 deadcode-map ./my-app --cache --cache-stats # show cache hit rate after the scan
 deadcode-map ./my-app --no-cache            # force a full scan, ignore the cache
 deadcode-map mcp                            # start the MCP server on stdio (for AI tools)
@@ -1000,6 +1000,31 @@ code first, fixed only where a probe proved a wrong filter:
   "0 callers" REVIEW (+28 more) — the fix moved to `graph.js`
   (real imports only), and the family is back to 0 gained.
 
+### Batch 28 update (2026-12-02)
+
+`--cache-stats` overstated the parse time saved by more than 2× on every
+warm run. The estimate summed per-file parse CPU times, but parses run in a
+parallel worker pool — fastapi reported ~60 s saved for ~25 s of wall-clock
+saving, date-fns ~29 s for ~13 s. The estimate is now a wall-clock one: the
+cache file stores the parse phase's effective parallelism (CPU parse time /
+parse-phase wall time, measured on fully cold runs and kept across warm runs
+like the average parse cost), and a warm run reports (files × average parse
+cost / parallelism) minus its own parse-phase cost (cache lookups,
+deserialisation). A warm run on a cache written before any run measured the
+parallelism falls back to the worker count a cold run would use, which errs
+low. Verified on the bench clones: fastapi cold 36.6 s → warm 5.8 s, reported
+~29.4 s saved vs ~30.8 s actually saved (within 5%); date-fns cold 17.4 s →
+warm 3.5 s, reported ~14.2 s vs ~13.9 s actually saved (within 2%). Findings
+identical cold vs warm on both (fastapi 7,492, date-fns 1,012). The README
+cache claim is re-based to these measured ranges — the old "8–10×" (fastapi
+13.0 s → 1.3 s) was measured on a faster machine and no longer holds on this
+VM. 3 new tests in `test/cache.test.js` (stored-parallelism division,
+worker-count fallback, cold-run measurement); full suite 505 tests (504 pass,
+1 skipped — the javac test). Dogfood 0 findings; `--include-fixtures` 611
+(46 SAFE / 461 REVIEW / 104 KEEP), 0 in `src/`. The warm-run floor itself
+(fastapi ~6 s at 100% hits) is still unprofiled — that is the next cache
+item, not this one.
+
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write
 tracking, fail-open on parse errors; exact-16 fixture SAFE set, 0
@@ -1036,9 +1061,17 @@ Scan times (same machine): umami 1520 files 15.6 s (~97 files/s),
 fastapi 1237 files 12.9 s, date-fns 1776 files 8.6 s — the O(symbols ×
 files) string pass is now an inverted index and git is one `git log`
 per repo instead of two processes per file (umami was 173.9 s before).
-Repeat scans with `--cache` are ~8–10× faster (content-hash parse
-cache, warm findings identical to cold): fastapi cold 13.0 s → warm
-1.3 s (99% hit rate), date-fns cold ~8.5 s → warm ~0.9 s. The cache is
+Repeat scans with `--cache` are several times faster (content-hash parse
+cache, warm findings identical to cold): measured on this VM, fastapi cold
+~30–37 s → warm ~4–6 s and date-fns cold ~15–17 s → warm ~2–4 s (100% hit
+rate), roughly 5–8× — the warm floor is the graph rebuild, string refs, and
+grading, not parsing, so the ratio varies by repo and machine load.
+`--cache-stats` reports the wall-clock parse time saved: the summed per-file
+parse cost divided by the parse parallelism a cold run measures (fastapi
+~2.6, date-fns ~2.5 on this VM, against 3 pool workers), minus the warm run's
+own parse-phase cost (cache lookups, deserialisation). A warm run on a cache
+written before any run measured the parallelism falls back to the worker
+count a cold run would use, which errs low. The cache is
 off by default; `--no-cache` forces a full scan.
 
 Determinism note: a single CLI run is not ground truth on Python repos
@@ -1049,7 +1082,7 @@ across 3 repeat runs on flask/requests/click.
 
 The web checker (`docs/analyzer.js`, regex-based for JS/Python) reproduces the same SAFE findings on every fixture above — verified by the web test suite (96 tests). Java is tree-sitter-parsed, not regex-based (see "Java scope" below). On the 10-repo corpus it no longer crashes on any repo, emits no duplicate finding IDs, and every web SAFE is also a CLI SAFE (web-only SAFE: 0). Batch 4 fixed web multi-line `import`/`require`/re-export handling (continuation lines no longer leak into the references pass) and decided the JSX-pragma rule (see "False-positive defences" above); measured on the same clones, web SAFE is 2 vs CLI SAFE 4, at full parity on preact (1 = 1) and next-blog (0 = 0) — the only remaining gap is requests, where the web checker misses 2 CLI SAFE variables in `src/requests/_types.py`. It is also now faster than the CLI on large repos — the inverted string index was ported to it (fastapi 0.8 s web vs 12.6 s CLI; whole 10-repo corpus ~3 s web). The CLI is still the reference for the few shapes the web misses (see limitations).
 
-Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (555 findings, 31 SAFE / 420 REVIEW / 104 KEEP, 0 in `src/`), which is the point of the fixtures.
+Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (611 findings, 46 SAFE / 461 REVIEW / 104 KEEP, 0 in `src/`), which is the point of the fixtures.
 
 A real-repo check on a Python project (a Raspberry Pi / Arduino gateway script) first flagged the runnable `__main__` script as a dead file — that false positive is now a regression test (`run.py` in `py-basic`), and the same repo now reports 0 SAFE.
 
