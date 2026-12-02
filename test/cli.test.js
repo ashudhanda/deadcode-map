@@ -47,6 +47,18 @@ test('CLI: --json writes a report and --fail-on exits 1 on new SAFE', () => {
   assert.match(fail.stderr, /FAIL/);
 });
 
+test('CLI: --timing prints phase timings to stderr, stdout stays pure JSON', () => {
+  const dir = copyFixture('js-basic');
+  const r = run(dir, ['--timing', '--json', '-']);
+  assert.equal(r.status, 0, r.stderr);
+  const report = JSON.parse(r.stdout); // throws if timings leaked into stdout
+  assert.equal(report.tool, 'deadcode-map');
+  assert.match(r.stderr, /Timing: prepare \S+ · parse \S+ · graph \S+ · git \S+ · coverage \S+ · grade \S+.*· cache save \S+ · total \S+/);
+  const plain = run(dir, ['--json', '-']);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(!plain.stderr.includes('Timing:'), 'no timings unless --timing is passed');
+});
+
 test('CLI: --map writes a single self-contained HTML file', () => {
   const dir = copyFixture('js-basic');
   const mapPath = path.join(dir, 'deadcode-map.html');

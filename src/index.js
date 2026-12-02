@@ -4,6 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { performance } = require('perf_hooks');
 const { discover } = require('./discover');
 const { analyze } = require('./graph');
 const { parseJsTs } = require('./parse-js');
@@ -129,16 +130,37 @@ function prepareScan(root, opts) {
   return { discovery, packs, cacheCtx, mergedOpts, config: cfg };
 }
 
-function finalizeScan(root, opts, discovery, packs, cacheCtx, graph) {
+/**
+ * Phase timings, only when opts.timing is set (--timing on the CLI).
+ * Recorded in milliseconds (one decimal): prepare (config + discovery),
+ * parse (parallel parse / cache lookups), graph (import edges + BFS +
+ * per-symbol usage), git, coverage, grade (grading + string index),
+ * cacheSave, total. The sync path parses inside analyze(), so its
+ * parse phase is null and its graph phase includes parsing. The
+ * string-index build is a sub-phase of grade, recorded by graph.js
+ * under `stringIndexMs` when it runs.
+ */
+function timeIt(timings, name, start) {
+  if (timings) timings[name] = Math.round((performance.now() - start) * 10) / 10;
+}
+
+function finalizeScan(root, opts, discovery, packs, cacheCtx, graph, timings) {
+  let t = performance.now();
   if (cacheCtx) {
     cacheCtx.save();
     for (const w of cacheCtx.warnings) console.error(`deadcode-map cache: ${w}`);
   }
+  timeIt(timings, 'cacheSave', t);
+  t = performance.now();
   const git = gitInfo(root, discovery.codeFiles);
+  timeIt(timings, 'git', t);
   // Coverage is re-read fresh every run (never cached): it is evidence
   // about the current code, and a stale coverage file can only demote
   // SAFE to REVIEW, never invent a SAFE.
+  t = performance.now();
   const coverage = opts && opts.noCoverage ? null : parseCoverage(root, opts && opts.coveragePath);
+  timeIt(timings, 'coverage', t);
+  t = performance.now();
   const rawFindings = gradeFindings({
     root: discovery.root,
     discovery,
@@ -150,6 +172,7 @@ function finalizeScan(root, opts, discovery, packs, cacheCtx, graph) {
     javaSafe: Boolean(opts && opts.javaSafe),
   });
   const findings = applyInlineIgnores(discovery.root, graph, rawFindings);
+  timeIt(timings, 'grade', t);
   return {
     root: discovery.root,
     discovery,
@@ -160,23 +183,45 @@ function finalizeScan(root, opts, discovery, packs, cacheCtx, graph) {
     packs,
     cache: cacheCtx
       ? cacheCtx.stats()
-      : { enabled: false, location: null, files: 0, hits: 0, misses: 0, hitRate: 0, estimatedSavedMs: 0, parseWallMs: 0, parseParallelism: 1, warnings: [] },
+      : { enabled: false, location: null, files: 0, hits: 0, misses: 0, hitRate: 0, estimatedSavedMs: 0, parseWallMs: 0, parseParallelism: 1, saved: null, warnings: [] },
   };
 }
 
 function scan(root, opts) {
+  const timings = opts && opts.timing ? {} : null;
+  const t0 = performance.now();
+  let t = t0;
   const { discovery, packs, cacheCtx, mergedOpts } = prepareScan(root, opts);
-  const graph = analyze(root, discovery, { parsers: buildCachedParsers(cacheCtx) });
-  return finalizeScan(root, mergedOpts, discovery, packs, cacheCtx, graph);
+  timeIt(timings, 'prepare', t);
+  t = performance.now();
+  // Sync path: parsing happens inside analyze(), so the parse phase is
+  // null here and the graph phase includes it.
+  const graph = analyze(root, discovery, { parsers: buildCachedParsers(cacheCtx), timings });
+  timeIt(timings, 'graph', t);
+  const result = finalizeScan(root, mergedOpts, discovery, packs, cacheCtx, graph, timings);
+  timeIt(timings, 'total', t0);
+  if (timings) result.timings = timings;
+  return result;
 }
 
 async function scanAsync(root, opts) {
+  const timings = opts && opts.timing ? {} : null;
+  const t0 = performance.now();
+  let t = t0;
   const { discovery, packs, cacheCtx, mergedOpts } = prepareScan(root, opts);
+  timeIt(timings, 'prepare', t);
+  t = performance.now();
   const preparsed = await parseFilesParallel(root, discovery, cacheCtx, opts && opts.workers);
+  timeIt(timings, 'parse', t);
+  t = performance.now();
   const graph = preparsed
-    ? analyze(root, discovery, { preparsed })
-    : analyze(root, discovery, { parsers: buildCachedParsers(cacheCtx) });
-  return finalizeScan(root, mergedOpts, discovery, packs, cacheCtx, graph);
+    ? analyze(root, discovery, { preparsed, timings })
+    : analyze(root, discovery, { parsers: buildCachedParsers(cacheCtx), timings });
+  timeIt(timings, 'graph', t);
+  const result = finalizeScan(root, mergedOpts, discovery, packs, cacheCtx, graph, timings);
+  timeIt(timings, 'total', t0);
+  if (timings) result.timings = timings;
+  return result;
 }
 
 module.exports = { scan, scanAsync };

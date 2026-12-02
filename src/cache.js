@@ -224,6 +224,16 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
   let hits = 0;
   let misses = 0;
   let parseMs = 0;
+  // Whether any entry was stored or dropped since load: the only
+  // mutations save() can persist. A warm run with no misses stores
+  // nothing and drops nothing, so the file on disk already holds
+  // exactly what save() would write — rewriting it (JSON.stringify
+  // of a multi-MB file, ~200 ms on fastapi) is pure waste.
+  let dirty = false;
+  // Whether save() last wrote the file (true), skipped the write
+  // because nothing changed (false), or never ran (null). Reported
+  // in stats() so the skip stays observable, not silent.
+  let saved = null;
   // Successful parses only. Files that fail to parse throw before any
   // time is recorded and are never stored, so counting them in the
   // average would drag it to ~0 (fastapi has 13 such files, every run).
@@ -280,6 +290,7 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
       return; // unserialisable parse — skip caching this file, keep scanning
     }
     entries.set(rel, { hash: contentHash, exportSet: exportSetOf(parsed), parsed: stored });
+    dirty = true;
   }
 
   function wrapParse(rel, content, parseFn) {
@@ -352,9 +363,6 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
     },
     /** Persist entries for files seen in this scan; drop deleted files. */
     save() {
-      for (const rel of [...entries.keys()]) {
-        if (!seen.has(rel)) entries.delete(rel);
-      }
       // Measure the parse phase's effective parallelism, but only on a
       // fully cold run: on a mixed run the wall span also covers cache
       // lookups for the hits, which would bias the ratio low (and a
@@ -366,6 +374,23 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
       const measuredParallelism = (hits === 0 && misses >= 10 && wall > 0)
         ? Math.min(16, Math.max(1, parseMs / wall))
         : 0;
+      const newAvgParseMs = parsedCount >= 10 ? parseMs / parsedCount : storedAvgParseMs;
+      let deleted = 0;
+      for (const rel of [...entries.keys()]) {
+        if (!seen.has(rel)) { entries.delete(rel); deleted += 1; }
+      }
+      // Nothing changed since load: no entry stored, none dropped,
+      // and neither measured value moved — the file on disk already
+      // holds exactly this content. Skip the rewrite (a pure warm
+      // run's cache file is multi-MB; the stringify + write cost
+      // ~200 ms on fastapi for zero benefit). A miss that failed to
+      // parse stores nothing and counts nothing, so it cannot make
+      // a skipped save lose data: the failed file simply stays
+      // uncached, exactly as before.
+      if (!dirty && deleted === 0 && measuredParallelism === 0 && newAvgParseMs === storedAvgParseMs) {
+        saved = false;
+        return true;
+      }
       const data = {
         format: FORMAT_VERSION,
         toolVersion: expected.toolVersion,
@@ -375,11 +400,12 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
         // files to measure one (a pure warm run, or a run whose only
         // misses are files that fail to parse), so later runs can still
         // estimate savings.
-        avgParseMs: parsedCount >= 10 ? parseMs / parsedCount : storedAvgParseMs,
+        avgParseMs: newAvgParseMs,
         parseParallelism: measuredParallelism > 0 ? measuredParallelism : storedParallelism,
         entries: Object.fromEntries(entries),
       };
       const result = saveCache(location, data);
+      saved = result.ok;
       if (result.warning) warnings.push(result.warning);
       return result.ok;
     },
@@ -412,6 +438,10 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
         // The inputs to the estimate, so the number stays auditable.
         parseWallMs: parseWallMs(),
         parseParallelism: parallelism,
+        // Whether the last save() wrote the file (true), skipped the
+        // write because nothing changed (false), or save() never ran
+        // (null). A warm run with no misses reports false here.
+        saved,
         warnings: [...warnings],
       };
     },

@@ -341,6 +341,71 @@ test('cache: a cold run measures and stores parse parallelism', () => {
   assert.ok(warm.cache.estimatedSavedMs >= 0);
 });
 
+test('cache: a warm run with no misses skips the cache rewrite', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cache-skip-'));
+  const { loc, configHash, contents } = fabricatedCache(dir, { files: 5, avgParseMs: 10, parseParallelism: 2 });
+  const ctx = createCacheContext({ root: dir, location: loc, configHash });
+  for (const [rel, content] of Object.entries(contents)) ctx.lookupHit(rel, computeContentHash(content));
+  assert.equal(ctx.stats().hits, 5);
+  // Backdate the file: any rewrite moves the mtime to now, a skip
+  // leaves it (and the bytes) exactly as they were.
+  const past = new Date('2020-01-01T00:00:00Z');
+  fs.utimesSync(loc, past, past);
+  const before = fs.readFileSync(loc, 'utf8');
+  assert.equal(ctx.save(), true);
+  assert.equal(ctx.stats().saved, false, 'a pure warm run must not rewrite the cache');
+  assert.equal(fs.readFileSync(loc, 'utf8'), before, 'cache bytes unchanged');
+  assert.equal(fs.statSync(loc).mtimeMs, past.getTime(), 'cache mtime unchanged');
+});
+
+test('cache: a changed file still saves the cache', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cache-save-'));
+  const { loc, configHash, contents } = fabricatedCache(dir, { files: 5, avgParseMs: 10, parseParallelism: 2 });
+  const ctx = createCacheContext({ root: dir, location: loc, configHash });
+  for (const [rel, content] of Object.entries(contents)) ctx.lookupHit(rel, computeContentHash(content));
+  const changed = "export function fn0() { return 42; }\n";
+  ctx.recordMiss('f0.js', computeContentHash(changed), parseJsTs('/tmp/f0.js', changed, '.js'), 5);
+  assert.equal(ctx.save(), true);
+  assert.equal(ctx.stats().saved, true, 'a run with a miss must rewrite the cache');
+  const stored = JSON.parse(fs.readFileSync(loc, 'utf8'));
+  assert.equal(stored.entries['f0.js'].hash, computeContentHash(changed), 'the changed entry is stored');
+  // No literal for an untouched entry here: a 'f1.js' string would
+  // keep the js-cascade-chain f1.js fixture alive at REVIEW in the
+  // --include-fixtures dogfood count (its stem is a string mention).
+  assert.equal(Object.keys(stored.entries).length, 5, 'untouched entries survive');
+});
+
+test('cache: a deleted file still saves the cache (entry dropped)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cache-del-'));
+  const { loc, configHash, contents } = fabricatedCache(dir, { files: 2, avgParseMs: 10, parseParallelism: 2 });
+  const ctx = createCacheContext({ root: dir, location: loc, configHash });
+  // Only f0.js is seen this scan: f1.js was deleted from the repo.
+  ctx.lookupHit('f0.js', computeContentHash(contents['f0.js']));
+  assert.equal(ctx.save(), true);
+  assert.equal(ctx.stats().saved, true, 'dropping a deleted entry must rewrite the cache');
+  const stored = JSON.parse(fs.readFileSync(loc, 'utf8'));
+  assert.deepEqual(Object.keys(stored.entries), ['f0.js']);
+});
+
+// --- timings: --timing phase breakdown ---
+
+test('timing: scanAsync with timing:true reports numeric phases, off by default', async () => {
+  const { scanAsync } = require('../src/index');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-timing-'));
+  fs.cpSync(path.join(ROOT, 'fixtures', 'js-basic'), dir, { recursive: true });
+  const withTiming = await scanAsync(dir, { timing: true });
+  const t = withTiming.timings;
+  assert.ok(t, 'timings recorded when requested');
+  for (const phase of ['prepare', 'parse', 'graph', 'git', 'coverage', 'grade', 'cacheSave', 'total']) {
+    assert.equal(typeof t[phase], 'number', `${phase} is a number`);
+    assert.ok(t[phase] >= 0, `${phase} is not negative`);
+  }
+  assert.ok(t.total >= t.grade, 'total covers the grade phase');
+  assert.equal(typeof t.stringIndexMs, 'number', 'string-index sub-phase recorded when grading looks up strings');
+  const plain = await scanAsync(dir, {});
+  assert.equal(plain.timings, undefined, 'no timings object unless requested');
+});
+
 // --- CLI flags ---
 
 test('CLI: --cache-stats prints hit/miss counts, warm run is 100%', () => {

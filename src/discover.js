@@ -135,8 +135,19 @@ function loadGitignoreRules(dir) {
 function isIgnoredByGitignore(fullPath, isDir, rules) {
   if (!rules.length) return false;
   let ignored = false;
+  // Rules sharing a baseDir share the relative path: compute it once
+  // per directory instead of once per rule. A root .gitignore with 28
+  // rules cost one path.relative per rule per walked entry — the
+  // warm-run profile (batch 29) put the walk's gitignore checks at
+  // ~8% of warm CPU. Rule order is preserved, so later rules still
+  // override earlier ones.
+  const relByBase = new Map();
   for (const rule of rules) {
-    const rel = toPosix(path.relative(rule.baseDir, fullPath));
+    let rel = relByBase.get(rule.baseDir);
+    if (rel === undefined) {
+      rel = toPosix(path.relative(rule.baseDir, fullPath));
+      relByBase.set(rule.baseDir, rel);
+    }
     if (!rel || rel.startsWith('..')) continue;
     if (rule.dirOnly && !isDir) {
       // A dir-only rule still ignores files inside a matched directory,

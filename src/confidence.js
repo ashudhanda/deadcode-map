@@ -20,7 +20,7 @@ const fs = require('fs');
 const path = require('path');
 const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody } = require('./coverage');
-const { isManualScriptPath } = require('./discover');
+const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
 const { loadFrameworks, frameworkKeepFile, frameworkKeepSymbol, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
@@ -111,6 +111,29 @@ function gradeFindings(ctx) {
     return f;
   };
 
+  // ---- Relative paths + coverage, computed once per scan ----
+  // The evidence builder below calls path.relative once per string
+  // referrer per finding, and coverage.get(path.resolve(file)) once
+  // per file per fixpoint iteration. The warm-run profile (batch 29)
+  // put path.relative / resolve / normalizeString at ~23% of warm
+  // CPU on fastapi, most of it inside grading. Every referrer comes
+  // from the graph or discovery file sets, so a lookup covers them
+  // all; the fallback keeps paths from anywhere else correct.
+  // Coverage keys are resolved absolute paths and the file keys here
+  // are already absolute, so one resolution per file per scan is
+  // enough — the map is built once, not once per iteration.
+  const relByFile = new Map();
+  for (const [abs, info] of files) if (info.rel) relByFile.set(abs, info.rel);
+  for (const f of discovery.textFiles || []) {
+    if (!relByFile.has(f)) relByFile.set(f, toPosix(path.relative(root, f)));
+  }
+  const relOf = (f) => relByFile.get(f) || path.relative(root, f);
+  const covByFile = new Map();
+  if (coverage) {
+    for (const [file] of files) covByFile.set(file, coverage.get(path.resolve(file)) || null);
+  }
+  const covOf = (f) => (coverage ? covByFile.get(f) || null : null);
+
   // ---- FP-6 cross-file class-attribute indexes (built once) ----
   // Frameworks consume class attributes via attribute lookup, not via
   // a code reference to the defining file — so the import graph alone
@@ -170,7 +193,7 @@ function gradeFindings(ctx) {
       const parts = m[1].split('.');
       if (parts.length < 2) continue;
       const key = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
-      if (!documentedClassAttrs.has(key)) documentedClassAttrs.set(key, path.relative(root, f));
+      if (!documentedClassAttrs.has(key)) documentedClassAttrs.set(key, relOf(f));
     }
   }
   // Resolve a base-class name to the class that defines it: the same
@@ -282,7 +305,7 @@ function gradeFindings(ctx) {
   const attrReadElsewhere = (file, attr) => {
     const readers = attrReaders.get(attr);
     if (!readers) return [];
-    return [...readers].filter((f) => f !== file && !deadFiles.has(f)).map((f) => path.relative(root, f)).sort();
+    return [...readers].filter((f) => f !== file && !deadFiles.has(f)).map((f) => relOf(f)).sort();
   };
 
   // Cascade fixpoint (deadcode 2.7.0 shipped this shape): one run cannot
@@ -348,7 +371,7 @@ function gradeFindings(ctx) {
     if (frameworkKeepFile(rel, packs).length > 0) return false;
     const kind = discovery.fileKind ? discovery.fileKind(f) : (isLibrary ? 'library' : 'unknown');
     if (kind === 'library') return false;
-    const cov = coverage ? coverage.get(path.resolve(f)) : null;
+    const cov = covOf(f);
     if (cov && cov.pct > 0) return false;
     // No string mentions from live files outside the component: the
     // file stem and its top-level non-local non-method symbols (the
@@ -504,7 +527,7 @@ function gradeFindings(ctx) {
       javaUtilityClasses = new Set([...hasInstanceMember.entries()].filter(([, v]) => !v).map(([k]) => k));
     }
     const gitInfo = git.info.get(file);
-    const covFile = coverage ? coverage.get(path.resolve(file)) : null;
+    const covFile = covOf(file);
     const isEntry = discovery.entries.has(file);
     const entryReason = discovery.entries.get(file) || '';
     const isTest = TEST_FILE.test(rel) || TEST_DIR.test(rel);
@@ -598,11 +621,11 @@ function gradeFindings(ctx) {
           const hits = [...filesMentioning(d.name)];
           for (const h of hits) {
             if (h === file) continue;
-            if (deadFiles.has(h)) deadSymbolStringRefs.push(path.relative(root, h));
-            else symbolStringRefs.push(path.relative(root, h));
+            if (deadFiles.has(h)) deadSymbolStringRefs.push(relOf(h));
+            else symbolStringRefs.push(relOf(h));
           }
         }
-        const allStringRefs = [...new Set([...mentionedElsewhere.map((f) => path.relative(root, f)), ...symbolStringRefs])];
+        const allStringRefs = [...new Set([...mentionedElsewhere.map((f) => relOf(f)), ...symbolStringRefs])];
         if (allStringRefs.length > 0) {
           add({
             category: 'file', file: rel, symbol: null, grade: 'REVIEW',
@@ -632,8 +655,8 @@ function gradeFindings(ctx) {
           };
           if (iteration > 1 && grade === 'SAFE') {
             const via = [...new Set([
-              ...[...(importers.get(file) || new Set())].filter((f) => deadFiles.has(f)).map((f) => path.relative(root, f)),
-              ...deadStringRefs.map((f) => path.relative(root, f)),
+              ...[...(importers.get(file) || new Set())].filter((f) => deadFiles.has(f)).map((f) => relOf(f)),
+              ...deadStringRefs.map((f) => relOf(f)),
               ...deadSymbolStringRefs,
             ])];
             finding.evidence = { ...finding.evidence, cascade: { iteration, via } };
@@ -1157,7 +1180,7 @@ function gradeFindings(ctx) {
           // order silently showed the file pct for every symbol).
           ...evidenceBase,
           importers: crossFileImporters.length, callers: crossFileCallers.length,
-          stringRefs: stringElsewhere.map((f) => path.relative(root, f)),
+          stringRefs: stringElsewhere.map((f) => relOf(f)),
           exported: def.exported, coveragePct: cov ? cov.pct : null,
         },
         deleteDiff: snippet,
@@ -1166,7 +1189,7 @@ function gradeFindings(ctx) {
       // were removed as users. Group it under its dead root.
       const cascadeVia = [...new Set([
         ...deadImporters, ...deadCallers, ...deadStringRefs,
-      ])].map((f) => path.relative(root, f));
+      ])].map((f) => relOf(f));
       const withCascade = (finding) => {
         if (iteration > 1 && finding.grade === 'SAFE' && cascadeVia.length > 0) {
           finding.evidence = { ...finding.evidence, cascade: { iteration, via: cascadeVia } };
@@ -1272,11 +1295,11 @@ function gradeFindings(ctx) {
       if (def.className && def.kind === 'variable') {
         const ovr = classAttrOverride(file, def.className, def.name);
         if (ovr && ovr.fromAncestor) {
-          add({ ...common, grade: 'REVIEW', reason: `class attribute overrides ${def.name} defined on ancestor class ${ovr.fromAncestor.name} (${path.relative(root, ovr.fromAncestor.file)}) — part of the inherited interface, read via attribute lookup` });
+          add({ ...common, grade: 'REVIEW', reason: `class attribute overrides ${def.name} defined on ancestor class ${ovr.fromAncestor.name} (${relOf(ovr.fromAncestor.file)}) — part of the inherited interface, read via attribute lookup` });
           continue;
         }
         if (ovr && ovr.bySubclass) {
-          add({ ...common, grade: 'REVIEW', reason: `class attribute overridden by subclass ${ovr.bySubclass.name} (${path.relative(root, ovr.bySubclass.file)}) — part of the class interface, read via attribute lookup` });
+          add({ ...common, grade: 'REVIEW', reason: `class attribute overridden by subclass ${ovr.bySubclass.name} (${relOf(ovr.bySubclass.file)}) — part of the class interface, read via attribute lookup` });
           continue;
         }
         // Cross-file attribute read (FP-6): another file reads this

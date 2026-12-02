@@ -10,6 +10,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { performance } = require('perf_hooks');
 const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
@@ -761,6 +762,10 @@ function analyze(root, discovery, opts) {
   // keep the old per-name scan via scanFilesMentioning below.
   let stringIndex = null; // Map<token, Set<file>> | null
   function buildStringIndex() {
+    // Timed for --timing (opts.timings, passed by src/index.js): the
+    // index is built lazily on the first string lookup, which happens
+    // during grading, so this is a sub-phase of the grade phase.
+    const t0 = options.timings ? performance.now() : 0;
     const index = new Map(); // token -> Set<abs file>
     const addToken = (token, file) => {
       if (!index.has(token)) index.set(token, new Set());
@@ -806,6 +811,9 @@ function analyze(root, discovery, opts) {
       } catch (_) { /* binary / unreadable */ }
     }
     stringIndex = index;
+    if (options.timings) {
+      options.timings.stringIndexMs = Math.round((performance.now() - t0) * 10) / 10;
+    }
   }
   // The old per-name scan, kept for names the index cannot answer
   // (scoped / hyphenated / dotted names with non-word characters).

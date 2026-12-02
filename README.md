@@ -48,6 +48,7 @@ deadcode-map ./my-app --prove --test-command "pytest -q"
 deadcode-map ./my-app --include-fixtures    # also scan fixtures/ test-data dirs (excluded by default)
 deadcode-map ./my-app --cache               # cache per-file parses; repeat scans are several times faster (measured below)
 deadcode-map ./my-app --cache --cache-stats # show cache hit rate after the scan
+deadcode-map ./my-app --cache --timing      # show per-phase scan timings on stderr
 deadcode-map ./my-app --no-cache            # force a full scan, ignore the cache
 deadcode-map mcp                            # start the MCP server on stdio (for AI tools)
 ```
@@ -1000,6 +1001,80 @@ code first, fixed only where a probe proved a wrong filter:
   "0 callers" REVIEW (+28 more) — the fix moved to `graph.js`
   (real imports only), and the family is back to 0 gained.
 
+### Batch 29 update (2026-12-02)
+
+The warm-run floor is now profiled (backlog item 3, closed) — with a
+`--timing` flag to keep it measurable, and three safe speedups that
+cut warm scans by about a fifth on this VM.
+
+**Profile (warm, 100% cache hits, this VM).** A CPU profile of a warm
+fastapi run put `path.relative` / `resolve` / `normalizeString` at
+~23% of warm CPU — most of it inside grading, where the evidence
+builder called `path.relative` once per string referrer per finding
+(7,492 findings on fastapi), and the walk called it once per
+`.gitignore` rule per walked entry (fastapi's root `.gitignore` has
+28 rules). The cache save was another ~8%: every warm run rewrote
+the whole multi-MB cache file (fastapi 13 MB) even when nothing had
+changed. Phase breakdown from `--timing` (medians, warm): fastapi
+prepare ~0.48 s, parse ~0.05 s, graph ~0.22 s, git ~0.07–0.11 s,
+grade ~1.13 s (string index ~0.06 s of it), cache save ~0.17 s;
+date-fns prepare ~0.35 s, grade ~0.64 s, cache save ~0.15 s. Grading
+— not parsing, not the string index — is the warm floor: it re-grades
+every file once per fixpoint iteration, and the per-finding evidence
+work is where the time goes. The string index itself is only ~60 ms.
+Warm times are noisy on this shared VM (the grade phase occasionally
+spikes to ~3 s and the parse phase once to ~0.6 s, in runs before this
+batch too — scheduling/GC, not the tool), so the numbers below are
+medians of clean runs, first-run outliers excluded.
+
+**The three fixes.** (1) Grading now looks relative paths up in a
+map built once per scan (`relByFile`, from the graph's per-file `rel`
+plus one `path.relative` per text file) instead of calling
+`path.relative` per referrer per finding, and coverage lookups are
+resolved once per file per scan instead of once per file per fixpoint
+iteration (`covByFile`); every call site keeps a `path.relative` /
+`coverage.get` fallback for paths outside the map. (2) The cache
+save is skipped when nothing changed — no miss stored, no entry
+dropped, neither measured value moved — so a pure warm run leaves
+the cache file's bytes and mtime untouched; `stats()` reports
+`saved: false` for the skipped write (true when it writes, null when
+`save()` never ran). A changed or deleted file still saves. (3) The
+`.gitignore` check groups rules by base directory and computes the
+relative path once per directory instead of once per rule, preserving
+rule order (later rules still override earlier ones).
+
+**Measured effect (medians, same clones, findings identical).**
+fastapi warm 2.17 s → 1.65 s (prepare 0.48 s → 0.29 s, grade 1.13 s
+→ 0.95 s, cache save 0.17 s → ~0.001 s); date-fns warm 1.53 s →
+1.26 s (prepare 0.35 s → 0.25 s, cache save ~0.15 s → ~0.001 s).
+Cold still writes the cache (fastapi cold 42.4 s on this run,
+7,492 findings, identical to warm). Real-repo check: umami 655
+(45 SAFE), typer 2,174 (4 SAFE), django 41,443 (2 SAFE) — finding
+IDs identical to the batch-27 baselines (django matches the
+corrected 41,443 end state; the 28 IDs in the mid-batch
+`final-django.json` that this run "loses" are the batch-27 Bug-2
+misfire set — the `as_oracle` family — that batch 27 itself removed).
+5 new tests (3 skip-save cases, API timings shape, CLI `--timing`
+stderr/JSON purity — all bite-checked); full suite 510 tests
+(509 pass, 1 skipped — the javac test). Dogfood 0 findings;
+`--include-fixtures` 611 (46 SAFE / 461 REVIEW / 104 KEEP), 0 in
+`src/`, identical to the clean tree — one near-miss caught by that
+check: the first version of the changed-file test used the literal
+`'f1.js'`, whose `f1` token kept the `js-cascade-chain/f1.js`
+fixture alive at REVIEW and hid the whole f2–f8 chain; the test now
+asserts the entry count instead.
+
+**Decision recorded for the next speedup.** A `--diff`-style
+changed-files mode is NOT the next step: it would need the same
+invalidation proof as caching edges, and the remaining warm floor
+is grading, which a changed-files mode does not shrink for a full
+report. A cached string-ref index is also not the next step: the
+index build is only ~60 ms — caching it would buy almost nothing
+and would add a second cache to invalidate. The next step is the
+grade phase itself (per-finding evidence work, `frameworkKeepSymbol`
+per symbol, the fixpoint re-grading every file every iteration) —
+profiled, not yet attempted.
+
 ### Batch 28 update (2026-12-02)
 
 `--cache-stats` overstated the parse time saved by more than 2× on every
@@ -1022,8 +1097,7 @@ VM. 3 new tests in `test/cache.test.js` (stored-parallelism division,
 worker-count fallback, cold-run measurement); full suite 505 tests (504 pass,
 1 skipped — the javac test). Dogfood 0 findings; `--include-fixtures` 611
 (46 SAFE / 461 REVIEW / 104 KEEP), 0 in `src/`. The warm-run floor itself
-(fastapi ~6 s at 100% hits) is still unprofiled — that is the next cache
-item, not this one.
+was profiled and cut in batch 29 (see above).
 
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write
@@ -1063,9 +1137,13 @@ files) string pass is now an inverted index and git is one `git log`
 per repo instead of two processes per file (umami was 173.9 s before).
 Repeat scans with `--cache` are several times faster (content-hash parse
 cache, warm findings identical to cold): measured on this VM, fastapi cold
-~30–37 s → warm ~4–6 s and date-fns cold ~15–17 s → warm ~2–4 s (100% hit
-rate), roughly 5–8× — the warm floor is the graph rebuild, string refs, and
-grading, not parsing, so the ratio varies by repo and machine load.
+~28–37 s → warm ~1.5–2.2 s and date-fns cold ~13–17 s → warm ~1.2–1.9 s
+(100% hit rate) — batch 29 cut the warm floor by about a fifth with a
+rel-path lookup map in grading, a gitignore rule grouping, and skipping
+the cache rewrite when nothing changed. The warm floor is now the graph
+rebuild and grading, not parsing, so the ratio varies by repo and machine
+load; `--timing` prints the per-phase breakdown (prepare / parse / graph /
+git / coverage / grade / cache save / total) to stderr for any scan.
 `--cache-stats` reports the wall-clock parse time saved: the summed per-file
 parse cost divided by the parse parallelism a cold run measures (fastapi
 ~2.6, date-fns ~2.5 on this VM, against 3 pool workers), minus the warm run's

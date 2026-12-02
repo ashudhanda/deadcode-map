@@ -58,6 +58,7 @@ Options:
   --cache                          Cache per-file parses to speed up repeat scans
   --no-cache                       Force a full scan: ignore the cache and write nothing
   --cache-stats                    Enable the cache and print hit/miss stats after the scan
+  --timing                         Print per-phase scan timings to stderr (prepare/parse/graph/git/coverage/grade/cache/total)
   --coverage <file>                Use this Cobertura XML or lcov file/dir as a confidence signal
   --no-coverage                    Ignore any coverage file in the scanned repo
   --no-color                       Disable coloured output
@@ -86,6 +87,7 @@ function parseArgs(argv) {
     fix: false, prove: false, testCommand: null, includeReview: false,
     includeFixtures: false, noGitignore: false, top: 10, color: true,
     javaSafe: false, cache: false, noCache: false, cacheStats: false,
+    timing: false,
     coveragePath: null, noCoverage: false,
     configPath: null, diff: null, diffScope: 'hunk', sarif: null, cascade: false,
   };
@@ -133,6 +135,7 @@ function parseArgs(argv) {
     } else if (a === '--cache') opts.cache = true;
     else if (a === '--no-cache') opts.noCache = true;
     else if (a === '--cache-stats') opts.cacheStats = true;
+    else if (a === '--timing') opts.timing = true;
     else if (a === '--coverage') { opts.coveragePath = requireValue(args, i, a); i += 1; }
     else if (a === '--no-coverage') opts.noCoverage = true;
     else if (a === '--no-color') opts.color = false;
@@ -174,15 +177,26 @@ async function main() {
     .filter((p) => p && p !== '-')
     .map((p) => path.resolve(p));
 
-  const { discovery, graph, findings, cache } = await scanAsync(root, {
+  const { discovery, graph, findings, cache, timings } = await scanAsync(root, {
     includeFixtures: opts.includeFixtures,
     noGitignore: opts.noGitignore,
     excludeFiles,
     javaSafe: opts.javaSafe,
     configPath: opts.configPath,
+    timing: opts.timing,
     ...cacheOpts,
     ...coverageOpts,
   });
+
+  // --timing goes to stderr, so --json - keeps stdout pure JSON.
+  if (opts.timing && timings) {
+    const fmt = (v) => (typeof v === 'number' ? `${v}ms` : '—');
+    const stringIndex = typeof timings.stringIndexMs === 'number'
+      ? ` (string index ${fmt(timings.stringIndexMs)})` : '';
+    console.error(`Timing: prepare ${fmt(timings.prepare)} · parse ${fmt(timings.parse)} `
+      + `· graph ${fmt(timings.graph)} · git ${fmt(timings.git)} · coverage ${fmt(timings.coverage)} `
+      + `· grade ${fmt(timings.grade)}${stringIndex} · cache save ${fmt(timings.cacheSave)} · total ${fmt(timings.total)}`);
+  }
 
   let visible = findings;
   const baseline = opts.baseline || opts.updateBaseline ? loadBaseline(root) : null;
