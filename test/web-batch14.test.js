@@ -86,7 +86,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { scan } = require('../src/index');
-const { analyzeFiles, parsePy } = require('../docs/analyzer');
+const { analyzeFiles, analyzeFilesAsync, parsePy } = require('../docs/analyzer');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -698,4 +698,155 @@ test('class-attrs (py): web agrees with the CLI on py-class-attrs except the kno
   assert.equal(bySymbol(web, 'response.py', 'default_mimetype', 'REVIEW').grade, 'REVIEW');
   assert.equal(bySymbol(web, 'sessions.py', 'pickle_based', 'REVIEW').grade, 'REVIEW');
   assert.equal(bySymbol(web, 'theme.py', 'background_color', 'KEEP').grade, 'KEEP');
+});
+
+test('java batch27 (known web gaps): definition-aware arity liveness + Java coverage demotion are CLI-only', async () => {
+  // Known gaps (batch 27, CLI-only fixes in src/confidence.js):
+  // (1) the web's javaArityIsLive is still name-based
+  // (docs/analyzer.js: javaLiveScopeNames), so a dead private
+  // overload sharing a live method's name still contributes its
+  // calls on the web — ArityA's helper has no finding there, while
+  // the CLI flags it SAFE. (2) The web checker takes no coverage
+  // input, so it cannot demote a covered Java private member: the
+  // CLI grades coveredMethod / greeting / constructor REVIEW with
+  // coverage, the web grades them SAFE. Both are precision gaps on
+  // the web (a false SAFE / a missed SAFE respectively — the arity
+  // one hides a true finding, the coverage one over-flags). Web work
+  // deprioritized 1 Dec 2026; port when web focus resumes. The CLI
+  // behaviour is correct on both shapes.
+  async function webFindingsAsync(dir) {
+    const base = path.join(ROOT, 'fixtures', dir);
+    const files = [];
+    (function walk(d) {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const full = path.join(d, e.name);
+        if (e.isDirectory()) walk(full);
+        else if (e.isFile()) files.push({ path: path.relative(base, full).split(path.sep).join('/'), content: fs.readFileSync(full, 'utf8') });
+      }
+    })(base);
+    return (await analyzeFilesAsync(files)).findings;
+  }
+  const webArity = await webFindingsAsync('java-batch27-arity');
+  const cliArity = scan(path.join(ROOT, 'fixtures', 'java-batch27-arity'), { includeFixtures: true, javaSafe: true }).findings;
+  assert.equal(bySymbol(webArity, 'ArityA.java', 'helper'), undefined,
+    'web misses helper (known gap — name-based arity liveness)');
+  assert.equal(bySymbol(cliArity, 'ArityA.java', 'helper', 'SAFE').startLine, 10,
+    'CLI flags helper SAFE');
+  assert.ok(bySymbol(webArity, 'ArityA.java', 'format', 'SAFE'), 'web still flags the dead overload itself SAFE');
+  assert.ok(bySymbol(cliArity, 'ArityA.java', 'format', 'SAFE'), 'CLI flags the dead overload itself SAFE');
+
+  const webCov = await webFindingsAsync('java-batch27-coverage');
+  const covDir = path.join(ROOT, 'fixtures', 'java-batch27-coverage');
+  const cliCov = scan(covDir, { includeFixtures: true, javaSafe: true, coveragePath: path.join(covDir, 'lcov.info') }).findings;
+  for (const symbol of ['coveredMethod', 'greeting', 'constructor']) {
+    assert.ok(bySymbol(webCov, 'Covered.java', symbol, 'SAFE'),
+      `web flags ${symbol} SAFE (known gap — no coverage input)`);
+    assert.equal(bySymbol(cliCov, 'Covered.java', symbol).grade, 'REVIEW',
+      `CLI demotes ${symbol} to REVIEW with coverage`);
+  }
+  assert.ok(bySymbol(webCov, 'Covered.java', 'oneLiner', 'SAFE'), 'web flags the one-liner SAFE');
+  assert.ok(bySymbol(cliCov, 'Covered.java', 'oneLiner', 'SAFE'), 'CLI keeps the one-liner SAFE (no body lines)');
+});
+
+test('dep prefix (known web gap): the web still matches left-pad inside left-pad-x', () => {
+  // Known gap (batch 27, CLI-only fix in src/graph.js + src/confidence.js):
+  // the web's dep check matches `\bleft-pad\b` against scripts and
+  // config strings, and `\b` fires at hyphen boundaries — a script
+  // naming only `left-pad-x` (a different package) keeps `left-pad`
+  // alive on the web, as does the config handler naming `left-pad-x`.
+  // The CLI's depMentionRegExp treats `-` as a name character, so it
+  // flags `left-pad` REVIEW. Web work deprioritized 1 Dec 2026;
+  // port when web focus resumes.
+  const web = webFindings('js-dep-prefix');
+  const cli = cliFindings('js-dep-prefix');
+  const dep = (findings, name) => findings.find((x) => x.category === 'dependency' && x.symbol === name);
+  assert.equal(dep(web, 'left-pad'), undefined,
+    'web misses left-pad (known gap — \\b matches inside left-pad-x)');
+  assert.equal(dep(cli, 'left-pad').grade, 'REVIEW', 'CLI flags left-pad REVIEW');
+  // Both agree on the controls: prose-only moment and tool-vs-toolkit.
+  for (const name of ['moment', 'tool']) {
+    assert.equal(dep(web, name).grade, 'REVIEW', `web flags ${name} REVIEW`);
+    assert.equal(dep(cli, name).grade, 'REVIEW', `CLI flags ${name} REVIEW`);
+  }
+  assert.equal(dep(web, 'real-dep'), undefined, 'web does not flag exactly-named real-dep');
+  assert.equal(dep(cli, 'real-dep'), undefined, 'CLI does not flag exactly-named real-dep');
+});
+
+test('import locals (known web gap): shadowed import bindings are graded by the CLI, missed by the web', () => {
+  // Known gap (batch 27, CLI-only fixes in src/confidence.js +
+  // src/parse-js.js): the web's import-locals skip is name-based, so
+  // a same-named definition shadowing an import is swallowed — a
+  // module-level Python assignment, a nested Python function, a JS
+  // local const — and the web's export-marking treats a re-exported
+  // name as a local export, hiding a same-named local function. The
+  // multi-line destructured require case already agrees (the web has
+  // no same-line guard bug there). Web work deprioritized 1 Dec 2026;
+  // port when web focus resumes.
+  const find = (findings, category, file, symbol) => findings.find((f) => f.category === category && f.file.endsWith(file) && f.symbol === symbol);
+  const webShadow = webFindings('py-import-shadow');
+  const cliShadow = cliFindings('py-import-shadow');
+  assert.equal(find(cliShadow, 'variable', 'index.py', 'helper').grade, 'REVIEW', 'CLI grades the shadowing assignment REVIEW');
+  assert.equal(find(webShadow, 'variable', 'index.py', 'helper'), undefined, 'web misses the shadowing assignment (known gap)');
+  const webNested = webFindings('py-import-nested');
+  const cliNested = cliFindings('py-import-nested');
+  assert.equal(find(cliNested, 'function', 'index.py', 'json').grade, 'SAFE', 'CLI grades the nested shadower SAFE');
+  assert.equal(find(webNested, 'function', 'index.py', 'json'), undefined, 'web misses the nested shadower (known gap)');
+  const webJs = webFindings('js-import-shadow');
+  const cliJs = cliFindings('js-import-shadow');
+  assert.equal(find(cliJs, 'variable', 'index.js', 'foo').grade, 'SAFE', 'CLI grades the shadowing local SAFE');
+  assert.equal(find(webJs, 'variable', 'index.js', 'foo'), undefined, 'web misses the shadowing local (known gap)');
+  assert.equal(find(cliJs, 'import', 'index.js', 'foo').grade, 'SAFE', 'CLI flags the unused import SAFE');
+  assert.equal(find(webJs, 'import', 'index.js', 'foo'), undefined, 'web misses the unused import too (known gap)');
+  const webRe = webFindings('js-import-reexport');
+  const cliRe = cliFindings('js-import-reexport');
+  assert.equal(find(cliRe, 'function', 'index.js', 'foo').grade, 'SAFE', 'CLI grades the re-export-shadowed function SAFE');
+  assert.equal(find(webRe, 'function', 'index.js', 'foo'), undefined, 'web misses the re-export-shadowed function (known gap)');
+  // Agreement: the multi-line destructured require is a dead import on both.
+  const webMulti = webFindings('js-import-multiline');
+  const cliMulti = cliFindings('js-import-multiline');
+  assert.equal(find(webMulti, 'import', 'index.js', 'foo').grade, 'SAFE', 'web flags the multi-line dead import SAFE');
+  assert.equal(find(cliMulti, 'import', 'index.js', 'foo').grade, 'SAFE', 'CLI flags the multi-line dead import SAFE');
+});
+
+test('ns re-export (known web gap): the web still pins a target of a dead barrel', () => {
+  // Known gap (batch 27, CLI-only fix in src/graph.js + src/confidence.js):
+  // the web pins any symbol of a re-exported file at REVIEW, even when
+  // the re-exporter is itself dead — and the pin keeps the export a
+  // conduit, so the helper it alone calls has no finding at all. The
+  // CLI gates the pin on a live re-exporter: with the barrel dead,
+  // libFn and helper both go SAFE. Web work deprioritized 1 Dec 2026;
+  // port when web focus resumes.
+  const web = webFindings('js-ns-reexport');
+  const cli = cliFindings('js-ns-reexport');
+  assert.equal(bySymbol(web, 'lib.js', 'libFn', 'REVIEW').grade, 'REVIEW',
+    'web still pins libFn at REVIEW (known gap — dead barrel)');
+  assert.equal(bySymbol(cli, 'lib.js', 'libFn').grade, 'SAFE', 'CLI grades libFn SAFE');
+  assert.equal(bySymbol(web, 'lib.js', 'helper'), undefined,
+    'web hides helper entirely (known gap — pinned conduit)');
+  assert.equal(bySymbol(cli, 'lib.js', 'helper').grade, 'SAFE', 'CLI grades helper SAFE');
+  // Both agree the files are dead and the live barrel stays live.
+  assert.equal(byCategory(web, 'barrel.js', 'file', 'SAFE').grade, 'SAFE');
+  assert.equal(byCategory(cli, 'barrel.js', 'file', 'SAFE').grade, 'SAFE');
+  assert.equal(bySymbol(web, 'live-target.js', 'liveFn'), undefined, 'web keeps the live export live');
+  assert.equal(bySymbol(cli, 'live-target.js', 'liveFn'), undefined, 'CLI keeps the live export live');
+});
+
+test('dead cycle (known web gap): the web has no seed for a dead import cycle', () => {
+  // Known gap (batch 27, CLI-only fix in src/confidence.js): the web
+  // runs the dead-file fixpoint but never seeds a strongly connected
+  // component, so a cycle of files that only import each other — and
+  // a file importing only itself — stays invisible (0 findings). The
+  // CLI seeds seedable SCCs when the fixpoint stalls, and a
+  // self-import no longer counts as a live importer for the file
+  // branch, so a string-mentioned self-loop at least surfaces as
+  // REVIEW. Web work deprioritized 1 Dec 2026; port when web focus
+  // resumes.
+  const web = webFindings('js-dead-cycle');
+  const cli = cliFindings('js-dead-cycle');
+  assert.equal(web.length, 0, 'web reports nothing in the cycle fixture (known gap)');
+  assert.equal(byCategory(cli, 'cycA.js', 'file').grade, 'SAFE', 'CLI grades the cycle SAFE');
+  assert.equal(byCategory(cli, 'cycB.js', 'file').grade, 'SAFE', 'CLI grades the cycle SAFE');
+  assert.equal(bySymbol(cli, 'cycA.js', 'aFn').grade, 'SAFE', 'CLI grades the cycle functions SAFE');
+  assert.equal(byCategory(cli, 'self.js', 'file').grade, 'SAFE', 'CLI grades the self-loop SAFE');
+  assert.equal(byCategory(cli, 'quoted.js', 'file').grade, 'REVIEW', 'CLI surfaces the string-mentioned self-loop as REVIEW');
 });

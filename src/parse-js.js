@@ -354,7 +354,7 @@ function parseJsTs(filePath, src, ext) {
             names: [{ imported: '*', local: alias || '*', kind: 'namespace' }],
             source: starMatch[2], range: rangeOf(node), sideEffect: false, reExport: true,
           });
-          if (alias) result.exports.push({ name: alias, local: alias, kind: 'namespace', range: rangeOf(node), isDefault: false });
+          if (alias) result.exports.push({ name: alias, local: alias, kind: 'namespace', range: rangeOf(node), isDefault: false, reExport: true });
           break;
         }
         if (clause) {
@@ -362,6 +362,12 @@ function parseJsTs(filePath, src, ext) {
           // slice of result.exports: `export {} from './x'` has an
           // empty clause, and slice(-0) is slice(0) in JS — it would
           // inherit every export recorded so far as a phantom import.
+          // A clause with a `from` string is a RE-EXPORT: it exports
+          // the other module's names, not local definitions of the
+          // same name — so its entries carry reExport (batch 27) and
+          // the "Mark exported definitions" pass below ignores them.
+          const srcNode = firstNamed(node, 'string');
+          const isReExport = Boolean(srcNode);
           const clauseNames = [];
           for (let i = 0; i < clause.namedChildCount; i++) {
             const s = clause.namedChild(i);
@@ -370,10 +376,9 @@ function parseJsTs(filePath, src, ext) {
             const aliasNode = childByField(s, 'alias');
             const local = nameNode ? text(nameNode, src) : '';
             const exported = aliasNode ? text(aliasNode, src) : local;
-            result.exports.push({ name: exported, local, kind: 'named', range: rangeOf(node), isDefault: false });
+            result.exports.push({ name: exported, local, kind: 'named', range: rangeOf(node), isDefault: false, ...(isReExport ? { reExport: true } : {}) });
             clauseNames.push({ imported: local, local: exported, kind: 'named' });
           }
-          const srcNode = firstNamed(node, 'string');
           if (srcNode) {
             // export ... from './x' — a re-export, not a local definition.
             // An empty clause is a side-effect-only re-export: it binds
@@ -564,8 +569,12 @@ function parseJsTs(filePath, src, ext) {
   });
 
   // Mark exported definitions.
+  // A re-export (`export { foo } from './x'`) exports the OTHER
+  // module's foo, not a local definition of that name — a local
+  // `function foo()` in the same file is a separate, dead binding
+  // (batch 27). Only local export entries mark definitions exported.
   const exportNames = new Map(); // local name -> export entry
-  for (const e of result.exports) exportNames.set(e.local, e);
+  for (const e of result.exports) if (!e.reExport) exportNames.set(e.local, e);
   for (const d of result.definitions) {
     if (exportNames.has(d.name)) {
       d.exported = true;
@@ -658,7 +667,15 @@ function parseJsTs(filePath, src, ext) {
         // a use of the imported binding, not a definition. (A plain
         // `export { localFn }` is NOT added — the local definition stays
         // REVIEW as a public export instead of going invisible.)
-        addRef(text(node, src), node);
+        // But `export { foo } from './x'` re-exports the OTHER
+        // module's foo: the name is not a use of anything in this file,
+        // so a local `function foo()` in the same file must not look
+        // used by it (batch 27). The re-export's own import record
+        // still puts `foo` in importLocals, so the `from` string on the
+        // export statement is the discriminator.
+        let stmt = node.parent;
+        while (stmt && stmt.type !== 'export_statement') stmt = stmt.parent;
+        if (!stmt || !firstNamed(stmt, 'string')) addRef(text(node, src), node);
       }
     } else if (node.type === 'type_identifier') {
       // Type positions are uses, not declarations: `declare const client:

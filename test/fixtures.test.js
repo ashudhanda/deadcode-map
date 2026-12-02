@@ -40,6 +40,170 @@ test('js-file-stringrefs: a local name matching strings elsewhere does not keep 
   assert.equal(bySymbol(f, 'src/unused-widget.js', 'UnusedWidget').grade, 'REVIEW');
 });
 
+test('js-file-methods: a class method name matching strings elsewhere does not keep its file alive', () => {
+  const f = findingsFor('js-file-methods');
+  // The file is genuinely dead: no importers, and neither the file
+  // nor its class is referenced anywhere. Its method `url` shares a
+  // name with the word in the entry file's string, but a method is
+  // not the file's public name (batch 27) — the SettingsButton
+  // locals fix (batch 22) skipped locals; methods were the
+  // remaining over-match in the same loop.
+  assert.equal(byCategory(f, 'dead.js', 'file').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'dead.js', 'Widget').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'dead.js', 'url').grade, 'REVIEW');
+});
+
+test('py-file-methods: a class method name matching strings elsewhere does not keep its file alive', () => {
+  const f = findingsFor('py-file-methods');
+  assert.equal(byCategory(f, 'dead.py', 'file').grade, 'SAFE');
+  // A module-level Python class is exported by design, so it stays
+  // REVIEW; the JS class above is unexported, hence SAFE there.
+  assert.equal(bySymbol(f, 'dead.py', 'Widget').grade, 'REVIEW');
+  assert.equal(bySymbol(f, 'dead.py', 'get').grade, 'REVIEW');
+});
+
+test('js-findid-coverage: same-line siblings with different grades both survive (batch 27)', () => {
+  const dir = path.join(ROOT, 'fixtures', 'js-findid-coverage');
+  const f = scan(dir, { coveragePath: path.join(dir, 'lcov.info') }).findings;
+  const fns = f.filter((x) => x.category === 'function' && x.file.endsWith('multi.js'));
+  assert.equal(fns.length, 2, 'both arrow functions must be reported');
+  const grades = fns.map((x) => x.grade).sort();
+  assert.deepEqual(grades, ['REVIEW', 'SAFE']);
+  assert.notEqual(fns[0].id, fns[1].id);
+});
+
+test('py-import-shadow: a module-level assignment shadowing an import is graded, not swallowed (batch 27)', () => {
+  const f = findingsFor('py-import-shadow');
+  // `from x import helper` then `helper = 5`: the assignment is a
+  // real definition, not the import binding — deleting it would
+  // resurrect the import binding, so it is REVIEW, never invisible.
+  // The old name-based importLocals skip hid it entirely.
+  const helper = f.find((x) => x.category === 'variable' && x.file.endsWith('index.py') && x.symbol === 'helper');
+  assert.equal(helper.grade, 'REVIEW');
+});
+
+test('py-import-nested: a nested function shadowing an imported name is graded (batch 27)', () => {
+  const f = findingsFor('py-import-nested');
+  // `import json` then a nested `def json()` inside outer(): the
+  // nested definition is a different binding and is SAFE on its own
+  // evidence (the import itself is a separate SAFE dead-import
+  // finding — the import binding is not swallowed either).
+  const fn = f.find((x) => x.category === 'function' && x.file.endsWith('index.py') && x.symbol === 'json');
+  assert.equal(fn.grade, 'SAFE');
+  const imp = f.find((x) => x.category === 'import' && x.file.endsWith('index.py') && x.symbol === 'json');
+  assert.equal(imp.grade, 'SAFE');
+});
+
+test('js-import-shadow: a local const shadowing an imported name is graded (batch 27)', () => {
+  const f = findingsFor('js-import-shadow');
+  // `import foo` then a local `const foo = 1` inside bar(): the local
+  // is a different binding and is SAFE; the unused import is a
+  // separate SAFE dead-import finding.
+  const local = f.find((x) => x.category === 'variable' && x.file.endsWith('index.js') && x.symbol === 'foo');
+  assert.equal(local.grade, 'SAFE');
+  const imp = f.find((x) => x.category === 'import' && x.file.endsWith('index.js') && x.symbol === 'foo');
+  assert.equal(imp.grade, 'SAFE');
+  // The require binding itself is still only a dead-import finding,
+  // never a dead-variable finding (see js-basic unusedImport).
+});
+
+test('js-import-reexport: a local function sharing a re-exported name is graded (batch 27)', () => {
+  const f = findingsFor('js-import-reexport');
+  // `export { foo } from './foo.js'` exports the OTHER module's foo.
+  // A local `function foo()` in the same file is a separate, dead
+  // binding: the parser used to mark it exported (the re-export entry
+  // counted as a local export) and record the re-export name as a
+  // same-file reference, hiding it entirely. Both are fixed: the
+  // function is SAFE, and the re-exported foo in foo.js stays live.
+  const fn = f.find((x) => x.category === 'function' && x.file.endsWith('index.js') && x.symbol === 'foo');
+  assert.equal(fn.grade, 'SAFE');
+  assert.equal(bySymbol(f, 'foo.js', 'foo'), undefined, 'the re-exported foo stays live');
+});
+
+test('js-import-multiline: a multi-line destructured require is a dead import, not a shadowing definition (batch 27)', () => {
+  const f = findingsFor('js-import-multiline');
+  // `const {\n  foo,\n} = require('./foo.js')` with foo never
+  // referenced: the binding must surface as a dead import. The old
+  // topLevelDefNames guard only recognised bindings on the require
+  // line itself, so the multi-line form was shielded as a
+  // "conditional definition" and produced no finding at all.
+  const imp = f.find((x) => x.category === 'import' && x.file.endsWith('index.js') && x.symbol === 'foo');
+  assert.equal(imp.grade, 'SAFE');
+  const variable = f.find((x) => x.category === 'variable' && x.file.endsWith('index.js') && x.symbol === 'foo');
+  assert.equal(variable, undefined, 'the binding itself is not a dead variable');
+  assert.equal(f.length, 1, 'the dead import is the only finding');
+});
+
+test('js-dead-barrel: a barrel nobody imports does not pin its target SAFE (batch 27)', () => {
+  const f = findingsFor('js-dead-barrel');
+  // `export * as lib from './lib.js'` in a barrel nobody imports:
+  // the re-export pin ("exported via a package re-export — public
+  // API") used to hold libFn/libFn2 at REVIEW, and the dead barrel's
+  // conduit kept helper invisible entirely. The pin only holds while
+  // a re-exporter is alive; a dead barrel's exports die with it.
+  assert.equal(byCategory(f, 'barrel.js', 'file').grade, 'SAFE');
+  assert.equal(byCategory(f, 'lib.js', 'file').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'lib.js', 'libFn').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'lib.js', 'libFn2').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'lib.js', 'helper').grade, 'SAFE');
+});
+
+test('js-live-barrel: a barrel the entry point imports keeps its target alive (batch 27)', () => {
+  const f = findingsFor('js-live-barrel');
+  // Control for the dead-barrel test: the same barrel imported by the
+  // entry point (which calls lib.libFn()) keeps every symbol live —
+  // the namespace re-export counts as a use, so nothing is flagged.
+  assert.equal(f.length, 0, 'a live barrel keeps its whole target alive');
+});
+
+test('js-dead-cycle: a dead import cycle is seeded and reported (batch 27)', () => {
+  const f = findingsFor('js-dead-cycle');
+  // Batch 27 Bug 2: two files importing only each other had no live
+  // importer and no entry point, so the fixpoint had no seed — zero
+  // findings. Seedable SCCs (no live importer, no entry, no string
+  // mention from outside) are now added to deadFiles when the fixpoint
+  // stalls, and get their file findings — plus their symbols, in the
+  // pass right after seeding — in the next iteration.
+  for (const [file, fn, via] of [['cycA.js', 'aFn', 'cycB.js'], ['cycB.js', 'bFn', 'cycA.js']]) {
+    const fileFinding = byCategory(f, file, 'file');
+    assert.equal(fileFinding.grade, 'SAFE', `${file} must be SAFE`);
+    assert.ok(fileFinding.evidence.cascade, `${file} must carry cascade evidence`);
+    assert.deepEqual(fileFinding.evidence.cascade.via, [via]);
+    assert.equal(bySymbol(f, file, fn).grade, 'SAFE', `${fn} must be SAFE`);
+  }
+  // Self-loops are the same shape: a file importing only itself has
+  // no live importer for the file branch, so self.js and solo.js grade
+  // directly — and their functions grade too. That last part needed a
+  // fix of its own: a self-import used to add the file to its own
+  // symbol's importedBy, so the function was a live root in the very
+  // iteration its file died, and after that the symbol pass was
+  // skipped for the dead file — the function was never reported.
+  // graph.js now skips the self-add for REAL imports only. The
+  // member-use channel is deliberately untouched: a member call in
+  // the defining file (`lookup.as_oracle(...)`) IS a real use of a
+  // same-named method, and cutting it hid Django's whole `as_oracle`
+  // family on the real-repo check — same-file member uses still
+  // credit the symbol.
+  assert.equal(byCategory(f, 'self.js', 'file').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'self.js', 'sFn').grade, 'SAFE');
+  assert.equal(byCategory(f, 'solo.js', 'file').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'solo.js', 'soloFn').grade, 'SAFE');
+  // A string-mentioned self-loop is not seeded: its stem is named by
+  // the entry point, so it stays REVIEW — and it stays visible (the
+  // self-import no longer hides it from the file branch either). Its
+  // function is still SAFE on its own evidence: the string names the
+  // file, not the function, and nothing calls it.
+  const quoted = byCategory(f, 'quoted.js', 'file');
+  assert.equal(quoted.grade, 'REVIEW');
+  assert.deepEqual(quoted.evidence.stringRefs, ['main.js']);
+  assert.equal(bySymbol(f, 'quoted.js', 'qFn').grade, 'SAFE');
+  // Controls: a cycle reached from the entry point stays live.
+  for (const [file, fn] of [['live-cyc-a.js', 'laFn'], ['live-cyc-b.js', 'lbFn']]) {
+    assert.equal(byCategory(f, file, 'file'), undefined, `${file} must stay live`);
+    assert.equal(bySymbol(f, file, fn), undefined, `${fn} must stay live`);
+  }
+});
+
 test('js-basic: live symbols are never flagged', () => {
   const f = findingsFor('js-basic');
   for (const [file, symbol] of [
@@ -732,6 +896,73 @@ test('js-cascade: symbols used only by dead code are dead in the same run', () =
   }
 });
 
+test('js-cascade-chain: a dead chain longer than six files is fully reported (batch 27)', () => {
+  const f = findingsFor('js-cascade-chain');
+  // Batch 27 Bug 1: the fixpoint used to stop after 6 iterations, so
+  // f7 and f8 of an 8-file dead chain got no finding at all. The loop
+  // now runs to fixpoint (bounded by the file count), one link per
+  // iteration, each carrying its cascade evidence.
+  for (let i = 1; i <= 8; i++) {
+    const file = byCategory(f, `f${i}.js`, 'file');
+    assert.equal(file.grade, 'SAFE', `f${i}.js must be SAFE`);
+    if (i === 1) {
+      assert.equal(file.evidence.cascade, undefined, 'the chain root carries no cascade evidence');
+    } else {
+      assert.equal(file.evidence.cascade.iteration, i, `f${i}.js surfaces in iteration ${i}`);
+      assert.deepEqual(file.evidence.cascade.via, [`f${i - 1}.js`]);
+    }
+    assert.equal(bySymbol(f, `f${i}.js`, `f${i}fn`).grade, 'SAFE', `f${i}fn must be SAFE`);
+  }
+  // The live side stays live.
+  assert.equal(bySymbol(f, 'livehelper.js', 'liveFn'), undefined);
+});
+
+test('js-cascade-evidence: a string referrer that died in a later pass stops being cited (batch 27)', () => {
+  const f = findingsFor('js-cascade-evidence');
+  // Batch 27 Bug 4: echo.js stayed REVIEW (live k.js still mentions
+  // 'echo'), but its evidence kept citing l.js too, even though l.js
+  // itself died SAFE in iteration 2. The first-evidence rule keeps
+  // the grade and reason; only the live referrer list is refreshed.
+  const echo = byCategory(f, 'echo.js', 'file');
+  assert.equal(echo.grade, 'REVIEW');
+  assert.deepEqual(echo.evidence.stringRefs, ['k.js'], 'only the live referrer is cited');
+  assert.equal(bySymbol(f, 'echo.js', 'echoFn').grade, 'SAFE');
+  assert.equal(byCategory(f, 'm.js', 'file').grade, 'SAFE');
+  const l = byCategory(f, 'l.js', 'file');
+  assert.equal(l.grade, 'SAFE');
+  assert.equal(l.evidence.cascade.iteration, 2);
+  assert.deepEqual(l.evidence.cascade.via, ['m.js']);
+});
+
+test('js-findid: two distinct findings sharing one base id are both kept (batch 27)', () => {
+  const f = findingsFor('js-findid');
+  // Batch 27 B7: the finding id was category:file:symbol:startLine,
+  // so a second distinct finding with the same id was silently
+  // dropped. A finding carrying rangeStart is now disambiguated on
+  // collision only (`base#rangeStart`); existing ids are unchanged.
+  const methods = f.filter((x) => x.category === 'method' && x.file.endsWith('dup-methods.js') && x.symbol === 'a');
+  assert.equal(methods.length, 2, 'both duplicate methods must be reported');
+  assert.equal(methods[0].grade, 'REVIEW');
+  assert.equal(methods[1].grade, 'REVIEW');
+  const imports = f.filter((x) => x.category === 'import' && x.file.endsWith('imports.js') && x.symbol === 'a');
+  assert.equal(imports.length, 2, 'both dead imports on one line must be reported');
+  assert.equal(imports[0].grade, 'SAFE');
+  assert.equal(imports[1].grade, 'SAFE');
+  const vars = f.filter((x) => x.category === 'variable' && x.file.endsWith('multi-declarator.js') && x.symbol === 'a');
+  assert.equal(vars.length, 2, 'both declarators must be reported');
+  const unreachable = f.filter((x) => x.category === 'unreachable' && x.file.endsWith('unreachable.js'));
+  assert.equal(unreachable.length, 2, 'both unreachable statements on one line must be reported');
+  assert.equal(unreachable[0].grade, 'SAFE');
+  assert.equal(unreachable[1].grade, 'SAFE');
+  // Every finding in the fixture has a unique id.
+  const ids = f.map((x) => x.id);
+  assert.equal(new Set(ids).size, ids.length, 'finding ids must be unique');
+  // The disambiguated ids keep the base id plus the source offset.
+  assert.ok(methods.some((m) => /^method:dup-methods\.js:a:1#\d+$/.test(m.id)), 'second method carries a suffixed id');
+  assert.ok(imports.some((m) => /^import:imports\.js:a:1#\d+$/.test(m.id)), 'second import carries a suffixed id');
+  assert.ok(unreachable.some((m) => /^unreachable:unreachable\.js::1#\d+$/.test(m.id)), 'second unreachable carries a suffixed id');
+});
+
 test('same-file cascade: a helper used only by a dead sibling is dead too (JS + Python)', () => {
   for (const [dir, file, dead] of [
     ['js-same-file-cascade', 'src/cascade.js', ['deadOuter', 'deadInner', 'selfOnly', 'ping', 'pong']],
@@ -831,6 +1062,48 @@ test('js-deps: README-only deps are flagged, real imports are not', () => {
   }
   // Nothing in this fixture is SAFE.
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0);
+});
+
+test('js-dep-prefix: a dep named only as a longer hyphenated name is flagged', () => {
+  const f = findingsFor('js-dep-prefix');
+  const dep = (name) => f.find((x) => x.category === 'dependency' && x.symbol === name);
+  // Batch 27: `left-pad` is named nowhere as itself — the scripts name
+  // only `left-pad-x` (a different package) and the config handler is
+  // `left-pad-x` too; the old `\b` match kept it alive through the
+  // hyphen. `tool` is the same shape for a word name: only `toolkit`
+  // is ever named. `moment` is the prose-only control.
+  for (const name of ['left-pad', 'moment', 'tool']) {
+    assert.equal(dep(name).grade, 'REVIEW', `${name} must be flagged REVIEW`);
+  }
+  // `real-dep` is named exactly in a script — live, never flagged.
+  assert.equal(dep('real-dep'), undefined, 'real-dep must not be flagged');
+});
+
+test('js-ns-reexport: a namespace re-export from a dead barrel does not pin its target (batch 27)', () => {
+  const f = findingsFor('js-ns-reexport');
+  // Batch 27 Bug 3: `export * as lib from './lib.js'` pinned libFn at
+  // REVIEW ("exported via a package re-export") even though the barrel
+  // itself is dead — and the pin also kept libFn a conduit, hiding
+  // helper entirely. The pin now applies only while a re-exporter is
+  // live: with the barrel dead, both symbols grade on their own
+  // evidence (SAFE in iteration 2, via the barrel).
+  assert.equal(byCategory(f, 'barrel.js', 'file').grade, 'SAFE');
+  const lib = byCategory(f, 'lib.js', 'file');
+  assert.equal(lib.grade, 'SAFE');
+  assert.equal(lib.evidence.cascade.iteration, 2);
+  assert.deepEqual(lib.evidence.cascade.via, ['barrel.js']);
+  const libFn = bySymbol(f, 'lib.js', 'libFn');
+  assert.equal(libFn.grade, 'SAFE', 'a dead barrel must not pin its target at REVIEW');
+  assert.equal(libFn.evidence.cascade.iteration, 2);
+  const helper = bySymbol(f, 'lib.js', 'helper');
+  assert.equal(helper.grade, 'SAFE', 'a helper called only by the unpinned export is dead too');
+  assert.equal(helper.evidence.cascade.iteration, 2);
+  // The live barrel still pins its target: no findings there.
+  for (const symbol of ['liveFn', 'liveHelper']) {
+    assert.equal(bySymbol(f, 'live-target.js', symbol), undefined, `${symbol} must stay live`);
+  }
+  assert.equal(byCategory(f, 'live-index.js', 'file'), undefined, 'the live barrel has no file finding');
+  assert.equal(byCategory(f, 'live-target.js', 'file'), undefined, 'the live target has no file finding');
 });
 
 test('js-method-conduits: a helper called only by a dead class method is dead; via a live class method it is live', () => {

@@ -37,6 +37,24 @@ function mentionRegExp(name, flags) {
   return new RegExp(start + esc + end, flags);
 }
 
+/**
+ * Boundary-aware regex for a DEPENDENCY name: like mentionRegExp,
+ * except `-` counts as a name character. Plain `\b` fires at hyphen
+ * boundaries, so the symbol regex matched `left-pad` inside
+ * `left-pad-x` — a script naming a different package, or a config
+ * value naming `left-pad-x`, kept `left-pad` alive (batch 27).
+ * A dep name continues over letters, digits, `_` and `-`; anything
+ * else (`/`, `.`, `@`, whitespace, quotes) ends it, so a subpath
+ * (`left-pad/x`) or a versioned token (`left-pad@1.0.0`) still
+ * counts as a use. Lookbehind/lookahead (Node 18+) keep the match
+ * exactly the name, so the position math in codeLikeStringMention
+ * needs no adjustment for it.
+ */
+function depMentionRegExp(dep, flags) {
+  const esc = escapeRegExp(dep);
+  return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`, flags);
+}
+
 function resolveFromBase(base, existingFiles) {
   const candidates = [];
   if (path.extname(base)) candidates.push(base);
@@ -654,6 +672,19 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // Inverted index: target file -> the files re-exporting it. The
+  // confidence grader gates the re-export pin on a LIVE re-exporter
+  // (batch 27): a barrel nobody imports is dead, and its target's
+  // exports die with it. A target re-exported from several barrels
+  // stays pinned while ANY re-exporter is live.
+  const reExporters = new Map(); // targetFile -> Set<re-exporterFile>
+  for (const [exporter, mods] of reExports) {
+    for (const target of mods.values()) {
+      if (!reExporters.has(target)) reExporters.set(target, new Set());
+      reExporters.get(target).add(exporter);
+    }
+  }
+
   // --- reachability from entry points ---
   const reachable = new Set(discovery.entries.keys());
   const queue = [...reachable];
@@ -692,8 +723,8 @@ function analyze(root, discovery, opts) {
   const RAW_MATCH_EXTS = new Set(['.json', '.yaml', '.yml', '.toml', '.html', '.vue', '.css', '.xml', '.properties']);
 
   /** True when `name` appears in a string literal as code, not as a word in a sentence. */
-  function codeLikeStringMention(literal, name) {
-    const re = mentionRegExp(name, 'g');
+  function codeLikeStringMention(literal, name, regexFor = mentionRegExp) {
+    const re = regexFor(name, 'g');
     let m;
     while ((m = re.exec(literal)) !== null) {
       // The leading boundary may have consumed one char (scoped names
@@ -709,6 +740,11 @@ function analyze(root, discovery, opts) {
       if (beforeOk && afterOk) return true;
     }
     return false;
+  }
+
+  /** Dep-aware code-like mention: same shape, but `-` is a name character (see depMentionRegExp). */
+  function codeLikeDepMention(literal, name) {
+    return codeLikeStringMention(literal, name, depMentionRegExp);
   }
 
   const textCache = new Map();
@@ -800,6 +836,36 @@ function analyze(root, discovery, opts) {
     }
     return hits;
   }
+  // Dep-aware per-name scan: the plain scan's \b matched `left-pad`
+  // inside `left-pad-x` (batch 27), so a dep could never be flagged
+  // when a longer hyphenated name was the only mention.
+  function scanFilesMentioningDep(name) {
+    const re = depMentionRegExp(name);
+    const hits = new Set();
+    for (const f of discovery.textFiles) {
+      const ext = path.extname(f).toLowerCase();
+      if (PROSE_EXTS.has(ext)) continue; // prose never executes
+      if (isCoverageReport(f)) continue; // tool output, not a reference
+      if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
+        const info = files.get(f);
+        if (info && info.parsed) {
+          // String literals only — comments and sentences in docstrings
+          // do not count; see codeLikeStringMention.
+          if ((info.parsed.strings || []).some((s) => codeLikeDepMention(s, name))) hits.add(f);
+          continue;
+        }
+        // Unparseable code file: fall back to a raw-text match rather
+        // than risk hiding a real reference.
+      } else if (!RAW_MATCH_EXTS.has(ext)) {
+        continue; // unknown text extension — do not guess
+      }
+      try {
+        const content = fs.readFileSync(f, 'utf8');
+        if (re.test(content)) hits.add(f);
+      } catch (_) { /* binary / unreadable */ }
+    }
+    return hits;
+  }
   function filesMentioning(name) {
     if (textCache.has(name)) return textCache.get(name);
     let hits;
@@ -810,6 +876,24 @@ function analyze(root, discovery, opts) {
       hits = scanFilesMentioning(name);
     }
     textCache.set(name, hits);
+    return hits;
+  }
+
+  // Dep-aware filesMentioning: word-only dep names use the string
+  // index, which is already exact (a file containing `toolkit` has
+  // token `toolkit`, not `tool`); hyphenated / scoped names go
+  // through the dep-aware scan. Separate cache: the dep-aware result
+  // for a hyphenated name differs from the symbol result.
+  const depTextCache = new Map();
+  function filesMentioningDep(name) {
+    if (depTextCache.has(name)) return depTextCache.get(name);
+    let hits;
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      hits = filesMentioning(name);
+    } else {
+      hits = scanFilesMentioningDep(name);
+    }
+    depTextCache.set(name, hits);
     return hits;
   }
 
@@ -842,14 +926,29 @@ function analyze(root, discovery, opts) {
     for (const e of edges) {
       const targetMap = symbolUsage.get(e.target);
       if (!targetMap) continue;
+      // A file importing its own symbol is not a live use of it: a
+      // self-import is a 1-file cycle, and the binding is unused
+      // unless the file's own code references it (which the
+      // definition graph catches). Without this, a self-imported
+      // symbol was a live root in the very iteration its file died,
+      // and after that the symbol section was skipped for the dead
+      // file — so the function was never reported (batch 27, Bug 2).
+      // This exclusion is for REAL imports only. The member-use
+      // channel below is different: a member call in the defining
+      // file (`lookup.as_oracle(...)`, `super().as_oracle(...)`) IS a
+      // real use of a same-named method, and the name-based graph
+      // cannot tell which class's method it calls — so same-file
+      // member uses still credit the symbol (Django's json.py
+      // `as_oracle` family is kept alive exactly this way).
+      const isSelfImport = f === e.target;
       for (const n of e.names || []) {
         if (n.kind === 'namespace') {
           // import * as ns — every export of the target is potentially used.
-          for (const u of targetMap.values()) u.importedBy.add(f);
+          if (!isSelfImport) for (const u of targetMap.values()) u.importedBy.add(f);
         } else if (targetMap.has(n.imported)) {
-          targetMap.get(n.imported).importedBy.add(f);
+          if (!isSelfImport) targetMap.get(n.imported).importedBy.add(f);
         } else if (n.imported === 'default') {
-          for (const [name, u] of targetMap) {
+          if (!isSelfImport) for (const [name, u] of targetMap) {
             const def = files.get(e.target).parsed.definitions.find((d) => d.name === name);
             if (def && def.isDefault) u.importedBy.add(f);
           }
@@ -998,8 +1097,8 @@ function analyze(root, discovery, opts) {
 
   return {
     files, importers, importsByFile, externalDeps, reachable,
-    filesMentioning, symbolUsage, reExports, reExportedFiles, classicScripts,
+    filesMentioning, filesMentioningDep, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts,
   };
 }
 
-module.exports = { analyze, resolveRelative, mentionRegExp };
+module.exports = { analyze, resolveRelative, mentionRegExp, depMentionRegExp };

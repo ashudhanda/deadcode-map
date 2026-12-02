@@ -1,0 +1,2 @@
+label = "get"
+print(label)

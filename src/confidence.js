@@ -18,7 +18,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { mentionRegExp } = require('./graph');
+const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody } = require('./coverage');
 const { isManualScriptPath } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
@@ -41,7 +41,7 @@ const CONFIG_FILE = /(\.config\.[jt]s|webpack\.config|vite\.config|jest\.config|
 
 function gradeFindings(ctx) {
   const { root, discovery, graph, git, coverage, packs, isLibrary } = ctx;
-  const { files, importers, reachable, filesMentioning, symbolUsage, reExportedFiles } = graph;
+  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, symbolUsage, reExportedFiles, reExporters } = graph;
 
   // Java SAFE is OFF by default (batch 9): measured precision on real
   // Java repos is 0.3% (google/gson 0/64, junit-team/junit5 1/589),
@@ -61,15 +61,53 @@ function gradeFindings(ctx) {
 
   const findingsById = new Map();
   const add = (f) => {
-    f.id = `${f.category}:${f.file}:${f.symbol || ''}:${f.startLine || 0}`;
-    const prev = findingsById.get(f.id);
+    // The base id is category:file:symbol:startLine — but two distinct
+    // findings can share it (two unreachable statements, two dead
+    // imports of the same name, or two definitions of the same name on
+    // one line), and the second was silently dropped (batch 27). A
+    // finding that carries rangeStart (its source offset) is
+    // disambiguated by it, but only on collision, so every existing id
+    // stays unchanged: a re-grade of the same finding in a later
+    // cascade pass has the same rangeStart and still dedupes under the
+    // same id, while a genuinely distinct same-line sibling gets
+    // `base#rangeStart` and is kept. The suffix applies whenever the
+    // rangeStart differs — same-line siblings can also differ in
+    // GRADE (coverage demotes one arrow-function body to REVIEW while
+    // its one-line sibling stays SAFE), and suffixing only on
+    // same-grade collisions dropped the SAFE one.
+    const baseId = `${f.category}:${f.file}:${f.symbol || ''}:${f.startLine || 0}`;
+    let id = baseId;
+    if (f.rangeStart !== undefined) {
+      const suffixed = `${baseId}#${f.rangeStart}`;
+      if (findingsById.has(suffixed)) {
+        id = suffixed;
+      } else if (findingsById.has(baseId)) {
+        const prev = findingsById.get(baseId);
+        if (prev.rangeStart !== f.rangeStart) id = suffixed;
+      }
+    }
+    f.id = id;
+    const prev = findingsById.get(id);
     // A finding re-graded in a later cascade pass keeps its FIRST
     // evidence (and grade): re-stamping it would overwrite an
     // iteration-1 finding with iteration-3 cascade metadata. The one
     // exception is a grade change (REVIEW -> SAFE in a later pass),
     // which is a new verdict and must replace the old one.
-    if (prev && prev.grade === f.grade) return prev;
-    findingsById.set(f.id, f);
+    if (prev && prev.grade === f.grade) {
+      // Liveness-dependent evidence still goes stale under the
+      // first-evidence rule: a string referrer that died in a later
+      // cascade pass must stop being cited as live (batch 27: a REVIEW
+      // file kept citing dead l.js in stringRefs). The reason and
+      // grade stay from the first finding; only the live referrer list
+      // is refreshed. (importers/callers in evidence are 0 by
+      // construction for every finding that reaches here, so
+      // stringRefs is the only field that can go stale.)
+      if (prev.evidence && f.evidence && Array.isArray(f.evidence.stringRefs)) {
+        prev.evidence.stringRefs = f.evidence.stringRefs;
+      }
+      return prev;
+    }
+    findingsById.set(id, f);
     return f;
   };
 
@@ -262,7 +300,164 @@ function gradeFindings(ctx) {
   // matters across files: a symbol whose only caller sat in a file
   // that became dead this iteration loses that caller next iteration.
   const deadFiles = new Set(); // abs paths graded SAFE as files
-  const MAX_ITERATIONS = 6;
+  // A re-export pins its target's symbols only while the re-exporter
+  // itself is alive (batch 27): a barrel nobody imports is dead, and
+  // its target's exports die with it. A target re-exported from
+  // several barrels stays pinned while ANY re-exporter is live.
+  // deadFiles grows monotonically across iterations, so the pin drops
+  // the iteration after the last re-exporter dies — the target's
+  // symbols are then graded on their own evidence (and a grade change
+  // REVIEW -> SAFE replaces the first finding).
+  const hasLiveReExporter = (file) => {
+    const exporters = reExporters ? reExporters.get(file) : null;
+    if (!exporters) return false;
+    for (const e of exporters) if (!deadFiles.has(e)) return true;
+    return false;
+  };
+  // Dead import cycles (batch 27): files that import only each other
+  // (a <-> b, or a file importing itself) have no live importer, so
+  // the fixpoint has no seed for them — the whole cycle stays
+  // invisible (0 findings). Seeding finds strongly connected
+  // components of the import graph with no other sign of life and
+  // adds them to deadFiles, so the next iteration grades them as dead
+  // files. A component is seeded only when EVERY member would grade
+  // SAFE as a file except for the importer check (not an entry / test
+  // / config / framework / hand-run file, not a library, not covered,
+  // no string mentions from live files outside the component), and no
+  // file outside the component imports a member unless it is already
+  // dead. Partial seeding is safe: if one member turns out REVIEW (a
+  // live string mention), its importer keeps the others alive, so no
+  // false SAFE. Seeding runs only when the fixpoint makes no progress
+  // — a stuck state is the only place a cycle can hide.
+  // Seeded files get their symbols graded once, in the iteration
+  // right after seeding: a chain file's symbols are graded in the
+  // pass where its importers are dead but it is not dead yet, and a
+  // seeded file must match that — otherwise a dead cycle would report
+  // its files but hide its functions. The carve-out is one iteration
+  // only; after that the file is already-dead like any other.
+  const seededFiles = new Set();
+  let seededIteration = 0;
+  const isSeedableFile = (f, compSet) => {
+    const info = files.get(f);
+    if (!info || info.parseError || !info.parsed) return false;
+    if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
+    if (discovery.entries.has(f)) return false;
+    const rel = info.rel;
+    if (TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)) return false;
+    if (isManualScriptPath(rel)) return false;
+    if (frameworkKeepFile(rel, packs).length > 0) return false;
+    const kind = discovery.fileKind ? discovery.fileKind(f) : (isLibrary ? 'library' : 'unknown');
+    if (kind === 'library') return false;
+    const cov = coverage ? coverage.get(path.resolve(f)) : null;
+    if (cov && cov.pct > 0) return false;
+    // No string mentions from live files outside the component: the
+    // file stem and its top-level non-local non-method symbols (the
+    // same predicate as the file branch — locals and class members
+    // are not the file's public name, batch 27 B5). Mentions from
+    // inside the component, or from already-dead files, do not block.
+    const liveMention = (name) => [...filesMentioning(name)].some((h) => h !== f && !compSet.has(h) && !deadFiles.has(h));
+    if (liveMention(path.basename(f, path.extname(f)))) return false;
+    for (const d of info.parsed.definitions) {
+      if (d.local || d.kind === 'method' || d.className) continue;
+      if (liveMention(d.name)) return false;
+    }
+    return true;
+  };
+  // Iterative Tarjan: strongly connected components over the files
+  // that are neither reachable nor already dead.
+  const tarjanSCC = (nodes, adj) => {
+    const index = new Map();
+    const lowlink = new Map();
+    const onStack = new Set();
+    const stack = [];
+    const components = [];
+    let counter = 0;
+    for (const start of nodes) {
+      if (index.has(start)) continue;
+      const work = [[start, 0]];
+      index.set(start, counter);
+      lowlink.set(start, counter);
+      counter += 1;
+      stack.push(start);
+      onStack.add(start);
+      while (work.length > 0) {
+        const frame = work[work.length - 1];
+        const v = frame[0];
+        const neighbors = [...(adj.get(v) || [])];
+        if (frame[1] < neighbors.length) {
+          const w = neighbors[frame[1]];
+          frame[1] += 1;
+          if (!index.has(w)) {
+            index.set(w, counter);
+            lowlink.set(w, counter);
+            counter += 1;
+            stack.push(w);
+            onStack.add(w);
+            work.push([w, 0]);
+          } else if (onStack.has(w)) {
+            lowlink.set(v, Math.min(lowlink.get(v), index.get(w)));
+          }
+        } else {
+          work.pop();
+          if (work.length > 0) {
+            const parent = work[work.length - 1][0];
+            lowlink.set(parent, Math.min(lowlink.get(parent), lowlink.get(v)));
+          }
+          if (lowlink.get(v) === index.get(v)) {
+            const comp = [];
+            let w;
+            do {
+              w = stack.pop();
+              onStack.delete(w);
+              comp.push(w);
+            } while (w !== v);
+            components.push(comp);
+          }
+        }
+      }
+    }
+    return components;
+  };
+  const findCycleSeeds = () => {
+    const nodes = [...files.keys()].filter((f) => !reachable.has(f) && !deadFiles.has(f));
+    const nodeSet = new Set(nodes);
+    const adj = new Map();
+    for (const f of nodes) {
+      const targets = new Set();
+      for (const e of (importsByFile.get(f) || [])) {
+        if (e.target && nodeSet.has(e.target)) targets.add(e.target);
+      }
+      adj.set(f, targets);
+    }
+    const seeds = new Set();
+    for (const comp of tarjanSCC(nodes, adj)) {
+      // A cycle is a component of two or more files, or one file
+      // importing itself. A lone file with no cycle needs no seed —
+      // the fixpoint already grades it on its own importers.
+      const isCycle = comp.length > 1 || (comp.length === 1 && (adj.get(comp[0]) || new Set()).has(comp[0]));
+      if (!isCycle) continue;
+      const compSet = new Set(comp);
+      if (!comp.every((f) => isSeedableFile(f, compSet))) continue;
+      let blocked = false;
+      for (const m of comp) {
+        for (const imp of (importers.get(m) || [])) {
+          if (!compSet.has(imp) && !deadFiles.has(imp)) { blocked = true; break; }
+        }
+        if (blocked) break;
+      }
+      if (blocked) continue;
+      for (const m of comp) seeds.add(m);
+    }
+    return seeds;
+  };
+  // The fixpoint peels one dead-file layer per iteration, so a chain
+  // of N dead files needs N iterations to surface: the cap must cover
+  // the longest possible chain. Every iteration that adds a dead file
+  // adds at least one, and there are at most files.size dead files —
+  // so files.size + 1 always suffices, and the loop still terminates.
+  // A fixed cap of 6 silently truncated longer chains (batch 27: f7
+  // and f8 of an 8-file chain got no finding at all).
+  const MAX_ITERATIONS = files.size + 1;
   let iteration = 0;
   while (iteration < MAX_ITERATIONS) {
     iteration += 1;
@@ -274,7 +469,14 @@ function gradeFindings(ctx) {
         if (!deadFiles.has(abs)) { deadFiles.add(abs); addedDead = true; }
       }
     }
-    if (!addedDead) break;
+    if (addedDead) continue;
+    // No new dead file this pass: try to seed a dead import cycle
+    // (batch 27). If seeding adds files, loop again so they get
+    // their file findings; otherwise the fixpoint is done.
+    const seeds = findCycleSeeds();
+    if (seeds.size === 0) break;
+    seededIteration = iteration;
+    for (const s of seeds) { deadFiles.add(s); seededFiles.add(s); }
   }
 
   function gradeOnce(iteration) {
@@ -325,8 +527,11 @@ function gradeFindings(ctx) {
     const keepSymbols = isTest || isConfig || isManualScript || fwReasons.length > 0;
     // In a later cascade pass, a file already graded SAFE-dead keeps its
     // iteration-1 findings; re-grading its symbols would only add noise
-    // inside an already-dead file.
-    const alreadyDeadFile = deadFiles.has(file);
+    // inside an already-dead file. Exception (batch 27): a file seeded
+    // as a dead cycle gets its symbols graded once, in the iteration
+    // right after seeding — the pass where its importers are dead but
+    // it was not dead yet, matching a chain file's symbols.
+    const alreadyDeadFile = deadFiles.has(file) && !(seededFiles.has(file) && iteration === seededIteration + 1);
 
     const evidenceBase = {
       gitAgeDays: gitInfo ? gitInfo.ageDays : null,
@@ -339,7 +544,13 @@ function gradeFindings(ctx) {
     // ---- Dead file ----
     // Importers that are themselves dead do not keep a file alive: if
     // the only importer of B is dead file A, B is dead in the same run.
-    const liveImporters = [...(importers.get(file) || new Set())].filter((f) => !deadFiles.has(f));
+    // A file importing itself does not keep itself alive either: the
+    // import is circular, and reachability already says the file is
+    // unreachable (batch 27 — a self-loop file whose stem is
+    // string-mentioned got no finding at all: not seedable, and its
+    // own import counted as a live importer). Other importers still
+    // count normally.
+    const liveImporters = [...(importers.get(file) || new Set())].filter((f) => f !== file && !deadFiles.has(f));
     const importerCount = liveImporters.length;
     // Java files are never dead-file candidates in this landing: there
     // is no Java import resolution yet, so no file can be proven
@@ -369,11 +580,21 @@ function gradeFindings(ctx) {
         // unrelated files are coincidences — umami's SettingsButton.tsx
         // was kept at REVIEW by its local `url` matching 116 files,
         // though neither the file nor the component is referenced
-        // anywhere. Locals never keep a file alive.
+        // anywhere. Locals never keep a file alive. Neither do class
+        // members (batch 27): a method or class-body attribute is not
+        // the file's public name either — a bare string "url" can
+        // never load the file that defines `Widget.url()` — so methods
+        // (kind 'method', JS/TS/Python/Java alike) and any definition
+        // carrying a className (Python class-body variables, Java
+        // fields) are skipped here too. A type alias or interface
+        // stays: it IS a top-level definition. Only the file-level
+        // loop changes; the member's own symbol finding still grades
+        // on its own evidence (methods are REVIEW at most).
         const symbolStringRefs = [];
         const deadSymbolStringRefs = [];
         for (const d of parsed.definitions) {
           if (d.local) continue;
+          if (d.kind === 'method' || d.className) continue;
           const hits = [...filesMentioning(d.name)];
           for (const h of hits) {
             if (h === file) continue;
@@ -434,8 +655,32 @@ function gradeFindings(ctx) {
     }
     // Import bindings (const x = require('...') / import x from '...') are
     // covered by the dead-import findings below, not as dead symbols.
-    const importLocals = new Set();
-    for (const imp of parsed.imports) for (const n of imp.names || []) importLocals.add(n.local);
+    // Identity is by RANGE OVERLAP, not by name (batch 27): the old
+    // name-based skip swallowed every same-named definition — a
+    // module-level assignment shadowing a Python import, a nested
+    // function, a shadowing local, a re-exported local — none of which
+    // is the binding. A definition IS the binding only when it is a
+    // variable declarator whose source range overlaps the import
+    // statement's range for the same local. The two range shapes differ
+    // by form — `const bar = require(...)` records the declarator
+    // range around the require call, a multi-line destructured require
+    // records the name inside the statement range — so overlap (not
+    // containment) is the predicate. Python imports record no
+    // definitions at all, so the skip naturally never fires there; a
+    // Python one-liner (`from x import helper; helper = 5`) is disjoint
+    // by construction, since the assignment starts after the import
+    // statement ends.
+    const rangesOverlap = (a, b) => a.startIndex <= b.endIndex && a.endIndex >= b.startIndex;
+    const importBindingDefs = new Set();
+    for (const imp of parsed.imports) {
+      if (!imp.range) continue;
+      for (const n of imp.names || []) {
+        for (const d of parsed.definitions) {
+          if (d.kind !== 'variable' || d.name !== n.local || !d.range) continue;
+          if (rangesOverlap(d.range, imp.range)) importBindingDefs.add(d);
+        }
+      }
+    }
     const categoryOf = (kind) => ({ function: 'function', class: 'class', type: 'type', variable: 'variable', method: 'method' }[kind] || 'function');
     // ---- Same-file cascade: per-definition reference scopes ----
     // A symbol is kept alive by same-file use only when the use comes
@@ -478,10 +723,14 @@ function gradeFindings(ctx) {
     // predates the channel (stale cache) — the field rule below then
     // falls back to the old scope-based flag, fail-open.
     let defBareUses = null;
-    // Java arity channel: the set of definition names whose bodies can
+    // Java arity channel: the set of live definitions whose bodies can
     // keep a private method alive, and the (name, arity) liveness test
     // for a private method / constructor. See the assignment below.
-    let javaLiveScopeNames = null;
+    // Definition-based, not name-based: a dead private overload that
+    // shares a live method's name must not contribute its own calls —
+    // its callee would otherwise look live through a method that
+    // never runs (batch 27: ArityA helper).
+    let javaLiveScopeDefs = null;
     let javaArityIsLive = null;
     // Java assumed-live roots (non-private methods, classes) that
     // live code actually uses — see the assignment below.
@@ -610,7 +859,7 @@ function gradeFindings(ctx) {
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
         || (parsed.language === 'java' && d.kind === 'method' && ((d.annotations || []).length > 0 || d.anonymousClass === true))
-        || (d.exported && (kind === 'library' || kind === 'unknown' || (reExportedFiles && reExportedFiles.has(file))));
+        || (d.exported && (kind === 'library' || kind === 'unknown' || (reExportedFiles && reExportedFiles.has(file) && hasLiveReExporter(file))));
       const baseKeepDefs = new Set();
       for (const d of parsed.definitions) if (baseKeepDef(d)) baseKeepDefs.add(d);
       const bfsDefs = (seeds) => {
@@ -695,9 +944,9 @@ function gradeFindings(ctx) {
       // Java: a private method is live only when live code calls it
       // with a matching (name, arity). The name-based sameFileLive
       // cannot tell format/1 from format/2, so private methods get
-      // their own arity-aware test over the same live-scope names:
-      // calls from a definition whose name is reachable from a live
-      // root or a kept definition, plus top-level (class-level) calls.
+      // their own arity-aware test over the live-scope definitions:
+      // calls from a definition reachable from a live root or a kept
+      // definition, plus top-level (class-level) calls.
       // A method reference has no visible arity and counts for every
       // overload of the name; a varargs method matches any call with
       // arity >= its fixed arity; a call from the candidate itself
@@ -709,14 +958,17 @@ function gradeFindings(ctx) {
       // `this()` carry the class, `super()` carries none and matches
       // nothing in this file.
       if (parsed.language === 'java') {
-        javaLiveScopeNames = new Set([...liveDefs, ...viaKeptDefs].map((d) => d.name));
+        javaLiveScopeDefs = new Set([...liveDefs, ...viaKeptDefs]);
         javaArityIsLive = (def) => {
           const key = def.isConstructor
             ? `constructor/${def.arity}@${def.className || 'super'}`
             : `${def.name}/${def.arity}`;
           const calls = new Set(parsed.topLevelUsesArity || []);
           for (const d of parsed.definitions) {
-            if (!javaLiveScopeNames.has(d.name)) continue;
+            // Only genuinely live definitions contribute calls: a dead
+            // private overload sharing a live method's name is not in
+            // this set, so its calls never rescue its own callees.
+            if (!javaLiveScopeDefs.has(d)) continue;
             // The candidate's OWN calls never rescue it (pure
             // recursion stays dead) — but the exclusion is by
             // definition identity, not by (name, arity) key: two
@@ -751,7 +1003,7 @@ function gradeFindings(ctx) {
     // fail-open, never a new SAFE from a stale cache.
     const bareRefSet = Array.isArray(parsed.bareReferences) ? new Set(parsed.bareReferences) : null;
     for (const def of parsed.definitions) {
-      if (importLocals.has(def.name)) continue;
+      if (importBindingDefs.has(def)) continue;
       // Methods belong to a class; a method with no callers is a candidate
       // only when it is not an override / protocol method. Dunder methods
       // are recorded as KEEP (considered, never flagged) for transparency.
@@ -759,6 +1011,7 @@ function gradeFindings(ctx) {
         add({
           category: 'method', file: rel, symbol: def.name, grade: 'KEEP',
           startLine: def.startLine, endLine: def.endLine,
+          rangeStart: def.range.startIndex,
           size: def.range.endIndex - def.range.startIndex,
           reason: `dunder / protocol method ${def.name}`,
           evidence: { importers: 0, callers: 0, stringRefs: [], exported: false, coveragePct: null, ...evidenceBase },
@@ -896,6 +1149,7 @@ function gradeFindings(ctx) {
         category: categoryOf(def.kind),
         file: rel, symbol: def.name, grade: 'REVIEW',
         startLine: def.startLine, endLine: def.endLine,
+        rangeStart: def.range.startIndex,
         size: def.range.endIndex - def.range.startIndex,
         evidence: {
           // evidenceBase first: its coveragePct is the FILE pct, and the
@@ -1218,6 +1472,18 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: 'unused private field, but its initializer calls a method or creates an object — the call may have side effects, so deleting the declaration would remove the call' });
             continue;
           }
+          // Coverage demotion (batch 27): the same rule as the
+          // generic path — a field whose body lines were executed is
+          // not provably dead. Body lines only, so a one-line field
+          // is never demoted; the def line itself executes at class
+          // load and proves nothing. (Unreachable findings and dead
+          // imports get no coverage check: no coverage signal can
+          // exist for code that never runs or for an import line.)
+          const fieldBodyCov = coverage ? coverageForSymbolBody(coverage, file, def.startLine, def.endLine) : null;
+          if (fieldBodyCov && fieldBodyCov.pct > 0) {
+            add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${fieldBodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
+            continue;
+          }
           add(withCascade({ ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('private field, never read or written, 0 string mentions') }));
           continue;
         }
@@ -1227,6 +1493,16 @@ function gradeFindings(ctx) {
           continue;
         }
         if (javaArityIsLive(def)) continue; // called from live code: no finding
+        // Coverage demotion (batch 27): same rule as the generic path
+        // — a private method whose body lines were executed is not
+        // provably dead (tests, framework dispatch, dynamic calls the
+        // graph cannot see). One-line methods have no body lines and
+        // are never demoted.
+        const methodBodyCov = coverage ? coverageForSymbolBody(coverage, file, def.startLine, def.endLine) : null;
+        if (methodBodyCov && methodBodyCov.pct > 0) {
+          add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${methodBodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
+          continue;
+        }
         add(withCascade({ ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason(def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions') }));
         continue;
       }
@@ -1237,7 +1513,9 @@ function gradeFindings(ctx) {
       // A module re-exported from a package __init__ (Python
       // `from . import colors as colors`) or a JS barrel is public API:
       // its contents are REVIEW at most, never SAFE — even in an app.
-      if (def.exported && reExportedFiles && reExportedFiles.has(file)) {
+      // But only while the re-exporter is alive (batch 27): a barrel
+      // nobody imports is dead, and its target's exports die with it.
+      if (def.exported && reExportedFiles && reExportedFiles.has(file) && hasLiveReExporter(file)) {
         add({ ...common, grade: 'REVIEW', reason: 'exported via a package re-export — public API, never auto-deleted' });
         continue;
       }
@@ -1327,6 +1605,12 @@ function gradeFindings(ctx) {
       // shadowing definition. (Same exclusion as the web analyzer,
       // docs/analyzer.js, which does not gate on kind.)
       if (d.kind === 'variable') {
+        // A require binding is the import itself, not a second
+        // definition of the name: it sits inside (or around) the
+        // import statement's range, including multi-line destructured
+        // forms (batch 27). The same-line test below is the fallback
+        // for imports without a recorded range.
+        if (importBindingDefs.has(d)) continue;
         const defLine = srcLines[d.startLine - 1] || '';
         if (/require\s*\(/.test(defLine) || /^\s*import\b/.test(defLine)) continue;
       }
@@ -1350,6 +1634,7 @@ function gradeFindings(ctx) {
           add({
             category: 'import', file: rel, symbol: n.local, grade,
             startLine: imp.range.startLine, endLine: imp.range.endLine,
+            rangeStart: imp.range.startIndex,
             size: imp.range.endIndex - imp.range.startIndex,
             reason: isTestFile ? 'unused import in a test file (kept)' : imp.inTryExcept ? `imported "${n.imported}" from "${imp.source}" inside try/except but never referenced — the import itself may be the availability probe` : javaImportGated ? `imported "${n.imported}" from "${imp.source}" but never referenced in this file. ${JAVA_SAFE_GATE}` : `imported "${n.imported}" from "${imp.source}" but never referenced in this file`,
             evidence: { importers: 0, callers: 0, stringRefs: [], exported: false, coveragePct: null, ...evidenceBase },
@@ -1367,6 +1652,7 @@ function gradeFindings(ctx) {
       add({
         category: 'unreachable', file: rel, symbol: null, grade: isTest ? 'KEEP' : javaGrade(parsed.language, 'SAFE'),
         startLine: u.line, endLine: u.line,
+        rangeStart: u.range ? u.range.startIndex : undefined,
         size: u.snippet ? u.snippet.length : 0,
         reason: isTest ? 'unreachable code in a test file (kept)' : (parsed.language === 'java' && !javaSafeEnabled ? `${u.reason}. ${JAVA_SAFE_GATE}` : u.reason),
         evidence: { importers: 0, callers: 0, stringRefs: [], exported: false, coveragePct: null, ...evidenceBase },
@@ -1394,9 +1680,12 @@ function gradeFindings(ctx) {
       }
       // package.json scripts count as usage (but not the dependencies
       // block itself — a dep must not count as used by its own entry).
-      if (!found && mentionRegExp(dep).test(JSON.stringify(discovery.pkg.scripts || {}))) found = true;
+      // Dep-aware match (batch 27): the plain symbol regex matched
+      // `left-pad` inside `left-pad-x`, so a script naming only the
+      // longer package kept the shorter dep alive.
+      if (!found && depMentionRegExp(dep).test(JSON.stringify(discovery.pkg.scripts || {}))) found = true;
       if (!found) {
-        for (const f of filesMentioning(dep)) {
+        for (const f of filesMentioningDep(dep)) {
           if (!pkgJsons.has(f)) { found = true; break; }
         }
       }

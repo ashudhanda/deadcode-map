@@ -857,6 +857,149 @@ import edges.
   45 SAFE, 0 lost, 0 gained, 0 grade changes (umami has no `imports`
   map; no bench clone has one, so the corpus is unaffected).
 
+### Batch 27 update (2026-12-02)
+
+Re-derived confidence-batch items B1 and B4 from the code with fresh
+probes (their audit reports are not on disk — only the item names
+survive in the backlog).
+
+- **Java coverage demotion (B1).** The generic symbol path demotes a
+  would-be SAFE to REVIEW when coverage reports covered body lines,
+  but the Java branch emitted private-method / private-field /
+  private-constructor SAFE without ever consulting coverage. The Java
+  branch now applies the same `coverageForSymbolBody` demotion: a
+  covered private method, field, or constructor is REVIEW, never
+  SAFE. One-line definitions have no body lines and stay SAFE.
+  Unreachable findings and dead imports get no coverage check — no
+  coverage signal can exist for code that never runs or for an import
+  line. Fixture `fixtures/java-batch27-coverage/` (Covered.java +
+  lcov.info) + tests (bite-checked).
+- **Definition-aware arity liveness (B4).** `javaArityIsLive` collected
+  calls from every definition whose NAME was in the live set, so a
+  dead private overload sharing a live method's name contributed its
+  own calls — its callee looked live through a method that never
+  runs. Liveness is now tracked per definition: only genuinely live
+  definitions contribute calls. A genuine cross-overload call still
+  rescues the private overload (the batch-9 identity-based self-call
+  exclusion). Fixture `fixtures/java-batch27-arity/` + tests
+  (bite-checked). Same-arity constructor overloads (e.g. two private
+  `Foo(int)` / `Foo(String)`) still share one arity key — telling
+  them apart needs a type resolver, out of scope; documented, not
+  built.
+- **Known gaps (web only):** the web's `javaArityIsLive` is still
+  name-based, and the web checker takes no coverage input, so both
+  gaps reproduce there — pinned in `test/web-batch14.test.js`. Web
+  work is deprioritized; port when web focus resumes.
+
+The rest of batch 27 re-derived the CLI cascade batch and the
+remaining confidence items the same way — every item probed from the
+code first, fixed only where a probe proved a wrong filter:
+
+- **Cascade filtering (CLI, "most dangerous").** Four real bugs,
+  all in the dead-file fixpoint (`src/confidence.js`):
+  (1) the loop capped at 6 iterations, so a dead chain longer than
+  6 files stopped half-way — the cap is now `files.size + 1`
+  (loop-to-fixpoint; the loop already breaks on no progress).
+  (2) A dead import cycle (a <-> b, or a file importing itself)
+  had no live importer, so the fixpoint had no seed — 0 findings.
+  Seedable strongly connected components are now added to
+  `deadFiles` when the fixpoint stalls (every member must grade
+  SAFE as a file except for the importer check, no live importer
+  or string mention from outside the component), and seeded files
+  get their symbols graded once in the iteration right after
+  seeding. A self-import also used to add the file to its own
+  symbol's `importedBy`, so the function was a live root in the
+  very iteration its file died and never reported after that —
+  `graph.js` now skips the self-add for real imports only (the
+  member-use channel is untouched: a member call in the defining
+  file is a real use of a same-named method — cutting it hid
+  Django's whole `as_oracle` family on the real-repo check). (3) A namespace re-export
+  (`export * as ns from './lib.js'`) in a barrel nobody imports
+  pinned its target at REVIEW ("exported via a package re-export");
+  the pin now holds only while a re-exporter is alive
+  (`hasLiveReExporter` gates both the REVIEW rule and the
+  `baseKeepDef` conduit clause). (4) On a same-grade re-add, the
+  stored finding's `stringRefs` evidence went stale (it cited a
+  file that had since died) — the re-add now refreshes them.
+  Fixtures `fixtures/js-cascade-chain/`,
+  `fixtures/js-cascade-evidence/`, `fixtures/js-dead-cycle/`,
+  `fixtures/js-dead-barrel/`, `fixtures/js-live-barrel/` + tests
+  (bite-checked). The other cascade shapes probed correct: dead-file
+  symbol cascade, exported-unused chains, string-ref REVIEW-to-SAFE
+  flips, grade-change evidence replacement, SAFE never flipping to
+  REVIEW. Two minor observations, not bugs: a file whose only user
+  was a same-file symbol carries no cascade marker, and top-level
+  code in a dead file seeds live roots, so its symbols get no
+  findings (the file finding itself is still SAFE).
+- **Spread order (B2) — not reproducible.** Object-spread source,
+  rest destructuring, array rest, rest params, JSX spread, spread
+  inside a dead function only, Python `*`/`**`, nested rest, and
+  spread cascades all grade correctly. No fix.
+- **Dep script prefix (B3).** The dependency check matched script
+  names with `\bleft-pad\b`, and `\b` fires at hyphen boundaries —
+  a script naming only `left-pad-x` kept `left-pad` alive. A new
+  `depMentionRegExp` treats `-` as a name character (subpath
+  `left-pad/x` and versioned `left-pad@1.0.0` still count as uses;
+  `$` deliberately does not end a name, so `left-pad$SUFFIX` is a
+  shell use). Used in the two dep paths only; `mentionRegExp` is
+  untouched for symbol matching. Fixture `fixtures/js-dep-prefix/`
+  + tests (bite-checked).
+- **File string loop (B5).** The dead-file string-refs loop skipped
+  locals (batch 3) but still counted class members: a method or
+  class-body attribute name matching a string elsewhere kept its
+  dead file at REVIEW. The loop now skips methods and any
+  definition carrying a `className` (JS methods, Python class-body
+  variables, Java members); type aliases and interfaces stay.
+  Fixtures `fixtures/js-file-methods/`, `fixtures/py-file-methods/`
+  + tests (bite-checked).
+- **Import locals (B6).** The import-locals skip was name-based, so
+  it swallowed every same-named definition — a module-level
+  assignment shadowing a Python import, a nested function, a
+  shadowing local, a re-exported local. A definition is now the
+  binding only when its source range OVERLAPS the import
+  statement's range for the same local (overlap, not containment —
+  the two range shapes differ by form). The same predicate also
+  guards the dead-import section's `topLevelDefNames` check, which
+  fixes the multi-line destructured-require 0-findings case. Two
+  `parse-js.js` fixes ride along: re-export entries
+  (`export { foo } from './x'`) no longer mark a local definition
+  exported, and the export-specifier reference rule skips
+  re-exports. Fixtures `fixtures/py-import-shadow/`,
+  `fixtures/py-import-nested/`, `fixtures/js-import-shadow/`,
+  `fixtures/js-import-reexport/`, `fixtures/js-import-multiline/` +
+  tests (bite-checked).
+- **Finding-ID collision (B7).** Two distinct findings sharing one
+  id (same file + symbol + category, different lines) collapsed in
+  the findings map — the second overwrote the first. `add()` now
+  disambiguates with a `#rangeStart` suffix whenever the
+  `rangeStart` differs, even when the grades differ (same-line
+  siblings with different grades used to lose one). Fixture
+  `fixtures/js-findid-coverage/` + tests (bite-checked). No
+  missing-`:0`-startLine shape was found across JS/TS/Python/Java
+  parser dumps — that vector needs no fix.
+- **Known gaps (web only):** the web reproduces the B3, B5, B6,
+  and cycle gaps — pinned in `test/web-batch14.test.js`. Web work
+  is deprioritized; port when web focus resumes.
+- Full suite: 502 tests (501 pass, 1 skipped — the javac test).
+  Dogfood 0 findings; `--include-fixtures` 611 (46 SAFE / 461 REVIEW /
+  104 KEEP), 0 in `src/`. Real-repo check (baseline `0cddf8f` vs this
+  batch): umami 655, typer 2,174, gson `--java-safe` 8,328 — all
+  byte-identical, 0 gained, 0 lost, 0 grade changes. Django 41,325 →
+  41,443 (+118 gained, 0 lost, 0 grade changes, 0 new SAFE): 39 are
+  B7 un-collapsed same-line siblings (`#rangeStart` ids), 79 are B6
+  (definitions that shared a name with an import — e.g. test-backend
+  `authenticate` methods hidden by the imported `authenticate` —
+  now graded, all KEEP). JUnit5 `--java-safe` 24,947 → 25,226 (+279
+  gained, 0 lost, 0 grade changes, 0 new SAFE): all B6, parameters
+  named like a static import (`Arguments.arguments` vs a parameter
+  `arguments`), now graded like every sibling parameter (KEEP in a
+  test file). One near-miss caught by this check: the first version
+  of the self-import fix excluded the file itself from `importedBy`
+  in `confidence.js`, which also cut the same-file member-use
+  channel and surfaced Django's whole `as_oracle` family as
+  "0 callers" REVIEW (+28 more) — the fix moved to `graph.js`
+  (real imports only), and the family is back to 0 gained.
+
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write
 tracking, fail-open on parse errors; exact-16 fixture SAFE set, 0
@@ -906,7 +1049,7 @@ across 3 repeat runs on flask/requests/click.
 
 The web checker (`docs/analyzer.js`, regex-based for JS/Python) reproduces the same SAFE findings on every fixture above — verified by the web test suite (96 tests). Java is tree-sitter-parsed, not regex-based (see "Java scope" below). On the 10-repo corpus it no longer crashes on any repo, emits no duplicate finding IDs, and every web SAFE is also a CLI SAFE (web-only SAFE: 0). Batch 4 fixed web multi-line `import`/`require`/re-export handling (continuation lines no longer leak into the references pass) and decided the JSX-pragma rule (see "False-positive defences" above); measured on the same clones, web SAFE is 2 vs CLI SAFE 4, at full parity on preact (1 = 1) and next-blog (0 = 0) — the only remaining gap is requests, where the web checker misses 2 CLI SAFE variables in `src/requests/_types.py`. It is also now faster than the CLI on large repos — the inverted string index was ported to it (fastapi 0.8 s web vs 12.6 s CLI; whole 10-repo corpus ~3 s web). The CLI is still the reference for the few shapes the web misses (see limitations).
 
-Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (542 findings, 31 SAFE / 407 REVIEW / 104 KEEP, 0 in `src/`), which is the point of the fixtures.
+Dogfood — deadcode-map run on itself: **0 findings**. The repo scans clean: fixture/test-data directories are excluded by default, same-file use counts as alive, and the one genuinely dead helper (`named` in `src/parse-js.js`) was deleted. With `--include-fixtures` the planted fixture data still reports (555 findings, 31 SAFE / 420 REVIEW / 104 KEEP, 0 in `src/`), which is the point of the fixtures.
 
 A real-repo check on a Python project (a Raspberry Pi / Arduino gateway script) first flagged the runnable `__main__` script as a dead file — that false positive is now a regression test (`run.py` in `py-basic`), and the same repo now reports 0 SAFE.
 
