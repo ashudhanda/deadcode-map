@@ -355,6 +355,81 @@ function resolveWorkspaceSelfRef(source, workspacePackages, existingFiles) {
   return null;
 }
 
+/**
+ * Subpath imports (`#name`, package.json `imports`): collect the
+ * target paths a `#` specifier maps to under one manifest's `imports`
+ * map, in the order they should be tried. Node semantics: an exact
+ * key wins over wildcard patterns; a value may be a string, an array
+ * of fallbacks, or a conditional object ({"node": ..., "default": ...})
+ * — conditions are runtime facts the scanner cannot know, so every
+ * string value is tried in order and the first one that exists on
+ * disk wins. A wildcard key ("#utils/*") substitutes the matched
+ * part into the target pattern; a target with no `*` under a
+ * wildcard key is invalid per Node and is skipped, as is a `*`
+ * target under an exact key.
+ */
+function collectSubpathTargets(imports, source) {
+  if (!imports || typeof imports !== 'object') return [];
+  const out = [];
+  const pushValue = (v, allowStar) => {
+    if (typeof v === 'string') {
+      if (!allowStar && v.includes('*')) return;
+      out.push(v);
+    } else if (Array.isArray(v)) {
+      v.forEach((x) => pushValue(x, allowStar));
+    } else if (v && typeof v === 'object') {
+      Object.values(v).forEach((x) => pushValue(x, allowStar));
+    }
+  };
+  if (Object.prototype.hasOwnProperty.call(imports, source)) {
+    pushValue(imports[source], false);
+    return out;
+  }
+  for (const [pattern, value] of Object.entries(imports)) {
+    const star = pattern.indexOf('*');
+    if (star < 0) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (!source.startsWith(prefix) || !source.endsWith(suffix)) continue;
+    const rest = source.slice(prefix.length, source.length - suffix.length);
+    const pushPattern = (v) => {
+      if (typeof v === 'string') {
+        if (!v.includes('*')) return;
+        out.push(v.replace('*', rest));
+      } else if (Array.isArray(v)) {
+        v.forEach(pushPattern);
+      } else if (v && typeof v === 'object') {
+        Object.values(v).forEach(pushPattern);
+      }
+    };
+    pushPattern(value);
+  }
+  return out;
+}
+
+/**
+ * Resolve a `#` specifier through the nearest package.json `imports`
+ * map — the manifest closest to the importing file wins, so a nested
+ * package's map shadows the root's (same nearest-wins rule as the
+ * tsconfig `paths` aliases in resolveAlias). A specifier with no
+ * matching key, or whose targets name no file on disk, returns null.
+ */
+function resolveSubpathImport(fromFile, source, subpathImports, existingFiles) {
+  if (!source.startsWith('#')) return null;
+  let best = null;
+  for (const m of subpathImports || []) {
+    if (fromFile === m.dir || fromFile.startsWith(m.dir + path.sep)) {
+      if (!best || m.dir.length > best.dir.length) best = m;
+    }
+  }
+  if (!best) return null;
+  for (const t of collectSubpathTargets(best.imports, source)) {
+    const target = resolveFromBase(path.resolve(best.dir, t), existingFiles);
+    if (target) return target;
+  }
+  return null;
+}
+
 function analyze(root, discovery, opts) {
   const options = opts || {};
   const parsers = options.parsers || {};
@@ -469,13 +544,21 @@ function analyze(root, discovery, opts) {
           externalDeps.get(imp.source).add(f);
         }
       } else if (info.language !== 'py' && imp.source) {
-        // Workspace self-reference first: the repo's own package name
-        // resolves to its source, never to an npm install (FP-8).
-        // tsconfig/jsconfig `paths` aliases (`@/lib/...`): the standard
-        // Next.js / Vite / monorepo import style. A bare specifier that
-        // is neither is an external dependency (npm package).
-        target = resolveWorkspaceSelfRef(imp.source, workspacePackages, existingFiles);
-        if (!target) target = resolveAlias(f, imp.source, tsAliases, existingFiles);
+        // Subpath imports first: a `#name` resolves through the
+        // nearest package.json `imports` map, never to an npm package
+        // or a tsconfig alias — a `#` specifier is neither a workspace
+        // package name nor a paths pattern.
+        if (imp.source.startsWith('#')) {
+          target = resolveSubpathImport(f, imp.source, discovery.subpathImports, existingFiles);
+        } else {
+          // Workspace self-reference first: the repo's own package name
+          // resolves to its source, never to an npm install (FP-8).
+          // tsconfig/jsconfig `paths` aliases (`@/lib/...`): the standard
+          // Next.js / Vite / monorepo import style. A bare specifier that
+          // is neither is an external dependency (npm package).
+          target = resolveWorkspaceSelfRef(imp.source, workspacePackages, existingFiles);
+          if (!target) target = resolveAlias(f, imp.source, tsAliases, existingFiles);
+        }
         if (!target) {
           if (!externalDeps.has(imp.source)) externalDeps.set(imp.source, new Set());
           externalDeps.get(imp.source).add(f);
@@ -505,13 +588,15 @@ function analyze(root, discovery, opts) {
       }
     }
     // Dynamic import() targets are real edges too — a file loaded only
-    // via import() is live, not dead. Aliases and workspace
-    // self-references apply here as well.
+    // via import() is live, not dead. Aliases, workspace
+    // self-references and subpath imports apply here as well.
     for (const dyn of info.parsed.dynamicImports || []) {
       const target = dyn.startsWith('.')
         ? resolveRelative(f, dyn, existingFiles)
-        : (resolveWorkspaceSelfRef(dyn, workspacePackages, existingFiles)
-          || resolveAlias(f, dyn, tsAliases, existingFiles));
+        : dyn.startsWith('#')
+          ? resolveSubpathImport(f, dyn, discovery.subpathImports, existingFiles)
+          : (resolveWorkspaceSelfRef(dyn, workspacePackages, existingFiles)
+            || resolveAlias(f, dyn, tsAliases, existingFiles));
       if (target) {
         edges.push({ target, source: dyn, names: [], range: null, dynamic: true });
         if (!importers.has(target)) importers.set(target, new Set());

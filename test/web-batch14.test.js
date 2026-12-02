@@ -569,6 +569,33 @@ test('class-attrs (py): the binding = must sit at bracket depth 0 (web == CLI)',
   assert.ok(!cliComp.references.has('k'), 'CLI scopes comprehension reads to the comprehension');
 });
 
+test('subpath imports (js): known web gap — the web analyzer does not resolve # specifiers to import edges', () => {
+  // Known gap (batch 26): the CLI resolves `#name` specifiers through
+  // the nearest package.json `imports` map (exact keys, wildcard
+  // patterns, conditional objects, dynamic import()), so the imported
+  // exports are live. The web analyzer treats a `#` specifier as an
+  // external dependency and records no edge — every export imported
+  // only via `#` grades SAFE on the web checker, a false SAFE on live
+  // code (unlike the walrus/match-case gaps above, which are recall
+  // gaps, not precision gaps). (Web work deprioritized 1 Dec 2026;
+  // port the resolution when web focus resumes. The CLI behaviour is
+  // correct on all five shapes.)
+  const web = webFindings('js-subpath-imports');
+  const cli = cliFindings('js-subpath-imports');
+  for (const [file, symbol] of [
+    ['src/used.js', 'usedFn'],
+    ['src/utils/helpers.js', 'helperFn'],
+    ['src/cond.js', 'condFn'],
+    ['src/dyn.js', 'dynFn'],
+    ['src/nested/nested-used.js', 'nestedUsedFn'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web flags ${symbol} SAFE (known gap)`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI keeps ${symbol} live via the # edge`);
+  }
+  assert.ok(bySymbol(cli, 'src/unused.js', 'unusedFn', 'SAFE'), 'the planted dead export stays SAFE on the CLI');
+  assert.ok(bySymbol(web, 'src/unused.js', 'unusedFn', 'SAFE'), 'the planted dead export stays SAFE on the web');
+});
+
 test('class-attrs (py): framework entry-pattern files keep their symbols (CLI frameworkKeepFile)', () => {
   // The CLI's frameworkKeepFile (src/confidence.js, packs in
   // frameworks/*.json) keeps every symbol in a file matching a pack's

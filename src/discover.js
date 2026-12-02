@@ -398,6 +398,11 @@ function discover(root, opts) {
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
+  // Raw package.json `imports` maps, one entry per manifest:
+  // { dir, imports }. graph.js resolves `#` specifiers through the
+  // nearest manifest's map (exact keys, wildcard patterns, conditional
+  // objects) — the raw map is needed, not just the entry targets.
+  const subpathImports = [];
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
@@ -409,6 +414,9 @@ function discover(root, opts) {
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
+      }
+      if (manifest.imports && typeof manifest.imports === 'object' && Object.keys(manifest.imports).length > 0) {
+        subpathImports.push({ dir, imports: manifest.imports });
       }
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
       jsManifests.set(dir, {
@@ -484,7 +492,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, isLibrary, entries, fileKind };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind };
 }
 
 module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix };

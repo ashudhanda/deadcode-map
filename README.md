@@ -263,7 +263,7 @@ repos only. For full accuracy, `--prove`, and `--fix`, use the CLI above.
 
 - **Entry points**: `package.json` main/bin/exports, `src/index` / `src/main`, `if __name__ == "__main__"` scripts, shebang CLI scripts, framework routes (`pages/`, `app/`), tests, stories, config, migrations. `package.json` scripts also name entry points: a bare path token (`node server.js`) and a `--flag=path` value (`knex --knexfile=./knexfile.js`, `node --config=./config/app.js`) both count, and so does a space-separated flag value (`node --input ./seed.js`); a `--flag` with no `=` and no following path names nothing, and a token naming a file that does not exist is ignored, never an entry. A `package.json#imports` subpath target (`"#utils": "./src/utils.js"`) is an entry point only when the `#name` is actually imported somewhere in the repo — an unimported target grades normally.
 - **Framework magic**: route handlers (`@app.route`, Next.js `getServerSideProps`), decorators, dunder / protocol methods (`__init__`, `__str__`), module dunder variables (`__version__`, `__author__`, `__all__` — read by the import system / packaging tooling), `__init__.py` re-exports. Framework rules live in `frameworks/*.json` and are loaded by default. Pydantic / dataclass / TypedDict model fields, `@overload` groups, `@model_validator` / `@field_validator`, `declare module` augmentation, and decorated methods (`@contextmanager`, `@property`) are framework-invoked — KEEP, never SAFE.
-- **Re-exports are uses**: `import X as X`, `export { X }`, `# noqa: F401` imports, and compat-shim modules (`compat.py`, `_compat/`) are public API — their contents are REVIEW at most, never SAFE. A `tsconfig` / `jsconfig` `paths` alias (`@/*`) resolves like a relative import.
+- **Re-exports are uses**: `import X as X`, `export { X }`, `# noqa: F401` imports, and compat-shim modules (`compat.py`, `_compat/`) are public API — their contents are REVIEW at most, never SAFE. A `tsconfig` / `jsconfig` `paths` alias (`@/*`) resolves like a relative import. A `#name` subpath import (`import { fn } from '#utils'`) resolves through the nearest `package.json` `imports` map (exact keys, `#utils/*` wildcards, conditional objects, dynamic `import()` too), so the imported export is live like a relative import.
 - **Test code and intentional dead code**: files under `tests/` / `test/` / `__tests__/` and files literally named `test.ts` / `test.tsx` are KEEP at most, never SAFE — and so is unreachable code marked `# pragma: no cover` or `/* istanbul ignore next */`.
 - **Dynamic use**: anything in a file that uses dynamic `import()`, `require(variable)`, `importlib`, or `getattr` is REVIEW at most — never SAFE.
 - **Public API of a published library**: exported symbols are REVIEW, never SAFE, never auto-deleted.
@@ -823,6 +823,39 @@ subpath-import targets and `--flag=path` script tokens.
   `imports` map, and the `--flag=` tokens in bench scripts —
   `--compare=`, `--filter=`, `--input-type=`, `--npm-tag=` — name no
   code file, so the corpus is unaffected).
+
+### Batch 26 update (2026-12-02)
+
+The batch-25 follow-up: `#` subpath imports now resolve to real
+import edges.
+
+- **Subpath imports are import edges.** A `#name` specifier resolves
+  through the nearest `package.json` `imports` map — the manifest
+  closest to the importing file wins, so a nested package's map
+  shadows the root's (same nearest-wins rule as `tsconfig` `paths`
+  aliases). Exact keys win over wildcard patterns (`"#utils/*":
+  "./src/utils/*.js"`); a value may be a string, an array of
+  fallbacks, or a conditional object (`{"browser": ..., "default":
+  ...}`) — conditions are runtime facts the scanner cannot know, so
+  every string value is tried in order and the first one that exists
+  on disk wins. Static imports, `require()` and dynamic `import()`
+  all resolve. Before this batch a symbol imported only via `#name`
+  graded SAFE (a false SAFE: `usedFn` imported through `#used` was
+  reported dead). Fixture `fixtures/js-subpath-imports/` extended
+  with all five shapes + 1 test (bite-checked: fails without the
+  fix — `usedFn` SAFE). No cache version bump: no parse shape
+  changed, resolution is recomputed from fresh parses each scan.
+- **Known gap (web only):** the web checker does not resolve `#`
+  specifiers — it treats them as external dependencies, so all five
+  fixture symbols grade SAFE there (a web-only false SAFE, pinned in
+  `test/web-batch14.test.js`). Web work is deprioritized; port the
+  resolution when web focus resumes.
+- Full suite: 475 tests (474 pass, 1 skipped — the javac test).
+  Dogfood 0 findings; `--include-fixtures` 542 (31 SAFE / 407 REVIEW /
+  104 KEEP), 0 in `src/`, unchanged. Real-repo check: umami re-scanned
+  before/after on the same clone (HEAD aad2c4c) — 655 findings,
+  45 SAFE, 0 lost, 0 gained, 0 grade changes (umami has no `imports`
+  map; no bench clone has one, so the corpus is unaffected).
 
 Java landed in the CLI in batch 6 (private-only SAFE:
 tree-sitter-java, calls grouped by name + arity, field read-vs-write

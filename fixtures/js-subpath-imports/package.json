@@ -1,8 +1,14 @@
 {
-  "name": "js-subpath-imports",
-  "private": true,
   "imports": {
+    "#cond": {
+      "browser": "./src/cond-browser.js",
+      "default": "./src/cond.js"
+    },
+    "#dyn": "./src/dyn.js",
+    "#unused": "./src/unused.js",
     "#used": "./src/used.js",
-    "#unused": "./src/unused.js"
-  }
+    "#utils/*": "./src/utils/*.js"
+  },
+  "name": "js-subpath-imports",
+  "private": true
 }

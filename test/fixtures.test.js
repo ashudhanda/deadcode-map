@@ -120,7 +120,7 @@ test('js-require: a plain unused const foo = require() import is SAFE, like the 
   ]));
 });
 
-test('js-subpath-imports: only an imported #name makes its target an entry point', () => {
+test('js-subpath-imports: # specifiers resolve to import edges (exact, wildcard, conditional, dynamic, nearest manifest)', () => {
   const f = findingsFor('js-subpath-imports');
   // `#used` IS imported by main.js, so src/used.js stays an entry point
   // and gets no file finding. `#unused` is imported nowhere, so
@@ -133,6 +133,24 @@ test('js-subpath-imports: only an imported #name makes its target an entry point
   // not a mention. The planted dead export inside is SAFE.
   assert.equal(byCategory(f, 'src/unused.js', 'file').grade, 'REVIEW');
   assert.equal(bySymbol(f, 'src/unused.js', 'unusedFn').grade, 'SAFE');
+  // The `#` specifier now resolves to a real import edge, so the
+  // imported export is live — before the fix every one of these graded
+  // SAFE (the batch-25 follow-up this test locks in).
+  assert.equal(bySymbol(f, 'src/used.js', 'usedFn'), undefined, 'exact #used edge keeps usedFn live');
+  assert.equal(bySymbol(f, 'src/utils/helpers.js', 'helperFn'), undefined, 'wildcard #utils/* edge keeps helperFn live');
+  assert.equal(byCategory(f, 'src/utils/helpers.js', 'file'), undefined, 'wildcard target is live via the edge, not just string-mentioned');
+  assert.equal(bySymbol(f, 'src/cond.js', 'condFn'), undefined, 'conditional #cond edge falls through the missing browser target to default');
+  assert.equal(bySymbol(f, 'src/dyn.js', 'dynFn'), undefined, 'dynamic import(#dyn) edge keeps dynFn live');
+  // Nearest manifest wins: src/nested/main.js imports `#used`, and the
+  // nested package.json maps it to nested-used.js — not to the root
+  // manifest's src/used.js. If the resolver used the root map,
+  // nestedUsedFn would still grade SAFE here.
+  assert.equal(bySymbol(f, 'src/nested/nested-used.js', 'nestedUsedFn'), undefined, 'nearest-manifest #used edge keeps nestedUsedFn live');
+  assert.equal(byCategory(f, 'src/nested/nested-used.js', 'file'), undefined, 'nested target is an entry via its own #used import');
+  // Lock the whole SAFE set: the only planted dead item is unusedFn.
+  assert.deepEqual(new Set(f.filter((x) => x.grade === 'SAFE').map((s) => `${s.category}:${s.file}${s.symbol ? ':' + s.symbol : ''}`)), new Set([
+    'function:src/unused.js:unusedFn',
+  ]));
 });
 
 test('js-script-entries: --flag=path tokens in package.json scripts are entries', () => {

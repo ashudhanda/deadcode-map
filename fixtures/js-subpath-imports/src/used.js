@@ -1,1 +1,1 @@
-console.log('loaded through the #used subpath import');
+export function usedFn() { return 1; }
