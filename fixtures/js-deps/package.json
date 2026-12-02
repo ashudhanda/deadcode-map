@@ -13,6 +13,7 @@
     "left-pad": "^1.3.0",
     "moment": "^2.29.0",
     "unused-dep": "^0.1.0",
+    "dyn-dep": "^1.0.0",
     "@dead/scope": "^0.1.0"
   }
 }

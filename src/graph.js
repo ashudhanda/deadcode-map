@@ -749,6 +749,33 @@ function analyze(root, discovery, opts) {
   }
 
   const textCache = new Map();
+  // Static import sources per file, for the string index (batch 31):
+  // a string literal that IS an import specifier ('@/components/common/Link',
+  // 'react') is consumed by the import statement — the import graph owns
+  // it, so it must not also count as a bare-name string mention of a
+  // same-named symbol or file. Without this, importing common/Link kept
+  // every dead symbol named Link (or `common`, or `components`) at
+  // REVIEW. Only static sources are excluded: a dynamic import with a
+  // variable (`import(`./${name}`)`, `importlib.import_module(x)`)
+  // records no source, so its string stays indexed. Python
+  // `importlib.import_module` likewise records no source (parse-py.js
+  // sets only `dynamic`).
+  const importSourcesByFile = new Map(); // abs file -> Set<source string>
+  function importSourcesOf(absFile) {
+    if (importSourcesByFile.has(absFile)) return importSourcesByFile.get(absFile);
+    const set = new Set();
+    const info = files.get(absFile);
+    if (info && info.parsed) {
+      for (const imp of info.parsed.imports || []) if (imp.source) set.add(imp.source);
+      for (const src of info.parsed.dynamicImports || []) set.add(src);
+    }
+    importSourcesByFile.set(absFile, set);
+    return set;
+  }
+  const stripStringQuotes = (literal) => literal.replace(/^['"`]|['"`]$/g, '');
+  function isImportSource(absFile, literal) {
+    return importSourcesOf(absFile).has(stripStringQuotes(literal));
+  }
   // Inverted string index, built once per scan (lazily, on first use).
   // The old filesMentioning scanned every text file per symbol —
   // O(symbols x files) — which collapsed throughput past ~1000 files
@@ -798,7 +825,9 @@ function analyze(root, discovery, opts) {
       if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
-          for (const s of info.parsed.strings || []) addLiteral(s, f, true);
+          // Import specifiers are not free string mentions (batch 31):
+          // the import graph owns them — see importSourcesOf above.
+          for (const s of info.parsed.strings || []) if (!isImportSource(f, s)) addLiteral(s, f, true);
           continue;
         }
         // Unparseable code file: fall back to a raw-text match rather
@@ -828,8 +857,9 @@ function analyze(root, discovery, opts) {
         const info = files.get(f);
         if (info && info.parsed) {
           // String literals only — comments and sentences in docstrings
-          // do not count; see codeLikeStringMention.
-          if ((info.parsed.strings || []).some((s) => codeLikeStringMention(s, name))) hits.add(f);
+          // do not count; see codeLikeStringMention. Import specifiers
+          // are not free string mentions (batch 31, see importSourcesOf).
+          if ((info.parsed.strings || []).some((s) => !isImportSource(f, s) && codeLikeStringMention(s, name))) hits.add(f);
           continue;
         }
         // Unparseable code file: fall back to a raw-text match rather
@@ -858,8 +888,9 @@ function analyze(root, discovery, opts) {
         const info = files.get(f);
         if (info && info.parsed) {
           // String literals only — comments and sentences in docstrings
-          // do not count; see codeLikeStringMention.
-          if ((info.parsed.strings || []).some((s) => codeLikeDepMention(s, name))) hits.add(f);
+          // do not count; see codeLikeStringMention. Import specifiers
+          // are not free string mentions (batch 31, see importSourcesOf).
+          if ((info.parsed.strings || []).some((s) => !isImportSource(f, s) && codeLikeDepMention(s, name))) hits.add(f);
           continue;
         }
         // Unparseable code file: fall back to a raw-text match rather
@@ -903,6 +934,143 @@ function analyze(root, discovery, opts) {
     }
     depTextCache.set(name, hits);
     return hits;
+  }
+
+  // --- path-based file mentions (batch 31) ---
+  // A string mentions a FILE only when it names the file by path. The
+  // old rule matched the file's bare stem token inside any string, so
+  // an import of another file with the same stem ('@/components/common/Link'
+  // kept src/components/svg/Link.tsx at REVIEW in umami, 35 files), a
+  // package name ('react' kept src/lib/react.ts at REVIEW, 480 files),
+  // and UI labels ("Link" in translation files, `title: 'Link'`) all
+  // kept genuinely dead files at REVIEW. A bare stem is not a file
+  // reference. What counts:
+  //  - a path suffix of the file (components/svg/Link, with or without
+  //    the extension, after an alias or root prefix);
+  //  - a relative path (./Link, ../svg/Link) resolving to the file from
+  //    the referring file's directory;
+  //  - the bare filename with its extension (Link.tsx).
+  // Bare symbol names still count for SYMBOL findings (a config naming
+  // a handler keeps the handler at REVIEW); only the file-level stem
+  // check moves to path mentions — see confidence.js. The token index
+  // above is unchanged apart from the import-source exclusion.
+  let pathMentionIndex = null; // Map<abs target, Set<abs referrer>>
+  function buildPathMentionIndex() {
+    const index = new Map();
+    const suffixMap = new Map(); // normalized path suffix -> Set<abs target>
+    const addSuffix = (suffix, target) => {
+      if (!suffix) return;
+      if (!suffixMap.has(suffix)) suffixMap.set(suffix, new Set());
+      suffixMap.get(suffix).add(target);
+    };
+    // Every scanned code file, under its bare filename and all its
+    // directory-qualified suffixes (with and without the extension).
+    // The bare stem is deliberately NOT a key: 'Link' alone must not
+    // match svg/Link.tsx.
+    for (const [abs, info] of files) {
+      const rel = toPosix(info.rel);
+      const parts = rel.split('/');
+      const last = parts[parts.length - 1];
+      const ext = path.extname(last);
+      const stem = ext ? last.slice(0, -ext.length) : last;
+      addSuffix(last, abs);
+      for (let i = 0; i < parts.length - 1; i++) {
+        addSuffix(parts.slice(i).join('/'), abs);
+        addSuffix([...parts.slice(i, -1), stem].join('/'), abs);
+      }
+    }
+    const addPathMention = (target, referrer) => {
+      if (!index.has(target)) index.set(target, new Set());
+      index.get(target).add(referrer);
+    };
+    // One string literal (parsed strings carry their quotes; raw-text
+    // extractions do not). Records a mention only when the string
+    // names a scanned file by path.
+    const recordPathString = (referrer, raw) => {
+      let s = String(raw).trim();
+      if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'") || (s[0] === '`' && s[s.length - 1] === '`'))) s = s.slice(1, -1);
+      if (!s) return;
+      // A URL is not a repo path.
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) return;
+      // Strip query/hash (import specifiers with ?query, template urls).
+      s = s.split(/[?#]/)[0];
+      if (!s) return;
+      // Relative path: resolve from the referring file's directory
+      // (extension search + index files + .js->.ts, like imports).
+      if (s.startsWith('./') || s.startsWith('../')) {
+        const resolved = resolveFromBase(path.resolve(path.dirname(referrer), s), existingFiles);
+        if (resolved) addPathMention(resolved, referrer);
+        return;
+      }
+      // Bare filename with extension: 'Link.tsx'.
+      if (/^[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/.test(s) && !s.includes('/')) {
+        const targets = suffixMap.get(s);
+        if (targets) for (const t of targets) addPathMention(t, referrer);
+        return;
+      }
+      if (!s.includes('/')) return; // a bare stem is not a file reference.
+      // Alias / root prefix, then suffix-match. Also try with a code
+      // extension stripped (TS ESM style: './x.js' for x.ts).
+      const norm = s.replace(/^[@~]\//, '').replace(/^\//, '');
+      let targets = suffixMap.get(norm);
+      if (!targets) {
+        const m = norm.match(/^(.*)(\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java))$/);
+        if (m) targets = suffixMap.get(m[1]);
+      }
+      if (targets) for (const t of targets) addPathMention(t, referrer);
+    };
+    for (const f of discovery.textFiles) {
+      const ext = path.extname(f).toLowerCase();
+      if (PROSE_EXTS.has(ext)) continue; // prose never executes
+      if (isCoverageReport(f)) continue; // tool output, not a reference
+      if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
+        const info = files.get(f);
+        if (info && info.parsed) {
+          for (const s of info.parsed.strings || []) recordPathString(f, s);
+          continue;
+        }
+        // Unparseable code file: fall back to raw text (fail-open).
+      } else if (!RAW_MATCH_EXTS.has(ext)) {
+        continue; // unknown text extension — do not guess
+      }
+      try {
+        const content = fs.readFileSync(f, 'utf8');
+        // Quoted strings (any content — the record step filters).
+        for (const m of content.matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`/g)) {
+          recordPathString(f, m[1] ?? m[2] ?? m[3]);
+        }
+        // Path tokens (YAML/TOML values without quotes — and paths
+        // inside nested quotes, which the pass above mis-pairs:
+        // Django `{% static "admin/js/theme.js" %}` pairs the outer
+        // quotes and drops the inner path, so a template reference
+        // must also be found as a bare token. The prefix class
+        // includes quotes for exactly that shape, and the optional
+        // leading slash covers absolute template paths. A `/` is
+        // deliberately NOT a prefix: inside `a/b/c.js` the shorter
+        // `b/c.js` must not match as a second, wrongly-attributed
+        // mention.
+        for (const m of content.matchAll(/(?:^|[\s=:\"'`])(\/?(?:[A-Za-z0-9_@~.-]+\/)+[A-Za-z0-9_@~.-]+)/g)) {
+          recordPathString(f, m[1]);
+        }
+        // Bare filenames as tokens (same nested-quote shape: a bare
+        // filename inside `{% static "theme.js" %}`). The prefix is
+        // quotes only — a filename preceded by a space is one word of
+        // a longer command (`ts-node generate-typings.ts` in another
+        // sample's package.json script), not a reference to a
+        // same-named file elsewhere; that shape must stay SAFE.
+        for (const m of content.matchAll(/(?:^|[\"'`])([A-Za-z0-9_.-]+\.[A-Za-z0-9]+)/g)) {
+          recordPathString(f, m[1]);
+        }
+      } catch (_) { /* binary / unreadable */ }
+    }
+    pathMentionIndex = index;
+  }
+  // Files whose strings name this file by path (batch 31) — the
+  // file-finding equivalent of filesMentioning, without the bare-token
+  // false positives. Built lazily, once per scan.
+  function filesMentioningFile(absFile) {
+    if (!pathMentionIndex) buildPathMentionIndex();
+    return pathMentionIndex.get(absFile) || new Set();
   }
 
   // --- per-symbol usage ---
@@ -1105,7 +1273,7 @@ function analyze(root, discovery, opts) {
 
   return {
     files, importers, importsByFile, externalDeps, reachable,
-    filesMentioning, filesMentioningDep, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts,
+    filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts,
   };
 }
 

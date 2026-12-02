@@ -41,7 +41,7 @@ const CONFIG_FILE = /(\.config\.[jt]s|webpack\.config|vite\.config|jest\.config|
 
 function gradeFindings(ctx) {
   const { root, discovery, graph, git, coverage, packs, isLibrary } = ctx;
-  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, symbolUsage, reExportedFiles, reExporters } = graph;
+  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters } = graph;
 
   // Java SAFE is OFF by default (batch 9): measured precision on real
   // Java repos is 0.3% (google/gson 0/64, junit-team/junit5 1/589),
@@ -374,12 +374,16 @@ function gradeFindings(ctx) {
     const cov = covOf(f);
     if (cov && cov.pct > 0) return false;
     // No string mentions from live files outside the component: the
-    // file stem and its top-level non-local non-method symbols (the
+    // file by path and its top-level non-local non-method symbols (the
     // same predicate as the file branch — locals and class members
     // are not the file's public name, batch 27 B5). Mentions from
     // inside the component, or from already-dead files, do not block.
+    // The file check is path-based (batch 31): a bare stem token is
+    // not a file reference, so 'quoted' in main.js no longer blocks
+    // seeding — the fixture names the file by path ('./quoted.js').
     const liveMention = (name) => [...filesMentioning(name)].some((h) => h !== f && !compSet.has(h) && !deadFiles.has(h));
-    if (liveMention(path.basename(f, path.extname(f)))) return false;
+    const livePathMention = [...filesMentioningFile(f)].some((h) => h !== f && !compSet.has(h) && !deadFiles.has(h));
+    if (livePathMention) return false;
     for (const d of info.parsed.definitions) {
       if (d.local || d.kind === 'method' || d.className) continue;
       if (liveMention(d.name)) return false;
@@ -590,7 +594,14 @@ function gradeFindings(ctx) {
           evidence: { importers: 0, reachable: false, ...evidenceBase },
         });
       } else {
-        const stringRefs = filesMentioning(path.basename(file, path.extname(file)));
+        // A file is string-referenced only when a string names the
+        // file BY PATH (batch 31) — a bare stem token is not a file
+        // reference: an import of another file with the same stem
+        // ('@/components/common/Link'), a package name ('react'), or
+        // a UI label ("Link" in a translation file, `title: 'Link'`)
+        // all used to keep genuinely dead files at REVIEW. See
+        // filesMentioningFile in src/graph.js for what counts.
+        const stringRefs = filesMentioningFile(file);
         // String mentions from dead files do not keep a file alive either
         // (dynamic.js mentioning './lazy-target.js' in a string is dead
         // code mentioning dead code) — but they are the cascade trail.
@@ -1700,6 +1711,11 @@ function gradeFindings(ctx) {
       for (const [, info] of graph.files) {
         if (info.language !== 'js' || !info.parsed) continue;
         if (info.parsed.imports.some((imp) => imp.source && (imp.source === dep || imp.source.startsWith(dep + '/')))) { found = true; break; }
+        // Dynamic imports are real imports too: `await import('pkg')`
+        // names the dependency, but its source never reaches the
+        // string index (import specifiers are not free string mentions,
+        // batch 31), so it must be counted here, not via filesMentioningDep.
+        if ((info.parsed.dynamicImports || []).some((src) => src === dep || src.startsWith(dep + '/'))) { found = true; break; }
       }
       // package.json scripts count as usage (but not the dependencies
       // block itself — a dep must not count as used by its own entry).

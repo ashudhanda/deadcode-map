@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <!-- Django-style nested quotes: the inner path sits inside an
+         outer quoted template tag, so a naive quoted-string scan
+         pairs the outer quotes and drops it (batch 31). -->
+    <script src="{% static "src/kept-by-template.js" %}"></script>
+  </head>
+  <body></body>
+</html>

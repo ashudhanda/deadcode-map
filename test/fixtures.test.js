@@ -188,11 +188,12 @@ test('js-dead-cycle: a dead import cycle is seeded and reported (batch 27)', () 
   assert.equal(bySymbol(f, 'self.js', 'sFn').grade, 'SAFE');
   assert.equal(byCategory(f, 'solo.js', 'file').grade, 'SAFE');
   assert.equal(bySymbol(f, 'solo.js', 'soloFn').grade, 'SAFE');
-  // A string-mentioned self-loop is not seeded: its stem is named by
-  // the entry point, so it stays REVIEW — and it stays visible (the
-  // self-import no longer hides it from the file branch either). Its
-  // function is still SAFE on its own evidence: the string names the
-  // file, not the function, and nothing calls it.
+  // A string-mentioned self-loop is not seeded: the file is named by
+  // path from the entry point ('./quoted.js'), so it stays REVIEW —
+  // and it stays visible (the self-import no longer hides it from the
+  // file branch either). Its function is still SAFE on its own
+  // evidence: the string names the file, not the function, and nothing
+  // calls it.
   const quoted = byCategory(f, 'quoted.js', 'file');
   assert.equal(quoted.grade, 'REVIEW');
   assert.deepEqual(quoted.evidence.stringRefs, ['main.js']);
@@ -920,9 +921,10 @@ test('js-cascade-chain: a dead chain longer than six files is fully reported (ba
 test('js-cascade-evidence: a string referrer that died in a later pass stops being cited (batch 27)', () => {
   const f = findingsFor('js-cascade-evidence');
   // Batch 27 Bug 4: echo.js stayed REVIEW (live k.js still mentions
-  // 'echo'), but its evidence kept citing l.js too, even though l.js
-  // itself died SAFE in iteration 2. The first-evidence rule keeps
-  // the grade and reason; only the live referrer list is refreshed.
+  // it by path, './echo.js'), but its evidence kept citing l.js too,
+  // even though l.js itself died SAFE in iteration 2. The
+  // first-evidence rule keeps the grade and reason; only the live
+  // referrer list is refreshed.
   const echo = byCategory(f, 'echo.js', 'file');
   assert.equal(echo.grade, 'REVIEW');
   assert.deepEqual(echo.evidence.stringRefs, ['k.js'], 'only the live referrer is cited');
@@ -1056,8 +1058,8 @@ test('js-deps: README-only deps are flagged, real imports are not', () => {
     assert.equal(dep(name).grade, 'REVIEW', `${name} must be flagged REVIEW`);
   }
   // Live: subpath import, plain require, scoped require, config string,
-  // package.json script, scoped config string.
-  for (const name of ['lodash', 'express', '@scope/pkg', 'chalk', 'rimraf', '@other/plugin']) {
+  // package.json script, scoped config string, dynamic import.
+  for (const name of ['lodash', 'express', '@scope/pkg', 'chalk', 'rimraf', '@other/plugin', 'dyn-dep']) {
     assert.equal(dep(name), undefined, `${name} must not be flagged`);
   }
   // Nothing in this fixture is SAFE.
@@ -1584,4 +1586,60 @@ test('py-django-tags: template-tag render functions are KEEP, not REVIEW (batch 
     'function:templatetags.py:_dead_private',
     'function:other.py:_dead_outer',
   ]));
+});
+
+test('js-file-pathrefs: a file is string-referenced only when a string names it by path (batch 31)', () => {
+  const f = findingsFor('js-file-pathrefs');
+  // The umami cases, pinned: svg/Link.js shares its stem with the
+  // live common/Link.js import and with UI labels (`title: 'Link'`,
+  // labels.json) — none of those strings names THIS file by path, so
+  // it is SAFE; lib/react.js shares its stem with the package name
+  // 'react' and is SAFE the same way. Before the fix both graded
+  // REVIEW (umami: 48 and 480 string refs).
+  assert.equal(byCategory(f, 'src/components/svg/Link.js', 'file').grade, 'SAFE');
+  assert.equal(byCategory(f, 'src/lib/react.js', 'file').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'src/lib/react.js', 'useReactThing').grade, 'REVIEW');
+  // Path-shaped mentions DO keep a file alive: a relative path, a
+  // bare filename with its extension, and an alias-prefixed suffix.
+  // Each file's exported symbol is deliberately not named after the
+  // file, so only the path attribution can keep it at REVIEW.
+  for (const [file, via] of [
+    ['src/kept-by-path.js', 'src/index.js'],
+    ['src/kept-by-name.js', 'src/index.js'],
+    ['src/components/svg/KeptSvg.js', 'src/index.js'],
+    ['src/kept-by-relative.js', 'src/sub/loader.js'],
+    // A Django-style nested quote: the path sits inside an outer
+    // quoted template tag, so a naive quoted-string scan pairs the
+    // outer quotes and drops it — the token pass must find it.
+    ['src/kept-by-template.js', 'templates/base.html'],
+  ]) {
+    const finding = byCategory(f, file, 'file');
+    assert.equal(finding.grade, 'REVIEW', `${file} must stay REVIEW`);
+    assert.deepEqual(finding.evidence.stringRefs, [via], `${file} must cite only ${via}`);
+  }
+  // An import specifier is not a free string mention: the token
+  // `common` inside './components/common/Link.js' must not keep the
+  // unexported `common` function (or its file) alive.
+  assert.equal(bySymbol(f, 'src/dead-common.js', 'common').grade, 'SAFE');
+  assert.equal(byCategory(f, 'src/dead-common.js', 'file').grade, 'SAFE');
+  // A bare filename as one word of a longer command (`node
+  // script-word.js` in the package.json script, run from the package
+  // root) is not a reference to this file under src/ — the filename
+  // token pass only matches a filename right after a quote.
+  assert.equal(byCategory(f, 'src/script-word.js', 'file').grade, 'SAFE');
+  // The symbol stays REVIEW: this fixture's package has no kind
+  // signal (no `private`, no `exports`), so an exported symbol is
+  // REVIEW, never SAFE — only the file grade is the path-mention pin.
+  assert.equal(bySymbol(f, 'src/script-word.js', 'scriptWordFn').grade, 'REVIEW');
+  // The symbol loop is deliberately unchanged: a config naming a
+  // handler by bare name still keeps the handler's file at REVIEW.
+  const handlers = byCategory(f, 'src/handlers.js', 'file');
+  assert.equal(handlers.grade, 'REVIEW');
+  assert.deepEqual(handlers.evidence.stringRefs, ['config.json']);
+  assert.equal(bySymbol(f, 'src/handlers.js', 'wired').grade, 'REVIEW');
+  // Controls: the live files stay live.
+  assert.equal(byCategory(f, 'src/components/common/Link.js', 'file'), undefined);
+  assert.equal(bySymbol(f, 'src/components/common/Link.js', 'CommonLink'), undefined);
+  assert.equal(byCategory(f, 'src/sub/loader.js', 'file'), undefined);
+  assert.equal(bySymbol(f, 'src/sub/loader.js', 'loadKept'), undefined);
 });

@@ -255,7 +255,21 @@ test('deadfile (js): web and CLI agree exactly on the fixture', () => {
   const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
   const webKeys = web.map(key).sort();
   const cliKeys = cli.map(key).sort();
-  assert.deepEqual(webKeys, cliKeys, `web/CLI finding sets must match exactly.\nweb-only: ${JSON.stringify(webKeys.filter((k) => !cliKeys.includes(k)))}\ncli-only: ${JSON.stringify(cliKeys.filter((k) => !webKeys.includes(k)))}`);
+  // Batch 31: the CLI no longer treats a bare stem string as a file
+  // reference, so stringKept.js — kept alive only by the bare string
+  // 'stringKept' in the live file — is SAFE in the CLI but REVIEW in the
+  // web, which still uses the old bare-stem rule. That one known
+  // divergence is excluded from the exact comparison; everything else
+  // must still match exactly.
+  const isKnownDivergence = (k) => k.includes('|file|src/stringKept.js||');
+  assert.deepEqual(
+    webKeys.filter((k) => !isKnownDivergence(k)),
+    cliKeys.filter((k) => !isKnownDivergence(k)),
+    `web/CLI finding sets must match exactly apart from the known stringKept.js divergence.\nweb-only: ${JSON.stringify(webKeys.filter((k) => !cliKeys.includes(k) && !isKnownDivergence(k)))}\ncli-only: ${JSON.stringify(cliKeys.filter((k) => !webKeys.includes(k) && !isKnownDivergence(k)))}`,
+  );
+  // Pin the divergence itself so it cannot drift silently.
+  assert.ok(webKeys.some((k) => k.startsWith('REVIEW|file|src/stringKept.js||')), 'web still grades stringKept.js REVIEW (bare-stem rule)');
+  assert.ok(cliKeys.some((k) => k.startsWith('SAFE|file|src/stringKept.js||')), 'CLI grades stringKept.js SAFE (path-mention rule)');
 });
 
 test('deadfile (js): web and CLI agree on cascade evidence for the fixture', () => {
@@ -264,10 +278,60 @@ test('deadfile (js): web and CLI agree on cascade evidence for the fixture', () 
   const key = (f) => `${f.category}|${f.file}|${f.symbol || ''}`;
   const webCascade = new Map(web.filter((f) => f.evidence && f.evidence.cascade).map((f) => [key(f), f.evidence.cascade]));
   const cliCascade = new Map(cli.filter((f) => f.evidence && f.evidence.cascade).map((f) => [key(f), f.evidence.cascade]));
-  assert.deepEqual([...webCascade.keys()].sort(), [...cliCascade.keys()].sort(), 'the same findings carry cascade evidence in web and CLI');
+  // Batch 31: deadString.js carries iteration-3 cascade evidence in the
+  // web (its bare-stem mention in dead-mid.js kept it REVIEW until that
+  // file died) but none in the CLI — the bare mention is no longer a file
+  // reference, so it is SAFE in pass 1. Exclude that one key; the rest
+  // must match exactly.
+  const webKeys = [...webCascade.keys()].filter((k) => k !== 'file|src/deadString.js|');
+  assert.deepEqual(webKeys.sort(), [...cliCascade.keys()].sort(), 'the same findings carry cascade evidence in web and CLI, apart from the known deadString.js divergence');
   for (const [k, v] of webCascade) {
+    if (k === 'file|src/deadString.js|') continue;
     assert.deepEqual(v, cliCascade.get(k), `cascade evidence must match for ${k}`);
   }
+  // Pin the divergence itself so it cannot drift silently.
+  assert.deepEqual(webCascade.get('file|src/deadString.js|'), { iteration: 3, via: ['src/dead-mid.js'] }, 'web still gives deadString.js iteration-3 cascade evidence (bare-stem rule)');
+  assert.equal(cliCascade.get('file|src/deadString.js|'), undefined, 'CLI gives deadString.js no cascade evidence — SAFE in pass 1 (path-mention rule)');
+});
+
+test('pathrefs (js): known web gap — the web still treats bare stem strings and import specifiers as file references', () => {
+  // Known gap (batch 31): the CLI grades a file by path mentions only —
+  // a bare stem token ('Link', 'react') is not a file reference, and a
+  // static import specifier is consumed by the import graph, not a free
+  // string mention. The web analyzer still uses the old bare-stem rule
+  // and still tokenizes import specifiers, so it keeps five items at
+  // REVIEW that the CLI grades SAFE: svg/Link.js (bare 'Link' title in
+  // index.js plus a translation label in labels.json), lib/react.js
+  // (bare 'react' strings), dead-common.js plus its `common`
+  // symbol (the token `common` inside the '@/components/common/Link'
+  // import specifier), and script-word.js (its bare filename as one
+  // word of the `node script-word.js` package.json script). (Web work
+  // deprioritized 1 Dec 2026; port the path-mention rule when web
+  // focus resumes. The CLI behaviour is correct on all five shapes.)
+  const web = webFindings('js-file-pathrefs');
+  const cli = cliFindings('js-file-pathrefs');
+  assert.ok(byCategory(web, 'src/components/svg/Link.js', 'file', 'REVIEW'), 'web keeps svg/Link.js REVIEW (known gap — bare-stem rule)');
+  assert.ok(byCategory(cli, 'src/components/svg/Link.js', 'file', 'SAFE'), 'CLI grades svg/Link.js SAFE (path-mention rule)');
+  assert.ok(byCategory(web, 'src/lib/react.js', 'file', 'REVIEW'), 'web keeps lib/react.js REVIEW (known gap — bare-stem rule)');
+  assert.ok(byCategory(cli, 'src/lib/react.js', 'file', 'SAFE'), 'CLI grades lib/react.js SAFE (path-mention rule)');
+  assert.ok(byCategory(web, 'src/dead-common.js', 'file', 'REVIEW'), 'web keeps dead-common.js REVIEW (known gap — import-specifier token)');
+  assert.ok(byCategory(cli, 'src/dead-common.js', 'file', 'SAFE'), 'CLI grades dead-common.js SAFE (import sources excluded)');
+  assert.ok(bySymbol(web, 'src/dead-common.js', 'common', 'REVIEW'), 'web keeps the common symbol REVIEW (known gap — import-specifier token)');
+  assert.ok(bySymbol(cli, 'src/dead-common.js', 'common', 'SAFE'), 'CLI grades the common symbol SAFE (import sources excluded)');
+  assert.ok(byCategory(web, 'src/script-word.js', 'file', 'REVIEW'), 'web keeps script-word.js REVIEW (known gap — bare filename in a script command)');
+  assert.ok(byCategory(cli, 'src/script-word.js', 'file', 'SAFE'), 'CLI grades script-word.js SAFE (command words are not file references)');
+  // Everything else agrees: the same 12 REVIEW findings on both sides.
+  const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}`;
+  const gapKeys = new Set([
+    'REVIEW|file|src/components/svg/Link.js|',
+    'REVIEW|file|src/lib/react.js|',
+    'REVIEW|file|src/dead-common.js|',
+    'REVIEW|function|src/dead-common.js|common',
+    'REVIEW|file|src/script-word.js|',
+  ]);
+  const webRest = web.map(key).filter((k) => !gapKeys.has(k)).sort();
+  const cliRest = cli.filter((f) => f.grade === 'REVIEW').map(key).sort();
+  assert.deepEqual(webRest, cliRest, 'apart from the five known gaps, web and CLI agree exactly on the fixture');
 });
 
 // --- parity fixes found by the bench (batch 14) ------------------------
