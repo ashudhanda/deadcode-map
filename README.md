@@ -36,21 +36,35 @@ Requires Node.js 18+. The target repo needs no runtime: source is parsed with tr
 ## Usage
 
 ```sh
-deadcode-map [path]                 # scan the current directory
-deadcode-map ./my-app --map deadcode-map.html
-deadcode-map ./my-app --json report.json
-deadcode-map ./my-app --fail-on safe        # CI: exit 1 on new SAFE dead code
-deadcode-map ./my-app --baseline            # hide grandfathered findings
-deadcode-map ./my-app --update-baseline     # record current findings as baseline
-deadcode-map ./my-app --fix                 # delete SAFE findings only
-deadcode-map ./my-app --prove               # prove SAFE deletions with your tests
+deadcode-map
+```
+
+Run it in your project directory. It prints every dead-code finding it found,
+graded `SAFE` / `REVIEW` / `KEEP`.
+
+To scan a different directory:
+
+```sh
+deadcode-map ./my-app
+```
+
+### More options
+
+```sh
+deadcode-map ./my-app --map deadcode-map.html   # open the visual map in a browser
+deadcode-map ./my-app --json report.json        # machine-readable report
+deadcode-map ./my-app --fix                     # delete SAFE findings only
+deadcode-map ./my-app --prove                   # prove SAFE deletions with your tests
 deadcode-map ./my-app --prove --test-command "pytest -q"
-deadcode-map ./my-app --include-fixtures    # also scan fixtures/ test-data dirs (excluded by default)
-deadcode-map ./my-app --cache               # cache per-file parses; repeat scans are several times faster (measured below)
-deadcode-map ./my-app --cache --cache-stats # show cache hit rate after the scan
-deadcode-map ./my-app --cache --timing      # show per-phase scan timings on stderr
-deadcode-map ./my-app --no-cache            # force a full scan, ignore the cache
-deadcode-map mcp                            # start the MCP server on stdio (for AI tools)
+deadcode-map ./my-app --fail-on safe            # CI: exit 1 on new SAFE dead code
+deadcode-map ./my-app --baseline                # hide grandfathered findings
+deadcode-map ./my-app --update-baseline         # record current findings as baseline
+deadcode-map ./my-app --include-fixtures        # also scan fixtures/ test-data dirs (excluded by default)
+deadcode-map ./my-app --cache                   # cache per-file parses; repeat scans are several times faster
+deadcode-map ./my-app --cache --cache-stats     # show cache hit rate after the scan
+deadcode-map ./my-app --cache --timing          # show per-phase scan timings on stderr
+deadcode-map ./my-app --no-cache                # force a full scan, ignore the cache
+deadcode-map mcp                                # start the MCP server on stdio (for AI tools)
 ```
 
 ## Use with AI tools
