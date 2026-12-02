@@ -9,7 +9,9 @@
  * cannot delete alone. Batch 23 adds Python match-case bindings and
  * comprehension-target scoping to the same set. Batch 24 adds
  * value-pattern dotted names (`case Color.RED:`) as attribute-style
- * references, never bare reads.
+ * references, never bare reads. Batch 32 adds `export default <name>;`
+ * as a named default export (the definition is marked exported +
+ * isDefault, and the statement is not a use of it).
  */
 
 const test = require('node:test');
@@ -396,6 +398,56 @@ test('py: comprehension targets do not shadow module names', () => {
   assert.ok(!nested.references.has('y'), 'the inner element reads the inner y');
   assert.ok(!nested.references.has('x'), 'the inner iterable reads the outer x');
   assert.ok(nested.references.has('xs'), 'the outer iterable is a real reference');
+});
+
+test('js: export default <identifier> marks the definition exported, not used (batch 32)', () => {
+  // `export default SvgLink;` used to count as a use of SvgLink AND
+  // leave it unexported, so the symbol got no finding at all (umami
+  // svg/Link.tsx, batch 31 fixture). It must behave like
+  // `export { SvgLink }`: exported + isDefault, no reference.
+  const named = parseJsTs('t.js', 'function SvgLink() { return 1; }\nexport default SvgLink;\n', '.js');
+  const def = named.definitions.find((d) => d.name === 'SvgLink');
+  assert.ok(def, 'SvgLink must be a definition');
+  assert.equal(def.exported, true, 'export default SvgLink must mark the definition exported');
+  assert.equal(def.isDefault, true, 'export default SvgLink must mark the definition isDefault');
+  assert.deepEqual(named.exports, [{ name: 'default', local: 'SvgLink', kind: 'default', range: named.exports[0].range, isDefault: true }]);
+  assert.ok(!named.references.has('SvgLink'), 'the export statement must not count as a use of SvgLink');
+
+  // Any other default value is a genuine expression: its identifiers
+  // are real uses, and nothing is marked exported.
+  const called = parseJsTs('t.js', 'function foo() {}\nexport default foo();\n', '.js');
+  assert.ok(called.references.has('foo'), 'export default foo() must count as a use of foo');
+  assert.equal(called.definitions[0].exported, false, 'a called default value exports nothing');
+  const member = parseJsTs('t.js', 'const foo = {};\nexport default foo.bar;\n', '.js');
+  assert.ok(member.references.has('foo'), 'export default foo.bar must count as a use of foo');
+  const literal = parseJsTs('t.js', 'export default 42;\n', '.js');
+  assert.deepEqual(literal.exports.map((e) => e.local), ['default'], 'a literal default export keeps the old default/default shape');
+
+  // Re-exporting an import IS a use of the imported binding.
+  const reexport = parseJsTs('t.js', "import foo from './x';\nexport default foo;\n", '.js');
+  assert.ok(reexport.references.has('foo'), 'export default foo must count as a use of the imported foo');
+});
+
+test('js: a named default export grades like any other exported symbol (batch 32)', () => {
+  const dir = mkRepo({
+    'package.json': '{ "name": "probe", "type": "module", "main": "index.js" }',
+    'index.js': "import { liveFn } from './a.js';\nliveFn();\n",
+    'a.js': 'export function liveFn() { return 1; }\nfunction SvgLink() { return 1; }\nexport default SvgLink;\n',
+  });
+  const { findings } = scan(dir);
+  const svg = findings.find((x) => x.symbol === 'SvgLink');
+  assert.ok(svg, 'SvgLink must get a finding — it was invisible before the fix');
+  assert.equal(svg.grade, 'REVIEW', 'an exported symbol no file imports is REVIEW');
+  assert.equal(svg.reason, 'exported but never imported by any file in the repo', 'same reason as export { SvgLink }');
+
+  // Guard: imported as the default, it stays live.
+  const dir2 = mkRepo({
+    'package.json': '{ "name": "probe", "type": "module", "main": "index.js" }',
+    'index.js': "import SvgLink from './a.js';\nimport { liveFn } from './a.js';\nliveFn();\nconsole.log(SvgLink);\n",
+    'a.js': 'export function liveFn() { return 1; }\nfunction SvgLink() { return 1; }\nexport default SvgLink;\n',
+  });
+  const { findings: findings2 } = scan(dir2);
+  assert.equal(findings2.find((x) => x.symbol === 'SvgLink'), undefined, 'a default-imported SvgLink must stay live');
 });
 
 test('py: a module name shadowed by a comprehension is still flagged', () => {

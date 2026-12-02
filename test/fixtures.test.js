@@ -1599,6 +1599,10 @@ test('js-file-pathrefs: a file is string-referenced only when a string names it 
   assert.equal(byCategory(f, 'src/components/svg/Link.js', 'file').grade, 'SAFE');
   assert.equal(byCategory(f, 'src/lib/react.js', 'file').grade, 'SAFE');
   assert.equal(bySymbol(f, 'src/lib/react.js', 'useReactThing').grade, 'REVIEW');
+  // The named default export grades like any other exported symbol:
+  // the file is SAFE, the symbol is REVIEW (never imported as the
+  // default). Before batch 32 the symbol got no finding at all.
+  assert.equal(bySymbol(f, 'src/components/svg/Link.js', 'SvgLink').grade, 'REVIEW');
   // Path-shaped mentions DO keep a file alive: a relative path, a
   // bare filename with its extension, and an alias-prefixed suffix.
   // Each file's exported symbol is deliberately not named after the

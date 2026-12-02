@@ -308,10 +308,16 @@ test('pathrefs (js): known web gap — the web still treats bare stem strings an
   // word of the `node script-word.js` package.json script). (Web work
   // deprioritized 1 Dec 2026; port the path-mention rule when web
   // focus resumes. The CLI behaviour is correct on all five shapes.)
+  // Sixth gap (batch 32): the web hides the `SvgLink` symbol entirely
+  // — its regex parser counts `export default SvgLink;` as a use, so
+  // the definition never grades — while the CLI marks it exported +
+  // isDefault and grades it REVIEW like `export { SvgLink }`.
   const web = webFindings('js-file-pathrefs');
   const cli = cliFindings('js-file-pathrefs');
   assert.ok(byCategory(web, 'src/components/svg/Link.js', 'file', 'REVIEW'), 'web keeps svg/Link.js REVIEW (known gap — bare-stem rule)');
   assert.ok(byCategory(cli, 'src/components/svg/Link.js', 'file', 'SAFE'), 'CLI grades svg/Link.js SAFE (path-mention rule)');
+  assert.equal(bySymbol(web, 'src/components/svg/Link.js', 'SvgLink'), undefined, 'web hides the SvgLink symbol entirely (known gap — export default <identifier> counts as a use)');
+  assert.ok(bySymbol(cli, 'src/components/svg/Link.js', 'SvgLink', 'REVIEW'), 'CLI grades SvgLink REVIEW (named default export, never imported)');
   assert.ok(byCategory(web, 'src/lib/react.js', 'file', 'REVIEW'), 'web keeps lib/react.js REVIEW (known gap — bare-stem rule)');
   assert.ok(byCategory(cli, 'src/lib/react.js', 'file', 'SAFE'), 'CLI grades lib/react.js SAFE (path-mention rule)');
   assert.ok(byCategory(web, 'src/dead-common.js', 'file', 'REVIEW'), 'web keeps dead-common.js REVIEW (known gap — import-specifier token)');
@@ -320,7 +326,7 @@ test('pathrefs (js): known web gap — the web still treats bare stem strings an
   assert.ok(bySymbol(cli, 'src/dead-common.js', 'common', 'SAFE'), 'CLI grades the common symbol SAFE (import sources excluded)');
   assert.ok(byCategory(web, 'src/script-word.js', 'file', 'REVIEW'), 'web keeps script-word.js REVIEW (known gap — bare filename in a script command)');
   assert.ok(byCategory(cli, 'src/script-word.js', 'file', 'SAFE'), 'CLI grades script-word.js SAFE (command words are not file references)');
-  // Everything else agrees: the same 12 REVIEW findings on both sides.
+  // Everything else agrees: the same 14 REVIEW findings on both sides.
   const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}`;
   const gapKeys = new Set([
     'REVIEW|file|src/components/svg/Link.js|',
@@ -330,8 +336,8 @@ test('pathrefs (js): known web gap — the web still treats bare stem strings an
     'REVIEW|file|src/script-word.js|',
   ]);
   const webRest = web.map(key).filter((k) => !gapKeys.has(k)).sort();
-  const cliRest = cli.filter((f) => f.grade === 'REVIEW').map(key).sort();
-  assert.deepEqual(webRest, cliRest, 'apart from the five known gaps, web and CLI agree exactly on the fixture');
+  const cliRest = cli.filter((f) => f.grade === 'REVIEW').map(key).filter((k) => k !== 'REVIEW|function|src/components/svg/Link.js|SvgLink').sort();
+  assert.deepEqual(webRest, cliRest, 'apart from the six known gaps, web and CLI agree exactly on the fixture');
 });
 
 // --- parity fixes found by the bench (batch 14) ------------------------

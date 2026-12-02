@@ -420,7 +420,24 @@ function parseJsTs(filePath, src, ext) {
             }
           }
         } else if (isDefault) {
-          result.exports.push({ name: 'default', local: 'default', kind: 'default', range: rangeOf(node), isDefault: true });
+          // `export default foo;` — the exported value is a bare
+          // identifier naming a local definition (or an import). Record
+          // it as the default export of THAT binding, not of a phantom
+          // name 'default': the "Mark exported definitions" pass below
+          // then marks the definition exported + isDefault, and pass 2
+          // does not count the statement as a use of it. Without this
+          // the definition was neither exported nor used anywhere else,
+          // so it got no finding at all (umami's svg/Link.tsx SvgLink,
+          // batch 31 fixture). Any other default value (a call, a
+          // member access, a literal) keeps the old shape: its
+          // identifiers are genuine uses, handled in pass 2.
+          const valueNode = childByField(node, 'value');
+          if (valueNode && valueNode.type === 'identifier') {
+            const name = text(valueNode, src);
+            result.exports.push({ name: 'default', local: name, kind: 'default', range: rangeOf(node), isDefault: true });
+          } else {
+            result.exports.push({ name: 'default', local: 'default', kind: 'default', range: rangeOf(node), isDefault: true });
+          }
         }
         break;
       }
@@ -659,7 +676,17 @@ function parseJsTs(filePath, src, ext) {
 
   walk(root, (node) => {
     if (node.type === 'identifier') {
-      if (!isDefinitionSite(node)) addBareRef(text(node, src), node);
+      if (node.parent && node.parent.type === 'export_statement'
+        && sameNode(childByField(node.parent, 'value'), node)) {
+        // `export default foo;` — the identifier IS the exported
+        // binding, not a use of it. A local definition is marked
+        // exported by pass 1 and grades on its importers, like
+        // `export { foo }` (which the export_specifier rule below
+        // already skips). But re-exporting an import
+        // (`import foo from './x'; export default foo;`) IS a use of
+        // the imported binding, so imported names still count.
+        if (importLocals.has(text(node, src))) addRef(text(node, src), node);
+      } else if (!isDefinitionSite(node)) addBareRef(text(node, src), node);
       else if (node.parent && node.parent.type === 'export_specifier'
         && sameNode(childByField(node.parent, 'name'), node)
         && importLocals.has(text(node, src))) {

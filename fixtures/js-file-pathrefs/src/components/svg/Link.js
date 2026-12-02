@@ -2,8 +2,9 @@
 // by strings elsewhere (the common/Link import, `title: 'Link'`, the
 // labels.json values) — but none of those strings names THIS file by
 // path, so the file is SAFE (batch 30, the umami svg/Link.tsx case).
-// Anonymous default export: `export default SvgLink;` (a named
-// identifier as the default) is a separate parser gap — the export
-// statement counts as a reference, so the symbol gets no finding at
-// all — recorded in research-backlog.md, not fixed here.
-export default () => '<svg />';
+// The symbol is a named default export: `export default SvgLink;`
+// marks the definition exported + isDefault (batch 32) instead of
+// counting as a use, so it grades REVIEW like any other exported
+// symbol that no file imports.
+function SvgLink() { return '<svg />'; }
+export default SvgLink;
