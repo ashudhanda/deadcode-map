@@ -59,6 +59,23 @@ function gradeFindings(ctx) {
   const JAVA_SAFE_GATE = 'Java SAFE is disabled by default (batch 9: 0.3% precision on real repos) — review before deleting';
   const javaSafeReason = (reason) => (javaSafeEnabled ? reason : `${reason}. ${JAVA_SAFE_GATE}`);
 
+  // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
+  // (name, decorators) — the rel argument is unused — but it was called
+  // once per definition per fixpoint round, re-looping every pack's
+  // keepDecorators each time (100k calls on django). One entry per
+  // distinct (name, decorators) pair per scan; callers only read the
+  // returned array (length / [0]), never mutate it.
+  const fwSymMemo = new Map();
+  const fwSymCached = (rel, name, decorators) => {
+    const key = JSON.stringify([name || '', decorators || []]);
+    let reasons = fwSymMemo.get(key);
+    if (!reasons) {
+      reasons = frameworkKeepSymbol(rel, name, decorators, packs);
+      fwSymMemo.set(key, reasons);
+    }
+    return reasons;
+  };
+
   const findingsById = new Map();
   const add = (f) => {
     // The base id is category:file:symbol:startLine — but two distinct
@@ -152,6 +169,11 @@ function gradeFindings(ctx) {
   const attrReaders = new Map(); // attr name -> Set<abs file> reading it as obj.name
   const classesByFile = new Map(); // abs file -> Map<className, {name, bases, file}>
   const classAttrs = new Map(); // "file\0class" -> Set<attr name defined in that class>
+  // Whether any parsed definition is a class-body variable: the Sphinx
+  // documented-attribute scan below is only consulted for those, so a
+  // repo without one (or without any class attributes at all) skips
+  // reading every .txt/.md file (batch 34).
+  let hasClassAttrVar = false;
   for (const [gfile, ginfo] of graph.files) {
     if (!ginfo.parsed) continue;
     for (const n of ginfo.parsed.attributeRefs || []) {
@@ -168,6 +190,7 @@ function gradeFindings(ctx) {
       // @cached_property method over the base class's plain attribute,
       // and the override is real even though the kinds differ.
       if (!d.className || (d.kind !== 'variable' && d.kind !== 'method' && d.kind !== 'class')) continue;
+      if (d.kind === 'variable') hasClassAttrVar = true;
       const key = `${gfile}\0${d.className}`;
       if (!classAttrs.has(key)) classAttrs.set(key, new Set());
       classAttrs.get(key).add(d.name);
@@ -184,11 +207,16 @@ function gradeFindings(ctx) {
   // string-reference pass, this is not a claim that the docs execute
   // the code — it is a claim that the docs promise the attribute exists.
   const documentedClassAttrs = new Map(); // "Class.attr" -> doc rel path
-  for (const f of discovery.textFiles || []) {
+  // The directive regex is the expensive half of this scan (it tests
+  // every line of every .txt/.md file): a plain substring pre-check
+  // skips it on files that cannot match, and the whole scan is skipped
+  // when no class-body variable exists to look up (see hasClassAttrVar).
+  if (hasClassAttrVar) for (const f of discovery.textFiles || []) {
     const ext = path.extname(f).toLowerCase();
     if (ext !== '.txt' && ext !== '.md') continue;
     let text;
     try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+    if (!text.includes('.. attribute::') && !text.includes('.. autoattribute::')) continue;
     for (const m of text.matchAll(/^\s*\.\.\s+(?:attribute|autoattribute)::\s+([\w.]+)\s*$/gm)) {
       const parts = m[1].split('.');
       if (parts.length < 2) continue;
@@ -301,11 +329,22 @@ function gradeFindings(ctx) {
   };
   // Other files (relative paths) that read `attr` as an attribute,
   // excluding files already graded SAFE-dead: dead code citing dead
-  // code does not keep an attribute alive.
+  // code does not keep an attribute alive. Memoized per gradeOnce call
+  // (batch 34): deadFiles only grows between calls, never within one,
+  // so the result for a (file, attr) pair is stable for the whole call
+  // — and the same attribute name is looked up once per class that
+  // defines it. Callers only read the returned array (length / slice /
+  // JSON), never mutate it.
+  let attrReadMemo = new Map();
   const attrReadElsewhere = (file, attr) => {
+    const key = `${file}\0${attr}`;
+    const hit = attrReadMemo.get(key);
+    if (hit) return hit;
     const readers = attrReaders.get(attr);
     if (!readers) return [];
-    return [...readers].filter((f) => f !== file && !deadFiles.has(f)).map((f) => relOf(f)).sort();
+    const out = [...readers].filter((f) => f !== file && !deadFiles.has(f)).map((f) => relOf(f)).sort();
+    attrReadMemo.set(key, out);
+    return out;
   };
 
   // Cascade fixpoint (deadcode 2.7.0 shipped this shape): one run cannot
@@ -507,6 +546,10 @@ function gradeFindings(ctx) {
   }
 
   function gradeOnce(iteration) {
+    // deadFiles grew since the last call (or this is the first call),
+    // so per-(file, attr) attribute-reader results from the last call
+    // are stale — drop them. The memo is rebuilt lazily within this call.
+    attrReadMemo = new Map();
     for (const [file, info] of files) {
     const rel = info.rel;
     if (info.parseError) continue; // never flag what we could not parse
@@ -884,6 +927,15 @@ function gradeFindings(ctx) {
         }
         return best ? best.name : null;
       };
+      // Enclosing class per method, computed once per file (batch 34):
+      // keepDef below is called once per definition per fixpoint round,
+      // and the old code rescanned every class for every method on
+      // every round. Only methods are mapped — keepDef never asks
+      // about another kind, and a method is always present.
+      const enclosingClassByDef = new Map();
+      for (const d of parsed.definitions) {
+        if (d.kind === 'method') enclosingClassByDef.set(d, enclosingClassName(d));
+      }
       // Kept for a reason other than "is a method": framework dispatch,
       // a model field, declaration merging, an overload group, a dunder,
       // or exported public API. Methods are added by keepDef below,
@@ -894,7 +946,7 @@ function gradeFindings(ctx) {
       // class (Runnable.run, ActionListener.actionPerformed) runs by
       // interface dispatch, never by name — all three are conduits.
       const baseKeepDef = (d) => keepSymbols
-        || frameworkKeepSymbol(rel, d.name, d.decorators, packs).length > 0
+        || fwSymCached(rel, d.name, d.decorators).length > 0
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -921,15 +973,24 @@ function gradeFindings(ctx) {
       for (const d of classDefs) {
         if (liveDefs.has(d) || baseKeepDefs.has(d) || viaBaseKeptDefs.has(d)) liveClassNames.add(d.name);
       }
-      const keepDef = (d) => baseKeepDef(d)
-        || (d.kind === 'method' && (enclosingClassName(d) === null || liveClassNames.has(enclosingClassName(d)))
-          // Java private methods are NOT conduits: a helper called only
-          // by a dead private method is dead too (same-file cascade for
-          // private methods). An annotated private method is already
-          // base-kept above, so only unannotated private methods lose
-          // conduit status here. Public / protected / package-private
-          // methods of a live class stay conduits, as before.
-          && !(parsed.language === 'java' && d.visibility === 'private' && !(d.annotations || []).length));
+      // Same logic as before, as a block body so the enclosing-class
+      // lookup is one Map read instead of two range scans per call
+      // (batch 34). An absent map entry (never happens for methods —
+      // they are all mapped above) reads as "no enclosing class",
+      // the fail-open direction.
+      const keepDef = (d) => {
+        if (baseKeepDef(d)) return true;
+        if (d.kind !== 'method') return false;
+        const enc = enclosingClassByDef.get(d);
+        if (enc !== null && enc !== undefined && !liveClassNames.has(enc)) return false;
+        // Java private methods are NOT conduits: a helper called only
+        // by a dead private method is dead too (same-file cascade for
+        // private methods). An annotated private method is already
+        // base-kept above, so only unannotated private methods lose
+        // conduit status here. Public / protected / package-private
+        // methods of a live class stay conduits, as before.
+        return !(parsed.language === 'java' && d.visibility === 'private' && !(d.annotations || []).length);
+      };
       // Fixpoint (batch 8): a class reached only through a kept
       // method's callees is live too — its methods are conduits, and
       // the names they use are reachable. Without this, a nested class
@@ -1042,6 +1103,18 @@ function gradeFindings(ctx) {
     // a missing array falls back to the old name-based flag below —
     // fail-open, never a new SAFE from a stale cache.
     const bareRefSet = Array.isArray(parsed.bareReferences) ? new Set(parsed.bareReferences) : null;
+    // Call names, computed once per file (batch 34): the per-definition
+    // `(parsed.calls || []).some(...)` below rescanned the whole call
+    // list for every definition — O(defs x calls) per file per
+    // iteration. bareCalledNames holds calls whose full callee is the
+    // bare name itself (a bare call `foo()`); callNames holds every
+    // call name (for the dead-import check, which is name-only).
+    const bareCalledNames = new Set();
+    const callNames = new Set();
+    for (const c of parsed.calls || []) {
+      callNames.add(c.name);
+      if (c.full === c.name) bareCalledNames.add(c.name);
+    }
     for (const def of parsed.definitions) {
       if (importBindingDefs.has(def)) continue;
       // Methods belong to a class; a method with no callers is a candidate
@@ -1062,12 +1135,22 @@ function gradeFindings(ctx) {
       const usage = usageMap.get(def.name) || { importedBy: new Set(), calledIn: new Set(), stringIn: new Set(), sameFile: false };
       // Cascade: usage from dead files does not count. A symbol whose
       // only importers/callers are dead files is dead in the same run.
-      const importedBy = [...usage.importedBy].filter((f) => !deadFiles.has(f));
-      const deadImporters = [...usage.importedBy].filter((f) => deadFiles.has(f));
-      const calledIn = [...usage.calledIn].filter((f) => !deadFiles.has(f));
-      const deadCallers = [...usage.calledIn].filter((f) => deadFiles.has(f));
-      // A call from the symbol's own file is same-file use, not an external caller.
-      const calledElsewhere = calledIn.filter((f) => f !== file);
+      // One pass per set (batch 34), not five filter passes: the same
+      // Set was spread and filtered twice (live / dead), and calledIn
+      // a third time for calledElsewhere. for..of visits a Set in
+      // insertion order, exactly as filter over a spread does, so the
+      // order of every list below is unchanged.
+      const importedBy = [];
+      const deadImporters = [];
+      for (const f of usage.importedBy) (deadFiles.has(f) ? deadImporters : importedBy).push(f);
+      const calledIn = [];
+      const deadCallers = [];
+      const calledElsewhere = [];
+      for (const f of usage.calledIn) {
+        if (deadFiles.has(f)) { deadCallers.push(f); continue; }
+        calledIn.push(f);
+        if (f !== file) calledElsewhere.push(f);
+      }
       // Locals (nested functions, variables assigned in a body) keep
       // the old file-level rule: a local is part of its enclosing
       // function's implementation, so any reference in the file keeps
@@ -1089,7 +1172,7 @@ function gradeFindings(ctx) {
       // below grades them on binding-resolved reads (readCount), so a
       // same-named method call never keeps one alive.
       const isJavaLocal = parsed.language === 'java' && def.local;
-      const bareCallInFile = !isJavaLocal && (parsed.calls || []).some((c) => c.name === def.name && c.full === def.name);
+      const bareCallInFile = !isJavaLocal && bareCalledNames.has(def.name);
       // A getter/setter is invoked by property access, not by a call:
       // `ctx.slots` runs `get slots()`, so a same-file reference by
       // that name — a property read or write — is a use. A plain
@@ -1177,9 +1260,17 @@ function gradeFindings(ctx) {
       const isUsed = crossFileImporters.length > 0 || crossFileCallers.length > 0;
       if (isUsed) continue;
 
-      const stringHits = filesMentioning(def.name);
-      const stringElsewhere = [...stringHits].filter((f) => f !== file && !deadFiles.has(f));
-      const deadStringRefs = [...stringHits].filter((f) => deadFiles.has(f));
+      // One pass (batch 34), not two filters plus a map: stringElsewhere
+      // is only ever used as relative paths (evidence.stringRefs) and
+      // deadStringRefs only as absolute paths (cascadeVia maps them
+      // later), so each hit is converted at most once, in Set order —
+      // the same order and values as the old filter + map.
+      const stringElsewhere = [];
+      const deadStringRefs = [];
+      for (const f of filesMentioning(def.name)) {
+        if (deadFiles.has(f)) deadStringRefs.push(f);
+        else if (f !== file) stringElsewhere.push(relOf(f));
+      }
       const cov = coverage
         ? coverageForSymbol(coverage, file, def.startLine, def.endLine)
         : null;
@@ -1197,7 +1288,7 @@ function gradeFindings(ctx) {
           // order silently showed the file pct for every symbol).
           ...evidenceBase,
           importers: crossFileImporters.length, callers: crossFileCallers.length,
-          stringRefs: stringElsewhere.map((f) => relOf(f)),
+          stringRefs: stringElsewhere,
           exported: def.exported, coveragePct: cov ? cov.pct : null,
         },
         deleteDiff: snippet,
@@ -1217,7 +1308,7 @@ function gradeFindings(ctx) {
       // KEEP: framework / decorator / dunder / entry-file symbols.
       // Framework checks here are per-symbol: only THIS definition's own
       // decorators count, never another symbol's decorator in the same file.
-      const fwSym = frameworkKeepSymbol(rel, def.name, def.decorators, packs);
+      const fwSym = fwSymCached(rel, def.name, def.decorators);
       if (fwSym.length > 0) {
         add({ ...common, grade: 'KEEP', reason: fwSym[0] });
         continue;
@@ -1677,7 +1768,7 @@ function gradeFindings(ctx) {
       for (const n of imp.names || []) {
         if (n.kind === 'namespace') continue; // import * as ns — usage is via ns.x
         if (topLevelDefNames.has(n.local)) continue; // conditional definition of the same name
-        if (!parsed.references.has(n.local) && !parsed.calls.some((c) => c.name === n.local)) {
+        if (!parsed.references.has(n.local) && !callNames.has(n.local)) {
           const isTestFile = isTest;
           // Import-as-probe (FP-13): an unused import inside try/except
           // exists to test whether the dependency is installed (Django's
