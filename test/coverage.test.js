@@ -20,6 +20,7 @@ const { scan } = require('../src/index');
 const {
   parseCoverageXml, parseLcov, parseCoverage, mergeCoverage,
   coverageForSymbol, coverageForSymbolBody, coverageForFunction,
+  coverageCorroboratesDead,
 } = require('../src/coverage');
 
 const ROOT = path.join(__dirname, '..');
@@ -457,6 +458,71 @@ test('coverage: body-line coverage excludes the definition line', () => {
   assert.equal(coverageForSymbolBody(null, app, 1, 5), null);
 });
 
+// --- 0%-coverage corroboration (evidence only, never a grade change) ---
+
+test('coverage: coverageCorroboratesDead reads the function record first, then the reported body lines', () => {
+  // _one (line 1) and _outer (lines 4-8) have 0-hit records; _inner
+  // (lines 6-7) ran twice, so its lines are covered.
+  const dir = oneLineApp();
+  write(dir, 'lcov.info', lcovFn({ oneHits: 0, outerHits: 0, innerHits: 2 }));
+  const cov = parseLcov(dir);
+  const app = path.join(dir, 'app.py');
+  // A 0-hit record corroborates even a one-line definition, and the
+  // record is authoritative: _outer is corroborated even though its
+  // nested definition's lines are covered.
+  assert.equal(coverageCorroboratesDead(cov, app, '_one', 1, 1), true);
+  assert.equal(coverageCorroboratesDead(cov, app, '_outer', 4, 8), true);
+  // A record with hits means the function ran: no corroboration.
+  assert.equal(coverageCorroboratesDead(cov, app, '_inner', 6, 7), false);
+  // No coverage, no file in the report, no such function: no signal.
+  assert.equal(coverageCorroboratesDead(null, app, '_one', 1, 1), false);
+  assert.equal(coverageCorroboratesDead(cov, path.join(dir, 'nope.py'), '_one', 1, 1), false);
+  assert.equal(coverageCorroboratesDead(cov, app, 'nope', 1, 1), false);
+  // The same shape in Cobertura.
+  const dir2 = oneLineApp();
+  write(dir2, 'coverage.xml', coberturaFn({ oneHits: 0, outerHits: 0, innerHits: 2 }));
+  const cov2 = parseCoverageXml(dir2);
+  const app2 = path.join(dir2, 'app.py');
+  assert.equal(coverageCorroboratesDead(cov2, app2, '_one', 1, 1), true);
+  assert.equal(coverageCorroboratesDead(cov2, app2, '_outer', 4, 8), true);
+  assert.equal(coverageCorroboratesDead(cov2, app2, '_inner', 6, 7), false);
+  // A record with hits never corroborates, even for the one-liner.
+  const dir3 = oneLineApp();
+  write(dir3, 'lcov.info', lcovFn({ oneHits: 3, outerHits: 0, innerHits: 0 }));
+  const cov3 = parseLcov(dir3);
+  assert.equal(coverageCorroboratesDead(cov3, path.join(dir3, 'app.py'), '_one', 1, 1), false);
+});
+
+test('coverage: coverageCorroboratesDead needs reported body lines — absence is not a signal', () => {
+  const dir = appDir();
+  // No function records at all: only the body-line check applies.
+  write(dir, 'lcov.info', lcovInfo({ deadBodyHits: false }));
+  const cov = parseLcov(dir);
+  const app = path.join(dir, 'app.py');
+  // _dead body lines 6-7 are reported and 0-hit: corroborated.
+  assert.equal(coverageCorroboratesDead(cov, app, '_dead', 5, 7), true);
+  // A one-line definition has no body lines and no record: no signal.
+  assert.equal(coverageCorroboratesDead(cov, app, 'live_fn', 1, 2), false);
+  // The same file, but the report lists only the def line — the body
+  // lines were never instrumented, so 0% would be a claim about
+  // absence, not about execution.
+  const dir2 = appDir();
+  write(dir2, 'lcov.info', 'TN:\nSF:app.py\nDA:1,1\nDA:2,1\nDA:5,1\nend_of_record\n');
+  assert.equal(coverageCorroboratesDead(parseLcov(dir2), path.join(dir2, 'app.py'), '_dead', 5, 7), false);
+  // A hand-built map without allLines cannot prove the body was
+  // reported either: no corroboration.
+  const hand = new Map([[app, { linesTotal: 2, linesCovered: 0, pct: 0, coveredLines: new Set(), source: 'lcov' }]]);
+  assert.equal(coverageCorroboratesDead(hand, app, '_dead', 5, 7), false);
+  // Merged runs take the max hits: 0 + 0 corroborates, 0 + 4 does not.
+  const dir3 = appDir();
+  write(dir3, 'runA.info', 'TN:\nSF:app.py\nFN:5,_dead\nFNDA:0,_dead\nDA:5,1\nDA:6,0\nend_of_record\n');
+  write(dir3, 'runB.info', 'TN:\nSF:app.py\nFN:5,_dead\nFNDA:4,_dead\nDA:5,1\nDA:6,1\nend_of_record\n');
+  const mergedZero = mergeCoverage([parseLcov(dir3, 'runA.info'), parseLcov(dir3, 'runA.info')]);
+  assert.equal(coverageCorroboratesDead(mergedZero, path.join(dir3, 'app.py'), '_dead', 5, 7), true);
+  const mergedRan = mergeCoverage([parseLcov(dir3, 'runA.info'), parseLcov(dir3, 'runB.info')]);
+  assert.equal(coverageCorroboratesDead(mergedRan, path.join(dir3, 'app.py'), '_dead', 5, 7), false);
+});
+
 // --- grade rule ---
 
 test('coverage: covered body lines demote SAFE to REVIEW (Cobertura + lcov)', () => {
@@ -484,6 +550,77 @@ test('coverage: uncovered body lines stay SAFE — the def line alone never demo
     // _dead is still provably dead.
     assert.equal(bySymbol(f, 'app.py', '_dead').grade, 'SAFE', `${name}: uncovered body stays SAFE`);
   }
+});
+
+test('coverage: a SAFE finding with 0% body coverage carries coverageCorroborated (evidence only)', () => {
+  // Without function records: the body lines are reported 0-hit.
+  for (const [name, content] of [['coverage.xml', coberturaXml({ deadBodyHits: false })], ['lcov.info', lcovInfo({ deadBodyHits: false })]]) {
+    const dir = appDir();
+    write(dir, name, content);
+    const dead = bySymbol(scan(dir, {}).findings, 'app.py', '_dead');
+    assert.equal(dead.grade, 'SAFE', `${name}: corroboration never changes the grade`);
+    assert.equal(dead.evidence.coverageCorroborated, true, `${name}: 0% body coverage corroborates`);
+    assert.match(dead.reason, /coverage corroborates: 0% of its body ran in the covered runs/);
+  }
+  // With a 0-hit function record: the one-liner is corroborated too.
+  for (const [name, content] of [['lcov.info', lcovFn({ oneHits: 0, outerHits: 0, innerHits: 0 })], ['coverage.xml', coberturaFn({ oneHits: 0, outerHits: 0, innerHits: 0 })]]) {
+    const dir = oneLineApp();
+    write(dir, name, content);
+    const f = scan(dir, {}).findings;
+    const one = bySymbol(f, 'app.py', '_one');
+    assert.equal(one.grade, 'SAFE');
+    assert.equal(one.evidence.coverageCorroborated, true, `${name}: a 0-hit record corroborates a one-line definition`);
+    assert.match(one.reason, /coverage corroborates/);
+    assert.equal(bySymbol(f, 'app.py', '_outer').evidence.coverageCorroborated, true);
+  }
+  // No coverage file at all: SAFE, but nothing corroborates it.
+  const bare = appDir();
+  const bareDead = bySymbol(scan(bare, {}).findings, 'app.py', '_dead');
+  assert.equal(bareDead.grade, 'SAFE');
+  assert.equal(bareDead.evidence.coverageCorroborated, undefined);
+  assert.doesNotMatch(bareDead.reason, /coverage corroborates/);
+  // A covered body demotes to REVIEW and carries no corroboration.
+  for (const [name, content] of [['coverage.xml', coberturaXml({ deadBodyHits: true })], ['lcov.info', lcovInfo({ deadBodyHits: true })]]) {
+    const dir = appDir();
+    write(dir, name, content);
+    const dead = bySymbol(scan(dir, {}).findings, 'app.py', '_dead');
+    assert.equal(dead.grade, 'REVIEW', `${name}: covered body demotes`);
+    assert.equal(dead.evidence.coverageCorroborated, undefined);
+  }
+  // Body lines the report never mentions: SAFE, no corroboration —
+  // absence of instrumentation is not evidence of non-execution.
+  const partial = appDir();
+  write(partial, 'lcov.info', 'TN:\nSF:app.py\nDA:1,1\nDA:2,1\nDA:5,1\nend_of_record\n');
+  const partialDead = bySymbol(scan(partial, {}).findings, 'app.py', '_dead');
+  assert.equal(partialDead.grade, 'SAFE');
+  assert.equal(partialDead.evidence.coverageCorroborated, undefined);
+});
+
+test('coverage: a SAFE dead file with 0% coverage carries coverageCorroborated', () => {
+  const zero = `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="dead" filename="dead.py" line-rate="0"><lines>
+<line number="1" hits="0"/>
+<line number="2" hits="0"/>
+<line number="3" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-file-corr-'));
+  write(dir, 'dead.py', 'def orphan():\n    x = 1\n    return x\n');
+  write(dir, 'main.py', 'print("entry")\n');
+  write(dir, 'coverage.xml', zero);
+  const fileFinding = scan(dir, {}).findings.find((x) => x.category === 'file' && x.file.endsWith('dead.py'));
+  assert.equal(fileFinding.grade, 'SAFE');
+  assert.equal(fileFinding.evidence.coverageCorroborated, true);
+  assert.match(fileFinding.reason, /coverage corroborates: 0% of its lines ran in the covered runs/);
+  // Without coverage the same file is SAFE with no corroboration.
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-file-corr2-'));
+  write(dir2, 'dead.py', 'def orphan():\n    x = 1\n    return x\n');
+  write(dir2, 'main.py', 'print("entry")\n');
+  const bare = scan(dir2, {}).findings.find((x) => x.category === 'file' && x.file.endsWith('dead.py'));
+  assert.equal(bare.grade, 'SAFE');
+  assert.equal(bare.evidence.coverageCorroborated, undefined);
 });
 
 test('coverage: --no-coverage ignores the file, explicit --coverage reads it', () => {
@@ -675,6 +812,59 @@ test('coverage: a one-line Java private method is demoted by its Cobertura metho
   const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-java3-'));
   write(dir3, 'App.java', 'public class App {\n    public static void main(String[] args) {\n        System.out.println("entry");\n    }\n    private int _one() { return 1; }\n}\n');
   assert.equal(scan(dir3, { javaSafe: true }).findings.find((x) => x.file.endsWith('App.java') && x.symbol === '_one').grade, 'SAFE');
+});
+
+test('coverage: Java fields and one-line methods carry corroboration only when the signal exists', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-java-corr-'));
+  write(dir, 'App.java', 'public class App {\n    public static void main(String[] args) {\n        System.out.println("entry");\n    }\n    private static int[] _deadArr = {\n        1,\n        2\n    };\n    private int _deadField = 5;\n    private int _one() { return 1; }\n}\n');
+  // Lines 2-3 (main) hit; every other reported line 0-hit. The _one
+  // method record says 0 hits; fields carry no function record.
+  write(dir, 'coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="App" filename="App.java" line-rate="0.5"><methods>
+<method name="main" signature="main(java.lang.String[])" line-rate="1"><lines>
+<line number="2" hits="1"/>
+<line number="3" hits="1"/>
+</lines></method>
+<method name="_one" signature="_one()" line-rate="0"><lines>
+<line number="10" hits="0"/>
+</lines></method>
+</methods><lines>
+<line number="1" hits="1"/>
+<line number="2" hits="1"/>
+<line number="3" hits="1"/>
+<line number="4" hits="0"/>
+<line number="5" hits="0"/>
+<line number="6" hits="0"/>
+<line number="7" hits="0"/>
+<line number="8" hits="0"/>
+<line number="9" hits="0"/>
+<line number="10" hits="0"/>
+<line number="11" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  const f = scan(dir, { javaSafe: true }).findings;
+  const bySym = (s) => f.find((x) => x.file.endsWith('App.java') && x.symbol === s);
+  // The multi-line field's initializer lines (6-8) are reported 0-hit.
+  assert.equal(bySym('_deadArr').grade, 'SAFE');
+  assert.equal(bySym('_deadArr').evidence.coverageCorroborated, true);
+  assert.match(bySym('_deadArr').reason, /coverage corroborates/);
+  // The one-line field's range is only its definition line, which
+  // executes at class load and proves nothing either way.
+  assert.equal(bySym('_deadField').grade, 'SAFE');
+  assert.equal(bySym('_deadField').evidence.coverageCorroborated, undefined);
+  // The one-line method is corroborated through its 0-hit record.
+  assert.equal(bySym('_one').grade, 'SAFE');
+  assert.equal(bySym('_one').evidence.coverageCorroborated, true);
+  // With the Java SAFE gate off, the same findings grade REVIEW and
+  // carry no corroboration — the flag belongs to SAFE findings only.
+  const gated = scan(dir, {}).findings;
+  const gatedBySym = (s) => gated.find((x) => x.file.endsWith('App.java') && x.symbol === s);
+  assert.equal(gatedBySym('_deadArr').grade, 'REVIEW');
+  assert.equal(gatedBySym('_deadArr').evidence.coverageCorroborated, undefined);
+  assert.equal(gatedBySym('_one').grade, 'REVIEW');
+  assert.equal(gatedBySym('_one').evidence.coverageCorroborated, undefined);
 });
 
 // --- CLI wiring ---

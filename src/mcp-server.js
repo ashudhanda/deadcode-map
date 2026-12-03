@@ -75,6 +75,7 @@ function findingSummary(f) {
       stringRefs: ev.stringRefs,
       exported: ev.exported,
       coveragePct: ev.coveragePct,
+      coverageCorroborated: ev.coverageCorroborated,
       gitAgeDays: ev.gitAgeDays,
       gitLastCommit: ev.gitLastCommit,
       gitCommits: ev.gitCommits,

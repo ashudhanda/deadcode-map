@@ -127,6 +127,7 @@ function toSarifReport(root, findings) {
         callers: ev.callers ?? null,
         gitAgeDays: ev.gitAgeDays ?? null,
         coveragePct: ev.coveragePct ?? null,
+        coverageCorroborated: ev.coverageCorroborated ?? null,
       },
     });
   }

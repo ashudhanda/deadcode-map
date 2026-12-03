@@ -466,4 +466,45 @@ function coverageForFunction(coverage, file, name, startLine, endLine) {
   return null;
 }
 
-module.exports = { parseCoverageXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody, coverageForFunction };
+/**
+ * 0%-coverage corroboration for one definition: true when the coverage
+ * report says this definition's body never ran — a second, independent
+ * "nobody runs this" observation next to the static 0-references
+ * evidence. Evidence only, NEVER a grade change: stale or partial
+ * coverage (a unit-only run, a report from an older revision) can
+ * show 0% for live code, so a corroborated SAFE stays SAFE and an
+ * uncorroborated SAFE is no weaker for it. Triage and --prove can
+ * rank corroborated SAFEs first.
+ *
+ * The signal is the one coverageDemotionReason uses, read the other
+ * way round: when the report names the function, its hit count is
+ * authoritative — 0 hits corroborates (so a one-line definition
+ * becomes corroborable), any hit means it ran and does not
+ * corroborate. Without a function record, the body lines must be
+ * reported in the file's line set and none of them covered; body
+ * lines the report never mentions are no signal at all — a partially
+ * instrumented file must not corroborate by absence. The definition
+ * line itself never counts: it executes when the module is imported
+ * or the class loads, so its hit count proves nothing either way
+ * (a one-line field, whose range is only its definition line, is
+ * therefore never corroborated). Returns false when there is no
+ * coverage, the file is not in the report, or the report carries no
+ * usable signal for this definition.
+ */
+function coverageCorroboratesDead(coverage, file, name, startLine, endLine) {
+  if (!coverage) return false;
+  const entry = coverage.get(path.resolve(file));
+  if (!entry) return false;
+  const fnCov = coverageForFunction(coverage, file, name, startLine, endLine);
+  if (fnCov) return fnCov.hits === 0;
+  if (!entry.allLines) return false;
+  let reported = 0;
+  for (let ln = startLine + 1; ln <= endLine; ln++) {
+    if (!entry.allLines.has(ln)) continue;
+    reported += 1;
+    if (entry.coveredLines.has(ln)) return false;
+  }
+  return reported > 0;
+}
+
+module.exports = { parseCoverageXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead };

@@ -19,7 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { depMentionRegExp } = require('./graph');
-const { coverageForSymbol, coverageForSymbolBody, coverageForFunction } = require('./coverage');
+const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
 const { loadFrameworks, frameworkKeepFile, frameworkKeepSymbol, collectFrameworkClassAnnotations } = require('./rules/frameworks');
@@ -51,6 +51,24 @@ function coverageDemotionReason(coverage, file, def) {
   }
   return null;
 }
+
+// Attach 0%-coverage corroboration to a SAFE finding: the evidence
+// flag `coverageCorroborated: true` plus a reason suffix, so the
+// second "nobody runs this" observation is visible in text output,
+// the map, SARIF and MCP, and machine-readable in JSON. Evidence
+// only — the grade never changes, and a finding without the flag is
+// no weaker for it (stale or partial coverage can show 0% for live
+// code). `corroborated` is the boolean for this finding kind;
+// `suffix` is its reason text. Used inside gradeFindings, next to
+// withCascade.
+const withCorroboration = (finding, corroborated, suffix) => {
+  if (!corroborated) return finding;
+  finding.evidence = { ...finding.evidence, coverageCorroborated: true };
+  finding.reason = `${finding.reason}${suffix}`;
+  return finding;
+};
+const CORROBORATED_SYMBOL_SUFFIX = ' — coverage corroborates: 0% of its body ran in the covered runs';
+const CORROBORATED_FILE_SUFFIX = ' — coverage corroborates: 0% of its lines ran in the covered runs';
 
 // `.e2e-spec.` is the NestJS / vitest end-to-end marker (each sample
 // runs `e2e/**/*.e2e-spec.ts` via its own vitest.config.e2e.mts): a
@@ -723,7 +741,12 @@ function gradeFindings(ctx) {
           // or stale coverage data) — REVIEW, never SAFE.
           const covered = covFile && covFile.pct > 0;
           const grade = kind === 'library' || covered ? 'REVIEW' : 'SAFE';
-          const finding = {
+          // A file with 0% coverage is corroborated dead by a second,
+          // independent observation (no importers AND nothing ran it
+          // in the covered runs) — evidence only, the grade stays
+          // SAFE and the flag is the same one symbol findings carry.
+          const fileCorroborated = grade === 'SAFE' && covFile && covFile.linesTotal > 0 && covFile.pct === 0;
+          const finding = withCorroboration({
             category: 'file', file: rel, symbol: null, grade,
             startLine: 1, endLine: null, size: info.size,
             reason: kind === 'library'
@@ -733,7 +756,7 @@ function gradeFindings(ctx) {
                 : 'no importers, not an entry point, not referenced by name anywhere',
             evidence: { importers: 0, reachable: false, stringRefs: [], ...evidenceBase },
             deleteDiff: `delete ${rel} (${info.size} bytes)`,
-          };
+          }, fileCorroborated, CORROBORATED_FILE_SUFFIX);
           if (iteration > 1 && grade === 'SAFE') {
             const via = [...new Set([
               ...[...(importers.get(file) || new Set())].filter((f) => deadFiles.has(f)).map((f) => relOf(f)),
@@ -1658,7 +1681,11 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${fieldBodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
             continue;
           }
-          add(withCascade({ ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('private field, never read or written, 0 string mentions') }));
+          const fieldFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('private field, never read or written, 0 string mentions') };
+          // 0%-coverage corroboration, SAFE only: the Java SAFE gate
+          // demotes this to REVIEW when --java-safe is off, and a
+          // REVIEW finding carries no corroboration.
+          add(withCascade(withCorroboration(fieldFinding, fieldFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine), CORROBORATED_SYMBOL_SUFFIX)));
           continue;
         }
         // Private method / constructor: arity-aware liveness.
@@ -1678,7 +1705,11 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: methodCovReason });
           continue;
         }
-        add(withCascade({ ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason(def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions') }));
+        const methodFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason(def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions') };
+        // 0%-coverage corroboration, SAFE only (see the field site
+        // above): a one-line method is corroborable through its
+        // function record, a multi-line one through its body lines.
+        add(withCascade(withCorroboration(methodFinding, methodFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine), CORROBORATED_SYMBOL_SUFFIX)));
         continue;
       }
       if (stringElsewhere.length > 0) {
@@ -1752,7 +1783,13 @@ function gradeFindings(ctx) {
       if (covReason) {
         add({ ...common, grade: 'REVIEW', reason: covReason });
       } else {
-        add(withCascade({ ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : 'unexported, 0 callers, 0 references, 0 string mentions' }));
+        // 0%-coverage corroboration is the missing half of the
+        // coverage signal: coverage used to only ever weaken a
+        // finding (demote SAFE to REVIEW). A SAFE finding whose body
+        // never ran in the covered runs now carries that second
+        // observation as evidence — the grade stays SAFE.
+        const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : 'unexported, 0 callers, 0 references, 0 string mentions' };
+        add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine), CORROBORATED_SYMBOL_SUFFIX)));
       }
     }
 
