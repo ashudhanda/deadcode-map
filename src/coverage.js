@@ -3,12 +3,27 @@
 /**
  * Coverage evidence from Cobertura coverage.xml or lcov.info files,
  * if any exist. Maps file -> { linesCovered, linesTotal, pct,
- * coveredLines:Set<number>, allLines:Set<number>, source }.
+ * coveredLines:Set<number>, allLines:Set<number>, source,
+ * functions:Map<string, { name, line, hits }> }.
  * `allLines` is every line number a report mentions for the file
  * (covered or not); it exists so several runs can be merged exactly —
  * the merged total is the size of the union of reported lines, not a
  * guess from per-run totals. Pure regex / line parsing — no XML
  * dependency.
+ *
+ * `functions` is the report's own per-function record, keyed
+ * "<line>:<name>": lcov `FN:<line>,<name>` paired with
+ * `FNDA:<hits>,<name>`, and Cobertura `<method name="...">` with the
+ * hits summed over its own `<line>` elements (lines of a nested
+ * definition inside the method belong to the nested method, not
+ * this one) and the line taken as the method's `line` attribute
+ * when present, else its first reported line. A function record is
+ * exact identity where line ranges are approximate: it demotes a
+ * one-line definition the body-line check cannot see, and it is
+ * authoritative when present — a nested definition or decorator
+ * sharing the line range can no longer demote the outer definition.
+ * Merging takes the max hits per function, like the union of covered
+ * lines.
  *
  * Merging: `parseCoverage` accepts one file, one directory, or a list
  * of either. Several runs merge by union of covered lines per file
@@ -41,24 +56,92 @@ function parseCoverageXml(root, explicitPath) {
   while ((m = classRe.exec(xml)) !== null) {
     const filename = m[1];
     const body = m[2];
+    // Per-function records first: <method name="foo"> with its own
+    // <line> elements. The line is the method's `line` attribute
+    // when the producer gives one (JaCoCo), else the first line the
+    // method reports (the definition line in Cobertura output). Hits
+    // count only the method's OWN lines: a nested definition's lines
+    // belong to the nested method, not the outer one, so an outer
+    // method is not demoted by its nested definition's execution —
+    // the same exact identity lcov FNDA gives. A method with no
+    // lines carries no identity and is skipped. The method blocks
+    // are then stripped before the class-level line count — real
+    // Cobertura output lists each line twice (once inside its
+    // method, once at class level), and counting both would inflate
+    // linesTotal / linesCovered.
+    const parsedMethods = [];
+    const methodRe = /<method\b([^>]*)>([\s\S]*?)<\/method>/g;
+    let mm;
+    while ((mm = methodRe.exec(body)) !== null) {
+      const nameMatch = /name="([^"]+)"/.exec(mm[1]);
+      if (!nameMatch) continue;
+      const name = nameMatch[1];
+      const methodBody = mm[2];
+      const lineAttr = /line="(\d+)"/.exec(mm[1]);
+      const lines = new Map();
+      const mLineRe = /<line\b[^>]*number="(\d+)"[^>]*hits="(\d+)"[^>]*\/?>/g;
+      let mlm;
+      while ((mlm = mLineRe.exec(methodBody)) !== null) {
+        lines.set(parseInt(mlm[1], 10), parseInt(mlm[2], 10));
+      }
+      if (lines.size === 0) continue;
+      const sorted = [...lines.keys()].sort((a, b) => a - b);
+      parsedMethods.push({
+        name,
+        line: lineAttr ? parseInt(lineAttr[1], 10) : sorted[0],
+        lastLine: sorted[sorted.length - 1],
+        lines,
+      });
+    }
+    const functions = new Map();
+    for (const m of parsedMethods) {
+      // Lines of a method nested inside this one (a definition whose
+      // range sits inside this method's range) are the nested
+      // method's own — executing them proves the nested function ran,
+      // not this one.
+      const nestedLines = new Set();
+      for (const n of parsedMethods) {
+        if (n === m) continue;
+        if (n.line > m.line && n.lastLine <= m.lastLine) {
+          for (const ln of n.lines.keys()) nestedLines.add(ln);
+        }
+      }
+      let hits = 0;
+      for (const [ln, h] of m.lines) if (!nestedLines.has(ln)) hits += h;
+      functions.set(`${m.line}:${m.name}`, { name: m.name, line: m.line, hits });
+    }
     const covered = new Set();
     const allLines = new Set();
     let total = 0;
     let hit = 0;
     const lineRe = /<line\b[^>]*number="(\d+)"[^>]*hits="(\d+)"[^>]*\/?>/g;
     let lm;
-    while ((lm = lineRe.exec(body)) !== null) {
+    const bodyWithoutMethods = body.replace(/<method\b[^>]*>[\s\S]*?<\/method>/g, '');
+    while ((lm = lineRe.exec(bodyWithoutMethods)) !== null) {
       total += 1;
       const ln = parseInt(lm[1], 10);
       allLines.add(ln);
       const hits = parseInt(lm[2], 10);
       if (hits > 0) { hit += 1; covered.add(ln); }
     }
+    if (total === 0) {
+      // No class-level lines at all: a producer that lists lines
+      // only inside its methods. Count those instead of dropping
+      // the file (the pre-method behaviour).
+      lineRe.lastIndex = 0;
+      while ((lm = lineRe.exec(body)) !== null) {
+        total += 1;
+        const ln = parseInt(lm[1], 10);
+        allLines.add(ln);
+        const hits = parseInt(lm[2], 10);
+        if (hits > 0) { hit += 1; covered.add(ln); }
+      }
+    }
     if (total > 0) {
       byFile.set(path.resolve(root, filename), {
         linesTotal: total, linesCovered: hit,
         pct: Math.round((hit / total) * 100), coveredLines: covered,
-        allLines, source: 'cobertura',
+        allLines, source: 'cobertura', functions,
       });
     }
   }
@@ -69,12 +152,18 @@ function parseCoverageXml(root, explicitPath) {
  * lcov format (jest, vitest, coverage.py via lcov export, gcov):
  *   TN:<test name>
  *   SF:<source file path, absolute or relative to the repo root>
+ *   FN:<line number>,<function name>
+ *   FNDA:<hit count>,<function name>
  *   DA:<line number>,<hit count>[,<checksum>]
  *   end_of_record
  * A file contributes one record; DA lines are counted per record, so a
  * repeated SF block for the same file overwrites the previous one.
- * Paths that do not resolve under the scanned root are kept as-is —
- * they simply never match a scanned file, which is fail-open.
+ * FN/FNDA pairs are matched in order per name, so two functions with
+ * the same name at different lines each keep their own hit count; an
+ * FNDA with no matching FN, or an FN with no FNDA, carries no usable
+ * identity and is dropped. Paths that do not resolve under the scanned
+ * root are kept as-is — they simply never match a scanned file, which
+ * is fail-open.
  */
 function parseLcov(root, explicitPath) {
   const candidates = explicitPath ? [path.resolve(root, explicitPath)] : [
@@ -88,13 +177,29 @@ function parseLcov(root, explicitPath) {
   try { content = fs.readFileSync(lcovPath, 'utf8'); } catch (_) { return null; }
 
   const byFile = new Map();
-  let current = null; // { file, covered:Set, allLines:Set, total, hit }
+  let current = null; // { file, covered:Set, allLines:Set, total, hit, fns:[{name,line}], fnda:[{name,hits}] }
   const flush = () => {
     if (current && current.total > 0) {
+      // Pair each FNDA with the earliest unmatched FN of the same
+      // name, in file order — the lcov producer emits one FN/FNDA
+      // pair per function, in the same order.
+      const functions = new Map();
+      const fnQueue = new Map();
+      for (const fn of current.fns) {
+        if (!fnQueue.has(fn.name)) fnQueue.set(fn.name, []);
+        fnQueue.get(fn.name).push(fn);
+      }
+      for (const fnda of current.fnda) {
+        const queue = fnQueue.get(fnda.name);
+        if (!queue || queue.length === 0) continue;
+        const fn = queue.shift();
+        functions.set(`${fn.line}:${fn.name}`, { name: fn.name, line: fn.line, hits: fnda.hits });
+      }
       byFile.set(current.file, {
         linesTotal: current.total, linesCovered: current.hit,
         pct: Math.round((current.hit / current.total) * 100),
         coveredLines: current.covered, allLines: current.allLines, source: 'lcov',
+        functions,
       });
     }
     current = null;
@@ -104,7 +209,19 @@ function parseLcov(root, explicitPath) {
       flush();
       const raw = line.slice(3).trim();
       const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
-      current = { file: abs, covered: new Set(), allLines: new Set(), total: 0, hit: 0 };
+      current = { file: abs, covered: new Set(), allLines: new Set(), total: 0, hit: 0, fns: [], fnda: [] };
+    } else if (line.startsWith('FN:') && current) {
+      const rest = line.slice(3);
+      const comma = rest.indexOf(',');
+      const ln = parseInt(rest.slice(0, comma), 10);
+      const name = rest.slice(comma + 1).trim();
+      if (!Number.isNaN(ln) && name) current.fns.push({ name, line: ln });
+    } else if (line.startsWith('FNDA:') && current) {
+      const rest = line.slice(5);
+      const comma = rest.indexOf(',');
+      const hits = parseInt(rest.slice(0, comma), 10);
+      const name = rest.slice(comma + 1).trim();
+      if (!Number.isNaN(hits) && name) current.fnda.push({ name, hits });
     } else if (line.startsWith('DA:') && current) {
       const parts = line.slice(3).split(',');
       const ln = parseInt(parts[0], 10);
@@ -130,8 +247,11 @@ function parseLcov(root, explicitPath) {
  * (a hand-built map), its total falls back to the largest per-run
  * total for that file. `source` keeps a single shared source
  * ('cobertura' / 'lcov') and becomes 'merged' when the runs disagree.
- * Null / empty maps are skipped. Returns null when nothing merges.
- * Merging is idempotent: merging a map with itself changes nothing.
+ * Per-function records merge the same way: a function counts as
+ * executed when ANY run executed it, so hits take the max per
+ * function. Null / empty maps are skipped. Returns null when nothing
+ * merges. Merging is idempotent: merging a map with itself changes
+ * nothing.
  */
 function mergeCoverage(maps) {
   const merged = new Map();
@@ -145,10 +265,19 @@ function mergeCoverage(maps) {
           pct: entry.pct, coveredLines: new Set(entry.coveredLines || []),
           allLines: entry.allLines ? new Set(entry.allLines) : null,
           source: entry.source || null,
+          functions: entry.functions ? new Map(entry.functions) : undefined,
         });
         continue;
       }
       const covered = new Set([...prev.coveredLines, ...(entry.coveredLines || [])]);
+      let functions = prev.functions || null;
+      if (entry.functions) {
+        functions = new Map(prev.functions || []);
+        for (const [key, rec] of entry.functions) {
+          const old = functions.get(key);
+          functions.set(key, old ? { name: rec.name, line: rec.line, hits: Math.max(old.hits, rec.hits) } : { ...rec });
+        }
+      }
       let total;
       let allLines = null;
       if (prev.allLines && entry.allLines) {
@@ -166,6 +295,7 @@ function mergeCoverage(maps) {
         pct: total > 0 ? Math.round((covered.size / total) * 100) : 0,
         coveredLines: covered, allLines,
         source: sources.size === 1 ? [...sources][0] : 'merged',
+        functions,
       });
     }
   }
@@ -305,4 +435,35 @@ function coverageForSymbolBody(coverage, file, startLine, endLine) {
   return { pct: Math.round((hit / total) * 100), linesTotal: total, linesCovered: hit, source: entry.source || null };
 }
 
-module.exports = { parseCoverageXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody };
+/**
+ * Exact function-hit identity for one definition: the coverage
+ * report's own per-function record (lcov `FN:` / `FNDA:` or
+ * Cobertura `<method>`), matched by (name, definition line). When
+ * the line does not match exactly, a record is still accepted when
+ * it is the only record with that name in the file and its line
+ * falls inside the definition's range (or just above it, where a
+ * decorator sits) — some producers number the first body line
+ * instead of the definition line. Returns { hits, line, source } or
+ * null when the file has no coverage data or no record names this
+ * function, so callers fall back to the body-line check.
+ */
+function coverageForFunction(coverage, file, name, startLine, endLine) {
+  if (!coverage) return null;
+  const entry = coverage.get(path.resolve(file));
+  if (!entry || !entry.functions) return null;
+  const exact = entry.functions.get(`${startLine}:${name}`);
+  if (exact) return { hits: exact.hits, line: exact.line, source: entry.source || null };
+  let only = null;
+  let count = 0;
+  for (const rec of entry.functions.values()) {
+    if (rec.name !== name) continue;
+    count += 1;
+    only = rec;
+  }
+  if (count === 1 && only.line >= startLine - 2 && only.line <= endLine) {
+    return { hits: only.hits, line: only.line, source: entry.source || null };
+  }
+  return null;
+}
+
+module.exports = { parseCoverageXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody, coverageForFunction };

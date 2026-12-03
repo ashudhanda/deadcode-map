@@ -19,11 +19,38 @@
 const fs = require('fs');
 const path = require('path');
 const { depMentionRegExp } = require('./graph');
-const { coverageForSymbol, coverageForSymbolBody } = require('./coverage');
+const { coverageForSymbol, coverageForSymbolBody, coverageForFunction } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
 const { loadFrameworks, frameworkKeepFile, frameworkKeepSymbol, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
+
+/**
+ * Coverage demotion reason for one definition, or null when coverage
+ * does not show it executed. When the coverage report names this
+ * exact function (lcov FN:/FNDA: or Cobertura <method>), its hit
+ * count is authoritative: it demotes a one-line definition the
+ * body-line check cannot see, and it stops a nested definition or
+ * decorator sharing the line range from demoting the outer
+ * definition. Without a function record, the body-line check applies
+ * as before. Coverage can only demote SAFE to REVIEW, never promote.
+ * Fields have no function record, so their call site keeps the
+ * body-line check inline instead of using this helper.
+ */
+function coverageDemotionReason(coverage, file, def) {
+  if (!coverage) return null;
+  const fnCov = coverageForFunction(coverage, file, def.name, def.startLine, def.endLine);
+  if (fnCov) {
+    return fnCov.hits > 0
+      ? `0 static callers, but coverage records show this function was executed (${fnCov.hits} hit${fnCov.hits === 1 ? '' : 's'}) — something executes it, likely dynamically or via a framework`
+      : null;
+  }
+  const bodyCov = coverageForSymbolBody(coverage, file, def.startLine, def.endLine);
+  if (bodyCov && bodyCov.pct > 0) {
+    return `0 static callers, but ${bodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework`;
+  }
+  return null;
+}
 
 // `.e2e-spec.` is the NestJS / vitest end-to-end marker (each sample
 // runs `e2e/**/*.e2e-spec.ts` via its own vitest.config.e2e.mts): a
@@ -1640,14 +1667,15 @@ function gradeFindings(ctx) {
           continue;
         }
         if (javaArityIsLive(def)) continue; // called from live code: no finding
-        // Coverage demotion (batch 27): same rule as the generic path
-        // — a private method whose body lines were executed is not
-        // provably dead (tests, framework dispatch, dynamic calls the
-        // graph cannot see). One-line methods have no body lines and
-        // are never demoted.
-        const methodBodyCov = coverage ? coverageForSymbolBody(coverage, file, def.startLine, def.endLine) : null;
-        if (methodBodyCov && methodBodyCov.pct > 0) {
-          add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${methodBodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
+        // Coverage demotion (batch 27, function records batch 35):
+        // same rule as the generic path — a private method whose body
+        // lines were executed is not provably dead (tests, framework
+        // dispatch, dynamic calls the graph cannot see). A one-line
+        // method has no body lines, so only its function record can
+        // demote it.
+        const methodCovReason = coverageDemotionReason(coverage, file, def);
+        if (methodCovReason) {
+          add({ ...common, grade: 'REVIEW', reason: methodCovReason });
           continue;
         }
         add(withCascade({ ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason(def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions') }));
@@ -1713,16 +1741,16 @@ function gradeFindings(ctx) {
       // provably dead. Coverage can only demote SAFE to REVIEW, never
       // promote: stale or partial coverage data can add REVIEWs, never
       // false SAFEs. The check uses body lines only
-      // (coverageForSymbolBody): a `def` / `function` / `class` line
-      // executes when its module is imported, so counting it would
-      // demote every function in an imported module. One-line
-      // definitions have no body lines and are never demoted on
-      // coverage.
-      const bodyCov = coverage
-        ? coverageForSymbolBody(coverage, file, def.startLine, def.endLine)
-        : null;
-      if (bodyCov && bodyCov.pct > 0) {
-        add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${bodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
+      // (coverageForSymbolBody) when the report carries no record for
+      // this function — a `def` / `function` / `class` line executes
+      // when its module is imported, so counting it would demote every
+      // function in an imported module. When the report does name the
+      // function, its hit count decides instead: a one-line definition
+      // becomes demotable, and a nested definition sharing the range
+      // no longer demotes the outer one (see coverageDemotionReason).
+      const covReason = coverageDemotionReason(coverage, file, def);
+      if (covReason) {
+        add({ ...common, grade: 'REVIEW', reason: covReason });
       } else {
         add(withCascade({ ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : 'unexported, 0 callers, 0 references, 0 string mentions' }));
       }

@@ -19,7 +19,7 @@ const { spawnSync } = require('node:child_process');
 const { scan } = require('../src/index');
 const {
   parseCoverageXml, parseLcov, parseCoverage, mergeCoverage,
-  coverageForSymbol, coverageForSymbolBody,
+  coverageForSymbol, coverageForSymbolBody, coverageForFunction,
 } = require('../src/coverage');
 
 const ROOT = path.join(__dirname, '..');
@@ -283,6 +283,166 @@ test('coverage: parseCoverage prefers XML, explicit path wins, unknown extension
   assert.equal(parseCoverage(dir, 'missing.info'), null);
 });
 
+test('coverage: lcov FN/FNDA records parse to per-function hits', () => {
+  const dir = appDir();
+  write(dir, 'lcov.info', `TN:
+SF:app.py
+FN:1,live_fn
+FNDA:2,live_fn
+FN:1,helper
+FNDA:3,helper
+FN:5,helper
+FNDA:0,helper
+FN:5,_dead
+FNDA:0,_dead
+FNDA:9,ghost
+FN:6,orphan
+DA:1,1
+DA:2,1
+DA:5,1
+DA:6,0
+DA:7,0
+end_of_record
+`);
+  const cov = parseLcov(dir);
+  const app = cov.get(path.join(dir, 'app.py'));
+  assert.equal(app.source, 'lcov');
+  // Same-name functions pair in order: the first helper (line 1) gets
+  // 3 hits, the second (line 5) gets 0 — each keeps its own count.
+  assert.deepEqual(app.functions.get('1:live_fn'), { name: 'live_fn', line: 1, hits: 2 });
+  assert.deepEqual(app.functions.get('1:helper'), { name: 'helper', line: 1, hits: 3 });
+  assert.deepEqual(app.functions.get('5:helper'), { name: 'helper', line: 5, hits: 0 });
+  assert.deepEqual(app.functions.get('5:_dead'), { name: '_dead', line: 5, hits: 0 });
+  // An FNDA with no matching FN, and an FN with no FNDA, carry no
+  // usable identity and are dropped — never a hit count of 0 by fiat.
+  assert.equal(app.functions.get('5:ghost'), undefined);
+  assert.equal(app.functions.get('6:orphan'), undefined);
+  assert.equal(app.functions.size, 4);
+});
+
+test('coverage: Cobertura <method> records parse, and method lines are not double-counted', () => {
+  const dir = appDir();
+  // Real Cobertura output lists each line twice — once inside its
+  // method, once at class level. linesTotal must count each line
+  // once (5), not twice (10).
+  write(dir, 'coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="app" filename="app.py" line-rate="0.5"><methods>
+<method name="live_fn" signature="live_fn()" line-rate="1"><lines>
+<line number="1" hits="1"/>
+<line number="2" hits="1"/>
+</lines></method>
+<method name="_dead" signature="_dead()" line-rate="0"><lines>
+<line number="5" hits="0"/>
+<line number="6" hits="0"/>
+<line number="7" hits="0"/>
+</lines></method>
+</methods><lines>
+<line number="1" hits="1"/>
+<line number="2" hits="1"/>
+<line number="5" hits="1"/>
+<line number="6" hits="0"/>
+<line number="7" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  const cov = parseCoverageXml(dir);
+  const app = cov.get(path.join(dir, 'app.py'));
+  assert.equal(app.source, 'cobertura');
+  assert.equal(app.linesTotal, 5);
+  assert.equal(app.linesCovered, 3);
+  assert.equal(app.pct, 60);
+  assert.deepEqual(app.functions.get('1:live_fn'), { name: 'live_fn', line: 1, hits: 2 });
+  assert.deepEqual(app.functions.get('5:_dead'), { name: '_dead', line: 5, hits: 0 });
+  assert.equal(app.functions.size, 2);
+  // A method with no lines carries no identity.
+  const dir2 = appDir();
+  write(dir2, 'coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="app" filename="app.py" line-rate="0.5"><methods>
+<method name="_dead" signature="_dead()" line-rate="0"><lines>
+</lines></method>
+</methods><lines>
+<line number="5" hits="1"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  assert.equal(parseCoverageXml(dir2).get(path.join(dir2, 'app.py')).functions.size, 0);
+});
+
+test('coverage: Cobertura method line attribute wins over the first reported line', () => {
+  const dir = appDir();
+  // JaCoCo-style producers state the method's first line in the
+  // attribute; the <line> elements may start later (first
+  // executable line). The attribute is the definition line.
+  write(dir, 'coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="app" filename="app.py" line-rate="0.5"><methods>
+<method name="_dead" signature="_dead()" line="5" line-rate="0"><lines>
+<line number="6" hits="0"/>
+<line number="7" hits="0"/>
+</lines></method>
+</methods><lines>
+<line number="5" hits="1"/>
+<line number="6" hits="0"/>
+<line number="7" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  const app = parseCoverageXml(dir).get(path.join(dir, 'app.py'));
+  assert.deepEqual(app.functions.get('5:_dead'), { name: '_dead', line: 5, hits: 0 });
+});
+
+test('coverage: coverageForFunction matches by (name, line), with a bounded unique-name fallback', () => {
+  const dir = appDir();
+  write(dir, 'lcov.info', `TN:
+SF:app.py
+FN:1,live_fn
+FNDA:2,live_fn
+FN:1,helper
+FNDA:3,helper
+FN:5,helper
+FNDA:0,helper
+FN:5,_dead
+FNDA:0,_dead
+DA:1,1
+end_of_record
+`);
+  const cov = parseLcov(dir);
+  const app = path.join(dir, 'app.py');
+  assert.deepEqual(coverageForFunction(cov, app, '_dead', 5, 7), { hits: 0, line: 5, source: 'lcov' });
+  // Same name, two records, no exact line: ambiguous, no signal —
+  // the caller falls back to the body-line check.
+  assert.equal(coverageForFunction(cov, app, 'helper', 9, 10), null);
+  // Exact line wins over the fallback even when the name is shared.
+  assert.deepEqual(coverageForFunction(cov, app, 'helper', 1, 2), { hits: 3, line: 1, source: 'lcov' });
+  // Unique name, line off by one (a producer numbering the first
+  // body line): accepted, because it is the only record with that
+  // name and its line falls inside the definition's range.
+  assert.deepEqual(coverageForFunction(cov, app, 'live_fn', 2, 2), { hits: 2, line: 1, source: 'lcov' });
+  // Unique name, line far outside the definition: not the same
+  // function, no signal.
+  assert.equal(coverageForFunction(cov, app, 'live_fn', 20, 22), null);
+  assert.equal(coverageForFunction(cov, app, 'nope', 1, 2), null);
+  assert.equal(coverageForFunction(cov, path.join(dir, 'missing.py'), '_dead', 5, 7), null);
+  assert.equal(coverageForFunction(null, app, '_dead', 5, 7), null);
+});
+
+test('coverage: merging runs takes the max hits per function', () => {
+  const dir = appDir();
+  write(dir, 'runA.info', 'TN:\nSF:app.py\nFN:5,_dead\nFNDA:0,_dead\nDA:5,1\nDA:6,0\nend_of_record\n');
+  write(dir, 'runB.info', 'TN:\nSF:app.py\nFN:5,_dead\nFNDA:4,_dead\nDA:5,1\nDA:6,1\nend_of_record\n');
+  const merged = mergeCoverage([parseLcov(dir, 'runA.info'), parseLcov(dir, 'runB.info')]);
+  const app = merged.get(path.join(dir, 'app.py'));
+  assert.equal(app.functions.get('5:_dead').hits, 4);
+  assert.equal(app.source, 'lcov');
+  // Merging is idempotent for functions too, and a run without
+  // function records does not erase the other run's.
+  assert.equal(mergeCoverage([parseLcov(dir, 'runA.info'), parseLcov(dir, 'runA.info')]).get(path.join(dir, 'app.py')).functions.get('5:_dead').hits, 0);
+  const noFn = new Map([[path.join(dir, 'app.py'), { linesTotal: 2, linesCovered: 1, pct: 50, coveredLines: new Set([5]), source: 'lcov' }]]);
+  assert.equal(mergeCoverage([parseLcov(dir, 'runB.info'), noFn]).get(path.join(dir, 'app.py')).functions.get('5:_dead').hits, 4);
+});
+
 test('coverage: body-line coverage excludes the definition line', () => {
   const dir = appDir();
   write(dir, 'coverage.xml', coberturaXml({ deadBodyHits: false }));
@@ -373,6 +533,148 @@ test('coverage: a one-line definition is never demoted by its covered line', () 
 </classes></package></packages></coverage>
 `);
   assert.equal(bySymbol(scan(dir, {}).findings, 'app.py', '_one').grade, 'SAFE');
+});
+
+// A one-line private function plus a multi-line function whose nested
+// definition's lines are covered — the two holes the function records
+// close: the one-liner has no body lines for the range check, and the
+// outer function is over-demoted by its nested definition's lines.
+function oneLineApp() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-fn-'));
+  write(dir, 'app.py', 'def _one(): return 1\n\n\ndef _outer():\n    x = 1\n    def _inner():\n        return 2\n    return _inner()\n');
+  write(dir, 'main.py', 'print("entry")\n');
+  return dir;
+}
+
+function lcovFn({ oneHits, outerHits, innerHits }) {
+  return `TN:
+SF:app.py
+FN:1,_one
+FNDA:${oneHits},_one
+FN:4,_outer
+FNDA:${outerHits},_outer
+FN:6,_inner
+FNDA:${innerHits},_inner
+DA:1,${oneHits > 0 ? 1 : 0}
+DA:4,${outerHits > 0 ? 1 : 0}
+DA:5,${outerHits > 0 ? 1 : 0}
+DA:6,${innerHits > 0 ? 1 : 0}
+DA:7,${innerHits > 0 ? 1 : 0}
+DA:8,${outerHits > 0 ? 1 : 0}
+end_of_record
+`;
+}
+
+function coberturaFn({ oneHits, outerHits, innerHits }) {
+  const hit = (n) => (n > 0 ? 1 : 0);
+  return `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="app" filename="app.py" line-rate="0.5"><methods>
+<method name="_one" signature="_one()" line-rate="1"><lines>
+<line number="1" hits="${oneHits}"/>
+</lines></method>
+<method name="_outer" signature="_outer()" line-rate="0"><lines>
+<line number="4" hits="${hit(outerHits)}"/>
+<line number="5" hits="${hit(outerHits)}"/>
+<line number="6" hits="${hit(innerHits)}"/>
+<line number="7" hits="${hit(innerHits)}"/>
+<line number="8" hits="${hit(outerHits)}"/>
+</lines></method>
+<method name="_inner" signature="_inner()" line-rate="1"><lines>
+<line number="6" hits="${hit(innerHits)}"/>
+<line number="7" hits="${hit(innerHits)}"/>
+</lines></method>
+</methods><lines>
+<line number="1" hits="${hit(oneHits)}"/>
+<line number="4" hits="${hit(outerHits)}"/>
+<line number="5" hits="${hit(outerHits)}"/>
+<line number="6" hits="${hit(innerHits)}"/>
+<line number="7" hits="${hit(innerHits)}"/>
+<line number="8" hits="${hit(outerHits)}"/>
+</lines></class>
+</classes></package></packages></coverage>
+`;
+}
+
+test('coverage: a one-line definition IS demoted by its function record (lcov + Cobertura)', () => {
+  for (const [name, content] of [['lcov.info', lcovFn({ oneHits: 3, outerHits: 0, innerHits: 0 })], ['coverage.xml', coberturaFn({ oneHits: 3, outerHits: 0, innerHits: 0 })]]) {
+    const dir = oneLineApp();
+    write(dir, name, content);
+    const f = scan(dir, {}).findings;
+    const one = bySymbol(f, 'app.py', '_one');
+    assert.equal(one.grade, 'REVIEW', `${name}: an executed one-line function is not provably dead`);
+    assert.match(one.reason, /coverage records show this function was executed \(3 hits\)/);
+    // The outer function was never executed: its record says 0 hits,
+    // so it stays SAFE even though it has no covered body lines either.
+    assert.equal(bySymbol(f, 'app.py', '_outer').grade, 'SAFE', `${name}: unexecuted function stays SAFE`);
+    assert.equal(bySymbol(f, 'app.py', 'x').grade, 'SAFE', `${name}: the unused local is untouched`);
+  }
+});
+
+test('coverage: a function record of 0 hits never demotes, and no record means no signal', () => {
+  for (const [name, content] of [['lcov.info', lcovFn({ oneHits: 0, outerHits: 0, innerHits: 0 })], ['coverage.xml', coberturaFn({ oneHits: 0, outerHits: 0, innerHits: 0 })]]) {
+    const dir = oneLineApp();
+    write(dir, name, content);
+    const f = scan(dir, {}).findings;
+    assert.equal(bySymbol(f, 'app.py', '_one').grade, 'SAFE', `${name}: 0 hits stays SAFE`);
+    assert.equal(bySymbol(f, 'app.py', '_outer').grade, 'SAFE', `${name}: 0 hits stays SAFE`);
+  }
+  // No coverage file at all: both stay SAFE, as before.
+  const dir = oneLineApp();
+  assert.equal(bySymbol(scan(dir, {}).findings, 'app.py', '_one').grade, 'SAFE');
+  assert.equal(bySymbol(scan(dir, {}).findings, 'app.py', '_outer').grade, 'SAFE');
+});
+
+test('coverage: a nested definition no longer demotes its outer function', () => {
+  // The inner definition's lines are covered, which the old
+  // body-range check read as the outer function being covered too
+  // (50% of its body lines). The outer function's own record says
+  // 0 hits — it never ran — so it stays SAFE.
+  for (const [name, content] of [['lcov.info', lcovFn({ oneHits: 0, outerHits: 0, innerHits: 2 })], ['coverage.xml', coberturaFn({ oneHits: 0, outerHits: 0, innerHits: 2 })]]) {
+    const dir = oneLineApp();
+    write(dir, name, content);
+    const f = scan(dir, {}).findings;
+    assert.equal(bySymbol(f, 'app.py', '_outer').grade, 'SAFE', `${name}: nested lines must not demote the outer function`);
+    assert.equal(bySymbol(f, 'app.py', '_one').grade, 'SAFE', `${name}: the unexecuted one-liner stays SAFE`);
+  }
+});
+
+test('coverage: a one-line Java private method is demoted by its Cobertura method record', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-java-'));
+  write(dir, 'App.java', 'public class App {\n    public static void main(String[] args) {\n        System.out.println("entry");\n    }\n    private int _one() { return 1; }\n}\n');
+  const xml = (oneHits) => `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="App" filename="App.java" line-rate="0.5"><methods>
+<method name="main" signature="main(java.lang.String[])" line-rate="1"><lines>
+<line number="2" hits="1"/>
+<line number="3" hits="1"/>
+</lines></method>
+<method name="_one" signature="_one()" line-rate="1"><lines>
+<line number="5" hits="${oneHits}"/>
+</lines></method>
+</methods><lines>
+<line number="1" hits="1"/>
+<line number="2" hits="1"/>
+<line number="3" hits="1"/>
+<line number="4" hits="0"/>
+<line number="5" hits="${oneHits}"/>
+<line number="6" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`;
+  write(dir, 'coverage.xml', xml(2));
+  const f = scan(dir, { javaSafe: true }).findings;
+  const one = f.find((x) => x.file.endsWith('App.java') && x.symbol === '_one');
+  assert.equal(one.grade, 'REVIEW');
+  assert.match(one.reason, /coverage records show this function was executed \(2 hits\)/);
+  // The same method with 0 hits, and with no coverage file, stays SAFE.
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-java2-'));
+  write(dir2, 'App.java', 'public class App {\n    public static void main(String[] args) {\n        System.out.println("entry");\n    }\n    private int _one() { return 1; }\n}\n');
+  write(dir2, 'coverage.xml', xml(0));
+  assert.equal(scan(dir2, { javaSafe: true }).findings.find((x) => x.file.endsWith('App.java') && x.symbol === '_one').grade, 'SAFE');
+  const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-cov-java3-'));
+  write(dir3, 'App.java', 'public class App {\n    public static void main(String[] args) {\n        System.out.println("entry");\n    }\n    private int _one() { return 1; }\n}\n');
+  assert.equal(scan(dir3, { javaSafe: true }).findings.find((x) => x.file.endsWith('App.java') && x.symbol === '_one').grade, 'SAFE');
 });
 
 // --- CLI wiring ---
