@@ -565,6 +565,27 @@ test('ts-types: references in type positions count as uses', () => {
   }
 });
 
+test('ts-enum-forin: an enum iterated with for...in is used (Knip 6.49.0 #2460)', () => {
+  const f = findingsFor('ts-enum-forin');
+  // Knip 6.49.0 fixed enum members iterated with `for...in` being
+  // reported as unused (#2460). deadcode-map never had that shape:
+  // enum members are not definitions, and the `for...in` right-hand
+  // side is a bare read of the enum, so the enum is live. This test
+  // pins that — Color (for...in), Status (Object.keys) and Local
+  // (for...in inside a live function) must have no finding at all.
+  for (const symbol of ['Color', 'Status', 'Local']) {
+    assert.equal(bySymbol(f, 'src/enums.ts', symbol) ?? bySymbol(f, 'src/local.ts', symbol), undefined, `${symbol} is read at runtime and must not be flagged`);
+  }
+  // Enum members are not definitions, so no member can ever be a finding.
+  const members = ['Red', 'Green', 'Blue', 'Active', 'Paused', 'One', 'Two', 'A', 'B', 'X', 'Y'];
+  assert.equal(f.filter((x) => members.includes(x.symbol)).length, 0, 'enum members must never be findings');
+  // The genuinely dead enums are still found.
+  assert.equal(bySymbol(f, 'src/enums.ts', 'NeverTouched').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'src/dead.ts', 'Dead').grade, 'SAFE');
+  const safe = f.filter((x) => x.grade === 'SAFE');
+  assert.equal(safe.length, 2, 'exactly the two dead enums are SAFE');
+});
+
 test('js-jsdoc-link: an import used only in a JSDoc {@link} is live', () => {
   const f = findingsFor('js-jsdoc-link');
   // ObjectDirective / FunctionDirective are referenced only in JSDoc
