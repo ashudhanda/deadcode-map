@@ -79,6 +79,13 @@
  * there too, except for the known pre-existing gap that the web
  * records only the first target of a chained assignment (so the
  * later chain targets are CLI-only, never web-only SAFE).
+ *
+ * Batch 33 (CLI only, 3 Dec 2026): the CLI's public-surface rule
+ * grades a class attribute of a live class REVIEW, never SAFE, so
+ * the three planted attributes (command_class, group_class,
+ * handles_files) are REVIEW in the CLI and still SAFE in the web.
+ * That divergence is pinned in the tests below, not ported — web
+ * focus is deprioritized.
  */
 
 const test = require('node:test');
@@ -515,7 +522,7 @@ test('class-attrs (py): the class inventory and attribute references are recorde
 
 // --- scan level: the batch-14 fixture ----------------------------------
 
-test('class-attrs (py): the three missed mechanisms are SAFE in the web, as in the CLI', () => {
+test('class-attrs (py): the three missed mechanisms are SAFE in the web, REVIEW in the CLI (batch 33 gap)', () => {
   const f = webFindings('py-batch14-class-attrs');
   // Annotated class attributes with a value (typer command_class /
   // group_class shape).
@@ -527,6 +534,14 @@ test('class-attrs (py): the three missed mechanisms are SAFE in the web, as in t
   assert.equal(bySymbol(f, 'plain.py', 'limit'), undefined, 'self.limit keeps the attribute alive');
   // A class-body lambda is a method: REVIEW, never SAFE.
   assert.equal(bySymbol(f, 'plain.py', 'run', 'REVIEW').grade, 'REVIEW');
+  // Batch 33 (CLI only, not ported — web focus is deprioritized):
+  // the CLI's public-surface rule grades a class attribute of a live
+  // class REVIEW, never SAFE, so the three above are REVIEW there.
+  // The web still grades them SAFE: a web-only false SAFE, pinned.
+  const cli = cliFindings('py-batch14-class-attrs');
+  for (const symbol of ['command_class', 'group_class', 'handles_files']) {
+    assert.equal(bySymbol(cli, 'plain.py', symbol, 'REVIEW').grade, 'REVIEW', `CLI: ${symbol} is public surface`);
+  }
 });
 
 test('class-attrs (py): the FP-6 guardrails demote to REVIEW or KEEP, never SAFE', () => {
@@ -549,8 +564,12 @@ test('class-attrs (py): the FP-6 guardrails demote to REVIEW or KEEP, never SAFE
   assert.equal(bySymbol(f, 'documented.py', 'label', 'REVIEW').grade, 'REVIEW', '.. attribute:: documented in api.txt');
 });
 
-test('class-attrs (py): SAFE false-positive rate is 0% on the fixture', () => {
+test('class-attrs (py): web SAFE set is exactly the three public-surface attributes (batch 33 gap)', () => {
   const f = webFindings('py-batch14-class-attrs');
+  // The web still grades the three live-class attributes SAFE; the
+  // CLI grades them REVIEW since batch 33 (public-surface rule). This
+  // pins the web's SAFE set — a web-only false SAFE, not a claim that
+  // the three are truly safe to delete.
   const safe = f.filter((x) => x.grade === 'SAFE');
   const expectedSafe = new Set([
     'variable:plain.py:command_class',
@@ -564,13 +583,22 @@ test('class-attrs (py): SAFE false-positive rate is 0% on the fixture', () => {
   }
 });
 
-test('class-attrs (py): web and CLI agree exactly on the fixture', () => {
+test('class-attrs (py): web and CLI agree on the fixture except the batch-33 public-surface gap', () => {
   const web = webFindings('py-batch14-class-attrs');
   const cli = cliFindings('py-batch14-class-attrs');
   const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
-  const webKeys = web.map(key).sort();
-  const cliKeys = cli.map(key).sort();
-  assert.deepEqual(webKeys, cliKeys, `web/CLI finding sets must match exactly.\nweb-only: ${JSON.stringify(webKeys.filter((k) => !cliKeys.includes(k)))}\ncli-only: ${JSON.stringify(cliKeys.filter((k) => !webKeys.includes(k)))}`);
+  // Batch 33 (CLI only, not ported): the three live-class attributes
+  // are REVIEW in the CLI, SAFE in the web. Everything else must
+  // still agree exactly.
+  const gap = new Set(['command_class', 'group_class', 'handles_files']);
+  const isGap = (f) => f.file.endsWith('plain.py') && gap.has(f.symbol);
+  for (const symbol of gap) {
+    assert.equal(bySymbol(web, 'plain.py', symbol, 'SAFE').grade, 'SAFE', `web: ${symbol} still SAFE`);
+    assert.equal(bySymbol(cli, 'plain.py', symbol, 'REVIEW').grade, 'REVIEW', `CLI: ${symbol} REVIEW`);
+  }
+  const webKeys = web.filter((f) => !isGap(f)).map(key).sort();
+  const cliKeys = cli.filter((f) => !isGap(f)).map(key).sort();
+  assert.deepEqual(webKeys, cliKeys, `web/CLI finding sets must match exactly outside the batch-33 gap.\nweb-only: ${JSON.stringify(webKeys.filter((k) => !cliKeys.includes(k)))}\ncli-only: ${JSON.stringify(cliKeys.filter((k) => !webKeys.includes(k)))}`);
 });
 
 // --- scan level: the older py-class-attrs fixture ----------------------
@@ -738,7 +766,7 @@ test('class-attrs (py): a self-referential assignment reads the name (CLI refere
   assert.equal(kw.references.has('x'), false, 'a kwarg name must not rescue x');
 });
 
-test('class-attrs (py): web agrees with the CLI on py-class-attrs except the known chain-target gap', () => {
+test('class-attrs (py): web agrees with the CLI on py-class-attrs except the known chain-target gap and the batch-33 gap', () => {
   const web = webFindings('py-class-attrs');
   const cli = cliFindings('py-class-attrs');
   const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
@@ -748,23 +776,39 @@ test('class-attrs (py): web agrees with the CLI on py-class-attrs except the kno
   // the later targets are CLI-only (a missed SAFE/KEEP, never a
   // web-only SAFE). Everything else must match exactly.
   const knownCliOnly = new Set([
-    'SAFE|variable|plain.py|second|19',
+    'REVIEW|variable|plain.py|second|19',
     'SAFE|variable|plain.py|_second|26',
     'KEEP|variable|sessions.py|__delitem__|7',
     'KEEP|variable|sessions.py|clear|7',
     'KEEP|variable|sessions.py|pop|7',
     'KEEP|variable|sessions.py|popitem|7',
+    // CLI sides of the batch-33 gap below (REVIEW in the CLI, SAFE
+    // in the web, so the keys differ on both sides).
+    'REVIEW|variable|plain.py|child_dead_attr|13',
+    'REVIEW|variable|plain.py|dead_attr|5',
+    'REVIEW|variable|plain.py|first|19',
+  ]);
+  // Batch 33 (CLI only, not ported): the CLI's public-surface rule
+  // grades a class attribute of a live class REVIEW, never SAFE, so
+  // the three live-class attributes below are SAFE in the web and
+  // REVIEW in the CLI. Pinned, not ported — web focus is deprioritized.
+  const knownWebOnly = new Set([
+    'SAFE|variable|plain.py|child_dead_attr|13',
+    'SAFE|variable|plain.py|dead_attr|5',
+    'SAFE|variable|plain.py|first|19',
   ]);
   const webOnly = webKeys.filter((k) => !cliKeys.includes(k));
   const cliOnly = cliKeys.filter((k) => !webKeys.includes(k));
-  assert.deepEqual(webOnly, [], `no web-only findings allowed: ${JSON.stringify(webOnly)}`);
+  assert.deepEqual(webOnly.sort(), [...knownWebOnly].sort(), `web-only findings must be exactly the batch-33 gap: ${JSON.stringify(webOnly)}`);
   assert.deepEqual(cliOnly.sort(), [...knownCliOnly].sort(), `CLI-only findings must be exactly the known chain-target gap: ${JSON.stringify(cliOnly)}`);
   const webSafe = web.filter((x) => x.grade === 'SAFE').map(key).sort();
   const cliSafe = cli.filter((x) => x.grade === 'SAFE').map(key).sort();
-  assert.ok(webSafe.every((k) => cliSafe.includes(k)), 'every web SAFE is a CLI SAFE (no new false SAFE)');
+  assert.ok(webSafe.filter((k) => !knownWebOnly.has(k)).every((k) => cliSafe.includes(k)), 'every web SAFE outside the batch-33 gap is a CLI SAFE (no new false SAFE)');
   // Spot-check the guardrails on the older fixture.
   assert.equal(bySymbol(web, 'plain.py', 'dead_attr', 'SAFE').grade, 'SAFE');
   assert.equal(bySymbol(web, 'plain.py', 'child_dead_attr', 'SAFE').grade, 'SAFE');
+  assert.equal(bySymbol(cli, 'plain.py', 'dead_attr', 'REVIEW').grade, 'REVIEW', 'CLI batch 33: live-class attribute');
+  assert.equal(bySymbol(cli, 'plain.py', 'child_dead_attr', 'REVIEW').grade, 'REVIEW', 'CLI batch 33: live-class attribute');
   assert.equal(bySymbol(web, 'response.py', 'default_mimetype', 'REVIEW').grade, 'REVIEW');
   assert.equal(bySymbol(web, 'sessions.py', 'pickle_based', 'REVIEW').grade, 'REVIEW');
   assert.equal(bySymbol(web, 'theme.py', 'background_color', 'KEEP').grade, 'KEEP');

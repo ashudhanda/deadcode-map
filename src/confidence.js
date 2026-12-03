@@ -769,6 +769,12 @@ function gradeFindings(ctx) {
     // Java assumed-live roots (non-private methods, classes) that
     // live code actually uses — see the assignment below.
     let javaUsedByLive = null;
+    // Live class names, populated by the same-file cascade below and
+    // read by the grading loop after it (the public-surface rule for
+    // class attributes). Declared here so it survives the `if (scopes)`
+    // block; on a stale parse cache it stays empty and the rule below
+    // never fires — fail-open, never a new SAFE.
+    let liveClassNames = new Set();
     if (scopes) {
       const defsByName = new Map(); // name -> definitions with that name
       for (const d of parsed.definitions) {
@@ -911,7 +917,7 @@ function gradeFindings(ctx) {
       };
       const liveDefs = bfsDefs(liveRootDefs);
       const viaBaseKeptDefs = bfsDefs(baseKeepDefs);
-      const liveClassNames = new Set();
+      liveClassNames = new Set();
       for (const d of classDefs) {
         if (liveDefs.has(d) || baseKeepDefs.has(d) || viaBaseKeptDefs.has(d)) liveClassNames.add(d.name);
       }
@@ -1351,6 +1357,22 @@ function gradeFindings(ctx) {
       // never SAFE.
       if (def.externalBase) {
         add({ ...common, grade: 'REVIEW', reason: 'class attribute in a subclass of an externally-defined base — may override a parent attribute read by the parent framework' });
+        continue;
+      }
+      // A class attribute of a live class is part of the class's public
+      // surface: any code holding the class, an instance, or a subclass
+      // can read it by attribute lookup — including downstream code
+      // outside this repo, which the in-repo graph cannot see. REVIEW,
+      // never SAFE: the same reason methods are REVIEW at most. A
+      // class attribute of a dead class keeps its normal grade:
+      // nothing can reach the class, so the attribute is dead with it.
+      // (Django's StaticFilesHandlerMixin.handles_files, Typer's
+      // TyperGroup.command_class / group_class, and FastAPI's
+      // HTTPBearer.bearerFormat all graded SAFE before this rule.)
+      // Python only: a Java field is provable in-file when private,
+      // and JS class fields are not recorded as definitions at all.
+      if (parsed.language === 'py' && def.className && def.kind === 'variable' && liveClassNames.has(def.className)) {
+        add({ ...common, grade: 'REVIEW', reason: `class attribute of live class ${def.className} — readable by attribute lookup from anywhere the class is reachable, including downstream code` });
         continue;
       }
       if (parsed.dynamic) {

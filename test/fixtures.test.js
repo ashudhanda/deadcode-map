@@ -771,26 +771,71 @@ test('py-class-attrs: framework-consumed class attributes are never SAFE', () =>
   // of the class's documented public API (the pickle_based shape) —
   // REVIEW, never SAFE.
   assert.equal(bySymbol(f, 'sessions.py', 'pickle_based').grade, 'REVIEW');
-  // Negatives: genuinely dead class attributes stay SAFE. A class with
-  // no base, a subclass of a base defined in the same file, a chain
-  // ending in an imported name (not a method of the class), and a
-  // module-level chain are all ordinary candidates.
-  assert.equal(bySymbol(f, 'plain.py', 'dead_attr').grade, 'SAFE');
-  assert.equal(bySymbol(f, 'plain.py', 'child_dead_attr').grade, 'SAFE');
-  assert.equal(bySymbol(f, 'plain.py', 'first').grade, 'SAFE');
-  assert.equal(bySymbol(f, 'plain.py', 'second').grade, 'SAFE');
+  // Negatives (batch 33): class attributes of a LIVE class are public
+  // surface — readable by attribute lookup from anywhere the class is
+  // reachable — so they are REVIEW, never SAFE, even with no reader
+  // in the repo. Plain, Child and Widget are all imported by the
+  // entry point, so their dead attributes grade REVIEW here.
+  for (const symbol of ['dead_attr', 'child_dead_attr', 'first', 'second']) {
+    assert.equal(bySymbol(f, 'plain.py', symbol).grade, 'REVIEW', `${symbol} is a class attribute of a live class`);
+  }
+  // Module-level names keep the old grade: the chained module-level
+  // assignment is still SAFE.
   assert.equal(bySymbol(f, 'plain.py', '_first').grade, 'SAFE');
   assert.equal(bySymbol(f, 'plain.py', '_second').grade, 'SAFE');
   const safe = f.filter((x) => x.grade === 'SAFE');
   const expectedSafe = new Set([
-    'variable:plain.py:dead_attr', 'variable:plain.py:child_dead_attr',
-    'variable:plain.py:first', 'variable:plain.py:second',
     'variable:plain.py:_first', 'variable:plain.py:_second',
   ]);
   for (const s of safe) {
     const key = `${s.category}:${s.file}${s.symbol ? ':' + s.symbol : ''}`;
     assert.ok(expectedSafe.has(key), `unexpected SAFE finding (false positive): ${key}`);
   }
+});
+
+test('py-batch14-class-attrs: class attributes of a live class are public surface, never SAFE (batch 33)', () => {
+  const f = findingsFor('py-batch14-class-attrs');
+  // The Typer shape: annotated class attributes on a live, exported
+  // class (imported by the entry point) are public API — downstream
+  // code can read CommandGroup.command_class without any in-repo
+  // reference. Before the fix all three graded SAFE.
+  assert.equal(bySymbol(f, 'plain.py', 'command_class').grade, 'REVIEW');
+  assert.equal(bySymbol(f, 'plain.py', 'group_class').grade, 'REVIEW');
+  // The Django shape: a plain class attribute on a live mixin class.
+  assert.equal(bySymbol(f, 'plain.py', 'handles_files').grade, 'REVIEW');
+  assert.match(bySymbol(f, 'plain.py', 'handles_files').reason, /live class HandlerMixin/);
+  // Negatives: a class attribute read via self in the same file is
+  // live (no finding), and a class-body lambda is a method — REVIEW
+  // by the method rule, not by this one.
+  assert.equal(bySymbol(f, 'plain.py', 'limit'), undefined);
+  assert.equal(bySymbol(f, 'plain.py', 'run').grade, 'REVIEW');
+  // Nothing in this fixture is SAFE any more.
+  assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0);
+});
+
+test('py-class-attr-dead: class attributes of a dead class stay SAFE (batch 33 boundary)', () => {
+  const f = findingsFor('py-class-attr-dead');
+  // The public-surface rule fires only for a LIVE class. Orphan lives
+  // in a module nothing imports (dead file, app repo via manage.py),
+  // and Inner belongs to a factory nothing calls — so their
+  // attributes are dead with their classes, not public surface.
+  assert.equal(bySymbol(f, 'deadmod.py', 'orphan_attr').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'factory.py', 'hidden').grade, 'SAFE');
+  // Controls: the dead classes and the dead module-level variable.
+  assert.equal(bySymbol(f, 'deadmod.py', 'Orphan').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'deadmod.py', 'orphan_var').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'factory.py', 'make_widget').grade, 'SAFE');
+  const safe = f.filter((x) => x.grade === 'SAFE');
+  const expectedSafe = new Set([
+    'file:deadmod.py',
+    'class:deadmod.py:Orphan',
+    'variable:deadmod.py:orphan_attr',
+    'variable:deadmod.py:orphan_var',
+    'file:factory.py',
+    'function:factory.py:make_widget',
+    'variable:factory.py:hidden',
+  ]);
+  assert.deepEqual(new Set(safe.map((s) => `${s.category}:${s.file}${s.symbol ? ':' + s.symbol : ''}`)), expectedSafe);
 });
 
 test('ts-ambient: declare module augmentation is declaration merging, never dead', () => {
@@ -1310,19 +1355,31 @@ test('py-attr-overrides: framework-consumed class attributes via override family
   // A class-body assignment aliasing a method of the same class is one
   // object with that method (Django's `IE_sanitize =
   // sanitize_file_name`): KEEP. An assignment whose value is a
-  // builtin, not a same-class method, stays a candidate.
+  // builtin, not a same-class method, is a class attribute of a live
+  // class — REVIEW by the batch-33 public-surface rule (see below).
   assert.equal(bySymbol(f, 'alias.py', 'clean_name').grade, 'KEEP');
-  assert.equal(bySymbol(f, 'alias.py', 'other').grade, 'SAFE');
   // A class body under `if` still belongs to the class (Django's
   // psycopg3-only `integerfield_type_map` / `adapt_integerfield_value`
   // under `if is_psycopg3:`): the attribute read by the conditional
-  // method is live, and the conditional attribute with no reader stays
-  // a candidate.
+  // method is live, and the conditional attribute with no reader is a
+  // class attribute of the live Ops class — REVIEW by the batch-33
+  // public-surface rule (see below), not SAFE.
   assert.equal(bySymbol(f, 'ops.py', 'data_map'), undefined, 'data_map is read by the conditional method');
-  assert.equal(bySymbol(f, 'ops.py', 'dead_cond_attr').grade, 'SAFE');
-  // Scope guard: the attribute rule is class attributes only. A
-  // module-level variable that shares its name with an attribute read
-  // elsewhere (`obj._timeout`) is still SAFE.
+  // Negatives (batch 33): a class attribute of a live class is public
+  // surface — REVIEW, never SAFE — even when no subclass overrides it
+  // and nothing reads it. BaseFeatures, Func's subclasses and Ops are
+  // all imported by the entry point, so the formerly-SAFE attributes
+  // below now grade REVIEW. A module-level variable that shares its
+  // name with an attribute read elsewhere (`obj._timeout`) is still SAFE.
+  for (const [file, symbol] of [
+    ['base.py', 'dead_base_attr'],
+    ['base.py', 'dead_feature'],
+    ['funcs.py', 'dead_sub_attr'],
+    ['ops.py', 'dead_cond_attr'],
+    ['alias.py', 'other'],
+  ]) {
+    assert.equal(bySymbol(f, file, symbol).grade, 'REVIEW', `${file}:${symbol} is a class attribute of a live class`);
+  }
   assert.equal(bySymbol(f, 'globals_mod.py', '_timeout').grade, 'SAFE');
   // (R1c) An attribute a subclass overrides with a @property method,
   // not a plain attribute, is still an override (Django's PostgreSQL
@@ -1334,20 +1391,11 @@ test('py-attr-overrides: framework-consumed class attributes via override family
   // when no code reads it (Django's `BaseTaskBackend.supports_get_result`,
   // documented in docs/ref/tasks.txt): REVIEW, never SAFE.
   assert.equal(bySymbol(f, 'base.py', 'documented_flag').grade, 'REVIEW');
-  // Negatives: genuinely dead class attributes stay SAFE — a base
-  // attribute no subclass overrides and nothing reads, a feature flag
-  // with no override and no reader, and a subclass attribute of the
-  // same shape.
-  assert.equal(bySymbol(f, 'base.py', 'dead_base_attr').grade, 'SAFE');
-  assert.equal(bySymbol(f, 'base.py', 'dead_feature').grade, 'SAFE');
-  assert.equal(bySymbol(f, 'funcs.py', 'dead_sub_attr').grade, 'SAFE');
+  // Negatives (batch 33): the only SAFE finding left in this fixture
+  // is a module-level variable. Every class attribute of a live class
+  // is REVIEW by the public-surface rule — see the loop above.
   const safe = f.filter((x) => x.grade === 'SAFE');
   const expectedSafe = new Set([
-    'variable:base.py:dead_base_attr',
-    'variable:base.py:dead_feature',
-    'variable:funcs.py:dead_sub_attr',
-    'variable:ops.py:dead_cond_attr',
-    'variable:alias.py:other',
     'variable:globals_mod.py:_timeout',
   ]);
   for (const s of safe) {
