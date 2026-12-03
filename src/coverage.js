@@ -379,10 +379,13 @@ function parseCoverageInput(root, input) {
  * `explicitPath` is one file path, one directory path, or a list of
  * either. A single file behaves exactly as before; a directory or a
  * list merges its reports by union of covered lines per file (see
- * mergeCoverage). With no explicit path, auto-discovery is unchanged:
- * the first file found in priority order wins (coverage.xml,
- * coverage/coverage.xml, lcov.info, coverage/lcov.info) — automatic
- * runs are NOT merged, only explicitly given ones are.
+ * mergeCoverage). With no explicit path, auto-discovery merges every
+ * report it finds among the four standard locations (coverage.xml,
+ * coverage/coverage.xml, lcov.info, coverage/lcov.info) — a repo
+ * whose unit tests write coverage.xml and whose e2e tests write
+ * lcov.info gets the union of both runs, not just the first file
+ * found. A lone auto-discovered report keeps its own source; two or
+ * more merge, exactly like an explicit list.
  */
 function parseCoverage(root, explicitPath) {
   if (explicitPath) {
@@ -395,7 +398,16 @@ function parseCoverage(root, explicitPath) {
     }
     return parseCoverageInput(root, explicitPath);
   }
-  return parseCoverageXml(root) || parseLcov(root);
+  const autoFiles = [
+    path.join(root, 'coverage.xml'),
+    path.join(root, 'coverage', 'coverage.xml'),
+    path.join(root, 'lcov.info'),
+    path.join(root, 'coverage', 'lcov.info'),
+  ].filter((f) => fs.existsSync(f));
+  const maps = autoFiles.map((f) => parseSingleCoverageFile(root, f)).filter(Boolean);
+  if (maps.length === 0) return null;
+  if (maps.length === 1) return maps[0];
+  return mergeCoverage(maps);
 }
 
 function coverageForSymbol(coverage, file, startLine, endLine) {

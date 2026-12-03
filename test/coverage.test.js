@@ -272,16 +272,83 @@ end_of_record
   assert.equal(parseLcov(dir2).get(path.join(dir2, 'app.py')).linesCovered, 1);
 });
 
-test('coverage: parseCoverage prefers XML, explicit path wins, unknown extensions are sniffed', () => {
+test('coverage: parseCoverage merges auto-discovered reports, explicit path wins, unknown extensions are sniffed', () => {
   const dir = appDir();
   write(dir, 'coverage.xml', coberturaXml({ deadBodyHits: true }));
   write(dir, 'lcov.info', lcovInfo({ deadBodyHits: false }));
-  assert.equal(parseCoverage(dir).get(path.join(dir, 'app.py')).source, 'cobertura');
+  // Both auto-discovered reports are read, not first-wins: the XML
+  // covers line 6 and the lcov does not, so the union covers it and
+  // the merged source is recorded.
+  const merged = parseCoverage(dir).get(path.join(dir, 'app.py'));
+  assert.equal(merged.source, 'merged');
+  assert.deepEqual([...merged.coveredLines].sort((a, b) => a - b), [1, 2, 5, 6]);
+  assert.equal(merged.pct, 80);
   assert.equal(parseCoverage(dir, 'lcov.info').get(path.join(dir, 'app.py')).source, 'lcov');
   // A coverage file with an unknown extension is sniffed by content.
   write(dir, 'cov.txt', lcovInfo({ deadBodyHits: true }));
   assert.equal(parseCoverage(dir, 'cov.txt').get(path.join(dir, 'app.py')).source, 'lcov');
   assert.equal(parseCoverage(dir, 'missing.info'), null);
+});
+
+test('coverage: auto-discovery merges all four standard locations', () => {
+  const dir = twoFileApp();
+  // Each location covers a different line, so the union proves all
+  // four files were read: root XML covers a.py line 6, coverage/
+  // XML covers b.py line 6, root lcov covers a.py line 7 only,
+  // coverage/ lcov covers b.py line 7 only.
+  write(dir, 'coverage.xml', coberturaTwoFile({ aBodyHit: true, bBodyHit: false }));
+  write(dir, 'coverage/coverage.xml', coberturaTwoFile({ aBodyHit: false, bBodyHit: true }));
+  const lcovOneLine = (file, line) => `TN:\nSF:${file}\nDA:${line},1\nend_of_record\n`;
+  write(dir, 'lcov.info', lcovOneLine('a.py', 7));
+  write(dir, 'coverage/lcov.info', lcovOneLine('b.py', 7));
+  const merged = parseCoverage(dir);
+  const a = merged.get(path.join(dir, 'a.py'));
+  const b = merged.get(path.join(dir, 'b.py'));
+  assert.deepEqual([...a.coveredLines].sort((x, y) => x - y), [1, 2, 5, 6, 7]);
+  assert.deepEqual([...b.coveredLines].sort((x, y) => x - y), [1, 2, 5, 6, 7]);
+  assert.equal(a.source, 'merged');
+  assert.equal(b.source, 'merged');
+});
+
+test('coverage: a lone auto-discovered report keeps its own source', () => {
+  const dir = appDir();
+  write(dir, 'coverage/lcov.info', lcovInfo({ deadBodyHits: true }));
+  const cov = parseCoverage(dir);
+  assert.equal(cov.get(path.join(dir, 'app.py')).source, 'lcov');
+  assert.deepEqual([...cov.get(path.join(dir, 'app.py')).coveredLines].sort((a, b) => a - b), [1, 2, 5, 6]);
+});
+
+test('coverage: auto-discovery merges unit + e2e runs end to end, with no --coverage flag', () => {
+  const dir = twoFileApp();
+  // One report per file, like a unit run (XML) and an e2e run
+  // (lcov) in the same repo — neither alone rescues both symbols.
+  write(dir, 'coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name=""><classes>
+<class name="a" filename="a.py" line-rate="0.5"><lines>
+<line number="1" hits="1"/>
+<line number="2" hits="1"/>
+<line number="5" hits="1"/>
+<line number="6" hits="1"/>
+<line number="7" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  write(dir, 'lcov.info', `TN:
+SF:b.py
+DA:1,1
+DA:2,1
+DA:5,1
+DA:6,1
+DA:7,0
+end_of_record
+`);
+  const findings = scan(dir).findings;
+  assert.equal(bySymbol(findings, 'a.py', '_dead_a').grade, 'REVIEW');
+  assert.equal(bySymbol(findings, 'b.py', '_dead_b').grade, 'REVIEW');
+  // Each file's evidence still names the run that actually covered
+  // it — the merge is per file, not a blanket 'merged' stamp.
+  assert.equal(bySymbol(findings, 'a.py', '_dead_a').evidence.coverageSource, 'cobertura');
+  assert.equal(bySymbol(findings, 'b.py', '_dead_b').evidence.coverageSource, 'lcov');
 });
 
 test('coverage: lcov FN/FNDA records parse to per-function hits', () => {
