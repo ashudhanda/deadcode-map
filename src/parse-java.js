@@ -168,6 +168,24 @@ function javadocTagNames(target, add) {
   }
 }
 
+// Member named by a {@link} / {@linkplain} / @see target: the
+// identifier after `#` — `{@link #linkedOnly()}` names `linkedOnly`,
+// `{@link List#add(Object)}` names `add`, `@see #field` names
+// `field`. A target with no `#` names a type, not a member, and
+// returns null. Only a valid Java identifier counts: `#123`, a URL
+// fragment, or `#foo.bar` is not a member. This is a documentation
+// reference only — it never joins `references` (FJ-1 pins that a
+// #member link adds no reference); it is recorded separately so the
+// confidence engine can demote the member instead of flagging it
+// SAFE, because deleting it breaks the Javadoc reference.
+function javadocMemberName(target) {
+  if (!target) return null;
+  const hash = target.indexOf('#');
+  if (hash === -1) return null;
+  const member = target.slice(hash + 1).split('(')[0].trim();
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(member) ? member : null;
+}
+
 // First token of a Javadoc tag's content, where whitespace inside
 // parentheses does not split: a method signature may contain spaces
 // after commas, as in {@link Foo#bar(String, int)}.
@@ -354,15 +372,22 @@ function parseJava(filePath, src) {
   // import check only — it is NOT an occurrence, so it never lands in
   // a definition's uses or in topLevelUses, where it would wrongly
   // make a same-named definition a live root.
+  // Members named after `#` in {@link} / {@linkplain} / @see
+  // ({@link #linkedOnly()}) are collected separately in
+  // javadocMembers: the member is referenced by the documentation, so
+  // deleting it breaks the Javadoc reference — the confidence engine
+  // demotes it to REVIEW instead of flagging it SAFE (batch 41).
   const addDocRef = (name) => { if (name) { result.references.add(name); bareReferences.add(name); } };
+  const javadocMembers = new Set();
+  const addDocMember = (target) => { const m = javadocMemberName(target); if (m) javadocMembers.add(m); };
   walk(root, (node) => {
     if (node.type !== 'block_comment') return;
     const comment = text(node, src);
     if (!comment.startsWith('/**')) return;
-    for (const m of comment.matchAll(/\{@link(?:plain)?\s+([^}]+)\}/g)) javadocTagNames(javadocTagTarget(m[1]), addDocRef);
+    for (const m of comment.matchAll(/\{@link(?:plain)?\s+([^}]+)\}/g)) { const t = javadocTagTarget(m[1]); javadocTagNames(t, addDocRef); addDocMember(t); }
     for (const m of comment.matchAll(/\{@value\s+([^}]+)\}/g)) javadocTagNames(javadocTagTarget(m[1]), addDocRef);
     for (const m of comment.matchAll(/\{@code\s+([^\s}]+)/g)) addDocRef(javadocSimpleName(m[1]));
-    for (const m of comment.matchAll(/@see\s+([^\n]+)/g)) javadocTagNames(javadocTagTarget(m[1]), addDocRef);
+    for (const m of comment.matchAll(/@see\s+([^\n]+)/g)) { const t = javadocTagTarget(m[1]); javadocTagNames(t, addDocRef); addDocMember(t); }
     for (const m of comment.matchAll(/@(?:throws|exception)\s+([^\s}]+)/g)) javadocTagNames(m[1], addDocRef);
   });
 
@@ -1091,6 +1116,13 @@ function parseJava(filePath, src) {
   const stringMention = (name) => new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(allStrings);
   for (const d of result.definitions) {
     d.stringMention = (d.kind === 'method' || d.kind === 'variable') ? stringMention(d.name) : false;
+    // Named by a Javadoc {@link} / {@linkplain} / @see in this file
+    // (pass 0b): the documentation references the member by name, so
+    // deleting it breaks the Javadoc reference — never SAFE. Kept out
+    // of `references` on purpose (see javadocMemberName): a #member
+    // link names no type and must not rescue an import or make the
+    // member a live root.
+    d.javadocMention = (d.kind === 'method' || d.kind === 'variable') ? javadocMembers.has(d.name) : false;
     d.writeCount = (d._writeCount || 0) + (writeCounts.get(d.name) || 0);
     d.readCount = d._readCount || 0;
     delete d._readCount;

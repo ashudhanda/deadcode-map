@@ -4169,7 +4169,7 @@ function buildSameFileLiveness(parsed, ctx) {
 // arity channel (uses / usesArity / topLevelUses / topLevelUsesArity),
 // the bare channel (bareUses / topLevelBareUses / bareReferences),
 // and the grading fields (readCount, writeCount, stringMention,
-// annotations, classAnnotations, arity, varargs, fixedArity,
+// javadocMention, annotations, classAnnotations, arity, varargs, fixedArity,
 // isConstructor, className, classKind, anonymousClass, initHasEffect,
 // static, native, isTestFile) pass through untouched.
 function adaptJavaParsed(p) {
@@ -5674,6 +5674,22 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
         }
         if (def.stringMention) {
           add(javaCommon('REVIEW', 'referenced by name in a string literal in this file — possible reflective use'));
+          return;
+        }
+        // Named by a Javadoc {@link} / {@linkplain} / @see in this
+        // file (batch 41): the documentation references the member by
+        // name, so deleting it breaks the Javadoc reference — the same
+        // reason a doc-only import stays live (FJ-1). REVIEW, never
+        // SAFE: the link is a documentation reference, not a runtime
+        // call, so a human decides whether the member or the doc goes.
+        // A private method still needs the arity check below: a
+        // Javadoc-linked method that live code actually calls is live
+        // and gets no finding (see the CLI guard in
+        // src/confidence.js). When arity data is unavailable the
+        // method falls through to the "arity data unavailable" REVIEW
+        // below instead.
+        if (def.javadocMention && (def.kind !== 'method' || (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def)))) {
+          add(javaCommon('REVIEW', 'referenced by a Javadoc {@link} / @see in this file — removing it breaks the Javadoc reference'));
           return;
         }
         if (stringElsewhere.length > 0) {

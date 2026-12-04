@@ -2095,6 +2095,34 @@ public class Ann {
   assert.equal(bySymbol(r.findings, 'Ann.java', 'deadPlain').grade, 'SAFE');
 });
 
+test('web java: a member named only by a Javadoc {@link #member} is REVIEW, never SAFE (batch 41)', async () => {
+  const r = await analyzeFilesAsync([{ path: 'DocLinked.java', content: `package com.example;
+
+/**
+ * Uses {@link #linkedOnly()} for docs only.
+ *
+ * @see #linkedField
+ * @see #liveHelper
+ */
+public class DocLinked {
+  public void documented() { liveHelper(); }
+
+  private void linkedOnly() { System.out.println("linked"); }
+
+  private String linkedField = "linked";
+
+  private void liveHelper() { System.out.println("live"); }
+
+  private void deadHelper() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(r.javaSkipped, false);
+  assert.equal(bySymbol(r.findings, 'DocLinked.java', 'linkedOnly').grade, 'REVIEW', 'a method named only by {@link #member} must be REVIEW on the web too');
+  assert.equal(bySymbol(r.findings, 'DocLinked.java', 'linkedField').grade, 'REVIEW', 'a field named only by @see #member must be REVIEW on the web too');
+  assert.equal(bySymbol(r.findings, 'DocLinked.java', 'liveHelper'), undefined, 'a Javadoc-linked method called from live code must have no finding on the web either');
+  assert.equal(bySymbol(r.findings, 'DocLinked.java', 'deadHelper').grade, 'SAFE', 'a genuinely unlinked dead method must still be SAFE');
+});
+
 test('web java: no wasm available degrades to skipped-Java (no SAFE)', async () => {
   const r = await loadFixtureAsync('java-basic', { javaInit: false });
   assert.equal(r.javaSkipped, true, 'javaInit:false must report Java as skipped');

@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 8; // v8: JS parses record destructured names from awaited dynamic imports as imports (batch 39) — v7 caches miss them and report the exports as unimported
+const FORMAT_VERSION = 9; // v9: Java parses record javadocMention per definition (batch 41) — v8 caches miss it and grade Javadoc-linked members SAFE
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 

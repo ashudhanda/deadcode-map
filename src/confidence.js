@@ -1647,6 +1647,29 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: 'referenced by name in a string literal in this file — possible reflective use' });
           continue;
         }
+        // Named by a Javadoc {@link} / {@linkplain} / @see in this
+        // file (batch 41, research 2026-12-04 false SAFE 1): the
+        // documentation references the member by name, so deleting it
+        // breaks the Javadoc reference — the same reason a doc-only
+        // import stays live (FJ-1). REVIEW, never SAFE: the link is a
+        // documentation reference, not a runtime call, so a human
+        // decides whether the member or the doc goes. A member named
+        // only in plain prose or in a {@code} token is not demoted —
+        // the parser records only tag targets. A private method still
+        // needs the arity check below: a Javadoc-linked method that
+        // live code actually calls is live and gets no finding — the
+        // link alone does not make a called method dead (junit5's
+        // AnnotationUtils.findAnnotation is the live example: called
+        // by the public overloads, @see-linked in their docs). So the
+        // demotion fires only for a method the arity test says is not
+        // live, or for a field (fields reach here only when unread
+        // from live code, so they need no guard). When arity data is
+        // unavailable (stale parse) the method falls through to the
+        // "arity data unavailable" REVIEW below instead.
+        if (def.javadocMention && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
+          add({ ...common, grade: 'REVIEW', reason: 'referenced by a Javadoc {@link} / @see in this file — removing it breaks the Javadoc reference' });
+          continue;
+        }
         if (stringElsewhere.length > 0) {
           add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string elsewhere' });
           continue;
