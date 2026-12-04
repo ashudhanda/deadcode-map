@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 7; // v7: Python parses record match value-pattern members as attribute-style refs, never bare reads (batch 24) — v6 caches keep a same-named variable alive by the bare member name
+const FORMAT_VERSION = 8; // v8: JS parses record destructured names from awaited dynamic imports as imports (batch 39) — v7 caches miss them and report the exports as unimported
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 

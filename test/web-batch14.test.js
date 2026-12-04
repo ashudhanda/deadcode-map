@@ -964,3 +964,60 @@ test('dead cycle (known web gap): the web has no seed for a dead import cycle', 
   assert.equal(byCategory(cli, 'self.js', 'file').grade, 'SAFE', 'CLI grades the self-loop SAFE');
   assert.equal(byCategory(cli, 'quoted.js', 'file').grade, 'REVIEW', 'CLI surfaces the string-mentioned self-loop as REVIEW');
 });
+
+test('dynamic-import-destructure (known web gap): the web grades live dynamic-import exports SAFE (batch 39 gap)', () => {
+  // Known gap (batch 39, CLI-only fix in src/parse-js.js): the web
+  // analyzer never credits a name destructured from an awaited
+  // dynamic import, nor member access on an awaited namespace
+  // object — so every live export of a dynamically imported module
+  // grades SAFE there, while the CLI credits all of them. The web
+  // also does not count a dynamic import as an importer of the file,
+  // so the three dynamically imported modules carry a web-only REVIEW
+  // file finding ("referenced by name as a string elsewhere") the CLI
+  // does not produce. Web work deprioritized 1 Dec 2026; port when web
+  // focus resumes (record the destructured names as import names, as
+  // the CLI does, and count dynamic-import edges as importers).
+  const web = webFindings('js-dynamic-import-destructure');
+  const cli = cliFindings('js-dynamic-import-destructure');
+  // Direct destructuring from await import(): 4 live exports SAFE on
+  // the web, no finding in the CLI.
+  for (const symbol of ['called', 'readVal', 'renamed', 'defFn']) {
+    assert.equal(bySymbol(web, 'src/mod-direct.js', symbol, 'SAFE').grade, 'SAFE', `web: ${symbol} still SAFE`);
+    assert.equal(bySymbol(cli, 'src/mod-direct.js', symbol), undefined, `CLI: ${symbol} has no finding`);
+  }
+  // Destructuring the awaited namespace object: 2 live exports SAFE
+  // on the web, no finding in the CLI.
+  for (const symbol of ['called', 'readVal']) {
+    assert.equal(bySymbol(web, 'src/mod-ns.js', symbol, 'SAFE').grade, 'SAFE', `web: ${symbol} still SAFE`);
+    assert.equal(bySymbol(cli, 'src/mod-ns.js', symbol), undefined, `CLI: ${symbol} has no finding`);
+  }
+  // Namespace member access (the Knip #2480 member shape itself):
+  // 2 live exports SAFE on the web, no finding in the CLI.
+  for (const symbol of ['called', 'readVal']) {
+    assert.equal(bySymbol(web, 'src/mod-member.js', symbol, 'SAFE').grade, 'SAFE', `web: ${symbol} still SAFE`);
+    assert.equal(bySymbol(cli, 'src/mod-member.js', symbol), undefined, `CLI: ${symbol} has no finding`);
+  }
+  // The require() control agrees in both: destructured names live,
+  // planted dead names SAFE.
+  for (const symbol of ['called', 'readVal']) {
+    assert.equal(bySymbol(web, 'src/mod-require.js', symbol), undefined, `web: ${symbol} live via require()`);
+    assert.equal(bySymbol(cli, 'src/mod-require.js', symbol), undefined, `CLI: ${symbol} live via require()`);
+  }
+  // The planted dead exports agree: SAFE in both.
+  for (const file of ['src/mod-direct.js', 'src/mod-ns.js', 'src/mod-member.js', 'src/mod-require.js']) {
+    for (const symbol of ['neverCalled', 'neverVal']) {
+      assert.equal(bySymbol(web, file, symbol, 'SAFE').grade, 'SAFE', `web: ${symbol} in ${file} SAFE`);
+      assert.equal(bySymbol(cli, file, symbol, 'SAFE').grade, 'SAFE', `CLI: ${symbol} in ${file} SAFE`);
+    }
+  }
+  // The web's SAFE set on this fixture is exactly the 8 live exports
+  // above plus the 8 planted dead ones — no other false SAFE.
+  const safe = web.filter((x) => x.grade === 'SAFE');
+  assert.equal(safe.length, 16, `expected 16 web SAFE findings, got ${safe.length}`);
+  // The web-only REVIEW file findings on the three dynamically
+  // imported modules (the CLI has no file finding for any of them).
+  for (const file of ['src/mod-direct.js', 'src/mod-ns.js', 'src/mod-member.js']) {
+    assert.equal(byCategory(web, file, 'file', 'REVIEW').grade, 'REVIEW', `web: ${file} REVIEW file finding`);
+    assert.equal(byCategory(cli, file, 'file'), undefined, `CLI: ${file} has no file finding`);
+  }
+});

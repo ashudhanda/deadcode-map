@@ -586,6 +586,40 @@ test('ts-enum-forin: an enum iterated with for...in is used (Knip 6.49.0 #2460)'
   assert.equal(safe.length, 2, 'exactly the two dead enums are SAFE');
 });
 
+test('js-dynamic-import-destructure: names destructured from await import() are real imports (Knip 6.51.0 #2480)', () => {
+  const f = findingsFor('js-dynamic-import-destructure');
+  // Knip 6.51.0 #2480 fixed namespace member access through dynamic
+  // imports; its fixture destructures `Helpers` out of
+  // `await import('./dynamic-only')`. deadcode-map credited the
+  // member-access form (`ns.called()`) already, via the graph's
+  // member-use channel — but a name destructured straight out of the
+  // awaited import graded REVIEW "exported but never imported", the
+  // same false REVIEW require() destructuring never had. Both forms
+  // must now have no finding at all.
+  for (const [file, symbol] of [
+    ['src/mod-direct.js', 'called'], ['src/mod-direct.js', 'readVal'],
+    ['src/mod-direct.js', 'renamed'], ['src/mod-direct.js', 'defFn'],
+    ['src/mod-ns.js', 'called'], ['src/mod-ns.js', 'readVal'],
+  ]) {
+    assert.equal(bySymbol(f, file, symbol), undefined, `${symbol} in ${file} is imported via dynamic import() and must not be flagged`);
+  }
+  // Controls: the member-access form and require() destructuring were
+  // already correct, and stay correct.
+  for (const [file, symbol] of [
+    ['src/mod-member.js', 'called'], ['src/mod-member.js', 'readVal'],
+    ['src/mod-require.js', 'called'], ['src/mod-require.js', 'readVal'],
+  ]) {
+    assert.equal(bySymbol(f, file, symbol), undefined, `${symbol} in ${file} must not be flagged`);
+  }
+  // The genuinely dead exports are still found, in every module.
+  for (const file of ['src/mod-direct.js', 'src/mod-ns.js', 'src/mod-member.js', 'src/mod-require.js']) {
+    assert.equal(bySymbol(f, file, 'neverCalled').grade, 'SAFE');
+    assert.equal(bySymbol(f, file, 'neverVal').grade, 'SAFE');
+  }
+  const safe = f.filter((x) => x.grade === 'SAFE');
+  assert.equal(safe.length, 8, 'exactly the eight planted dead exports are SAFE');
+});
+
 test('js-jsdoc-link: an import used only in a JSDoc {@link} is live', () => {
   const f = findingsFor('js-jsdoc-link');
   // ObjectDirective / FunctionDirective are referenced only in JSDoc

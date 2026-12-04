@@ -585,6 +585,101 @@ function parseJsTs(filePath, src, ext) {
     }
   });
 
+  // --- Dynamic import(): destructured names are real imports ---
+  // `const { a, b: c } = await import('./x')` imports a and c from x,
+  // exactly like `const { a, b: c } = require('./x')` — but the
+  // dynamic-import edge carries no names, so the exports looked
+  // unimported ("exported but never imported by any file in the repo",
+  // Knip 6.51.0 #2480 shape: its fixture destructures `Helpers` out of
+  // `await import('./dynamic-only')`). The namespace-member form
+  // (`const ns = await import('./x'); ns.a()`) never had this gap: the
+  // graph credits member access on any file with an import edge to x.
+  // Same for destructuring the awaited namespace object:
+  // `const ns = await import('./x'); const { a } = ns;`.
+  // A bare identifier binding (`const ns = await import('./x')`) is the
+  // module namespace, NOT the default export — it gets no import entry
+  // (member access on it is already credited by the graph). Only an
+  // awaited import binds a namespace: `const ns = import('./x')` is a
+  // promise, so it binds nothing. Rest elements (`...rest`) bind no
+  // single export and are skipped. Like the require walk above, the
+  // namespace map is name-based: a same-named unrelated object
+  // destructured in the same file can only hide a finding, never
+  // create a false SAFE.
+  const dynNamespaces = new Map(); // namespace local -> source
+  const namesFromObjectPattern = (pattern) => {
+    const names = [];
+    for (let i = 0; i < pattern.namedChildCount; i++) {
+      const p = pattern.namedChild(i);
+      if (p.type === 'shorthand_property_identifier_pattern') {
+        names.push({ imported: text(p, src), local: text(p, src), kind: 'named' });
+      } else if (p.type === 'pair_pattern') {
+        const key = childByField(p, 'key');
+        const val = childByField(p, 'value');
+        if (key && val) names.push({ imported: text(key, src), local: text(val, src), kind: 'named' });
+      }
+    }
+    return names;
+  };
+  const WRAPPER_TYPES = ['await_expression', 'as_expression', 'satisfies_expression', 'parenthesized_expression'];
+  walk(root, (node) => {
+    let source = null;
+    if (node.type === 'call_expression') {
+      const fn = childByField(node, 'function');
+      if (!fn || fn.type !== 'import') return;
+      const args = firstNamed(node, 'arguments');
+      const firstArg = args ? args.namedChild(0) : null;
+      if (!firstArg || firstArg.type !== 'string') return;
+      source = text(firstArg, src).replace(/^['"`]|['"`]$/g, '');
+    } else if (node.type === 'import_expression') {
+      const args = firstNamed(node, 'arguments');
+      const firstArg = args ? args.namedChild(0) : null;
+      if (!firstArg || firstArg.type !== 'string') return;
+      source = text(firstArg, src).replace(/^['"`]|['"`]$/g, '');
+    } else {
+      return;
+    }
+    // Walk up through await / as / satisfies / parens to the declarator
+    // the import feeds. The await is required: without it the value is
+    // a promise, not the module namespace.
+    let awaited = false;
+    let p = node.parent;
+    while (p && WRAPPER_TYPES.includes(p.type)) {
+      if (p.type === 'await_expression') awaited = true;
+      p = p.parent;
+    }
+    if (!awaited || !p || p.type !== 'variable_declarator') return;
+    const nameNode = childByField(p, 'name');
+    if (!nameNode) return;
+    if (nameNode.type === 'object_pattern') {
+      const names = namesFromObjectPattern(nameNode);
+      if (names.length > 0) {
+        result.imports.push({ names, source, range: rangeOf(p), sideEffect: false });
+      }
+    } else if (nameNode.type === 'identifier') {
+      dynNamespaces.set(text(nameNode, src), source);
+    }
+  });
+  // Destructuring an awaited namespace object: `const { a } = ns`.
+  walk(root, (node) => {
+    if (node.type !== 'variable_declarator') return;
+    const value = childByField(node, 'value');
+    if (!value) return;
+    let cur = value;
+    while (WRAPPER_TYPES.includes(cur.type)) {
+      cur = cur.namedChild(0);
+      if (!cur) return;
+    }
+    if (cur.type !== 'identifier') return;
+    const source = dynNamespaces.get(text(cur, src));
+    if (!source) return;
+    const nameNode = childByField(node, 'name');
+    if (!nameNode || nameNode.type !== 'object_pattern') return;
+    const names = namesFromObjectPattern(nameNode);
+    if (names.length > 0) {
+      result.imports.push({ names, source, range: rangeOf(node), sideEffect: false });
+    }
+  });
+
   // Mark exported definitions.
   // A re-export (`export { foo } from './x'`) exports the OTHER
   // module's foo, not a local definition of that name — a local
