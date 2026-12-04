@@ -231,7 +231,14 @@ async function main() {
   if (opts.json) {
     const report = toJsonReport(root, visible, summary, { baselineHidden: baselineCount });
     if (opts.json === '-') {
-      process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+      // The parse worker pool leaves stdout non-blocking (creating a
+      // worker_threads Worker flips fd 1, and the flag stays set after
+      // the workers terminate), so a large report is still queued in
+      // the stream when process.exit() runs at the end of main() — the
+      // JSON was truncated mid-string at the 64 KiB pipe buffer. Await
+      // the write callback before anything below can exit.
+      const text = JSON.stringify(report, null, 2) + '\n';
+      await new Promise((resolve) => process.stdout.write(text, () => resolve()));
     } else {
       fs.writeFileSync(opts.json, JSON.stringify(report, null, 2) + '\n', 'utf8');
       console.log(`JSON report written to ${opts.json}`);

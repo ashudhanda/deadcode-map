@@ -15,9 +15,25 @@ function isGitRepo(root) {
   }
 }
 
+function historyDepth(root) {
+  try {
+    const out = execFileSync('git', ['-C', root, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8', timeout: 5000 });
+    const n = parseInt(out.trim(), 10);
+    return Number.isNaN(n) ? null : n;
+  } catch (_) {
+    return null;
+  }
+}
+
 function gitInfo(root, files) {
   const info = new Map();
   if (!isGitRepo(root)) return { isRepo: false, info };
+  // A single-commit history (a shallow `--depth 1` clone, or a brand-new
+  // repo with one commit) makes age/churn vacuous: every file shows the
+  // same commit, so `gitCommits: 1` and an identical age on every finding
+  // look like real evidence but say nothing. Report age as unavailable
+  // instead of presenting the squashed commit as corroboration.
+  if (historyDepth(root) === 1) return { isRepo: true, info };
   const now = Date.now();
   let out;
   try {

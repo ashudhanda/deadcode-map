@@ -34,6 +34,20 @@ test('CLI: --json - writes pure JSON to stdout', () => {
   assert.ok(!r.stdout.includes('deadcode-map  '), 'terminal summary must not leak into --json - output');
 });
 
+test('CLI: --json - writes the whole large report to a pipe without truncating', () => {
+  // Regression: the parse worker pool leaves stdout non-blocking, so a
+  // report larger than the 64 KiB pipe buffer was truncated mid-string
+  // when process.exit() ran before the stream drained. Scan this repo
+  // with fixtures included: the report is ~600 KiB, far past the buffer.
+  const r = spawnSync(process.execPath, [BIN, ROOT, '--include-fixtures', '--json', '-', '--no-cache'],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  assert.equal(r.status, 0, r.stderr);
+  const report = JSON.parse(r.stdout); // throws if the JSON was truncated
+  assert.ok(report.findings.length > 500, 'fixture scan must report hundreds of findings');
+  assert.ok(report.findings.some((f) => f.grade === 'SAFE'));
+  assert.equal(report.findings.filter((f) => f.file.startsWith('src/')).length, 0, 'own src/ must stay clean');
+});
+
 test('CLI: --json writes a report and --fail-on exits 1 on new SAFE', () => {
   const dir = copyFixture('js-basic');
   const jsonPath = path.join(dir, 'report.json');
