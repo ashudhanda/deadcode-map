@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 10; // v10: Java parses record implicitMethodSource per definition (batch 43) — v9 caches miss it and grade implicit @MethodSource providers SAFE
+const FORMAT_VERSION = 11; // v11: Java parses record observesParameter per definition (batch 44) — v10 caches miss it and grade CDI observer methods SAFE
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 

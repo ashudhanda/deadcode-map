@@ -1759,6 +1759,22 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'KEEP', reason: 'JUnit 5 @MethodSource provider — a @ParameterizedTest method in this class with a bare @MethodSource invokes this method by name at runtime (implicit provider)' });
           continue;
         }
+        // CDI observer (batch 44, research 2026-12-04 false SAFE 4):
+        // a private method with a parameter annotated @Observes is
+        // invoked by the CDI container when the event fires — the
+        // runtime resolves it by parameter type, with no call in
+        // source (the Sonar S1144 CDI shape). KEEP, like the
+        // serialization callbacks and the @MethodSource provider:
+        // the container invokes it by reflection. Targeted on
+        // purpose: only @Observes counts — Sonar warns against
+        // blanket-keeping methods with any annotated parameter
+        // (@NonNull etc. imply no use). This sits after the arity
+        // check: an observer live code also calls gets no finding
+        // at all (batch 41's placement trap).
+        if (def.observesParameter) {
+          add({ ...common, grade: 'KEEP', reason: 'CDI observer — a parameter annotated @Observes means the CDI container invokes this method when the event fires (jakarta.enterprise.event.Observes / javax.enterprise.event.Observes), so it is never auto-deleted' });
+          continue;
+        }
         // Coverage demotion (batch 27, function records batch 35):
         // same rule as the generic path — a private method whose body
         // lines were executed is not provably dead (tests, framework

@@ -34,7 +34,7 @@
  * decorators — plus the Java-only fields the confidence engine needs:
  * visibility, annotations, arity, varargs, native, isConstructor,
  * className, classAnnotations, writeCount, stringMention,
- * javadocMention, implicitMethodSource, and the
+ * javadocMention, implicitMethodSource, observesParameter, and the
  * arity channel (usesArity / topLevelUsesArity) that lets overloads
  * be told apart by (name, arity) without a type resolver.
  *
@@ -348,6 +348,31 @@ function hasBareAnnotation(node, src, name) {
     } else if (check(c)) {
       return true;
     }
+  }
+  return false;
+}
+
+// True when any formal parameter of the declaration carries an
+// @Observes annotation (batch 44, research 2026-12-04 false SAFE 4):
+// a CDI observer method is invoked by the container when the event
+// fires, so no call exists in source (the Sonar S1144 CDI shape —
+// even full semantic analysis misses the implicit reference). The
+// annotation may carry arguments (@Observes(notifyObserver =
+// Reception.IF_EXISTS)) — any @Observes on a parameter marks the
+// method an observer, unlike @MethodSource where arguments change
+// the meaning. Only the simple name is checked, so
+// jakarta.enterprise.event.Observes and
+// javax.enterprise.event.Observes both count; any other annotation
+// on a parameter (@NonNull etc.) does not — Sonar warns against
+// blanket-keeping methods with any annotated parameter, since an
+// annotated parameter implies no use by itself.
+function hasObservesParameter(node, src) {
+  const params = childByField(node, 'parameters');
+  if (!params) return false;
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const p = params.namedChild(i);
+    if (p.type !== 'formal_parameter' && p.type !== 'spread_parameter') continue;
+    if (modifiersOf(p, src).annotations.includes('Observes')) return true;
   }
   return false;
 }
@@ -689,6 +714,11 @@ function parseJavaWeb(filePath, src) {
         arity, varargs, fixedArity,
         isConstructor: isCtor,
         javaName: isCtor ? (nameNode ? text(nameNode, src) : cls.name) : name,
+        // CDI observer (batch 44, research 2026-12-04 false SAFE 4):
+        // a parameter annotated @Observes means the container
+        // invokes this method when the event fires. Constructors
+        // cannot be observer methods, so they never carry the flag.
+        observesParameter: !isCtor && hasObservesParameter(node, src),
       });
       // Implicit @MethodSource provider (batch 43, research 2026-12-04
       // false SAFE 3): a @ParameterizedTest method with a bare

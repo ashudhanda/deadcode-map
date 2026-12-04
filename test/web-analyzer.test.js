@@ -2147,6 +2147,33 @@ public class MethodSource {
   assert.equal(bySymbol(r.findings, 'MethodSource.java', 'deadHelper').grade, 'SAFE', 'a genuinely dead method must still be SAFE');
 });
 
+test('web java: a CDI observer method is KEEP, never SAFE (batch 44)', async () => {
+  const r = await analyzeFilesAsync([{ path: 'Observer.java', content: `package com.example;
+
+import jakarta.enterprise.event.Observes;
+
+public class Observer {
+  public void run() { System.out.println("run"); }
+
+  private void onStart(@Observes StartupEvent ev) { System.out.println("started"); }
+
+  private void checked(@Deprecated String name) { System.out.println(name); }
+
+  private void deadHelper() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(r.javaSkipped, false);
+  const observer = bySymbol(r.findings, 'Observer.java', 'onStart');
+  assert.equal(observer.grade, 'KEEP', 'the observer method must be KEEP on the web too');
+  assert.match(observer.reason, /Observes/, 'the reason must name the @Observes parameter');
+  assert.equal(bySymbol(r.findings, 'Observer.java', 'deadHelper').grade, 'SAFE', 'a genuinely dead method must still be SAFE');
+  // A parameter annotated with anything other than @Observes does
+  // not keep the method: the @Deprecated annotation sits on the
+  // parameter, not on the method, so the method itself carries no
+  // annotation and stays SAFE.
+  assert.equal(bySymbol(r.findings, 'Observer.java', 'checked').grade, 'SAFE', 'an annotated parameter that is not @Observes must not keep the method on the web either');
+});
+
 test('web java: no wasm available degrades to skipped-Java (no SAFE)', async () => {
   const r = await loadFixtureAsync('java-basic', { javaInit: false });
   assert.equal(r.javaSkipped, true, 'javaInit:false must report Java as skipped');
