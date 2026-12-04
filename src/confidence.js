@@ -1704,6 +1704,33 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${fieldBodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
             continue;
           }
+          // PMD 6.50 rule for fields, class side (batch 42, research
+          // 2026-12-04 false SAFE 5): annotations often enable a
+          // framework (dependency injection, mocking, Lombok) that
+          // uses the field by reflection or other means static
+          // analysis cannot see. PMD ignores a private field when
+          // the field has ANY annotation OR the enclosing class has
+          // ANY annotation — a denylist cannot cover unknown
+          // frameworks (a @CustomBean class's unused field graded
+          // SAFE). The field's own annotation is already covered
+          // above: any annotated private member is KEEP
+          // ("framework-invoked"). The missing half is the class
+          // side — the known-framework check above only fires for
+          // stereotypes in the packs, so a field in a class with any
+          // other annotation is REVIEW at most, never SAFE. This
+          // sits after the write / load-bearing / coverage checks
+          // above, so it only fires for a field that would otherwise
+          // grade SAFE — the more specific REVIEW reasons keep their
+          // wording. The blanket is field-specific on purpose: it is
+          // NOT extended to methods — a @Service class's dead
+          // private helper is the most common real Java dead code,
+          // and an annotated method is already base-kept when the
+          // annotation is on the method itself.
+          const annClass = (def.classAnnotations || []).find((a) => !frameworkClassAnnotations.has(a));
+          if (annClass) {
+            add({ ...common, grade: 'REVIEW', reason: `enclosing class is annotated @${annClass} — an annotation may enable framework use of this field by reflection, so it is never auto-deleted (PMD 6.50 rule)` });
+            continue;
+          }
           const fieldFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('private field, never read or written, 0 string mentions') };
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
