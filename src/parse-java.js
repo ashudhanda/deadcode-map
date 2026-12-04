@@ -7,7 +7,8 @@
  * definitions, references, calls, dynamic, strings, unreachable,
  * decorators — plus the Java-only fields the confidence engine needs:
  * visibility, annotations, arity, varargs, native, isConstructor,
- * className, classAnnotations, writeCount, stringMention, and the
+ * className, classAnnotations, writeCount, stringMention,
+ * javadocMention, implicitMethodSource, and the
  * arity channel (usesArity / topLevelUsesArity) that lets overloads
  * be told apart by (name, arity) without a type resolver.
  *
@@ -234,6 +235,35 @@ function modifiersOf(node, src) {
   return mods;
 }
 
+// True when the declaration carries the named annotation with no
+// arguments: a marker_annotation (`@MethodSource`) or an annotation
+// with an empty argument list (`@MethodSource()` — JUnit treats it
+// the same as bare). An annotation with arguments
+// (`@MethodSource("name")`) names its target explicitly, so it is
+// not bare. Mirrors the modifier scan in modifiersOf: annotations
+// may sit inside the `modifiers` child or directly on the
+// declaration.
+function hasBareAnnotation(node, src, name) {
+  const check = (c) => {
+    if (c.type !== 'marker_annotation' && c.type !== 'annotation') return false;
+    if (annotationSimpleName(c, src) !== name) return false;
+    if (c.type === 'marker_annotation') return true;
+    const args = childByField(c, 'arguments');
+    return !args || args.namedChildCount === 0;
+  };
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const c = node.namedChild(i);
+    if (c.type === 'modifiers') {
+      for (let j = 0; j < c.namedChildCount; j++) {
+        if (check(c.namedChild(j))) return true;
+      }
+    } else if (check(c)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Comments are named nodes in tree-sitter-java, so they appear as
 // named children of argument_list and formal_parameters: a `//`
 // comment after an argument (or between parameters) inflates
@@ -380,6 +410,13 @@ function parseJava(filePath, src) {
   const addDocRef = (name) => { if (name) { result.references.add(name); bareReferences.add(name); } };
   const javadocMembers = new Set();
   const addDocMember = (target) => { const m = javadocMemberName(target); if (m) javadocMembers.add(m); };
+  // Implicit JUnit 5 @MethodSource providers (batch 43): a
+  // @ParameterizedTest method with a bare @MethodSource is fed at
+  // runtime by a same-named static method in the same class, with no
+  // call in source. collectMember records the (class, name, test
+  // method) triple; the post-pass below resolves it to the provider
+  // definition and flags it.
+  const implicitMethodSourceTests = [];
   walk(root, (node) => {
     if (node.type !== 'block_comment') return;
     const comment = text(node, src);
@@ -564,6 +601,20 @@ function parseJava(filePath, src) {
         isConstructor: isCtor,
         javaName: isCtor ? (nameNode ? text(nameNode, src) : cls.name) : name,
       });
+      // Implicit @MethodSource provider (batch 43, research 2026-12-04
+      // false SAFE 3): a @ParameterizedTest method with a bare
+      // @MethodSource (no value — marker or empty argument list) is
+      // fed at runtime by a static method of the same name in the
+      // same class; JUnit resolves the provider by name, so no call
+      // exists in source and the provider graded SAFE. An explicit
+      // @MethodSource("name") is not bare — its string already keeps
+      // the named provider at REVIEW — and a @MethodSource without
+      // @ParameterizedTest invokes nothing, so both stay out.
+      if (!isCtor && mods.annotations.includes('ParameterizedTest')
+        && mods.annotations.includes('MethodSource')
+        && hasBareAnnotation(node, src, 'MethodSource')) {
+        implicitMethodSourceTests.push({ className: cls.name, name, testDef: def });
+      }
       // Formal parameters are definitions only when the method has a
       // body: a native / abstract / interface method's parameters are
       // part of its signature, never deletable. Record components
@@ -1110,6 +1161,23 @@ function parseJava(filePath, src) {
     }
   });
 
+  // Implicit @MethodSource providers (batch 43): resolve the
+  // (class, name) triples recorded in pass 1 to the provider
+  // definitions — a same-class, same-name method that is not the
+  // test method itself. The lookup is the test method's own class
+  // only (JUnit's default); a provider in another class or a
+  // superclass is out of scope, and a test method in an anonymous
+  // class (no name) resolves nothing.
+  const implicitMethodSourceDefs = new Set();
+  for (const t of implicitMethodSourceTests) {
+    if (!t.className) continue;
+    for (const d of result.definitions) {
+      if (d !== t.testDef && d.kind === 'method' && d.name === t.name && d.className === t.className) {
+        implicitMethodSourceDefs.add(d);
+      }
+    }
+  }
+
   // Per-definition string mentions (same file): a name in any string
   // literal is a possible reflective use (getDeclaredMethod("x")).
   const allStrings = result.strings.join('\n');
@@ -1123,6 +1191,9 @@ function parseJava(filePath, src) {
     // link names no type and must not rescue an import or make the
     // member a live root.
     d.javadocMention = (d.kind === 'method' || d.kind === 'variable') ? javadocMembers.has(d.name) : false;
+    // Invoked by name at runtime by a @ParameterizedTest method in
+    // this class with a bare @MethodSource — never SAFE (see above).
+    d.implicitMethodSource = implicitMethodSourceDefs.has(d);
     d.writeCount = (d._writeCount || 0) + (writeCounts.get(d.name) || 0);
     d.readCount = d._readCount || 0;
     delete d._readCount;

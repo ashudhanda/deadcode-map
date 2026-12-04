@@ -2123,6 +2123,30 @@ public class DocLinked {
   assert.equal(bySymbol(r.findings, 'DocLinked.java', 'deadHelper').grade, 'SAFE', 'a genuinely unlinked dead method must still be SAFE');
 });
 
+test('web java: a bare @MethodSource provider is KEEP, never SAFE (batch 43)', async () => {
+  const r = await analyzeFilesAsync([{ path: 'MethodSource.java', content: `package com.example;
+
+import java.util.stream.Stream;
+
+public class MethodSource {
+  @ParameterizedTest
+  @MethodSource
+  void testColor(String color) { System.out.println(color); }
+
+  private static Stream<String> testColor() {
+    return Stream.of("red", "blue");
+  }
+
+  private void deadHelper() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(r.javaSkipped, false);
+  const provider = r.findings.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && x.grade === 'KEEP');
+  assert.ok(provider, 'the bare @MethodSource provider must be KEEP on the web too');
+  assert.match(provider.reason, /MethodSource/, 'the reason must name the @MethodSource provider');
+  assert.equal(bySymbol(r.findings, 'MethodSource.java', 'deadHelper').grade, 'SAFE', 'a genuinely dead method must still be SAFE');
+});
+
 test('web java: no wasm available degrades to skipped-Java (no SAFE)', async () => {
   const r = await loadFixtureAsync('java-basic', { javaInit: false });
   assert.equal(r.javaSkipped, true, 'javaInit:false must report Java as skipped');

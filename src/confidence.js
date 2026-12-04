@@ -1744,6 +1744,21 @@ function gradeFindings(ctx) {
           continue;
         }
         if (javaArityIsLive(def)) continue; // called from live code: no finding
+        // Implicit JUnit 5 @MethodSource provider (batch 43, research
+        // 2026-12-04 false SAFE 3): a @ParameterizedTest method in
+        // this class with a bare @MethodSource is fed at runtime by
+        // the same-named static method in the same class — JUnit
+        // resolves the provider by name, with no call in source (the
+        // Sonar S1144 shape: even full semantic analysis misses the
+        // implicit reference). KEEP, like the serialization
+        // callbacks: the runtime invokes it by reflection. This sits
+        // after the arity check on purpose: a provider live code
+        // also calls gets no finding at all (batch 41's placement
+        // trap).
+        if (def.implicitMethodSource) {
+          add({ ...common, grade: 'KEEP', reason: 'JUnit 5 @MethodSource provider — a @ParameterizedTest method in this class with a bare @MethodSource invokes this method by name at runtime (implicit provider)' });
+          continue;
+        }
         // Coverage demotion (batch 27, function records batch 35):
         // same rule as the generic path — a private method whose body
         // lines were executed is not provably dead (tests, framework

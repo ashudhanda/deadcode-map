@@ -4169,7 +4169,7 @@ function buildSameFileLiveness(parsed, ctx) {
 // arity channel (uses / usesArity / topLevelUses / topLevelUsesArity),
 // the bare channel (bareUses / topLevelBareUses / bareReferences),
 // and the grading fields (readCount, writeCount, stringMention,
-// javadocMention, annotations, classAnnotations, arity, varargs, fixedArity,
+// javadocMention, implicitMethodSource, annotations, classAnnotations, arity, varargs, fixedArity,
 // isConstructor, className, classKind, anonymousClass, initHasEffect,
 // static, native, isTestFile) pass through untouched.
 function adaptJavaParsed(p) {
@@ -5719,6 +5719,14 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
           return;
         }
         if (javaCtx.javaArityIsLive(def)) return; // called from live code: no finding
+        // Implicit JUnit 5 @MethodSource provider (batch 43): see
+        // src/confidence.js — a @ParameterizedTest method in this
+        // class with a bare @MethodSource invokes this method by
+        // name at runtime. KEEP.
+        if (def.implicitMethodSource) {
+          add(javaCommon('KEEP', 'JUnit 5 @MethodSource provider — a @ParameterizedTest method in this class with a bare @MethodSource invokes this method by name at runtime (implicit provider)'));
+          return;
+        }
         add(javaCommon('SAFE', def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions'));
         return;
       }

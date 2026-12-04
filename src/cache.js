@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 9; // v9: Java parses record javadocMention per definition (batch 41) — v8 caches miss it and grade Javadoc-linked members SAFE
+const FORMAT_VERSION = 10; // v10: Java parses record implicitMethodSource per definition (batch 43) — v9 caches miss it and grade implicit @MethodSource providers SAFE
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 
