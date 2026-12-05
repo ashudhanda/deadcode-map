@@ -493,6 +493,10 @@ function parseJavaWeb(filePath, src) {
     dynamicReasons: [],
     dynamicImports: [],
     strings: [],
+    // Byte ranges of the string literals in `strings`, in the same
+    // order — the own-body string-mention exclusion (batch 46) needs
+    // to know which literal sits inside a definition's own range.
+    stringRanges: [],
     unreachable: [],
     decorators: [],
     hasJsx: false,
@@ -505,7 +509,10 @@ function parseJavaWeb(filePath, src) {
   let hasError = false;
   walk(root, (node) => {
     if (node.type === 'ERROR' || node.isMissing) hasError = true;
-    if (node.type === 'string_literal') result.strings.push(text(node, src));
+    if (node.type === 'string_literal') {
+      result.strings.push(text(node, src));
+      result.stringRanges.push({ startIndex: node.startIndex, endIndex: node.endIndex });
+    }
   });
   // Bare-name references (see the addRef block below): a bare
   // identifier or type-name read, never a method name. Declared here
@@ -1344,10 +1351,29 @@ function parseJavaWeb(filePath, src) {
 
   // Per-definition string mentions (same file): a name in any string
   // literal is a possible reflective use (getDeclaredMethod("x")).
+  // A string inside the definition's own body does NOT count (batch
+  // 46, research 2026-12-04 recall quirk): a method that prints its
+  // own name ("helper") is not reflectively invoked by its own body —
+  // the mention must come from outside the definition. The joined
+  // test is the fast path (a name mentioned nowhere needs no scan);
+  // only a mentioned name pays the per-literal range check. The
+  // range-less fallback is defensive only (a parse always builds
+  // stringRanges in pass 0).
   const allStrings = result.strings.join('\n');
-  const stringMention = (name) => new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(allStrings);
+  const stringMention = (name, def) => {
+    const re = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+    if (!re.test(allStrings)) return false;
+    const ranges = result.stringRanges;
+    if (!Array.isArray(ranges) || ranges.length !== result.strings.length) return true;
+    for (let i = 0; i < result.strings.length; i++) {
+      const span = ranges[i];
+      if (def && def.range && span.startIndex >= def.range.startIndex && span.endIndex <= def.range.endIndex) continue;
+      if (re.test(result.strings[i])) return true;
+    }
+    return false;
+  };
   for (const d of result.definitions) {
-    d.stringMention = (d.kind === 'method' || d.kind === 'variable') ? stringMention(d.name) : false;
+    d.stringMention = (d.kind === 'method' || d.kind === 'variable') ? stringMention(d.name, d) : false;
     // Named by a Javadoc {@link} / {@linkplain} / @see in this file
     // (pass 0b): the documentation references the member by name, so
     // deleting it breaks the Javadoc reference — never SAFE. Kept out

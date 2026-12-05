@@ -2207,6 +2207,56 @@ public class Plain {
   assert.equal(bySymbol(r.findings, 'Plain.java', 'deadHelper').grade, 'SAFE', 'a dead method in a class with no reflective lookup must still be SAFE on the web');
 });
 
+test('web java: a method named only by a string in its own body is SAFE (batch 46)', async () => {
+  // Two separate scans: the files share the method name `helper`, and
+  // a string in one file would count as a cross-file mention for the
+  // other file's method — the same contamination the CLI avoids with
+  // one temp dir per test.
+  const selfNamed = await analyzeFilesAsync([{ path: 'SelfNamed.java', content: `package com.example;
+
+public class SelfNamed {
+  private void helper() { System.out.println("helper"); }
+
+  private void deadPlain() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(selfNamed.javaSkipped, false);
+  assert.equal(bySymbol(selfNamed.findings, 'SelfNamed.java', 'helper').grade, 'SAFE', 'a method named only by its own body string must be SAFE on the web too');
+  assert.equal(bySymbol(selfNamed.findings, 'SelfNamed.java', 'deadPlain').grade, 'SAFE', 'a genuinely unmentioned dead method must still be SAFE on the web');
+  const namedElsewhere = await analyzeFilesAsync([{ path: 'NamedElsewhere.java', content: `package com.example;
+
+public class NamedElsewhere {
+  public void run() { System.out.println("helper"); }
+
+  private void helper() { System.out.println("work"); }
+
+  private void deadPlain() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(namedElsewhere.javaSkipped, false);
+  assert.equal(bySymbol(namedElsewhere.findings, 'NamedElsewhere.java', 'helper').grade, 'REVIEW', 'a method named by a string outside its own body must be REVIEW on the web too');
+  assert.match(bySymbol(namedElsewhere.findings, 'NamedElsewhere.java', 'helper').reason, /string literal/);
+  // Placement trap (batch 41): a live-called method gets no finding
+  // on the web either, however it is named — the string-mention
+  // demotion must not fire before the arity liveness check.
+  const calledAndNamed = await analyzeFilesAsync([{ path: 'CalledAndNamed.java', content: `package com.example;
+
+public class CalledAndNamed {
+  public void run() {
+    System.out.println("helper");
+    helper();
+  }
+
+  private void helper() { System.out.println("work"); }
+
+  private void deadPlain() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(calledAndNamed.javaSkipped, false);
+  assert.equal(bySymbol(calledAndNamed.findings, 'CalledAndNamed.java', 'helper'), undefined, 'a method live code calls must have no finding on the web even when a string outside its body names it');
+  assert.equal(bySymbol(calledAndNamed.findings, 'CalledAndNamed.java', 'deadPlain').grade, 'SAFE', 'a genuinely unmentioned dead method must still be SAFE on the web');
+});
+
 test('web java: no wasm available degrades to skipped-Java (no SAFE)', async () => {
   const r = await loadFixtureAsync('java-basic', { javaInit: false });
   assert.equal(r.javaSkipped, true, 'javaInit:false must report Java as skipped');

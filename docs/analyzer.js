@@ -5665,15 +5665,23 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
         // Enclosing-class framework stereotype: the hardcoded core set
         // plus the Spring and Jackson/JPA pack lists (see
         // JAVA_FRAMEWORK_CLASS_ANNOTATIONS above).
+        // Arity guard (batch 46, batch 41's placement trap): the three
+        // demotions below — framework class, same-file string mention,
+        // cross-file string mention — fire only for a method the arity
+        // test says is not live. A method live code calls gets no
+        // finding at all, however it is named. Fields need no guard:
+        // they reach here only when unread from live code. When arity
+        // data is unavailable the method falls through to the "arity
+        // data unavailable" REVIEW below instead.
         var fwClassAnn = null;
         (def.classAnnotations || []).forEach(function (a) {
           if (!fwClassAnn && JAVA_FRAMEWORK_CLASS_ANNOTATIONS.has(a)) fwClassAnn = a;
         });
-        if (fwClassAnn) {
+        if (fwClassAnn && (def.kind !== 'method' || (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def)))) {
           add(javaCommon('REVIEW', 'enclosing class is annotated @' + fwClassAnn + ' — the framework may invoke this member'));
           return;
         }
-        if (def.stringMention) {
+        if (def.stringMention && (def.kind !== 'method' || (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def)))) {
           add(javaCommon('REVIEW', 'referenced by name in a string literal in this file — possible reflective use'));
           return;
         }
@@ -5693,7 +5701,7 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
           add(javaCommon('REVIEW', 'referenced by a Javadoc {@link} / @see in this file — removing it breaks the Javadoc reference'));
           return;
         }
-        if (stringElsewhere.length > 0) {
+        if (stringElsewhere.length > 0 && (def.kind !== 'method' || (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def)))) {
           add(javaCommon('REVIEW', '0 callers, but referenced by name as a string elsewhere'));
           return;
         }

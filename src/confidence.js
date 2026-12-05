@@ -1638,12 +1638,22 @@ function gradeFindings(ctx) {
         // pack-only stereotype such as @ControllerAdvice or
         // @JsonIgnoreProperties keeps members at REVIEW too, with no
         // annotation list hardcoded here for the new packs.
+        // Arity guard (batch 46, batch 41's placement trap): the three
+        // demotions below — framework class, same-file string mention,
+        // cross-file string mention — fire only for a method the arity
+        // test says is not live. A method live code calls gets no
+        // finding at all, however it is named (a @Service helper called
+        // by a public method, a helper printed by its caller, a helper
+        // named in another file's string). Fields need no guard: they
+        // reach here only when unread from live code. When arity data
+        // is unavailable the method falls through to the "arity data
+        // unavailable" REVIEW below instead.
         const fwClassAnn = (def.classAnnotations || []).find((a) => frameworkClassAnnotations.has(a));
-        if (fwClassAnn) {
+        if (fwClassAnn && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'REVIEW', reason: `enclosing class is annotated @${fwClassAnn} — the framework may invoke this member` });
           continue;
         }
-        if (def.stringMention) {
+        if (def.stringMention && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'REVIEW', reason: 'referenced by name in a string literal in this file — possible reflective use' });
           continue;
         }
@@ -1670,7 +1680,7 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: 'referenced by a Javadoc {@link} / @see in this file — removing it breaks the Javadoc reference' });
           continue;
         }
-        if (stringElsewhere.length > 0) {
+        if (stringElsewhere.length > 0 && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string elsewhere' });
           continue;
         }
