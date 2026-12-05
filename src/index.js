@@ -30,6 +30,33 @@ const CONFIG_MANIFEST_NAMES = new Set([
   'pom.xml', 'build.gradle', 'build.gradle.kts',
 ]);
 
+// Markers identifying deadcode-map's own outputs. A map HTML or JSON
+// report embeds the finding data (symbol names, reasons, delete diffs),
+// so one written inside the project would count as string mentions on
+// the next scan and demote SAFE findings to REVIEW. Only .html/.json
+// files are checked: those are the only outputs the tool writes.
+const OWN_OUTPUT_MARKERS = {
+  '.html': ['<meta name="generator" content="deadcode-map">', '<title>deadcode-map'],
+  '.json': ['"tool": "deadcode-map"'],
+};
+
+/** True when a text file is deadcode-map's own map/report output. */
+function isOwnOutput(file) {
+  const markers = OWN_OUTPUT_MARKERS[path.extname(file).toLowerCase()];
+  if (!markers) return false;
+  let head = '';
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(4096);
+    const n = fs.readSync(fd, buf, 0, 4096, 0);
+    fs.closeSync(fd);
+    head = buf.subarray(0, n).toString('utf8');
+  } catch (_) {
+    return false;
+  }
+  return markers.some((m) => head.includes(m));
+}
+
 function manifestHashes(discovery) {
   const out = {};
   for (const f of discovery.allFiles || []) {
@@ -122,6 +149,11 @@ function prepareScan(root, opts) {
   const baselineFile = path.join(discovery.root, BASELINE_FILE);
   discovery.textFiles = (discovery.textFiles || []).filter((f) => f !== baselineFile);
   discovery.allFiles = (discovery.allFiles || []).filter((f) => f !== baselineFile);
+  // The tool's own outputs are skipped the same way: a map or report
+  // from an earlier run must never count as a string mention, or a
+  // --map run followed by --fix would silently delete nothing.
+  discovery.textFiles = (discovery.textFiles || []).filter((f) => !isOwnOutput(f));
+  discovery.allFiles = (discovery.allFiles || []).filter((f) => !isOwnOutput(f));
 
   const packs = loadFrameworks(path.join(__dirname, '..', 'frameworks'));
   const customPack = configToFrameworkPack(cfg, loadedCfg.path);

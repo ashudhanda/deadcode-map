@@ -506,4 +506,31 @@ function discover(root, opts) {
   return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind };
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix };
+const PROJECT_ROOT_MARKERS = [
+  'package.json', 'pyproject.toml', 'setup.py', 'setup.cfg',
+  'tsconfig.json', 'jsconfig.json', 'pom.xml',
+  'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml',
+  'composer.json', 'Gemfile', '.git',
+];
+
+/**
+ * Resolve the project root for a single file: the nearest ancestor
+ * directory (starting at the file's own directory) that contains a
+ * project marker. Falls back to the file's parent directory when no
+ * marker is found above it. Single-file mode scans this root so the
+ * reachability graph is complete, then reports only the target file.
+ */
+function resolveProjectRoot(filePath) {
+  const start = path.dirname(path.resolve(filePath));
+  let dir = start;
+  for (;;) {
+    for (const marker of PROJECT_ROOT_MARKERS) {
+      if (fs.existsSync(path.join(dir, marker))) return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return start;
+    dir = parent;
+  }
+}
+
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot };

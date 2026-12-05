@@ -35,20 +35,37 @@ Requires Node.js 18+. The target repo needs no runtime: source is parsed with tr
 
 ## Usage
 
+Run it with no path, inside your project. It scans the current directory:
+
 ```sh
 deadcode-map
+deadcode-map --fix
 ```
 
-Run it in your project directory. It prints every dead-code finding it found,
-graded `SAFE` / `REVIEW` / `KEEP`.
+It prints every dead-code finding it found, graded `SAFE` / `REVIEW` / `KEEP`.
+`--fix` deletes SAFE findings only.
 
-To scan a different directory:
+To check one file only, pass the file. The whole project is still
+scanned — a function can be called from another file — but only that
+file's findings are reported, fixed, or mapped:
+
+```sh
+deadcode-map src/utils.js
+deadcode-map src/utils.js --fix
+deadcode-map src/utils.js --map out.html
+deadcode-map src/utils.js --json report.json
+```
+
+To scan a different directory, pass its path. `./my-app` below is just
+an example path — replace it with your project directory:
 
 ```sh
 deadcode-map ./my-app
 ```
 
 ### More options
+
+The examples below use `./my-app` as an example path:
 
 ```sh
 deadcode-map ./my-app --map deadcode-map.html   # open the visual map in a browser
@@ -1014,6 +1031,16 @@ code first, fixed only where a probe proved a wrong filter:
   channel and surfaced Django's whole `as_oracle` family as
   "0 callers" REVIEW (+28 more) — the fix moved to `graph.js`
   (real imports only), and the family is back to 0 gained.
+
+### Batch 50 update (2026-12-05)
+
+Single-file mode (Ashu's request): passing a file path used to error with "not a directory", and the README's `./my-app` examples confused him — `./my-app` is only an example path. `deadcode-map src/utils.js` now checks one file only: the reachability graph is still built from the whole project (a function in one file can be called from another, so scanning the file in isolation would falsely flag live code as SAFE), but only that file's findings are reported, fixed, mapped, or proven. The project root is the nearest ancestor directory holding a project marker (`package.json`, `pyproject.toml`, `tsconfig.json`, `pom.xml`, `go.mod`, and the rest), falling back to the file's parent directory; the target path may be relative or absolute. `--fix` deletes SAFE findings in that file only, `--prove` proves only that file's SAFE findings, `--map` / `--json` / `--fail-on` / `--cache` see only that file's findings, and `--update-baseline` is refused in single-file mode (it would clobber the project baseline with one file's findings). Directory scans are unchanged. The README Usage section now leads with the simple forms — bare `deadcode-map` / `deadcode-map --fix` in the project root, then the single-file forms — and the `./my-app` examples are labelled as an example path.
+
+The map gained the file picker Ashu asked for on top of the batch-49 view: a Files button opens a drawer with a search box and a file list, worst first, each row showing the file name with its SAFE / REVIEW counts so the worst files can be picked first. The list pages at 50 rows ("Show more") so a 1,511-file repo never renders all rows at once. Selecting a file filters the graph and the findings panel to that file only, with a "Showing: <file> — N SAFE · M REVIEW in this file" indicator; "All files — clear selection" (or Esc) returns to the full view. Batch-49 behaviour is the default: SAFE-first first view, guided start panel, folder counts. The map stays single-file and offline, English only. `buildMapData` adds a `files` list (every scanned file with safe/review counts, worst first); `pruneMapDataToFile` filters map data to one file and is exported for tests; `--map` in single-file mode writes a map already pruned to that file.
+
+Found while hand-testing the VS Code scenario: a map or JSON report written inside the project poisons the next scan — the map HTML and the report embed the symbol names, reasons, and delete diffs, so they count as string mentions and demote SAFE findings to REVIEW; a `--map` run followed by `--fix` then silently deleted nothing. The tool's own outputs are now skipped in `prepareScan`, like the config, cache, and baseline files already are: a `.html` file carrying the `<meta name="generator" content="deadcode-map">` tag (new in every map) or a `<title>deadcode-map` (old maps too), and a `.json` file carrying `"tool": "deadcode-map"`, never count as string mentions. A `resolveProjectRoot` bug the new tests caught is fixed in the same batch: with no marker anywhere up the tree it returned the filesystem root instead of the file's parent directory.
+
+**Measured effect.** Full suite: 605 tests (604 pass, 1 skipped — the javac test), including 12 new tests in `test/single-file.test.js` and 4 in `test/map-single-file.test.js`, both added to the package.json test list. Dogfood 0 findings; `--include-fixtures` 652 (47 SAFE / 476 REVIEW / 129 KEEP), 0 in `src/` — identical to batch 49. All 12 bench repos byte-identical (id|grade|reason) to the batch-49 after-sets — django 41,444 (SAFE 1), typer 2,174 (SAFE 2), fastapi 7,492 (SAFE 1), pydantic 21,920, click 1,134, flask 1,214, requests 632, umami 661 (SAFE 53), nestjs 2,768 (SAFE 43), date-fns 1,013 (SAFE 1), junit5 `--java-safe` 25,044, gson `--java-safe` 8,318. Hand-tested VS Code scenario (two-file project, `src/index.js` calls `live()` from `src/utils.js`, `dead()` unexported): `deadcode-map src/utils.js` reports 1 SAFE (`dead`); `--map out.html` then `--json report.json` then `--fix` removes it, `live()` untouched. Fresh umami map verified in headless Firefox: file list open (1,511 files · 37 with dead code, worst first, "Show more (1461 remaining)"), search "WorldMap" narrows to 1 row, selecting it shows only `src/components/metrics/WorldMap.tsx` (1 SAFE · 0 REVIEW) with its `Text` finding, and "All files — clear selection" returns to the full view. Bench evidence in `~/workspace/bench-repos/batch50-work/` (compare script + per-repo after-sets + map screenshots + `shot-map.js`).
 
 ### Batch 49 update (2026-12-05)
 

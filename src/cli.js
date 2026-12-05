@@ -11,11 +11,17 @@
  *     [--include-review] [--include-fixtures] [--top N] [--no-color]
  *     [--config deadcode-map.config.json] [--diff <baseRef>]
  *     [--sarif report.sarif] [--cascade]
+ *
+ * The path may be a directory or a single file. A single file still
+ * scans its whole project (a function can be called from another file),
+ * but only that file's findings are reported, fixed, or mapped.
+ * Run with no path in a project to scan the current directory.
  */
 
 const fs = require('fs');
 const path = require('path');
 const { scan, scanAsync } = require('../src/index');
+const { resolveProjectRoot, toPosix } = require('./discover');
 const { printTerminal, summarize, toJsonReport } = require('../src/output');
 const { writeMap } = require('../src/map');
 const { loadBaseline, saveBaseline, splitBaseline } = require('../src/baseline');
@@ -33,6 +39,11 @@ function help() {
 Usage:
   deadcode-map [path] [options]
   deadcode-map mcp                 Start the MCP server on stdio (for AI tools)
+
+  Run with no path in a project to scan the current directory.
+  A path may be a directory or a single file: for a file, the whole
+  project is still scanned (a function can be called from another file),
+  but only that file's findings are reported, fixed, or mapped.
 
 Options:
   --json <file>                    Write the full JSON report to <file> (--json - writes it to stdout)
@@ -156,19 +167,33 @@ async function main() {
   }
 
   const opts = parseArgs(process.argv);
-  const root = path.resolve(opts.path);
+  const inputPath = path.resolve(opts.path);
   const info = opts.json === '-' ? console.error : console.log;
 
   let stat;
   try {
-    stat = fs.statSync(root);
+    stat = fs.statSync(inputPath);
   } catch (_) {
-    console.error(`deadcode-map: no such directory: ${root}`);
+    console.error(`deadcode-map: no such file or directory: ${inputPath}`);
     process.exit(2);
   }
-  if (!stat.isDirectory()) {
-    console.error(`deadcode-map: not a directory: ${root}`);
+  // Single-file mode: the argument is a file, the scan root is its
+  // project (nearest ancestor with a project marker), and findings are
+  // filtered to that file only. The graph is still the whole project,
+  // so a function called from another file is never flagged SAFE here.
+  let root = inputPath;
+  let targetRel = null;
+  if (stat.isDirectory()) {
+    root = inputPath;
+  } else if (stat.isFile()) {
+    root = resolveProjectRoot(inputPath);
+    targetRel = toPosix(path.relative(root, inputPath));
+  } else {
+    console.error(`deadcode-map: not a file or directory: ${inputPath}`);
     process.exit(2);
+  }
+  if (opts.updateBaseline && targetRel) {
+    usageError('--update-baseline is not supported in single-file mode; run it on the project directory instead');
   }
 
   const cacheOpts = { cache: opts.cache, noCache: opts.noCache, cacheStats: opts.cacheStats };
@@ -177,7 +202,7 @@ async function main() {
     .filter((p) => p && p !== '-')
     .map((p) => path.resolve(p));
 
-  const { discovery, graph, findings, cache, timings } = await scanAsync(root, {
+  let { discovery, graph, findings, cache, timings } = await scanAsync(root, {
     includeFixtures: opts.includeFixtures,
     noGitignore: opts.noGitignore,
     excludeFiles,
@@ -187,6 +212,11 @@ async function main() {
     ...cacheOpts,
     ...coverageOpts,
   });
+
+  // Single-file mode: everything downstream (baseline, --fix, --prove,
+  // --map, --json, --fail-on) sees only this file's findings. The
+  // grading itself is unchanged — it ran on the whole project graph.
+  if (targetRel) findings = findings.filter((f) => f.file === targetRel);
 
   // --timing goes to stderr, so --json - keeps stdout pure JSON.
   if (opts.timing && timings) {
@@ -225,6 +255,7 @@ async function main() {
 
   const summary = summarize(visible);
   if (opts.json !== '-') printTerminal(visible, { root, top: opts.top, color: opts.color });
+  if (targetRel) info(`  (single-file mode: only findings in ${targetRel} — graph built from the whole project at ${root})`);
   if (baselineCount && opts.json !== '-') console.log(`  (${baselineCount} findings hidden by baseline .deadcode-map.json)\n`);
   if (diffHidden && opts.json !== '-') console.log(`  (${diffHidden} findings hidden by --diff ${opts.diff})\n`);
 
@@ -246,7 +277,7 @@ async function main() {
   }
 
   if (opts.map) {
-    writeMap(root, graph, visible, path.resolve(opts.map));
+    writeMap(root, graph, visible, path.resolve(opts.map), targetRel ? { singleFile: targetRel } : undefined);
     info(`Map written to ${opts.map} (open it by double-clicking)`);
   }
 
@@ -260,14 +291,20 @@ async function main() {
     if (opts.cascade) {
       const result = applyFixCascade(
         root,
-        () => scan(root, {
-          includeFixtures: opts.includeFixtures,
-          noGitignore: opts.noGitignore,
-          configPath: opts.configPath,
-          excludeFiles,
-          javaSafe: opts.javaSafe,
-          ...coverageOpts,
-        }),
+        () => {
+          const r = scan(root, {
+            includeFixtures: opts.includeFixtures,
+            noGitignore: opts.noGitignore,
+            configPath: opts.configPath,
+            excludeFiles,
+            javaSafe: opts.javaSafe,
+            ...coverageOpts,
+          });
+          // Single-file mode: each cascade pass re-scans the project,
+          // but only the target file's findings may be deleted.
+          if (targetRel) r.findings = r.findings.filter((f) => f.file === targetRel);
+          return r;
+        },
         { includeReview: opts.includeReview, maxPasses: 5 },
       );
       info(`--fix --cascade: ${result.passes.length} pass(es), removed ${result.appliedCount} ${label} finding(s); ${result.deletedFiles.length} file(s) deleted.`);

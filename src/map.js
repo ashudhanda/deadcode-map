@@ -138,6 +138,15 @@ function buildMapData(root, graph, findings) {
       || a.file.localeCompare(b.file)
       || String(a.symbol).localeCompare(String(b.symbol)));
 
+  // File picker list (batch 50): every scanned file with its SAFE /
+  // REVIEW counts, worst first so the user picks the worst files first.
+  // The browser renders this list in pages of 50 with search, so a
+  // 1,511-file repo never renders 1,511 rows at once.
+  const files = nodes
+    .filter((n) => n.kind === 'file')
+    .map((n) => ({ file: n.file, safe: n.safeCount, review: n.reviewCount }))
+    .sort((a, b) => (b.safe - a.safe) || (b.review - a.review) || a.file.localeCompare(b.file));
+
   return {
     nodes,
     edges,
@@ -146,6 +155,42 @@ function buildMapData(root, graph, findings) {
     summary,
     folders,
     findingsList,
+    files,
+  };
+}
+
+/**
+ * Return a copy of map data showing one file only: its file node, its
+ * symbol nodes, the edges between them, and its findings. Used by the
+ * CLI single-file mode (--map on a file path) so the written map
+ * contains only that file's dead code. Grades and reasons are untouched.
+ */
+function pruneMapDataToFile(data, fileRel) {
+  const keptNodes = (data.nodes || []).filter((n) => n.file === fileRel);
+  const keptIds = new Set(keptNodes.map((n) => n.id));
+  const keptEdges = (data.edges || []).filter((e) => keptIds.has(e.from) && keptIds.has(e.to));
+  const findingsList = (data.findingsList || []).filter((f) => f.file === fileRel);
+  const safe = findingsList.filter((f) => f.grade === 'SAFE').length;
+  const review = findingsList.filter((f) => f.grade === 'REVIEW').length;
+  const folders = (data.folders || []).filter((f) => {
+    const folder = fileRel.includes('/') ? fileRel.split('/')[0] : '(root)';
+    return f.folder === folder;
+  });
+  return {
+    ...data,
+    nodes: keptNodes,
+    edges: keptEdges,
+    summary: {
+      files: keptNodes.filter((n) => n.kind === 'file').length,
+      imports: keptEdges.filter((e) => e.kind === 'import').length,
+      safe,
+      review,
+      safeFiles: safe > 0 ? 1 : 0,
+      reviewFiles: review > 0 ? 1 : 0,
+    },
+    folders,
+    findingsList,
+    files: [{ file: fileRel, safe, review }],
   };
 }
 
@@ -204,6 +249,7 @@ function renderHtml(data) {
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="generator" content="deadcode-map">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>deadcode-map — ${escapeHtml(data.root)}</title>
 <style>
@@ -306,6 +352,32 @@ function renderHtml(data) {
   #panel details { margin-top: 8px; }
   #panel summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); padding: 4px 0; }
   #panel code { font-family: ui-monospace, monospace; font-size: 12px; }
+  #file-picker {
+    position: absolute; left: 12px; top: 12px; width: 340px; max-height: calc(100% - 60px);
+    background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px;
+    display: flex; flex-direction: column; z-index: 20; box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+  }
+  #file-picker[hidden] { display: none; }
+  .fp-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px 6px; font-size: 13px; }
+  .fp-count { color: var(--dim); font-size: 11px; margin-left: auto; }
+  #fp-close { background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
+  #file-search { margin: 0 12px 8px; height: 28px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 0 10px; font-size: 12px; font-family: inherit; }
+  #file-search:focus { outline: none; border-color: var(--silver); }
+  .fp-all { margin: 0 12px 8px; height: 28px; background: var(--surface-2); color: var(--silver); border: 1px solid var(--border-strong); border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .fp-all:hover { border-color: var(--silver); }
+  .fp-current { margin: 0 12px 8px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12px; }
+  .fp-current .fp-path { font-family: ui-monospace, monospace; font-weight: 600; overflow-wrap: break-word; }
+  #file-list { overflow-y: auto; padding: 0 12px 8px; display: flex; flex-direction: column; gap: 4px; }
+  .fp-row { display: flex; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: 12px; cursor: pointer; text-align: left; width: 100%; color: var(--text); font-family: inherit; }
+  .fp-row:hover { border-color: var(--border-strong); }
+  .fp-row.selected { border-color: var(--silver); }
+  .fp-row .fp-path { font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .fp-badge { font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .fp-badge.safe { color: #fca5a5; }
+  .fp-badge.review { color: #fcd34d; }
+  .fp-badge.clean { color: var(--dim); font-weight: 400; }
+  .fp-more { margin: 0 12px 12px; height: 28px; background: var(--surface-2); color: var(--silver); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .fp-empty { color: var(--dim); font-size: 12px; padding: 8px 2px; }
   .diff-wrap { position: relative; }
   .diff-wrap pre {
     background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 6px;
@@ -346,6 +418,7 @@ function renderHtml(data) {
     <option value="all">All grades</option>
     <option value="LIVE">Live only</option>
   </select>
+  <button id="files-btn" type="button" title="Pick a file to inspect (file list with search)">Files</button>
   <button id="toggle-symbols" type="button" class="active">Symbols</button>
   <button id="fit-btn" type="button" title="Fit visible graph (F)">Fit</button>
   <button id="reheat-btn" type="button" title="Re-run layout">Relayout</button>
@@ -357,7 +430,19 @@ function renderHtml(data) {
   <div id="stage">
     <canvas id="canvas"></canvas>
     <div id="tooltip"></div>
-    <div id="shortcuts">Drag canvas to pan · Drag node to pin · Scroll to zoom · / search · F fit · Esc reset</div>
+    <div id="shortcuts">Drag canvas to pan · Drag node to pin · Scroll to zoom · / search · F fit · Esc reset · Files button picks one file</div>
+    <div id="file-picker" hidden>
+      <div class="fp-head">
+        <strong>Files</strong>
+        <span id="fp-count" class="fp-count"></span>
+        <button id="fp-close" type="button" title="Close file list">×</button>
+      </div>
+      <input id="file-search" type="text" placeholder="Search files…" autocomplete="off">
+      <button id="all-files-btn" type="button" class="fp-all">All files — clear selection</button>
+      <div id="fp-current" class="fp-current" hidden></div>
+      <div id="file-list"></div>
+      <button id="file-more" type="button" class="fp-more">Show more</button>
+    </div>
   </div>
   <aside id="panel">
     ${startPanelHtml(data)}
@@ -373,6 +458,21 @@ function renderHtml(data) {
   const searchEl = document.getElementById('search');
   const filterEl = document.getElementById('filter');
   const symBtn = document.getElementById('toggle-symbols');
+  const filesBtn = document.getElementById('files-btn');
+  const pickerEl = document.getElementById('file-picker');
+  const fileSearchEl = document.getElementById('file-search');
+  const fileListEl = document.getElementById('file-list');
+  const fileMoreBtn = document.getElementById('file-more');
+  const fpCountEl = document.getElementById('fp-count');
+  const fpCurrentEl = document.getElementById('fp-current');
+
+  // Batch 50: file picker state. selectedFile is a repo-relative path or
+  // null for the full view. The list renders in pages of 50 so a 1,511-file
+  // repo never puts 1,511 rows in the DOM at once.
+  const FILE_PAGE = 50;
+  let selectedFile = null;
+  let fileListShown = FILE_PAGE;
+  const pickerFiles = (DATA.files || []).slice();
 
   const COLOR = { SAFE: '#ef4444', REVIEW: '#f59e0b', LIVE: '#22c55e' };
   let W = 800, H = 600, scale = 1, ox = 0, oy = 0;
@@ -524,6 +624,7 @@ function renderHtml(data) {
   }
 
   function isVisible(n) {
+    if (selectedFile && n.file !== selectedFile) return false;
     if (!showSymbols && n.kind === 'symbol') return false;
     const q = searchEl.value.trim().toLowerCase();
     const f = filterEl.value;
@@ -688,6 +789,81 @@ function renderHtml(data) {
     });
   }
   wireStartRows();
+
+  // Batch 50: file picker. Worst files first (server order: SAFE desc,
+  // REVIEW desc), searchable, paged at 50 rows. Picking a file filters
+  // the graph and the findings panel to that file only; All files (or
+  // Esc) returns to the full view.
+  function pickerMatches() {
+    const q = fileSearchEl.value.trim().toLowerCase();
+    if (!q) return pickerFiles;
+    return pickerFiles.filter((f) => f.file.toLowerCase().includes(q));
+  }
+  function renderFileList() {
+    const matches = pickerMatches();
+    const shown = matches.slice(0, fileListShown);
+    const withDead = pickerFiles.filter((f) => f.safe > 0 || f.review > 0).length;
+    fpCountEl.textContent = pickerFiles.length + ' files · ' + withDead + ' with dead code'
+      + (matches.length !== pickerFiles.length ? ' · ' + matches.length + ' matching' : '');
+    if (selectedFile) {
+      const cur = pickerFiles.find((f) => f.file === selectedFile);
+      fpCurrentEl.hidden = false;
+      fpCurrentEl.innerHTML = 'Showing: <span class="fp-path">' + esc(selectedFile) + '</span><br>'
+        + '<span style="color:var(--muted)">' + (cur ? cur.safe : 0) + ' SAFE · ' + (cur ? cur.review : 0)
+        + ' REVIEW in this file</span>';
+    } else {
+      fpCurrentEl.hidden = true;
+      fpCurrentEl.innerHTML = '';
+    }
+    if (!shown.length) {
+      fileListEl.innerHTML = '<div class="fp-empty">No files match that search.</div>';
+    } else {
+      fileListEl.innerHTML = shown.map((f) => {
+        const badge = f.safe > 0 || f.review > 0
+          ? '<span class="fp-badge safe">' + f.safe + ' SAFE</span> <span class="fp-badge review">' + f.review + ' REVIEW</span>'
+          : '<span class="fp-badge clean">clean</span>';
+        return '<button type="button" class="fp-row' + (f.file === selectedFile ? ' selected' : '')
+          + '" data-file="' + esc(f.file) + '"><span class="fp-path" title="' + esc(f.file) + '">'
+          + esc(f.file) + '</span>' + badge + '</button>';
+      }).join('');
+    }
+    fileMoreBtn.style.display = matches.length > fileListShown ? '' : 'none';
+    fileMoreBtn.textContent = 'Show more (' + (matches.length - fileListShown) + ' remaining)';
+    fileListEl.querySelectorAll('.fp-row').forEach((row) => {
+      row.addEventListener('click', () => selectFile(row.getAttribute('data-file')));
+    });
+  }
+  function selectFile(rel) {
+    selectedFile = rel;
+    renderFileList();
+    const node = nodes.find((x) => x.kind === 'file' && x.file === rel);
+    if (node) {
+      show(node);
+      fitView();
+    } else {
+      scheduleDraw();
+    }
+  }
+  function clearFileSelection() {
+    if (!selectedFile) return;
+    selectedFile = null;
+    renderFileList();
+    show(null);
+    fitView();
+  }
+  filesBtn.addEventListener('click', () => {
+    pickerEl.hidden = !pickerEl.hidden;
+    if (!pickerEl.hidden) {
+      fileListShown = FILE_PAGE;
+      renderFileList();
+      fileSearchEl.focus();
+    }
+  });
+  document.getElementById('fp-close').addEventListener('click', () => { pickerEl.hidden = true; });
+  document.getElementById('all-files-btn').addEventListener('click', clearFileSelection);
+  fileSearchEl.addEventListener('input', () => { fileListShown = FILE_PAGE; renderFileList(); });
+  fileMoreBtn.addEventListener('click', () => { fileListShown += FILE_PAGE; renderFileList(); });
+  renderFileList();
 
   function show(n) {
     selected = n;
@@ -867,7 +1043,8 @@ function renderHtml(data) {
       searchEl.focus();
     } else if (e.key === 'Escape') {
       searchEl.blur();
-      show(null);
+      if (selectedFile) clearFileSelection();
+      else show(null);
     } else if ((e.key === 'f' || e.key === 'F') && document.activeElement !== searchEl) {
       fitView();
     }
@@ -895,11 +1072,13 @@ function renderHtml(data) {
 `;
 }
 
-function writeMap(root, graph, findings, outPath) {
-  const data = buildMapData(root, graph, findings);
+function writeMap(root, graph, findings, outPath, opts) {
+  let data = buildMapData(root, graph, findings);
+  // Single-file mode: the written map must contain only that file.
+  if (opts && opts.singleFile) data = pruneMapDataToFile(data, opts.singleFile);
   const html = renderHtml(data);
   fs.writeFileSync(outPath, html, 'utf8');
   return outPath;
 }
 
-module.exports = { writeMap, buildMapData, renderHtml, startPanelHtml };
+module.exports = { writeMap, buildMapData, renderHtml, startPanelHtml, pruneMapDataToFile };
