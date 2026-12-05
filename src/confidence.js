@@ -1731,6 +1731,28 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: `enclosing class is annotated @${annClass} — an annotation may enable framework use of this field by reflection, so it is never auto-deleted (PMD 6.50 rule)` });
             continue;
           }
+          // Reflective lookup with a computed name (batch 45,
+          // research 2026-12-04 false SAFE 2): the enclosing class
+          // calls getDeclaredMethod / getMethod / getDeclaredField
+          // with a non-literal first argument, so it may invoke ANY
+          // of its private members by name at runtime — the name is
+          // not in source as a literal, so no string mention
+          // protects the member (the probe: ReflectConcat calls
+          // getDeclaredMethod("by" + "NameOnly") and byNameOnly
+          // graded SAFE). REVIEW at most, never SAFE. A literal
+          // first argument names exactly one member, and that member
+          // is already REVIEW via its own string mention, so only
+          // non-literal lookups set the flag. This sits after the
+          // write / load-bearing / coverage / PMD-6.50 checks above,
+          // so it only fires for a field that would otherwise grade
+          // SAFE — the more specific REVIEW reasons keep their
+          // wording. Methods get the same rule in the method tail
+          // below, after the arity check (a live-called method gets
+          // no finding at all — batch 41's placement trap).
+          if (def.reflectiveLookup) {
+            add({ ...common, grade: 'REVIEW', reason: 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted' });
+            continue;
+          }
           const fieldFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('private field, never read or written, 0 string mentions') };
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
@@ -1784,6 +1806,16 @@ function gradeFindings(ctx) {
         const methodCovReason = coverageDemotionReason(coverage, file, def);
         if (methodCovReason) {
           add({ ...common, grade: 'REVIEW', reason: methodCovReason });
+          continue;
+        }
+        // Reflective lookup with a computed name (batch 45, research
+        // 2026-12-04 false SAFE 2): see the field branch above. This
+        // sits after the arity check on purpose: a member of a
+        // reflective class that live code also calls gets no finding
+        // at all (batch 41's placement trap) — the demotion fires
+        // only for a member the arity test says is not live.
+        if (def.reflectiveLookup) {
+          add({ ...common, grade: 'REVIEW', reason: 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted' });
           continue;
         }
         const methodFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason(def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions') };

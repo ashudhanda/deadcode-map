@@ -4170,9 +4170,9 @@ function buildSameFileLiveness(parsed, ctx) {
 // the bare channel (bareUses / topLevelBareUses / bareReferences),
 // and the grading fields (readCount, writeCount, stringMention,
 // javadocMention, implicitMethodSource, observesParameter,
-// annotations, classAnnotations, arity, varargs, fixedArity,
-// isConstructor, className, classKind, anonymousClass, initHasEffect,
-// static, native, isTestFile) pass through untouched.
+// reflectiveLookup, annotations, classAnnotations, arity, varargs,
+// fixedArity, isConstructor, className, classKind, anonymousClass,
+// initHasEffect, static, native, isTestFile) pass through untouched.
 function adaptJavaParsed(p) {
   if (!p) return null;
   var calls = new Set();
@@ -5711,6 +5711,15 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
             add(javaCommon('REVIEW', 'unused private field, but its initializer calls a method or creates an object — the call may have side effects, so deleting the declaration would remove the call'));
             return;
           }
+          // Reflective lookup with a computed name (batch 45): see
+          // src/confidence.js — the enclosing class calls
+          // getDeclaredMethod / getMethod / getDeclaredField with a
+          // non-literal first argument, so it may invoke this field
+          // by name at runtime. REVIEW at most, never SAFE.
+          if (def.reflectiveLookup) {
+            add(javaCommon('REVIEW', 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted'));
+            return;
+          }
           add(javaCommon('SAFE', 'private field, never read or written, 0 string mentions'));
           return;
         }
@@ -5733,6 +5742,17 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
         // invokes this method when the event fires. KEEP.
         if (def.observesParameter) {
           add(javaCommon('KEEP', 'CDI observer — a parameter annotated @Observes means the CDI container invokes this method when the event fires (jakarta.enterprise.event.Observes / javax.enterprise.event.Observes), so it is never auto-deleted'));
+          return;
+        }
+        // Reflective lookup with a computed name (batch 45): see
+        // src/confidence.js — the enclosing class calls
+        // getDeclaredMethod / getMethod / getDeclaredField with a
+        // non-literal first argument, so it may invoke this method
+        // by name at runtime. REVIEW at most, never SAFE. This sits
+        // after the arity check, so a member of a reflective class
+        // that live code also calls gets no finding at all.
+        if (def.reflectiveLookup) {
+          add(javaCommon('REVIEW', 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted'));
           return;
         }
         add(javaCommon('SAFE', def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions'));

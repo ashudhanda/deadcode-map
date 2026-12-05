@@ -34,9 +34,10 @@
  * decorators — plus the Java-only fields the confidence engine needs:
  * visibility, annotations, arity, varargs, native, isConstructor,
  * className, classAnnotations, writeCount, stringMention,
- * javadocMention, implicitMethodSource, observesParameter, and the
- * arity channel (usesArity / topLevelUsesArity) that lets overloads
- * be told apart by (name, arity) without a type resolver.
+ * javadocMention, implicitMethodSource, observesParameter,
+ * reflectiveLookup, and the arity channel (usesArity /
+ * topLevelUsesArity) that lets overloads be told apart by (name,
+ * arity) without a type resolver.
  *
  * ERROR-node policy: a file whose parse contains ERROR or MISSING
  * nodes yields no findings at all (fail open). The result keeps only
@@ -171,6 +172,21 @@ function childByField(node, field) {
 function sameNode(a, b) {
   return Boolean(a && b && a.startIndex === b.startIndex && a.endIndex === b.endIndex);
 }
+
+// Reflective member lookups (batch 45, research 2026-12-04 false
+// SAFE 2): getDeclaredMethod / getMethod / getDeclaredField look a
+// member up by name at runtime. With a literal first argument the
+// lookup names exactly one member, and that member is already REVIEW
+// via its own string mention — but with a non-literal first argument
+// ("by" + "NameOnly", a variable, a computed expression) the name is
+// not in source as a literal, so no string mention protects the
+// member, and the class may invoke ANY of its private members that
+// way. The parser records the enclosing class; the confidence engine
+// demotes every private member of such a class to REVIEW at most.
+// The check is name-based on purpose: a user-defined method with the
+// same name over-demotes in the safe direction (REVIEW, never a
+// false SAFE).
+const REFLECTIVE_LOOKUP_METHODS = new Set(['getDeclaredMethod', 'getMethod', 'getDeclaredField']);
 
 const CLASS_NODE_TYPES = new Set([
   'class_declaration', 'record_declaration', 'interface_declaration',
@@ -531,6 +547,13 @@ function parseJavaWeb(filePath, src) {
   // method) triple; the post-pass below resolves it to the provider
   // definition and flags it.
   const implicitMethodSourceTests = [];
+  // Reflective member lookups with a computed (non-literal) first
+  // argument, per enclosing class name (batch 45, research
+  // 2026-12-04 false SAFE 2): a class that looks a member up by
+  // reflection with a name built at runtime may invoke any of its
+  // private members, so none of them is provably dead. Populated in
+  // pass 2 (handleNode); resolved to per-definition flags below.
+  const reflectiveLookupClasses = new Set();
   walk(root, (node) => {
     if (node.type !== 'block_comment') return;
     const comment = text(node, src);
@@ -1151,6 +1174,28 @@ function parseJavaWeb(filePath, src) {
         result.calls.push({ name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity });
         addRef(name, nameNode);
         addArityOcc(`${name}/${arity}`, node.startIndex);
+        // Reflective member lookup with a computed name (batch 45,
+        // research 2026-12-04 false SAFE 2): a class that calls
+        // getDeclaredMethod / getMethod / getDeclaredField with a
+        // non-literal first argument ("by" + "NameOnly", a variable,
+        // a computed expression) may invoke ANY of its private
+        // members by name at runtime — the name is not in source as
+        // a literal, so no string mention protects the member. The
+        // enclosing class is recorded; the post-pass flags every
+        // private member of that class, and the confidence engine
+        // demotes them to REVIEW at most. A literal first argument
+        // names exactly one member, and that member is already
+        // REVIEW via its own string mention, so literal lookups do
+        // not flag the class. A parenthesized literal is still a
+        // literal, so it is unwrapped before the check.
+        if (REFLECTIVE_LOOKUP_METHODS.has(name) && args) {
+          let first = firstNonCommentChild(args);
+          while (first && first.type === 'parenthesized_expression') first = firstNonCommentChild(first);
+          if (first && first.type !== 'string_literal') {
+            const cls = currentClass();
+            if (cls.name) reflectiveLookupClasses.add(cls.name);
+          }
+        }
       }
     } else if (node.type === 'method_reference') {
       // A `::new` reference constructs, and `new` is an ANONYMOUS
@@ -1313,6 +1358,14 @@ function parseJavaWeb(filePath, src) {
     // Invoked by name at runtime by a @ParameterizedTest method in
     // this class with a bare @MethodSource — never SAFE (see above).
     d.implicitMethodSource = implicitMethodSourceDefs.has(d);
+    // The enclosing class looks a member up by reflection with a
+    // computed name (batch 45, see the method_invocation detection
+    // above): the class may invoke any of its private members by
+    // name at runtime, so the member is REVIEW at most, never SAFE.
+    // A literal lookup does not set the flag — the literal names
+    // exactly one member, and that member is already REVIEW via its
+    // own string mention.
+    d.reflectiveLookup = (d.kind === 'method' || d.kind === 'variable') ? reflectiveLookupClasses.has(d.className) : false;
     d.writeCount = (d._writeCount || 0) + (writeCounts.get(d.name) || 0);
     d.readCount = d._readCount || 0;
     delete d._readCount;

@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 11; // v11: Java parses record observesParameter per definition (batch 44) — v10 caches miss it and grade CDI observer methods SAFE
+const FORMAT_VERSION = 12; // v12: Java parses record reflectiveLookup per definition (batch 45) — v11 caches miss it and grade reflectively-invoked members SAFE
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 

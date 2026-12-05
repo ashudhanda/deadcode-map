@@ -2174,6 +2174,39 @@ public class Observer {
   assert.equal(bySymbol(r.findings, 'Observer.java', 'checked').grade, 'SAFE', 'an annotated parameter that is not @Observes must not keep the method on the web either');
 });
 
+test('web java: a class with a computed reflective lookup demotes its private members to REVIEW (batch 45)', async () => {
+  const r = await analyzeFilesAsync([{ path: 'ReflectConcat.java', content: `package com.example;
+
+import java.lang.reflect.Method;
+
+public class ReflectConcat {
+  public void invoke() throws Exception {
+    Method m = getClass().getDeclaredMethod("by" + "NameOnly");
+    m.invoke(this);
+  }
+
+  private void byNameOnly() { System.out.println("reflect"); }
+
+  private void deadHelper() { System.out.println("dead"); }
+
+  private int deadCount = 0;
+}
+` }, { path: 'Plain.java', content: `package com.example;
+
+public class Plain {
+  public void run() { System.out.println("run"); }
+
+  private void deadHelper() { System.out.println("dead"); }
+}
+` }]);
+  assert.equal(r.javaSkipped, false);
+  assert.equal(bySymbol(r.findings, 'ReflectConcat.java', 'byNameOnly').grade, 'REVIEW', 'a method invoked only via a concatenated reflective lookup must be REVIEW on the web too');
+  assert.match(bySymbol(r.findings, 'ReflectConcat.java', 'byNameOnly').reason, /reflection with a computed name/, 'the reason must name the computed reflective lookup');
+  assert.equal(bySymbol(r.findings, 'ReflectConcat.java', 'deadHelper').grade, 'REVIEW', 'the class-wide demotion must apply on the web too');
+  assert.equal(bySymbol(r.findings, 'ReflectConcat.java', 'deadCount').grade, 'REVIEW', 'a dead field in the reflective class must be REVIEW on the web too');
+  assert.equal(bySymbol(r.findings, 'Plain.java', 'deadHelper').grade, 'SAFE', 'a dead method in a class with no reflective lookup must still be SAFE on the web');
+});
+
 test('web java: no wasm available degrades to skipped-Java (no SAFE)', async () => {
   const r = await loadFixtureAsync('java-basic', { javaInit: false });
   assert.equal(r.javaSkipped, true, 'javaInit:false must report Java as skipped');
