@@ -96,16 +96,110 @@ function buildMapData(root, graph, findings) {
     edges.push({ from: fileNode.id, to: symId, kind: 'contains' });
   }
 
+  // Summary, folder grouping, and a guided-start list (batch 49). Pure data
+  // addition: grades, reasons, and finding ids are untouched, so scan output
+  // must stay byte-identical. Folder is the top-level directory segment, or
+  // "(root)" for files at the repo root.
+  const summary = {
+    files: nodes.filter((n) => n.kind === 'file').length,
+    imports: edges.filter((e) => e.kind === 'import').length,
+    safe: findings.filter((f) => f.grade === 'SAFE').length,
+    review: findings.filter((f) => f.grade === 'REVIEW').length,
+    safeFiles: nodes.filter((n) => n.kind === 'file' && n.safeCount > 0).length,
+    reviewFiles: nodes.filter((n) => n.kind === 'file' && n.reviewCount > 0).length,
+  };
+  const folderMap = new Map();
+  for (const n of nodes) {
+    if (n.kind !== 'file') continue;
+    const folder = n.file.includes('/') ? n.file.split('/')[0] : '(root)';
+    if (!folderMap.has(folder)) folderMap.set(folder, { folder, safe: 0, review: 0, files: 0 });
+    const entry = folderMap.get(folder);
+    entry.files += 1;
+    entry.safe += n.safeCount;
+    entry.review += n.reviewCount;
+  }
+  const folders = [...folderMap.values()]
+    .filter((f) => f.safe > 0 || f.review > 0)
+    .sort((a, b) => b.safe - a.safe || b.review - a.review || a.folder.localeCompare(b.folder));
+  const gradeRank = { SAFE: 0, REVIEW: 1 };
+  const findingsList = findings
+    .filter((f) => f.grade === 'SAFE' || f.grade === 'REVIEW')
+    .map((f) => ({
+      id: f.id || null,
+      file: f.file,
+      symbol: f.symbol || f.category,
+      category: f.category,
+      grade: f.grade,
+      reason: f.reason || '',
+      startLine: f.startLine || 1,
+      folder: f.file.includes('/') ? f.file.split('/')[0] : '(root)',
+    }))
+    .sort((a, b) => gradeRank[a.grade] - gradeRank[b.grade]
+      || a.file.localeCompare(b.file)
+      || String(a.symbol).localeCompare(String(b.symbol)));
+
   return {
     nodes,
     edges,
     root,
     generatedAt: new Date().toISOString(),
+    summary,
+    folders,
+    findingsList,
   };
+}
+
+function startPanelHtml(data) {
+  const s = data.summary || { files: 0, imports: 0, safe: 0, review: 0, safeFiles: 0, reviewFiles: 0 };
+  const list = data.findingsList || [];
+  const safeList = list.filter((f) => f.grade === 'SAFE');
+  const reviewList = list.filter((f) => f.grade === 'REVIEW');
+  const folders = data.folders || [];
+  const parts = [];
+  parts.push('<h2>Start here: ' + s.safe + ' SAFE dead items in ' + s.safeFiles + ' files</h2>');
+  parts.push('<p class="reason">Red is provably dead code (0 importers, 0 callers, 0 string refs). '
+    + 'Delete SAFE first with <code>--fix</code>, then review the ' + s.review + ' REVIEW items in '
+    + s.reviewFiles + ' files. ' + s.files + ' files scanned, ' + s.imports + ' imports.</p>');
+  parts.push('<button type="button" class="start-btn" id="show-all-btn">Show all ' + s.files + ' files</button>');
+  if (folders.length) {
+    parts.push('<h3>Where the dead code is</h3>');
+    for (const f of folders) {
+      parts.push('<div class="folder-row"><span class="fr-sym">' + escapeHtml(f.folder) + '</span>'
+        + '<span style="color:var(--dim);margin-left:auto">' + f.safe + ' SAFE · ' + f.review + ' REVIEW · ' + f.files + ' files</span></div>');
+    }
+  }
+  const row = (f) => '<div class="finding-row start-row" data-file="' + escapeHtml(f.file)
+    + '" data-sym="' + escapeHtml(f.symbol) + '" data-line="' + f.startLine + '">'
+    + '<div class="fr-head"><span class="pill ' + f.grade + '">' + f.grade + '</span>'
+    + '<span class="fr-sym">' + escapeHtml(f.symbol) + '</span>'
+    + '<span style="color:var(--dim);margin-left:auto">' + escapeHtml(f.file) + ':' + f.startLine + '</span></div>'
+    + '<div class="fr-reason">' + escapeHtml(f.reason) + '</div></div>';
+  if (safeList.length) {
+    parts.push('<h3>Delete first — SAFE (' + safeList.length + ')</h3>');
+    let lastFolder = null;
+    for (const f of safeList) {
+      if (f.folder !== lastFolder) {
+        parts.push('<div class="folder-head">' + escapeHtml(f.folder) + '</div>');
+        lastFolder = f.folder;
+      }
+      parts.push(row(f));
+    }
+  } else {
+    parts.push('<p class="reason">No SAFE dead code. Nothing to delete.</p>');
+  }
+  if (reviewList.length) {
+    parts.push('<details><summary>Then review — REVIEW (' + reviewList.length + ')</summary>');
+    for (const f of reviewList) parts.push(row(f));
+    parts.push('</details>');
+  }
+  return parts.join('');
 }
 
 function renderHtml(data) {
   const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/-->/g, '--\\u003e');
+  const s = data.summary || { files: 0, imports: 0, safe: 0, review: 0, safeFiles: 0, reviewFiles: 0 };
+  const strip = 'Start here: <strong>' + s.safe + ' SAFE</strong> dead items in ' + s.safeFiles
+    + ' files · ' + s.review + ' REVIEW to check after · ' + s.files + ' files scanned';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -174,7 +268,7 @@ function renderHtml(data) {
     width: 380px; background: var(--surface); border-left: 1px solid var(--border);
     padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
   }
-  #panel h2 { font-size: 14px; margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; line-height: 1.4; }
+  #panel h2 { font-size: 14px; margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: break-word; line-height: 1.4; }
   #panel h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: 8px 0 4px; }
   .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: 0.03em; }
   .pill.SAFE { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.35); }
@@ -193,6 +287,25 @@ function renderHtml(data) {
   .finding-row .fr-head { display: flex; align-items: center; gap: 8px; font-size: 12px; }
   .finding-row .fr-sym { font-family: ui-monospace, monospace; font-weight: 600; color: var(--text); }
   .finding-row .fr-reason { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  #summary-strip {
+    padding: 8px 16px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    font-size: 13px; color: var(--muted);
+  }
+  #summary-strip strong { color: #fca5a5; }
+  .start-btn {
+    width: 100%; height: 30px; background: var(--surface-2); color: var(--silver);
+    border: 1px solid var(--border-strong); border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  .start-btn:hover { border-color: var(--silver); }
+  .folder-row {
+    display: flex; align-items: center; gap: 8px; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12px;
+  }
+  .folder-row .fr-sym { font-family: ui-monospace, monospace; font-weight: 600; }
+  .folder-head { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: 10px 0 4px; }
+  #panel details { margin-top: 8px; }
+  #panel summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); padding: 4px 0; }
+  #panel code { font-family: ui-monospace, monospace; font-size: 12px; }
   .diff-wrap { position: relative; }
   .diff-wrap pre {
     background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 6px;
@@ -228,9 +341,9 @@ function renderHtml(data) {
 <div id="toolbar">
   <input id="search" type="text" placeholder="Search files or symbols… ( / )" autocomplete="off">
   <select id="filter">
-    <option value="all">All grades</option>
-    <option value="SAFE">SAFE only</option>
+    <option value="SAFE" selected>SAFE only — start here</option>
     <option value="REVIEW">REVIEW only</option>
+    <option value="all">All grades</option>
     <option value="LIVE">Live only</option>
   </select>
   <button id="toggle-symbols" type="button" class="active">Symbols</button>
@@ -239,6 +352,7 @@ function renderHtml(data) {
   <div class="spacer"></div>
   <span class="meta-counts" id="counts"></span>
 </div>
+<div id="summary-strip">${strip}</div>
 <div id="workspace">
   <div id="stage">
     <canvas id="canvas"></canvas>
@@ -246,8 +360,7 @@ function renderHtml(data) {
     <div id="shortcuts">Drag canvas to pan · Drag node to pin · Scroll to zoom · / search · F fit · Esc reset</div>
   </div>
   <aside id="panel">
-    <h2>Select a node</h2>
-    <p class="reason">Red nodes are <strong>SAFE</strong> provably dead code (0 importers, 0 callers, 0 string refs). Amber nodes need a human check. Click any file or symbol to inspect evidence, git age, coverage, and delete diff.</p>
+    ${startPanelHtml(data)}
   </aside>
 </div>
 <script>
@@ -509,10 +622,15 @@ function renderHtml(data) {
         ctx.stroke();
       }
 
-      if ((n.kind === 'file' && scale > 0.52) || (n.kind === 'symbol' && scale > 1.05) || n === selected || n === hovered) {
+      // Batch 49: in the SAFE-first default view, dead files are always labelled
+      // (basename) at any zoom — the fit-to-view of a large repo never reaches
+      // the scale where labels used to appear, so the first view was anonymous.
+      const alwaysLabel = n.kind === 'file' && n.grade === 'SAFE' && filterEl.value === 'SAFE';
+      if (alwaysLabel || (n.kind === 'file' && scale > 0.52) || (n.kind === 'symbol' && scale > 1.05) || n === selected || n === hovered) {
         ctx.fillStyle = n === selected ? '#fafafa' : '#d4d4d8';
         ctx.font = (n.kind === 'file' ? '500 11px' : '400 10px') + ' ui-monospace, SFMono-Regular, Menlo, monospace';
-        const txt = n.label.length > 36 ? '…' + n.label.slice(-35) : n.label;
+        const base = alwaysLabel ? n.label.split('/').pop() : n.label;
+        const txt = base.length > 36 ? '…' + base.slice(-35) : base;
         ctx.fillText(txt, n.x + n.r + 5, n.y + 3.5);
       }
     }
@@ -540,11 +658,43 @@ function renderHtml(data) {
     return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   }
 
+  // Batch 49: the guided start panel is the panel's home state. Capture it
+  // once at load; Esc / deselect restores it instead of an empty prompt.
+  const startHtml = panel.innerHTML;
+  function wireStartRows() {
+    const showAll = document.getElementById('show-all-btn');
+    if (showAll) {
+      showAll.addEventListener('click', () => {
+        filterEl.value = 'all';
+        scheduleDraw();
+        fitView();
+      });
+    }
+    panel.querySelectorAll('.start-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        const file = row.getAttribute('data-file');
+        const sym = row.getAttribute('data-sym');
+        const ln = Number(row.getAttribute('data-line'));
+        const match = nodes.find((x) => x.kind === 'symbol' && x.file === file && x.label === sym && (x.startLine || 1) === ln)
+          || nodes.find((x) => x.kind === 'file' && x.file === file);
+        if (match) {
+          show(match);
+          // Centre the chosen node so the list click also navigates the graph.
+          ox = W / 2 - match.x * scale;
+          oy = H / 2 - match.y * scale;
+          scheduleDraw();
+        }
+      });
+    });
+  }
+  wireStartRows();
+
   function show(n) {
     selected = n;
     scheduleDraw();
     if (!n) {
-      panel.innerHTML = '<h2>Select a node</h2><p class="reason">Click any file circle or dead-symbol square to inspect evidence and its delete diff.</p>';
+      panel.innerHTML = startHtml;
+      wireStartRows();
       return;
     }
     const ev = n.evidence || {};
@@ -698,7 +848,7 @@ function renderHtml(data) {
   });
 
   searchEl.addEventListener('input', () => scheduleDraw());
-  filterEl.addEventListener('change', () => scheduleDraw());
+  filterEl.addEventListener('change', () => { scheduleDraw(); fitView(); });
   symBtn.addEventListener('click', () => {
     showSymbols = !showSymbols;
     symBtn.classList.toggle('active', showSymbols);
@@ -723,11 +873,14 @@ function renderHtml(data) {
     }
   });
 
-  const fileCount = DATA.nodes.filter((n) => n.kind === 'file').length;
-  const safeCount = DATA.nodes.filter((n) => n.kind === 'symbol' && n.grade === 'SAFE').length
-    + DATA.nodes.filter((n) => n.kind === 'file' && (n.findings || []).some((f) => f.category === 'file' && f.grade === 'SAFE')).length;
-  const reviewCount = DATA.nodes.filter((n) => n.kind === 'symbol' && n.grade === 'REVIEW').length;
-  const importCount = DATA.edges.filter((e) => e.kind === 'import').length;
+  // Batch 49: toolbar counts come from the same summary as the strip and the
+  // start panel, so the three never disagree (the old node-based REVIEW count
+  // missed file-category REVIEW findings: 71 vs the true 74 on umami).
+  const s = DATA.summary || {};
+  const fileCount = s.files ?? DATA.nodes.filter((n) => n.kind === 'file').length;
+  const importCount = s.imports ?? DATA.edges.filter((e) => e.kind === 'import').length;
+  const safeCount = s.safe ?? DATA.nodes.filter((n) => n.kind === 'symbol' && n.grade === 'SAFE').length;
+  const reviewCount = s.review ?? DATA.nodes.filter((n) => n.kind === 'symbol' && n.grade === 'REVIEW').length;
   document.getElementById('counts').textContent = fileCount + ' files · ' + importCount + ' imports · ' + safeCount + ' SAFE · ' + reviewCount + ' REVIEW';
 
   resize();
@@ -749,4 +902,4 @@ function writeMap(root, graph, findings, outPath) {
   return outPath;
 }
 
-module.exports = { writeMap, buildMapData, renderHtml };
+module.exports = { writeMap, buildMapData, renderHtml, startPanelHtml };
