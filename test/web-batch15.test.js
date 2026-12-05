@@ -260,6 +260,85 @@ test('batch15 (ts): web and CLI agree exactly on the fixture', () => {
   agreeExactly(webFindings('js-batch15-route-files'), cliFindings('js-batch15-route-files'), 'js-batch15-route-files');
 });
 
+// --- Batch 54: known web gap — the CLI gates next.json on Next.js detection, the web does not ---
+
+test('batch54: known web gap — the CLI gates next.json on Next.js detection, the web does not', () => {
+  // Batch 54 (CLI-only): frameworks/next.json and the pages/ + app/
+  // entry pattern in src/discover.js apply only when the repo shows
+  // Next.js (a `next` dependency or a next.config.* file). The web
+  // analyzer applies its next.json keeps and its route-directory
+  // entry pattern unconditionally, so on a repo with no Next.js
+  // signal it still KEEPs every planted item in
+  // fixtures/framework-next-gate/ while the CLI surfaces them. Web
+  // work is deprioritized (1 Dec 2026); port when web focus resumes
+  // (gate docs/analyzer.js FRAMEWORK_KEEP_PATTERNS + ENTRY_PATTERNS
+  // on the same detection, as the CLI does in src/rules/frameworks.js
+  // and src/discover.js). This replaces the agreeExactly test for
+  // this fixture: everything else still agrees exactly.
+  const web = webFindings('framework-next-gate');
+  const cli = cliFindings('framework-next-gate');
+  // The web still KEEPs the gated symbols; the CLI surfaces them.
+  const gated = [
+    ['app/main.py', 'main'],
+    ['app/orphan.py', 'orphan_fn'],
+    ['app/util.py', 'dead_fn'],
+    ['app/util.py', 'dead_var'],
+    ['instrumentation.ts', 'register'],
+    ['lib-gssp.js', 'getServerSideProps'],
+    ['middleware.ts', 'middleware'],
+    ['middleware.ts', 'config'],
+    ['pages/about.js', 'AboutPage'],
+    ['pages/about.js', 'aboutHelper'],
+    ['pages/index.js', 'HomePage'],
+    ['pages/index.js', 'getServerSideProps'],
+    ['pages/index.js', 'unusedPageExport'],
+    ['proxy.ts', 'proxy'],
+    ['src/app/helper.ts', 'appHelper'],
+  ];
+  for (const [file, symbol] of gated) {
+    const w = bySymbol(web, file, symbol, 'KEEP');
+    assert.ok(w, `web: ${file} ${symbol} still KEEP (ungated next.json)`);
+    // The web's three keep reasons for these shapes: the entry-pattern
+    // reason names next.json, the keepExports reason does not
+    // ('framework-resolved export "getServerSideProps"'), and the
+    // middleware/proxy rule has its own text — all three are the
+    // ungated next.json behaviour.
+    assert.ok(w.reason.indexOf('next.json') >= 0
+      || w.reason.indexOf('framework-resolved export') >= 0
+      || w.reason.indexOf('Next.js middleware/proxy export') >= 0,
+      `web KEEP reason must be a next.json keep, got: ${w.reason}`);
+    const c = bySymbol(cli, file, symbol, 'REVIEW');
+    assert.ok(c, `CLI: ${file} ${symbol} surfaces as REVIEW`);
+    assert.equal(c.reason.indexOf('next.json'), -1, `CLI reason must not name next.json, got: ${c.reason}`);
+  }
+  // The web has no file finding for these (its route-directory entry
+  // pattern still marks them entries); the CLI surfaces them as SAFE
+  // dead files.
+  for (const file of ['app/orphan.py', 'pages/about.js', 'middleware.ts', 'proxy.ts', 'src/app/helper.ts']) {
+    assert.equal(web.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `web: ${file} still has no file finding (ungated entry pattern)`);
+    assert.ok(cli.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
+      `CLI: ${file} surfaces as a SAFE dead file`);
+  }
+  // instrumentation.ts is the one gated file the web DOES report: as a
+  // KEEP file (next.json keepFiles), while the CLI surfaces it SAFE.
+  assert.ok(bySymbol(web, 'instrumentation.ts', null, 'KEEP')
+    || web.find((f) => f.file.endsWith('instrumentation.ts') && f.category === 'file' && f.grade === 'KEEP'),
+    'web: instrumentation.ts still KEEP as a file');
+  assert.ok(cli.find((f) => f.file.endsWith('instrumentation.ts') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: instrumentation.ts surfaces as a SAFE dead file');
+  // The web does not record a bare-identifier default export's local
+  // (batch 32 is CLI-only): lib-anon.js anonDefault is CLI-only.
+  assert.equal(web.find((f) => f.symbol === 'anonDefault'), undefined, 'web: anonDefault still has no finding');
+  assert.ok(bySymbol(cli, 'lib-anon.js', 'anonDefault', 'REVIEW'), 'CLI: anonDefault surfaces as REVIEW');
+  const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
+  const gatedKey = (f) => gated.some(([file, symbol]) => f.file.endsWith(file) && f.symbol === symbol);
+  const isKnownGap = (f) => gatedKey(f)
+    || (f.category === 'file' && ['app/orphan.py', 'pages/about.js', 'middleware.ts', 'proxy.ts', 'src/app/helper.ts', 'instrumentation.ts'].some((file) => f.file.endsWith(file)))
+    || f.symbol === 'anonDefault';
+  agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'framework-next-gate (excluding the batch-54 next.json gate gap)');
+});
+
 // --- Drift guards: the web list must track the Django pack ------------------
 
 test('batch15 (py): every django.json keepDecorator keeps a definition in the web', () => {

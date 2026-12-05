@@ -22,7 +22,7 @@ const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
-const { loadFrameworks, frameworkKeepFile, frameworkKeepSymbol, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
+const { loadFrameworks, activePacks, frameworkKeepFile, frameworkKeepSymbol, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
 
 /**
@@ -85,7 +85,17 @@ const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
 const CONFIG_FILE = /(\.config\.[jt]s|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
 
 function gradeFindings(ctx) {
-  const { root, discovery, graph, git, coverage, packs, isLibrary } = ctx;
+  const { root, discovery, graph, git, coverage, isLibrary } = ctx;
+  // Framework packs with a `requires` field only apply when the repo
+  // shows the framework (batch 54): next.json's `app/` / `pages/`
+  // entry patterns hid dead code in FastAPI/Flask repos. Filter once
+  // here, before anything reads packs, so every grading path (file,
+  // symbol, decorator, app object, seeding) sees the same active set.
+  // prove.js re-grades in a worktree through this same function, so it
+  // gets the same gating. The parse cache is unaffected: it stores
+  // parses only, and grading is recomputed fresh every run.
+  let { packs } = ctx;
+  packs = activePacks(packs, discovery);
   const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters } = graph;
 
   // Java SAFE is OFF by default (batch 9): measured precision on real

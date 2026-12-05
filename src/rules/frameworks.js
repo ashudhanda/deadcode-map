@@ -62,6 +62,89 @@ function loadFrameworks(dir) {
   return packs;
 }
 
+// A pack may declare `requires`: detection signals that must hold for
+// the pack to apply at all. A pack with no `requires` always applies.
+// Each declared condition is an alternative (OR): the pack applies
+// when ANY of its signals is present in the repo. Today only next.json
+// declares requires — its entryPatterns (`app/`, `pages/`) and its
+// keepExports (`default`, `middleware`, `config`) match real code in
+// non-Next.js repos (a FastAPI `app/` package, a NestJS
+// `*.middleware.ts` file), so applying it unconditionally hid dead
+// code as KEEP. The signals are the two facts that actually identify
+// a Next.js repo: a `next` entry in a package.json dependency block,
+// or a `next.config.*` file. A `.tsx` file under `app/` / `pages/` is
+// deliberately NOT a signal: Vite, Gatsby and Remix apps have those
+// too, and the gate exists to stop hiding their dead code.
+// (Audit 2026-12-04 §2.2; batch 54.)
+function packApplies(pack, signals) {
+  const req = pack && pack.requires;
+  if (!req || typeof req !== 'object') return true;
+  let gated = false;
+  if (typeof req.packageDependency === 'string') {
+    gated = true;
+    if (signals && signals.deps && signals.deps.has(req.packageDependency)) return true;
+  }
+  if (typeof req.configFile === 'string') {
+    gated = true;
+    try {
+      const re = new RegExp(req.configFile);
+      if (signals && signals.configFiles) {
+        for (const base of signals.configFiles) {
+          if (re.test(base)) return true;
+        }
+      }
+    } catch (_) { /* malformed regex — treat as no match */ }
+  }
+  // No recognised condition: treat as undeclared, so a typo cannot
+  // silently disable a pack.
+  return !gated;
+}
+
+// Detection signals for the packs' `requires` fields, computed from
+// the discovery of one scan. `deps` is every dependency name in every
+// package.json found in the walk (dependencies + devDependencies —
+// the same merge discover.js uses for its app-framework signal, so a
+// `next` devDependency counts); `configFiles` is every file basename
+// in the walk, so a pack's configFile regex can match `next.config.ts`
+// at any depth. The root manifest (discovery.pkg) is read too, so a
+// scan still detects the framework when the walk itself found no
+// package.json. A discovery without allFiles (a hand-built grading
+// context) yields no signals, so gated packs do not apply there.
+function detectFrameworkSignals(discovery) {
+  const deps = new Set();
+  const configFiles = new Set();
+  const addDeps = (manifest) => {
+    if (!manifest || typeof manifest !== 'object') return;
+    for (const block of [manifest.dependencies, manifest.devDependencies]) {
+      if (block && typeof block === 'object') {
+        for (const name of Object.keys(block)) deps.add(name);
+      }
+    }
+  };
+  addDeps(discovery && discovery.pkg);
+  const allFiles = (discovery && discovery.allFiles) || [];
+  for (const f of allFiles) {
+    const base = path.basename(f);
+    configFiles.add(base);
+    if (base === 'package.json') {
+      try { addDeps(JSON.parse(fs.readFileSync(f, 'utf8'))); } catch (_) { /* unreadable manifest — skip it */ }
+    }
+  }
+  return { deps, configFiles };
+}
+
+// The packs that apply to this repo: every pack whose `requires`
+// (if any) is satisfied by the repo's detection signals. Packs with
+// no `requires` always apply. Grading calls this once per scan, so a
+// gated pack's entry patterns, keepExports, keepNames, keepDecorators
+// and app-object roles never fire in a repo that does not show the
+// framework — file, symbol, decorator and seeding paths all see the
+// same active set.
+function activePacks(packs, discovery) {
+  const signals = detectFrameworkSignals(discovery);
+  return (packs || []).filter((p) => packApplies(p, signals));
+}
+
 function frameworkKeepFile(rel, packs) {
   const posixRel = toPosix(rel);
   const reasons = [];
@@ -184,6 +267,9 @@ function frameworkAppObjectReason(definitions, receiverAssignments, packs) {
 
 module.exports = {
   loadFrameworks,
+  packApplies,
+  detectFrameworkSignals,
+  activePacks,
   frameworkKeepFile,
   frameworkKeepSymbol,
   frameworkAppObject,

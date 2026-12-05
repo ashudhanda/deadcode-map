@@ -308,7 +308,7 @@ const ENTRY_BASENAMES = new Set([
 ]);
 
 const ENTRY_PATTERNS = [
-  /(^|\/)(pages|app|routes|views)\//,
+  /(^|\/)(routes|views)\//,
   /(^|\/)examples\//,
   /(^|\/)(scripts|tools)\//,
   /\.test\.[jt]sx?$/, /\.spec\.[jt]sx?$/, /\.test-d\.[jt]sx?$/, /\.e2e-spec\.[jt]sx?$/, /_test\.py$/, /test_[^/]+\.py$/,
@@ -329,7 +329,20 @@ function isManualScriptPath(rel) {
   return /(^|\/)(scripts|tools)\//.test(toPosix(rel));
 }
 
-function looksLikeEntry(rel, abs, pkgEntries) {
+// Next.js file-based routing directories (batch 54): a file under
+// pages/ or app/ is an entry point ONLY when the repo is actually
+// Next.js — Next resolves those directories as routes, so nothing
+// imports them. A FastAPI `app/` package or a docs `pages/` tree is
+// ordinary code: marking every file under it an entry hid its dead
+// files (same bug class as the next.json pack gate,
+// src/rules/frameworks.js — same detection rule there: a `next`
+// dependency or a next.config.* file). `routes/` and `views/` stay in
+// ENTRY_PATTERNS ungated: they are generic module directories whose
+// entry status is a separate, pre-existing judgment, and the batch-15
+// fixture relies on src/views/ being one.
+const NEXT_ROUTE_DIR_PATTERN = /(^|\/)(pages|app)\//;
+
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -339,6 +352,10 @@ function looksLikeEntry(rel, abs, pkgEntries) {
   // directories: a repo cloned under /app/, /examples/, /pages/,
   // /scripts/ or /tools/ had EVERY file marked as an entry, so no
   // dead code was ever reported for it.
+  // Next.js route directories (batch 54): pages/ and app/ are entry
+  // points only when the repo shows Next.js (isNextJs) — see
+  // NEXT_ROUTE_DIR_PATTERN above.
+  if (isNextJs && NEXT_ROUTE_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${NEXT_ROUTE_DIR_PATTERN}` };
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
   }
@@ -406,6 +423,12 @@ function discover(root, opts) {
   const pyManifests = new Map();
   const manageDirs = new Set();
   const pkgEntries = new Set();
+  // Next.js detection for the route-directory entry rule and the
+  // next.json pack gate (batch 54 — same rule in both places: a
+  // `next` entry in a package.json dependency block, or a
+  // next.config.* file anywhere in the walk).
+  let hasNextDependency = false;
+  let hasNextConfig = false;
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -417,6 +440,7 @@ function discover(root, opts) {
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
+    if (/^next\.config\./.test(base)) hasNextConfig = true;
     if (base === 'package.json') {
       const manifest = readJson(f);
       if (!manifest) continue;
@@ -430,6 +454,7 @@ function discover(root, opts) {
         subpathImports.push({ dir, imports: manifest.imports });
       }
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
+      if ('next' in deps) hasNextDependency = true;
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -480,9 +505,13 @@ function discover(root, opts) {
   }
 
   const entries = new Map();
+  // A file under pages/ or app/ is a Next.js route (an entry point)
+  // only when this repo shows Next.js (batch 54) — otherwise those
+  // directories hold ordinary code, and their dead files must surface.
+  const isNextJs = hasNextDependency || hasNextConfig;
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries);
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJs);
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).

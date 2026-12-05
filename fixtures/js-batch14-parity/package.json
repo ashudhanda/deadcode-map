@@ -1,1 +1,1 @@
-{"name":"parity-pkg","version":"1.0.0","private":true,"main":"src/index.js"}
+{"devDependencies":{"next":"^14.0.0"},"name":"parity-pkg","private":true,"version":"1.0.0","main":"src/index.js"}
