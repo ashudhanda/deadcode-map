@@ -47,6 +47,21 @@ deadcode-map src/utils.js
 deadcode-map src/utils.js --fix
 ```
 
+### Inside the project, or somewhere else
+
+If your terminal is already inside the project directory, use the bare commands above — no path needed. A bare `deadcode-map` always scans the directory your terminal is in right now.
+
+If you are in a different terminal or directory, pass the project path instead, or `cd` into it first:
+
+```sh
+deadcode-map ./my-app          # ./ means "a folder inside the current directory"
+deadcode-map /home/ashu/my-app # an absolute path works too
+deadcode-map ./my-app --fix
+cd ./my-app && deadcode-map --fix
+```
+
+`./my-app` is just an example path — replace it with your project's folder name.
+
 The map:
 
 ```sh
