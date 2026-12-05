@@ -1021,3 +1021,47 @@ test('dynamic-import-destructure (known web gap): the web grades live dynamic-im
     assert.equal(byCategory(cli, file, 'file'), undefined, `CLI: ${file} has no file finding`);
   }
 });
+
+test('framework-app (py): known web gap — the CLI keeps framework app objects, the web does not (batch 48)', () => {
+  // Batch 48 (CLI-only): a module-level variable bound to a constructor
+  // the pack maps to the 'app' role (FastAPI / Flask / Typer) is the
+  // server entry point, so the CLI grades it KEEP and its file KEEP
+  // (entry semantics). The web analyzer has no receiver assignments at
+  // all — it grades the variable REVIEW ("exported but never imported")
+  // and the bare file SAFE, the exact pre-fix CLI behaviour. Web work
+  // deprioritized 1 Dec 2026; port when web focus resumes (record
+  // receiver assignments in the web parsePy and resolve them in the
+  // framework-app check, as the CLI does in
+  // src/rules/frameworks.js). Two more divergences on the same fixture
+  // are pre-existing web gaps of the same class, not batch 48: the
+  // web's Python decorator list has no 'app.get', so read_root is
+  // REVIEW there (CLI KEEP), and @application.route needs the batch-47
+  // receiver resolution, so index is REVIEW there (CLI KEEP).
+  const web = webFindings('py-framework-app');
+  const cli = cliFindings('py-framework-app');
+  for (const [file, symbol] of [['bare_fastapi.py', 'app'], ['bare_flask.py', 'app'], ['subapp.py', 'subapi'], ['typer_cli.py', 'cli']]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${symbol} in ${file} still REVIEW`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${symbol} in ${file} KEEP as the app entry point`);
+  }
+  for (const file of ['bare_fastapi.py', 'bare_flask.py', 'main_fastapi.py', 'main_flask.py', 'subapp.py', 'typer_cli.py']) {
+    assert.ok(byCategory(web, file, 'file', 'SAFE'), `web: ${file} still SAFE`);
+    assert.ok(byCategory(cli, file, 'file', 'KEEP'), `CLI: ${file} KEEP as an entry file`);
+  }
+  assert.ok(bySymbol(web, 'main_fastapi.py', 'read_root', 'REVIEW'), 'web: read_root still REVIEW (no app.get in the web decorator list)');
+  assert.ok(bySymbol(cli, 'main_fastapi.py', 'read_root', 'KEEP'), 'CLI: read_root KEEP via the app.get decorator');
+  assert.ok(bySymbol(web, 'main_flask.py', 'index', 'REVIEW'), 'web: index still REVIEW (batch-47 receiver gap)');
+  assert.ok(bySymbol(cli, 'main_flask.py', 'index', 'KEEP'), 'CLI: index KEEP via receiver resolution');
+  // Everything else agrees: the same findings on both sides, apart
+  // from the twelve gap keys above and the duplicate-definition
+  // artifact in ambiguous.py (the CLI reports both `api` assignments,
+  // the web one — pinned separately, both REVIEW).
+  const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}`;
+  const isGap = (f) =>
+    (['bare_fastapi.py', 'bare_flask.py', 'subapp.py', 'typer_cli.py'].includes(f.file) && (f.category === 'file' || ['app', 'subapi', 'cli'].includes(f.symbol))) ||
+    (f.file === 'main_fastapi.py' && (f.category === 'file' || f.symbol === 'read_root')) ||
+    (f.file === 'main_flask.py' && (f.category === 'file' || f.symbol === 'index')) ||
+    (f.file === 'ambiguous.py' && f.symbol === 'api');
+  const webRest = web.map(key).filter((k) => !web.filter(isGap).map(key).includes(k)).sort();
+  const cliRest = cli.map(key).filter((k) => !cli.filter(isGap).map(key).includes(k)).sort();
+  assert.deepEqual(webRest, cliRest, 'apart from the known gaps, web and CLI agree exactly on the fixture');
+});

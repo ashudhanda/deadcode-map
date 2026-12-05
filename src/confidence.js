@@ -22,7 +22,7 @@ const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
-const { loadFrameworks, frameworkKeepFile, frameworkKeepSymbol, collectFrameworkClassAnnotations } = require('./rules/frameworks');
+const { loadFrameworks, frameworkKeepFile, frameworkKeepSymbol, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
 
 /**
@@ -453,6 +453,10 @@ function gradeFindings(ctx) {
     if (TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)) return false;
     if (isManualScriptPath(rel)) return false;
     if (frameworkKeepFile(rel, packs).length > 0) return false;
+    // A file defining a framework app object hosts the server entry
+    // point (batch 48) — it is never seeded as a dead cycle member,
+    // for the same reason entry files are not.
+    if (frameworkAppObjectReason(info.parsed.definitions, info.parsed.receiverAssignments, packs)) return false;
     const kind = discovery.fileKind ? discovery.fileKind(f) : (isLibrary ? 'library' : 'unknown');
     if (kind === 'library') return false;
     const cov = covOf(f);
@@ -626,6 +630,13 @@ function gradeFindings(ctx) {
     const isConfig = CONFIG_FILE.test(rel);
     const isManualScript = isManualScriptPath(rel);
     const fwReasons = frameworkKeepFile(rel, packs);
+    // A file defining a framework app object is an entry file (batch
+    // 48): uvicorn / gunicorn loads the app by the "module:app"
+    // string outside the repo, so the file is KEEP, hidden by
+    // default — but its symbols are still graded normally (entry
+    // semantics: keepFile, not keepSymbols, so a dead helper inside
+    // main.py is still flagged).
+    const appObjectReason = frameworkAppObjectReason(parsed.definitions, parsed.receiverAssignments, packs);
     // Library vs app, per file: a published library's exports are public
     // API (REVIEW at most); an app repo's exported-but-uncalled symbols
     // may be SAFE. Unknown (no manifest signal) keeps the old behaviour.
@@ -638,7 +649,7 @@ function gradeFindings(ctx) {
     // (scripts/ or tools/) keep their symbols too: their functions are
     // invoked by the operator, not by the import graph — see
     // isManualScriptPath in discover.js.
-    const keepFile = isEntry || isTest || isConfig || fwReasons.length > 0;
+    const keepFile = isEntry || isTest || isConfig || fwReasons.length > 0 || !!appObjectReason;
     const keepSymbols = isTest || isConfig || isManualScript || fwReasons.length > 0;
     // In a later cascade pass, a file already graded SAFE-dead keeps its
     // iteration-1 findings; re-grading its symbols would only add noise
@@ -678,7 +689,7 @@ function gradeFindings(ctx) {
         add({
           category: 'file', file: rel, symbol: null, grade: 'KEEP',
           startLine: 1, endLine: null, size: info.size,
-          reason: isEntry ? `entry point: ${entryReason}` : isTest ? 'test file' : isConfig ? 'config file' : fwReasons[0],
+          reason: isEntry ? `entry point: ${entryReason}` : isTest ? 'test file' : isConfig ? 'config file' : fwReasons[0] || appObjectReason,
           evidence: { importers: 0, reachable: false, ...evidenceBase },
         });
       } else {
@@ -1418,6 +1429,28 @@ function gradeFindings(ctx) {
       if (keepSymbols) {
         add({ ...common, grade: 'KEEP', reason: isTest ? 'in a test file' : isConfig ? 'in a config file' : isManualScript ? 'in a manually-run script (scripts/ or tools/) — invoked by the operator, not by imports' : fwReasons[0] || 'framework / entry file' });
         continue;
+      }
+      // Framework app object (batch 48, research 2026-12-05 step 2):
+      // a module-level variable bound to a constructor the pack maps
+      // to the 'app' role is the server entry point — the server loads
+      // it by the "module:name" string outside the repo, so it is
+      // KEEP, never auto-deleted. This sits after the test / config /
+      // manual-script keep on purpose, so an app object in a test
+      // file keeps its 'in a test file' reason (the 7 bench KEEP app
+      // variables are all in test files — their grades do not change).
+      // Only module-level variables count: a local of a function and
+      // a class attribute are coincidences, not entry points. No memo:
+      // the check is one object lookup plus a 3-pack scan per
+      // definition, unlike frameworkKeepSymbol's decorator-list scan
+      // (batch 34). The string-mention REVIEW below never fires for
+      // an app object — the uvicorn "main:app" string is exactly the
+      // kind of mention the keep exists for.
+      if (def.kind === 'variable' && !def.local && !def.className) {
+        const appReason = frameworkAppObject(def.name, parsed.receiverAssignments, packs);
+        if (appReason) {
+          add({ ...common, grade: 'KEEP', reason: appReason });
+          continue;
+        }
       }
       // Class-attribute rules (FP-6). These sit AFTER the dunder and
       // test/config KEEP checks above on purpose: a dunder or a

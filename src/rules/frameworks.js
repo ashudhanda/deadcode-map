@@ -139,9 +139,54 @@ function collectFrameworkClassAnnotations(packs, fallbackSet) {
   return out;
 }
 
+// Framework app object (batch 48, research 2026-12-05 step 2): a
+// module-level variable bound to a constructor the pack maps to the
+// 'app' role (FastAPI / Flask / Typer) is the server entry point —
+// uvicorn / gunicorn / the CLI runner loads it by the
+// "module:name" string, which lives outside the repo, so nothing in
+// the repo imports it and it must never be auto-deleted. Returns a
+// reason string, or null. Name-independent on purpose (an app called
+// `application`, `subapi` or `cli` is the same entry point), and
+// constructor-based on purpose: only the pack's own receiver
+// constructors count, so `plain = object()` never keeps. An ambiguous
+// receiver (one name bound to two constructors) is absent from the
+// map — batch 47 deletes it — so it resolves to nothing here too.
+// The role check is what makes this safe to extend: a pack that maps
+// a constructor to another role (APIRouter -> router, Blueprint ->
+// blueprint) never keeps its variable, because a router / blueprint
+// is included into an app, not served by itself.
+function frameworkAppObject(name, receiverAssignments, packs) {
+  const receivers = receiverAssignments || {};
+  const ctor = receivers[name];
+  if (!ctor) return null;
+  for (const pack of packs || []) {
+    const ctorMap = pack._compiled ? pack._compiled.receiverConstructors : (pack.receiverConstructors || {});
+    if (ctorMap[ctor] === 'app') {
+      return `framework pack ${pack._file}: "${name}" is the framework app entry point (${name} = ${ctor}(...)) — the server loads it by the "module:${name}" string outside the repo, so it is never auto-deleted`;
+    }
+  }
+  return null;
+}
+
+// File-level form: the reason for the first module-level variable in
+// the file that is a framework app object, or null. Only module-level
+// variables count — a local of a function (`def make(): app =
+// FastAPI()`) and a class attribute are coincidences, not entry
+// points, and are excluded by the caller passing the definition.
+function frameworkAppObjectReason(definitions, receiverAssignments, packs) {
+  for (const d of definitions || []) {
+    if (d.kind !== 'variable' || d.local || d.className) continue;
+    const reason = frameworkAppObject(d.name, receiverAssignments, packs);
+    if (reason) return reason;
+  }
+  return null;
+}
+
 module.exports = {
   loadFrameworks,
   frameworkKeepFile,
   frameworkKeepSymbol,
+  frameworkAppObject,
+  frameworkAppObjectReason,
   collectFrameworkClassAnnotations,
 };

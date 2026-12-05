@@ -1126,6 +1126,46 @@ test('py-framework-receiver: a decorator receiver bound to a framework construct
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0, 'no SAFE may come out of the receiver fixture');
 });
 
+test('py-framework-app: a module-level framework app object is the server entry point (batch 48)', () => {
+  const f = findingsFor('py-framework-app');
+  // Bare apps: the variable is KEEP and the file is an entry file (KEEP), never REVIEW / SAFE.
+  const app = bySymbol(f, 'bare_fastapi.py', 'app');
+  assert.equal(app.grade, 'KEEP', 'app = FastAPI() with no importer is the server entry point, never REVIEW');
+  assert.ok(app.reason.indexOf('framework pack fastapi.json') >= 0 && app.reason.indexOf('app = FastAPI(...)') >= 0, `reason must name the pack and the assignment, got: ${app.reason}`);
+  assert.equal(byCategory(f, 'bare_fastapi.py', 'file').grade, 'KEEP', 'a file defining only the app object is an entry file, never SAFE');
+  const flaskApp = bySymbol(f, 'bare_flask.py', 'app');
+  assert.equal(flaskApp.grade, 'KEEP', 'app = Flask(__name__) with no importer is the server entry point');
+  assert.ok(flaskApp.reason.indexOf('framework pack flask.json') >= 0, `reason must name the pack, got: ${flaskApp.reason}`);
+  assert.equal(byCategory(f, 'bare_flask.py', 'file').grade, 'KEEP');
+  // Name-independent: a sub-application and a Typer CLI keep too.
+  assert.equal(bySymbol(f, 'subapp.py', 'subapi').grade, 'KEEP', 'subapi = FastAPI() keeps — the keep is name-independent');
+  assert.equal(bySymbol(f, 'typer_cli.py', 'cli').grade, 'KEEP', 'cli = Typer() keeps — Typer maps to the app role');
+  // Entry semantics keep the file, not its symbols: an app used by a
+  // decorator has no finding, its handler is KEEP, and a dead helper
+  // in the same file is still REVIEW.
+  assert.equal(bySymbol(f, 'main_fastapi.py', 'app'), undefined, 'app used by @app.get has no finding');
+  assert.equal(bySymbol(f, 'main_fastapi.py', 'read_root').grade, 'KEEP', '@app.get handler is KEEP');
+  assert.equal(bySymbol(f, 'main_fastapi.py', 'dead_helper').grade, 'REVIEW', 'a dead helper inside main.py is still REVIEW');
+  assert.equal(byCategory(f, 'main_fastapi.py', 'file').grade, 'KEEP', 'main.py is an entry file');
+  assert.equal(bySymbol(f, 'main_flask.py', 'application'), undefined, 'application used by @application.route has no finding — the Flask name-independence is proven by the file KEEP below, whose reason names "application"');
+  assert.equal(bySymbol(f, 'main_flask.py', 'index').grade, 'KEEP', '@application.route handler is KEEP via receiver resolution');
+  assert.equal(bySymbol(f, 'main_flask.py', 'dead_helper').grade, 'REVIEW', 'a dead helper inside main.py is still REVIEW');
+  const mainFlaskFile = byCategory(f, 'main_flask.py', 'file');
+  assert.equal(mainFlaskFile.grade, 'KEEP', 'main.py is an entry file');
+  assert.ok(mainFlaskFile.reason.indexOf('"application"') >= 0, `file reason must name the application variable, got: ${mainFlaskFile.reason}`);
+  // Negatives: a non-framework constructor and a plain value stay REVIEW.
+  assert.equal(bySymbol(f, 'plain.py', 'plain').grade, 'REVIEW', 'plain = object() stays REVIEW');
+  assert.equal(bySymbol(f, 'plain.py', 'x').grade, 'REVIEW', 'x = 5 stays REVIEW');
+  assert.equal(byCategory(f, 'plain.py', 'file').grade, 'SAFE', 'a file with no app object stays a dead-file candidate');
+  // A function-local app is not a module-level entry point.
+  assert.equal(bySymbol(f, 'local_app.py', 'app'), undefined, 'a local app = FastAPI() has no finding (returned by its own function)');
+  assert.equal(byCategory(f, 'local_app.py', 'file').grade, 'SAFE', 'a local app does not make its file an entry file');
+  // An ambiguous receiver resolves to nothing.
+  assert.equal(bySymbol(f, 'ambiguous.py', 'api').grade, 'REVIEW', 'an ambiguous receiver stays REVIEW');
+  assert.equal(byCategory(f, 'ambiguous.py', 'file').grade, 'SAFE');
+  assert.equal(f.filter((x) => x.grade === 'SAFE').length, 3, 'only the three genuinely dead files are SAFE');
+});
+
 test('config-referenced scripts are entries, never dead files', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-config-entries-'));
   const write = (rel, content) => {
