@@ -105,17 +105,17 @@ function gradeFindings(ctx) {
   const javaSafeReason = (reason) => (javaSafeEnabled ? reason : `${reason}. ${JAVA_SAFE_GATE}`);
 
   // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
-  // (name, decorators) — the rel argument is unused — but it was called
-  // once per definition per fixpoint round, re-looping every pack's
-  // keepDecorators each time (100k calls on django). One entry per
-  // distinct (name, decorators) pair per scan; callers only read the
-  // returned array (length / [0]), never mutate it.
+  // (name, decorators, receivers) — the rel argument is unused — but it
+  // was called once per definition per fixpoint round, re-looping every
+  // pack's keepDecorators each time (100k calls on django). One entry
+  // per distinct (name, decorators, receivers) triple per scan; callers
+  // only read the returned array (length / [0]), never mutate it.
   const fwSymMemo = new Map();
-  const fwSymCached = (rel, name, decorators) => {
-    const key = JSON.stringify([name || '', decorators || []]);
+  const fwSymCached = (rel, name, decorators, receivers) => {
+    const key = JSON.stringify([name || '', decorators || [], receivers || {}]);
     let reasons = fwSymMemo.get(key);
     if (!reasons) {
-      reasons = frameworkKeepSymbol(rel, name, decorators, packs);
+      reasons = frameworkKeepSymbol(rel, name, decorators, packs, receivers);
       fwSymMemo.set(key, reasons);
     }
     return reasons;
@@ -996,7 +996,7 @@ function gradeFindings(ctx) {
       // class (Runnable.run, ActionListener.actionPerformed) runs by
       // interface dispatch, never by name — all three are conduits.
       const baseKeepDef = (d) => keepSymbols
-        || fwSymCached(rel, d.name, d.decorators).length > 0
+        || fwSymCached(rel, d.name, d.decorators, parsed.receiverAssignments).length > 0
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -1358,7 +1358,7 @@ function gradeFindings(ctx) {
       // KEEP: framework / decorator / dunder / entry-file symbols.
       // Framework checks here are per-symbol: only THIS definition's own
       // decorators count, never another symbol's decorator in the same file.
-      const fwSym = fwSymCached(rel, def.name, def.decorators);
+      const fwSym = fwSymCached(rel, def.name, def.decorators, parsed.receiverAssignments);
       if (fwSym.length > 0) {
         add({ ...common, grade: 'KEEP', reason: fwSym[0] });
         continue;

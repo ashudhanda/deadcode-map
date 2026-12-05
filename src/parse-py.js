@@ -220,6 +220,7 @@ function parsePy(filePath, src) {
     result.hasErrors = true;
     result.strings = errorStrings;
     result.topLevelUses = [];
+    result.receiverAssignments = {};
     result.bareReferences = [];
     result.classes = [];
     result.tagNames = [];
@@ -228,6 +229,25 @@ function parsePy(filePath, src) {
   }
 
   const pendingDecorators = new Map();
+  // Framework decorator receivers (batch 47): `api = APIRouter()` /
+  // `application = Flask(__name__)` — a variable bound to a framework
+  // constructor call, so a decorator `@api.post` / `@application.route`
+  // can be resolved to the pack's `router.post` / `app.route` entry
+  // (frameworks/*.json receiverConstructors). Only constructor calls
+  // count: the callee's last segment must start with an uppercase
+  // letter (`APIRouter`, `Typer`), so `x = foo()` factory calls and
+  // `plain = object()` never enter the map. A name bound to two
+  // different constructors is ambiguous and resolves nothing — the
+  // safe direction, since a wrong resolution would KEEP a dead handler.
+  const receiverMap = new Map();
+  const receiverAmbiguous = new Set();
+  const recordReceiver = (name, ctor) => {
+    if (!name || !ctor || !/^[A-Z]/.test(ctor)) return;
+    if (receiverAmbiguous.has(name)) return;
+    const prev = receiverMap.get(name);
+    if (prev === undefined) receiverMap.set(name, ctor);
+    else if (prev !== ctor) { receiverMap.delete(name); receiverAmbiguous.add(name); }
+  };
   // Attribute-lookup names (`obj.name`, `self.name`), recorded
   // separately from bare references: the confidence engine's cross-file
   // attribute rule (FP-6) credits a class attribute when another file
@@ -631,6 +651,15 @@ function parsePy(filePath, src) {
           while (top.parent && top.parent.type === 'assignment') top = top.parent;
           let terminal = childByField(top, 'right');
           while (terminal && terminal.type === 'assignment') terminal = childByField(terminal, 'right');
+          // Framework receiver (batch 47): `api = APIRouter()` /
+          // `cli = typer.Typer()` / `api: APIRouter = APIRouter()` — the
+          // terminal value is the constructor call. A chain
+          // `a = b = APIRouter()` records both names: the outer node
+          // records `a`, the inner node `b`.
+          if (terminal && terminal.type === 'call') {
+            const fn = childByField(terminal, 'function');
+            if (fn) recordReceiver(text(left, src), text(fn, src).split('.').pop());
+          }
           const kind = right && (right.type === 'lambda') ? 'function' : 'variable';
           // The right-hand side, when it is a bare name: a class-body
           // assignment `x = method` — or a chain `a = b = method`
@@ -1226,6 +1255,9 @@ function parsePy(filePath, src) {
   result.topLevelUses = [...topLevelUses].sort();
   result.bareReferences = [...bareReferences].sort();
   result.attributeRefs = [...attributeRefSet].sort();
+  // Framework decorator receivers (batch 47): a plain object, so the
+  // parse cache (plain JSON) round-trips it unchanged.
+  result.receiverAssignments = Object.fromEntries([...receiverMap.entries()].sort());
   // Django template-tag names registered in this file: `@register.tag`
   // decorates the parser function, which builds a template Node with
   // func=<render fn> — the template engine calls the render function

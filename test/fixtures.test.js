@@ -1098,6 +1098,34 @@ test('py-typer: @app.command() / @app.callback() are CLI entry points', () => {
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0);
 });
 
+test('py-framework-receiver: a decorator receiver bound to a framework constructor keeps its handler (batch 47)', () => {
+  const f = findingsFor('py-framework-receiver');
+  // FastAPI: canonical spellings keep via the raw decorator text.
+  assert.equal(bySymbol(f, 'fastapi_routes.py', 'handler_app').grade, 'KEEP', '@app.get on app = FastAPI() is KEEP');
+  assert.equal(bySymbol(f, 'fastapi_routes.py', 'handler_router').grade, 'KEEP', '@router.get on router = APIRouter() is KEEP');
+  // Non-canonical router variables keep via receiver resolution.
+  const api = bySymbol(f, 'fastapi_routes.py', 'handler_api');
+  assert.equal(api.grade, 'KEEP', '@api.post on api = APIRouter() is KEEP');
+  assert.ok(api.reason.indexOf('via api = APIRouter(...)') >= 0, `reason must name the resolution, got: ${api.reason}`);
+  assert.equal(bySymbol(f, 'fastapi_routes.py', 'handler_r1').grade, 'KEEP', '@r1.get on r1 = APIRouter() is KEEP');
+  assert.equal(bySymbol(f, 'fastapi_routes.py', 'handler_users_router').grade, 'KEEP', '@users_router.get keeps via the router.get substring');
+  // Negatives: a non-framework receiver and an unlisted method stay REVIEW.
+  assert.equal(bySymbol(f, 'fastapi_routes.py', 'handler_plain').grade, 'REVIEW', '@plain.get on plain = object() stays REVIEW');
+  assert.equal(bySymbol(f, 'fastapi_routes.py', 'handler_unknown_method').grade, 'REVIEW', '@api.unknown names no pack method and stays REVIEW');
+  // Flask: a renamed app and a blueprint variable both resolve.
+  assert.equal(bySymbol(f, 'flask_views.py', 'view_app').grade, 'KEEP', '@app.route on app = Flask() is KEEP');
+  assert.equal(bySymbol(f, 'flask_views.py', 'view_application').grade, 'KEEP', '@application.route on application = Flask() is KEEP');
+  assert.equal(bySymbol(f, 'flask_views.py', 'view_bp').grade, 'KEEP', '@bp.route on bp = Blueprint() is KEEP');
+  // Typer: a renamed Typer instance resolves to app.command.
+  assert.equal(bySymbol(f, 'typer_cmds.py', 'cmd_cli').grade, 'KEEP', '@cli.command on cli = typer.Typer() is KEEP');
+  assert.equal(bySymbol(f, 'typer_cmds.py', 'cmd_app').grade, 'KEEP', '@app.command on app = typer.Typer() is KEEP');
+  // Ambiguity: one name bound to two constructors resolves nothing.
+  assert.equal(bySymbol(f, 'ambiguous.py', 'handler_ambiguous').grade, 'REVIEW', 'an ambiguous receiver stays REVIEW');
+  // Annotated assignment records the receiver too.
+  assert.equal(bySymbol(f, 'annotated.py', 'handler_annotated').grade, 'KEEP', '@api.get on api: APIRouter = APIRouter() is KEEP');
+  assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0, 'no SAFE may come out of the receiver fixture');
+});
+
 test('config-referenced scripts are entries, never dead files', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-config-entries-'));
   const write = (rel, content) => {

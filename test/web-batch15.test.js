@@ -31,7 +31,14 @@
  * until their brackets balance — and the framework-decorator check
  * tests both texts. That closes the 3 flask-sqlalchemy diffs and
  * the 1 typer diff, without over-keeping the plain @bp.route
- * views (login / logout stay REVIEW).
+ * views (login / logout stay REVIEW on the web).
+ *
+ * Batch 47 breaks that last agreement on purpose, CLI-only:
+ * `bp = Blueprint(...)` now resolves `@bp.route` to the pack's
+ * `blueprint.route` entry in the CLI, so login / logout are KEEP
+ * there while the web still grades them REVIEW. The divergence is
+ * pinned in the batch47 gap test below, not ported — web work is
+ * deprioritized (1 Dec 2026).
  *
  * (3) Django keepDecorators port. The web's FRAMEWORK_KEEP_DECORATORS
  * had Flask / pytest / Typer / Pydantic entries only — no Django
@@ -136,6 +143,9 @@ test('batch15 (py): Django @admin.action / @admin.display items are KEEP', () =>
 // --- Flask blueprint routes -------------------------------------------
 
 test('batch15 (py): Flask @bp.route("/register") and @login_required views are KEEP, plain route views stay REVIEW', () => {
+  // Web findings only: the CLI now keeps login / logout too (batch 47
+  // receiver resolution — `bp = Blueprint(...)` resolves `@bp.route`
+  // to the pack's `blueprint.route` entry). See the batch47 gap test.
   const f = webFindings('py-batch15-framework-keeps');
   assert.ok(bySymbol(f, 'flask_views.py', 'register', 'KEEP'), 'register is KEEP — "/register" in the route path matches django.json "register"');
   assert.ok(bySymbol(f, 'flask_views.py', 'create', 'KEEP'), 'create is KEEP — @login_required matches django.json "login_required"');
@@ -206,8 +216,27 @@ test('batch15 (py): SAFE false-positive rate is 0% on the fixture', () => {
   }
 });
 
-test('batch15 (py): web and CLI agree exactly on the fixture', () => {
-  agreeExactly(webFindings('py-batch15-framework-keeps'), cliFindings('py-batch15-framework-keeps'), 'py-batch15-framework-keeps');
+test('batch47 (py): known web gap — the CLI resolves framework decorator receivers, the web does not', () => {
+  // Batch 47 (CLI-only): `bp = Blueprint(...)` + `@bp.route("/login")`
+  // is KEEP in the CLI (flask.json receiverConstructors: Blueprint ->
+  // blueprint), while the web still matches decorator text only and
+  // grades the plain route views REVIEW. Web work deprioritized
+  // 1 Dec 2026; port when web focus resumes (record receiver
+  // assignments in the web parsePy and resolve them in the
+  // framework-decorator check, as the CLI does in
+  // src/rules/frameworks.js). This replaces the old agreeExactly test
+  // for this fixture: everything else still agrees exactly.
+  const web = webFindings('py-batch15-framework-keeps');
+  const cli = cliFindings('py-batch15-framework-keeps');
+  for (const symbol of ['login', 'logout']) {
+    assert.ok(bySymbol(web, 'flask_views.py', symbol, 'REVIEW'), `web: ${symbol} still REVIEW`);
+    const kept = bySymbol(cli, 'flask_views.py', symbol, 'KEEP');
+    assert.ok(kept, `CLI: ${symbol} KEEP via receiver resolution`);
+    assert.ok(kept.reason.indexOf('via bp = Blueprint(...)') >= 0, `CLI reason must name the resolution, got: ${kept.reason}`);
+  }
+  const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
+  const isKnownGap = (f) => f.file.endsWith('flask_views.py') && (f.symbol === 'login' || f.symbol === 'logout');
+  agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'py-batch15-framework-keeps (excluding the batch-47 receiver gap)');
 });
 
 // --- NestJS route file / Next.js pages --------------------------------------

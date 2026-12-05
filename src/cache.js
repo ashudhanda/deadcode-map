@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 12; // v12: Java parses record reflectiveLookup per definition (batch 45) — v11 caches miss it and grade reflectively-invoked members SAFE
+const FORMAT_VERSION = 13; // v13: Python parses record receiverAssignments per file (batch 47) — v12 caches miss it and grade handlers on non-canonical router variables REVIEW
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 
