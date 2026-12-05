@@ -37,7 +37,7 @@ Run it with no path, inside your project. It scans the current directory:
 
 ```sh
 deadcode-map           # list findings, graded SAFE / REVIEW / KEEP
-deadcode-map --fix     # delete SAFE findings only (git-backed, review with git diff)
+deadcode-map --fix     # delete SAFE findings only (git-backed, review with git diff; every edit is re-parsed — an edit that would break the file is rolled back, and a file holding live code is never deleted)
 ```
 
 One file only — the whole project is still scanned (a function can be called from another file), but only that file's findings are reported, fixed, or mapped:
@@ -124,7 +124,7 @@ False-positive defences, in order: a real import/call graph built from entry poi
 
 ## Measured results
 
-Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, every planted dead item is found at SAFE or REVIEW — **0% SAFE false positives on the fixtures**, enforced by `npm test` (619 tests, 618 pass, 1 skipped).
+Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, every planted dead item is found at SAFE or REVIEW — **0% SAFE false positives on the fixtures**, enforced by `npm test` (636 tests, 635 pass, 1 skipped).
 
 On real repos the SAFE count fell as the defences landed: umami went from 1,044 SAFE findings to 53, date-fns from 100 to 2, fastapi from 71 to 0. SAFE precision is hand-sampled per repo, not asserted from the count — the 38 umami SAFEs found in batch 3 were all verified true by hand.
 

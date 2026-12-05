@@ -13,6 +13,10 @@
 const fs = require('fs');
 const path = require('path');
 
+const { hasSyntaxErrors: hasJsSyntaxErrors } = require('./parse-js');
+const { hasSyntaxErrors: hasPySyntaxErrors } = require('./parse-py');
+const { hasSyntaxErrors: hasJavaSyntaxErrors } = require('./parse-java');
+
 const ID_CHAR = 'A-Za-z0-9_$';
 
 function escapeRegExp(s) {
@@ -36,6 +40,300 @@ function escapeRegExp(s) {
 function isWithinRoot(root, abs) {
   const rel = path.relative(root, abs);
   return rel !== '..' && !rel.startsWith(`..${path.sep}`);
+}
+
+/**
+ * Safety net for --fix: does the edited content still parse?
+ *
+ * Re-parses `newSrc` with the file's own language parser (full tree
+ * walk — ERROR or MISSING nodes, anonymous children included). Returns
+ * true when the result parses, OR when the check cannot judge the file:
+ * unknown extension, or the ORIGINAL already fails the check (a file
+ * the tool cannot judge must not block a fix — it just loses the net).
+ * Only a file that parsed before and fails after is refused, and the
+ * caller rolls it back instead of writing it.
+ *
+ * `node --check` is deliberately NOT used here: it rejects valid ESM
+ * `.js` files under a CommonJS package.json (`export` is unexpected
+ * there) and valid `.ts` files (type syntax), so it would roll back
+ * good fixes. The tree-sitter check judges syntax only, which is
+ * exactly what a deletion can break.
+ */
+function resultParses(abs, origSrc, newSrc) {
+  let check = null;
+  const ext = path.extname(abs);
+  if (ext === '.ts' || ext === '.tsx') check = (s) => !hasJsSyntaxErrors(s, ext);
+  else if (ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.jsx') check = (s) => !hasJsSyntaxErrors(s, '.js');
+  else if (ext === '.py') check = (s) => !hasPySyntaxErrors(s);
+  else if (ext === '.java') check = (s) => !hasJavaSyntaxErrors(s);
+  else return true;
+  if (!check(origSrc)) return true;
+  return check(newSrc);
+}
+
+// --- Export-aware deletion (JS/TS only) ---
+//
+// Deleting an exported definition must remove the `export` with it.
+// The definition's own range never includes the `export` keyword
+// (tree-sitter's export_statement wraps the declaration), so the old
+// code deleted `function deadA(){...}` and left a stray `export`
+// behind, which then attached to the next statement
+// (`export console.log(...)`) and broke the file. The same applies to
+// `export { dead }` lists and `module.exports = { dead }` objects:
+// removing the definition must also remove its name from the list, or
+// the file breaks with a ReferenceError at runtime.
+
+// Index just past the string literal starting at `i` (src[i] is the
+// opening quote), or -1 when it never closes. Template literals follow
+// ${ } interpolation as code (braces inside it are counted), and nested
+// strings inside an interpolation are skipped the same way.
+function skipStringLiteral(src, i, end) {
+  const quote = src[i];
+  i += 1;
+  while (i < end) {
+    if (src[i] === '\\') { i += 2; continue; }
+    if (quote === '`' && src[i] === '$' && src[i + 1] === '{') {
+      let d = 1;
+      i += 2;
+      while (i < end && d > 0) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === "'" || src[i] === '"' || src[i] === '`') {
+          const after = skipStringLiteral(src, i, end);
+          if (after === -1) return -1;
+          i = after;
+          continue;
+        }
+        if (src[i] === '{') d += 1;
+        else if (src[i] === '}') d -= 1;
+        i += 1;
+      }
+      if (d > 0) return -1;
+      continue;
+    }
+    if (src[i] === quote) return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+// Split the top level of the `{ ... }` span starting at `open` (the
+// index of `{`) into comma-separated chunks. Returns an array of
+// [startIndex, endIndex] chunk ranges (without the commas, without the
+// surrounding braces), or null when the braces cannot be scanned
+// safely. Strings (including template literals with ${}
+// interpolation), comments, and nested (), [], {} are skipped /
+// counted, so commas inside them never split a chunk.
+function splitTopLevelChunks(src, open, end) {
+  const chunks = [];
+  let depth = 0;
+  let chunkStart = open + 1;
+  let i = open + 1;
+  while (i < end) {
+    const c = src[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const after = skipStringLiteral(src, i, end);
+      if (after === -1) return null;
+      i = after;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '/') {
+      while (i < end && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      const close = src.indexOf('*/', i + 2);
+      if (close === -1) return null;
+      i = close + 2;
+      continue;
+    }
+    if (c === '{' || c === '[' || c === '(') { depth += 1; i += 1; continue; }
+    if (c === '}' || c === ']' || c === ')') {
+      if (depth === 0) {
+        if (c !== '}') return null;
+        chunks.push([chunkStart, i]);
+        return chunks;
+      }
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (c === ',' && depth === 0) {
+      chunks.push([chunkStart, i]);
+      i += 1;
+      chunkStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+// The local name a top-level chunk of an `export { ... }` clause binds:
+// `foo` -> foo, `foo as bar` -> foo, `type Foo` -> Foo. Returns null
+// when the chunk is not a plain specifier.
+function exportSpecifierLocal(chunkText) {
+  const t = chunkText.trim().replace(/^type\s+/, '');
+  const m = t.match(/^([A-Za-z_$][\w$]*)\s*(?:as\s+[A-Za-z_$][\w$]*)?$/);
+  return m ? m[1] : null;
+}
+
+// The names a top-level chunk of a `module.exports = { ... }` object
+// binds: `{ dead }` -> ['dead'], `{ dead: deadFn }` -> ['dead',
+// 'deadFn'] (the key AND the value when the value is a bare
+// identifier — deleting the definition behind the value must remove
+// the property, or the value dangles), `{ 'dead': fn }` -> ['dead'].
+// Methods (`dead() {}`) and spreads (`...other`) bind nothing here —
+// methods are deleted by their own definition range, spreads are not
+// definitions.
+function objectPropertyNames(chunkText) {
+  const t = chunkText.trim();
+  let m = t.match(/^([A-Za-z_$][\w$]*)\s*$/);
+  if (m) return [m[1]];
+  m = t.match(/^([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)\s*$/);
+  if (m) return [m[1], m[2]];
+  m = t.match(/^([A-Za-z_$][\w$]*)\s*:/);
+  if (m) return [m[1]];
+  m = t.match(/^'([^']*)'\s*:/) || t.match(/^"([^"]*)"\s*:/);
+  return m ? [m[1]] : [];
+}
+
+// What else must be deleted alongside an exported definition `def`.
+// Returns { statement, extra, skip, subsumesDef }:
+// - statement: a [start, end] range deleting an entire export
+//   statement (inline declaration export, `export default foo;`, or a
+//   clause whose only specifier is this definition).
+// - extra: raw [start, end] ranges to delete in addition to the
+//   definition (one export-list specifier, or one module.exports
+//   property). The caller wraps them in commaRange.
+// - subsumesDef: true only when the definition lives INSIDE the
+//   statement range (inline declaration export) — then deleting the
+//   statement deletes the definition too, and the caller must NOT
+//   delete the definition separately. A clause or `export default
+//   foo;` statement does NOT contain the definition, so the caller
+//   still deletes it by the normal path.
+// - skip: a human-readable reason when the export cannot be removed
+//   safely — the caller must skip the finding instead of deleting.
+function exportDeletionFor(def, info, src, slated) {
+  const entries = (info.parsed.exports || []).filter((e) => !e.reExport && e.local === def.name);
+  if (!entries.length) return { statement: null, extra: [], skip: null, subsumesDef: false };
+  const extra = [];
+  for (const e of entries) {
+    const text = src.slice(e.range.startIndex, e.range.endIndex);
+    if (/^module\.exports\b/.test(text)) {
+      // `module.exports = { dead, live }`: remove just the property.
+      const open = text.indexOf('{');
+      if (open === -1) return { statement: null, extra: [], skip: `could not locate ${def.name} in the module.exports object — remove it by hand`, subsumesDef: false };
+      const chunks = splitTopLevelChunks(src, e.range.startIndex + open, e.range.endIndex);
+      if (!chunks) return { statement: null, extra: [], skip: `could not scan the module.exports object safely — remove ${def.name} by hand`, subsumesDef: false };
+      const hit = chunks.find(([s, en]) => objectPropertyNames(src.slice(s, en)).includes(def.name));
+      if (!hit) return { statement: null, extra: [], skip: `could not locate ${def.name} in the module.exports object — remove it by hand`, subsumesDef: false };
+      extra.push(hit);
+      continue;
+    }
+    if (/^\s*export\s*\{/.test(text)) {
+      // `export { dead, live }`: remove just the specifier.
+      const open = text.indexOf('{');
+      const chunks = splitTopLevelChunks(src, e.range.startIndex + open, e.range.endIndex);
+      if (!chunks) return { statement: null, extra: [], skip: `could not scan the export list safely — remove ${def.name} by hand`, subsumesDef: false };
+      const named = chunks.filter(([s, en]) => exportSpecifierLocal(src.slice(s, en)) !== null);
+      const hit = chunks.find(([s, en]) => exportSpecifierLocal(src.slice(s, en)) === def.name);
+      if (!hit) return { statement: null, extra: [], skip: `could not locate ${def.name} in the export list — remove it by hand`, subsumesDef: false };
+      if (named.length === 1) {
+        // Last specifier: the whole statement exports nothing else —
+        // but the definition lives elsewhere, so it still needs its
+        // own deletion below.
+        return { statement: [e.range.startIndex, expandToLineEnd(src, e.range.endIndex)], extra, skip: null, subsumesDef: false };
+      }
+      extra.push(hit);
+      continue;
+    }
+    if (/^\s*export\s+default\s+[A-Za-z_$][\w$]*\s*;?\s*$/.test(text)) {
+      // `export default foo;`: the statement only names the definition,
+      // which lives elsewhere — it still needs its own deletion below.
+      return { statement: [e.range.startIndex, expandToLineEnd(src, e.range.endIndex)], extra, skip: null, subsumesDef: false };
+    }
+    // Inline declaration export (`export function foo`, `export const
+    // foo`, `export default function foo`, ...): the definition lives
+    // inside the export statement, so deleting the whole statement
+    // deletes the definition too — unless only some declarators of a
+    // multi-declarator statement are slated, in which case the
+    // `export` keyword must stay and the normal path removes just the
+    // declarator.
+    if (def.range.startIndex >= e.range.startIndex && def.range.endIndex <= e.range.endIndex) {
+      if (def.multiDeclarator && def.statementRange) {
+        const siblings = info.parsed.definitions.filter((d) => d.statementRange
+          && d.statementRange.startIndex === def.statementRange.startIndex
+          && d.statementRange.endIndex === def.statementRange.endIndex);
+        const allSlated = siblings.length > 1 && siblings.every((s) => slated.has(`${s.name}:${s.startLine}`));
+        if (!allSlated) continue;
+      }
+      return { statement: [e.range.startIndex, expandToLineEnd(src, e.range.endIndex)], extra, skip: null, subsumesDef: true };
+    }
+    // An export entry that names the definition but is none of the
+    // shapes above (e.g. `export default <expression>` naming it):
+    // the statement is a use, not the definition — leave it alone.
+  }
+  return { statement: null, extra, skip: null, subsumesDef: false };
+}
+
+// Why a file with a `file` finding must NOT be unlinked. Returns a
+// human-readable reason, or null when unlinking is safe.
+//
+// A file finding only says "nothing imports this file" — it does not
+// say the file holds no live code. Three shapes of live code survive
+// in such files, and deleting the file would delete them:
+// 1. KEEP findings in the file (when the caller passed full findings).
+// 2. A live export: an exported symbol imported by a file that is NOT
+//    itself being unlinked in this run, or re-exported by a surviving
+//    barrel file.
+// 3. Top-level code that uses a local definition which is NOT being
+//    deleted (`console.log(usedA())` in a file whose only finding is
+//    its dead sibling): the file runs that code on import.
+// When the guard triggers, the caller deletes only the file's dead
+// items and reports why the file itself was kept.
+function unlinkGuard(rel, abs, info, allFindings, unlinkCandidates, graph, root, candidateNames) {
+  if (allFindings.some((f) => f.file === rel && f.grade === 'KEEP')) {
+    return `kept ${rel}: it still contains KEEP findings — only its dead items were removed`;
+  }
+  if (!info || !info.parsed) return null;
+  const parsed = info.parsed;
+  const toRel = (p) => path.relative(root, p);
+  const usage = graph && graph.symbolUsage ? graph.symbolUsage.get(abs) : null;
+  if (usage) {
+    for (const e of parsed.exports || []) {
+      if (e.reExport) continue;
+      const key = e.isDefault ? e.local : e.name;
+      const u = usage.get(key);
+      if (!u || !u.importedBy) continue;
+      for (const importer of u.importedBy) {
+        if (!unlinkCandidates.has(toRel(importer))) {
+          return `kept ${rel}: its export ${e.name} is still imported by ${toRel(importer)} — only its dead items were removed`;
+        }
+      }
+    }
+  }
+  const reExporters = graph && graph.reExporters ? graph.reExporters.get(abs) : null;
+  if (reExporters) {
+    for (const exporter of reExporters) {
+      if (!unlinkCandidates.has(toRel(exporter))) {
+        return `kept ${rel}: it is still re-exported by ${toRel(exporter)} — only its dead items were removed`;
+      }
+    }
+  }
+  const localDefs = new Set();
+  for (const d of parsed.definitions || []) {
+    if (d.local === true) continue;
+    localDefs.add(d.name);
+  }
+  const liveTopLevel = [];
+  for (const name of parsed.topLevelUses || []) {
+    if (localDefs.has(name) && !candidateNames.has(name)) liveTopLevel.push(name);
+  }
+  if (liveTopLevel.length) {
+    const names = [...new Set(liveTopLevel)].join(', ');
+    return `kept ${rel}: its top-level code still uses ${names} — only its dead items were removed`;
+  }
+  return null;
 }
 
 /** Expand an AST node end offset to include an optional trailing semicolon and newline. */
@@ -103,6 +401,14 @@ function applyFix(root, graph, findings, opts) {
   const deletedFiles = [];
   let appliedCount = 0;
 
+  // Files whose `file` finding makes them unlink candidates in this run.
+  // The unlink guard needs the set: an export imported only by a file
+  // that is itself being unlinked is not a live export.
+  const unlinkCandidates = new Set();
+  for (const [rel, items] of byFile) {
+    if (items.some((f) => f.category === 'file')) unlinkCandidates.add(rel);
+  }
+
   for (const [rel, items] of byFile) {
     const abs = path.resolve(root, rel);
     // Refuse any write outside the scanned root, before touching the
@@ -116,21 +422,31 @@ function applyFix(root, graph, findings, opts) {
     }
     const fileFindings = items.filter((f) => f.category !== 'file' && f.category !== 'dependency');
     const fileFinding = items.find((f) => f.category === 'file');
+    const info = graph.files ? graph.files.get(abs) : undefined;
 
     if (fileFinding) {
-      if (dryRun) {
-        deletedFiles.push(rel);
-        appliedCount += 1;
-      } else {
-        try {
-          fs.unlinkSync(abs);
+      const guardError = unlinkGuard(rel, abs, info, findings, unlinkCandidates, graph, root,
+        new Set(fileFindings.map((f) => f.symbol)));
+      if (!guardError) {
+        if (dryRun) {
           deletedFiles.push(rel);
           appliedCount += 1;
-        } catch (e) {
-          changed.push({ file: rel, removed: 0, error: e.message });
+        } else {
+          try {
+            fs.unlinkSync(abs);
+            deletedFiles.push(rel);
+            appliedCount += 1;
+          } catch (e) {
+            changed.push({ file: rel, removed: 0, error: e.message });
+          }
         }
+        continue;
       }
-      continue;
+      // Guarded: the file still holds live code, so it is NOT unlinked.
+      // Fall through to item-level deletion below (the file finding
+      // itself is already excluded from fileFindings) and report why
+      // the file itself was kept.
+      changed.push({ file: rel, removed: 0, error: guardError });
     }
 
     if (!fs.existsSync(abs)) continue;
@@ -225,11 +541,11 @@ function applyFix(root, graph, findings, opts) {
       return [start, skipWsCommentsForward(i + 1)];
     };
 
-    const info = graph.files.get(abs);
     if (!info || !info.parsed) continue;
 
     const ranges = [];
     let fileApplied = 0;
+    const slated = new Set(fileFindings.map((x) => `${x.symbol}:${x.startLine}`));
 
     // Group import findings by their statement range so we can detect when
     // every bound specifier in a multi-specifier import is being deleted.
@@ -350,6 +666,30 @@ function applyFix(root, graph, findings, opts) {
         continue;
       }
 
+      // Exported definition (JS/TS): the `export` keyword, the export
+      // list entry, or the module.exports property must go with the
+      // definition — deleting the definition alone leaves a stray
+      // `export` (which breaks the next statement) or a dangling name
+      // in an export list (ReferenceError at runtime).
+      if (info.language === 'js' && def.exported) {
+        const ex = exportDeletionFor(def, info, src, slated);
+        if (ex.skip) {
+          changed.push({ file: rel, removed: 0, error: `skipped ${f.symbol} (line ${f.startLine}): ${ex.skip}` });
+          continue;
+        }
+        if (ex.statement) ranges.push(ex.statement);
+        for (const r of ex.extra) ranges.push(commaRange(r[0], r[1]));
+        if (ex.subsumesDef) {
+          // The definition lives inside the deleted statement — do
+          // not delete it separately.
+          fileApplied += 1;
+          continue;
+        }
+        // Fall through: the definition itself is deleted by the normal
+        // path below (the export statement / list entry / property is
+        // already slated for removal above).
+      }
+
       if (def.isParameter || def.multiDeclarator || def.chainAssignment) {
         if (def.chainAssignment) {
           // Chained assignment (`a = b = f()`): when every target in
@@ -362,7 +702,6 @@ function applyFix(root, graph, findings, opts) {
             const siblings = info.parsed.definitions.filter((d) => d.statementRange
               && d.statementRange.startIndex === def.statementRange.startIndex
               && d.statementRange.endIndex === def.statementRange.endIndex);
-            const slated = new Set(fileFindings.map((x) => `${x.symbol}:${x.startLine}`));
             if (siblings.length > 1 && siblings.every((s) => slated.has(`${s.name}:${s.startLine}`))) {
               ranges.push([def.statementRange.startIndex, expandToLineEnd(src, def.statementRange.endIndex)]);
               done = true;
@@ -380,7 +719,6 @@ function applyFix(root, graph, findings, opts) {
           const siblings = info.parsed.definitions.filter((d) => d.statementRange
             && d.statementRange.startIndex === def.statementRange.startIndex
             && d.statementRange.endIndex === def.statementRange.endIndex);
-          const slated = new Set(fileFindings.map((x) => `${x.symbol}:${x.startLine}`));
           if (siblings.length > 1 && siblings.every((s) => slated.has(`${s.name}:${s.startLine}`))) {
             ranges.push([def.statementRange.startIndex, expandToLineEnd(src, def.statementRange.endIndex)]);
           } else {
@@ -419,6 +757,15 @@ function applyFix(root, graph, findings, opts) {
     // being edited is known; a leftover extra blank line where a
     // statement was removed is valid and harmless.
     if (src !== origSrc) {
+      // Safety net: a file that parsed before the edit must still parse
+      // after it. If it does not, the edit is rolled back (nothing is
+      // written) and the finding is reported as skipped — never leave a
+      // broken file on disk. This covers --fix, --fix --cascade, MCP
+      // fix_safe and serve deletions: they all share applyFix.
+      if (!dryRun && !resultParses(abs, origSrc, src)) {
+        changed.push({ file: rel, removed: 0, error: `skipped: the edit would leave ${rel} unparseable — rolled back, nothing was changed` });
+        continue;
+      }
       if (!dryRun) fs.writeFileSync(abs, src, 'utf8');
       changed.push({ file: rel, removed: fileApplied });
       appliedCount += fileApplied;
@@ -487,4 +834,4 @@ function applyFixCascade(root, scanFn, opts) {
   };
 }
 
-module.exports = { applyFix, applyFixCascade, mergeRanges, isWithinRoot };
+module.exports = { applyFix, applyFixCascade, mergeRanges, isWithinRoot, resultParses };

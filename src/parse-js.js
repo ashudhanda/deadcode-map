@@ -68,6 +68,24 @@ function parseSource(parser, src) {
   });
 }
 
+// Full-tree syntax check for the --fix safety net (fix.js): unlike the
+// pass-0 check inside parseJsTs, which walks NAMED children only, this
+// walks every child — a MISSING `;` is anonymous, so the named walk
+// misses it, and tree-sitter recovers from a stray `export` left behind
+// by a bad deletion (`export console.log(...)`) as an expression
+// statement plus a MISSING `;` instead of an ERROR node. Valid code,
+// including ASI style, produces no ERROR / MISSING nodes.
+function hasSyntaxErrors(src, ext) {
+  const tree = parseSource(parserFor(ext), src);
+  const stack = [tree.rootNode];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.type === 'ERROR' || node.isMissing) return true;
+    for (let i = 0; i < node.childCount; i++) stack.push(node.child(i));
+  }
+  return false;
+}
+
 function text(node, src) {
   return src.slice(node.startIndex, node.endIndex);
 }
@@ -752,6 +770,25 @@ function parseJsTs(filePath, src, ext) {
     return false;
   };
 
+  // True when the identifier is the value of a `key: value` pair inside
+  // a `module.exports = { ... }` object literal: `module.exports =
+  // { dead: deadFn }` exports deadFn, it does not use it — the
+  // shorthand `{ dead }` form is already excluded in the
+  // shorthand_property_identifier branch below, but the pair form
+  // counted the value as a use, so the definition never got a finding.
+  // (A nested object value is not excluded: it is not a direct export.)
+  const isModuleExportsPairValue = (node) => {
+    const pair = node.parent;
+    if (!pair || pair.type !== 'pair') return false;
+    if (!sameNode(childByField(pair, 'value'), node)) return false;
+    const obj = pair.parent;
+    if (!obj || obj.type !== 'object') return false;
+    const assign = obj.parent;
+    if (!assign || assign.type !== 'assignment_expression') return false;
+    const left = childByField(assign, 'left');
+    return Boolean(left && text(left, src) === 'module.exports');
+  };
+
   const isDefinitionSite = (node) => {
     const p = node.parent;
     if (!p) return false;
@@ -781,6 +818,10 @@ function parseJsTs(filePath, src, ext) {
         // (`import foo from './x'; export default foo;`) IS a use of
         // the imported binding, so imported names still count.
         if (importLocals.has(text(node, src))) addRef(text(node, src), node);
+      } else if (isModuleExportsPairValue(node)) {
+        // `module.exports = { dead: deadFn }` — the value is the export,
+        // not a use of the local binding. (The shorthand `{ dead }`
+        // form is handled in the shorthand_property_identifier branch.)
       } else if (!isDefinitionSite(node)) addBareRef(text(node, src), node);
       else if (node.parent && node.parent.type === 'export_specifier'
         && sameNode(childByField(node.parent, 'name'), node)
@@ -1030,4 +1071,4 @@ function parseJsTs(filePath, src, ext) {
   return result;
 }
 
-module.exports = { parseJsTs };
+module.exports = { parseJsTs, hasSyntaxErrors };

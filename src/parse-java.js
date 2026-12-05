@@ -70,6 +70,21 @@ function text(node, src) {
   return src.slice(node.startIndex, node.endIndex);
 }
 
+// Full-tree syntax check for the --fix safety net (fix.js): walks every
+// child, not just named ones — a MISSING token is anonymous, so the
+// named walk in parseJava's pass 0 misses it. Valid code produces no
+// ERROR / MISSING nodes.
+function hasSyntaxErrors(src) {
+  const tree = parseSource(getParser(), src);
+  const stack = [tree.rootNode];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.type === 'ERROR' || node.isMissing) return true;
+    for (let i = 0; i < node.childCount; i++) stack.push(node.child(i));
+  }
+  return false;
+}
+
 function walk(node, fn) {
   fn(node);
   for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i), fn);
@@ -1383,4 +1398,4 @@ function parseJava(filePath, src) {
   return result;
 }
 
-module.exports = { parseJava, FRAMEWORK_CLASS_ANNOTATIONS };
+module.exports = { parseJava, FRAMEWORK_CLASS_ANNOTATIONS, hasSyntaxErrors };
