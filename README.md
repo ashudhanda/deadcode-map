@@ -5,7 +5,7 @@ Find dead code, **prove** it is dead, and **see it on a map**.
 Most dead-code tools print a list and walk away. deadcode-map does three things they don't:
 
 1. **Confidence + evidence, not a boolean.** Every finding is graded `SAFE` / `REVIEW` / `KEEP` and carries its evidence: 0 importers, 0 callers, last git touch, test coverage, string mentions.
-2. **The map is the product.** `deadcode-map --map` writes a single self-contained HTML file (no CDN, no server — open it by double-clicking). Dead nodes are red, review is amber, live is green. Click a node for why it was flagged, who doesn't call it, its git age, coverage, and the exact delete diff.
+2. **The map is the product.** `deadcode-map --map` writes a single self-contained HTML file (no CDN, no server — open it by double-clicking). It is a mind map, left to right: project root → folders → files. Red nodes hold SAFE dead code, amber hold REVIEW, grey files are clean. Click a folder to expand it, click a file to see everything removable inside it — each SAFE item with its evidence and exact delete diff. A static map cannot edit files, so each file offers a copyable fix command; run `deadcode-map serve` to delete from the UI instead.
 3. **Prove, don't just list.** `deadcode-map --prove` deletes SAFE candidates in an isolated git worktree, runs your test suite once per file-cluster, and reports `proven` / `breaks` / `skipped`. It bisects only if a cluster fails.
 
 JS / TypeScript and Python in v1, one command, one mental model. Java (private-only) is supported too — see "Java scope" below.
@@ -15,13 +15,37 @@ JS / TypeScript and Python in v1, one command, one mental model. Java (private-o
 ![deadcode-map HTML map of umami (1,511 files): red SAFE nodes, amber REVIEW nodes, grey file nodes](docs/umami-map.png)
 
 A scan of [umami](https://github.com/umami-software/umami) (1,511 files, 5,184 imports) rendered with
-`deadcode-map <umami> --map umami-map.html`: 36 SAFE, 71 REVIEW, 529 KEEP. Red nodes are SAFE —
-provably dead; amber nodes are REVIEW — a human should look; grey nodes are
-files. Drag to pan, scroll to zoom, click a node for its evidence and the
-exact delete diff. The map is one self-contained HTML file: no CDN, no server,
+`deadcode-map <umami> --map umami-map.html`: 36 SAFE, 71 REVIEW, 529 KEEP. The map is a mind map,
+left to right: the project root on the left, folders branching out of it, files at the ends.
+A folder is red when anything under it is SAFE dead code, amber when it only holds REVIEW,
+grey when it is clean; each node shows its SAFE / REVIEW counts. Click a folder to expand
+or collapse it (top-level folders start open, deeper ones closed, so a 1,511-file repo
+opens readable). Click a file to see everything removable inside it: each SAFE item with
+its evidence (0 importers, 0 callers, git age, coverage), the exact delete diff, and a
+copyable fix command. A Files button opens a searchable file list, worst first, to jump
+straight to a file. The map is one self-contained HTML file: no CDN, no server,
 open it by double-clicking.
 
 ![Map interaction: filter to SAFE, open a dead symbol's delete diff, copy it, drag a node, zoom](docs/umami-map-demo.gif)
+
+### Live map: delete from the UI with `serve`
+
+A static HTML file opened in a browser cannot write to your filesystem, so the
+static map offers a copyable fix command instead of a delete button. For real
+in-UI deletion, run the live map:
+
+```sh
+deadcode-map serve
+deadcode-map serve ./my-app --port 8123
+```
+
+It scans the project, serves the same mind-map UI on `http://127.0.0.1:8123/`
+(localhost only — it never binds a public address), and adds a Delete button
+to every SAFE item and to every file's SAFE findings. The UI asks for
+confirmation before deleting, and the map refreshes to show the file clean.
+Safety rules, same as `--fix`: only SAFE findings are deletable, never
+REVIEW or KEEP, and only inside the scanned project. Press Ctrl+C to stop
+the server. (`--serve` works as a flag too: `deadcode-map --serve`.)
 
 ## Install
 
@@ -82,6 +106,8 @@ deadcode-map ./my-app --cache --cache-stats     # show cache hit rate after the 
 deadcode-map ./my-app --cache --timing          # show per-phase scan timings on stderr
 deadcode-map ./my-app --no-cache                # force a full scan, ignore the cache
 deadcode-map mcp                                # start the MCP server on stdio (for AI tools)
+deadcode-map serve                             # live map on http://127.0.0.1:8123/ — delete SAFE findings from the UI
+deadcode-map serve ./my-app --port 8123       # same, explicit path and port (localhost only)
 ```
 
 ## Use with AI tools
@@ -1031,6 +1057,14 @@ code first, fixed only where a probe proved a wrong filter:
   channel and surfaced Django's whole `as_oracle` family as
   "0 callers" REVIEW (+28 more) — the fix moved to `graph.js`
   (real imports only), and the family is back to 0 gained.
+
+### Batch 51 update (2026-12-05)
+
+The map is now a mind map, left to right, and it can delete from the UI — Ashu's request ("map ek flow ki tarah ho, left to right, aur UI se hi code remove ho"). The old force-graph is gone, replaced by one view that does the job: root → folders → files, with elbow connectors, inline SVG glyphs for folder / file / project (no emoji, no external icon font), and a node colour for the worst grade in its subtree (red SAFE, amber REVIEW, grey clean). A folder shows its SAFE / REVIEW counts; clicking it expands or collapses it. A narrowed view with at most 60 visible files auto-expands its folders, so the SAFE-first first view on umami shows the 28 dead files at once instead of closed folders; a large view (the full tree, or all clean files) expands only depth 1, so a 1,511-file repo still opens readable. Expand all / Collapse all buttons, the batch-49 SAFE-first filter, the guided start panel, folder counts, and the batch-50 Files drawer with search are all kept. Clicking a file shows everything removable inside it: each SAFE item with its evidence (importers, callers, git age, coverage), the exact delete diff, and a copyable fix command (`deadcode-map src/utils.js --fix`, quoted when the path has spaces).
+
+Yes, in-UI deletion is possible — with one honest split. A static HTML file opened in a browser cannot write to the filesystem, so the static `--map` file keeps the copyable fix command. True in-UI deletion needs a live mode, so there is now `deadcode-map serve` (also `--serve` as a flag): it scans the project, serves the same mind-map UI on `http://127.0.0.1:8123/` (localhost only, `--port` to change it, Ctrl+C to stop), and adds a Delete button to every SAFE item and to every file's SAFE findings. The UI confirms before deleting; after a delete the project is re-scanned and the map refreshes to show the file clean, with a Rescan button for edits made on disk meanwhile. Safety rules, non-negotiable: only SAFE findings, never REVIEW/KEEP; only paths inside the scanned project root (the same root-containment check as `--fix`); deletion reuses the existing `applyFix`, the same SAFE-only deleter the CLI uses, so there is no second deleter to drift. The server is plain Node `http`, no new dependencies. `buildMapData` adds the folder `tree` (built by the pure `buildTree`, laid out by the pure `computeTreeLayout` — the browser runs the same function source the Node tests cover), a `findingId` on symbol nodes, and a file node for findings on files the graph never walks (dependency findings on `package.json`): without it the tree silently dropped them and the root showed 72 REVIEW against the true 74 on umami. The client script lives in `src/map.js` as a template literal (`CLIENT_SCRIPT`) so the map stays one self-contained file; it must stay free of backticks, dollar-brace sequences, and backslash escapes, because the literal eats them — a `/\/$/` regex in it arrived in the browser as a comment and blanked the whole tree, which the new parse test now guards.
+
+**Measured effect.** Full suite: 619 tests (618 pass, 1 skipped — the javac test), including 9 new tests in `test/map-tree.test.js` and 5 in `test/serve.test.js`, both added to the package.json test list. Dogfood 0 findings; `--include-fixtures` 653 (47 SAFE / 476 REVIEW / 130 KEEP), 0 in `src/` — the KEEP count is +1 vs batch 50 because the inlined client string mentions one more symbol; no grading change. All 12 bench repos byte-identical (id|grade|reason) to the batch-50 after-sets — django 41,444 (SAFE 1), typer 2,174 (SAFE 2), fastapi 7,492 (SAFE 1), pydantic 21,920, click 1,134, flask 1,214, requests 632, umami 661 (SAFE 53), nestjs 2,768 (SAFE 43), date-fns 1,013 (SAFE 1), junit5 `--java-safe` 25,044, gson `--java-safe` 8,318. Fresh umami map verified in headless Firefox: the tree opens with the 28 SAFE files visible, an expanded folder, a file click showing `packages/api-client/src/client.ts` with its 2 SAFE items and copyable fix command, the file search narrowing to 1 row for "WorldMap". Serve-mode delete loop verified in the browser and by hand (two-file project, `src/index.js` calls `live()` from `src/utils.js`, `dead()` unexported): `deadcode-map serve` prints the localhost URL, GET / is 200, the state shows 1 SAFE, deleting it from the UI removes only `dead()` from disk (`live()` untouched, git diff 1 file / 1 deletion), and the panel refreshes to "No dead code findings in this file". The serve endpoint tests also cover the refusals: a REVIEW delete is refused, an unknown id is 404, a path outside the project is refused, and a bad JSON body is 400. Bench evidence in `~/workspace/bench-repos/batch51-work/` (compare script + per-repo after-sets + map screenshots + `shot-map.js`). Note: the map file count on umami now reads 1,512, not 1,511 — `package.json` counts as a file in the map now that its 2 unused-dependency REVIEWs have a node.
 
 ### Batch 50 update (2026-12-05)
 

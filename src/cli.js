@@ -39,11 +39,19 @@ function help() {
 Usage:
   deadcode-map [path] [options]
   deadcode-map mcp                 Start the MCP server on stdio (for AI tools)
+  deadcode-map serve [path] [--port N]
+                                   Live map on http://127.0.0.1:8123/ — delete SAFE findings from the UI
 
   Run with no path in a project to scan the current directory.
   A path may be a directory or a single file: for a file, the whole
   project is still scanned (a function can be called from another file),
   but only that file's findings are reported, fixed, or mapped.
+
+  A static --map file opened in a browser cannot edit files, so it
+  offers a copyable fix command per file instead. For real in-UI
+  deletion, use serve: it binds localhost only, deletes SAFE findings
+  only (never REVIEW/KEEP), only inside the scanned project, and the
+  UI confirms before every delete.
 
 Options:
   --json <file>                    Write the full JSON report to <file> (--json - writes it to stdout)
@@ -55,6 +63,8 @@ Options:
   --show-baseline                  Show baseline findings too (default: hidden with --baseline)
   --fix                            Delete SAFE findings only (git-backed, one file at a time)
   --prove                          Delete SAFE findings in a scratch git worktree and run tests
+  --serve                          Same as the serve subcommand: live map with in-UI deletion (localhost only)
+  --port <n>                       Port for serve mode (default 8123, localhost only)
   --test-command <cmd>             Test command for --prove (default: auto-detected)
   --include-review                 Let --fix / --prove act on REVIEW findings too (default: SAFE only)
   --config <file>                  Project config (deadcode-map.config.json); auto-discovered at the repo root
@@ -101,6 +111,7 @@ function parseArgs(argv) {
     timing: false,
     coveragePath: null, noCoverage: false,
     configPath: null, diff: null, diffScope: 'hunk', sarif: null, cascade: false,
+    serve: false, port: null,
   };
   const args = argv.slice(2);
   for (let i = 0; i < args.length; i++) {
@@ -124,6 +135,13 @@ function parseArgs(argv) {
     else if (a === '--show-baseline') opts.showBaseline = true;
     else if (a === '--fix') opts.fix = true;
     else if (a === '--prove') opts.prove = true;
+    else if (a === '--serve') opts.serve = true;
+    else if (a === '--port') {
+      const n = parseInt(requireValue(args, i, a), 10);
+      if (Number.isNaN(n) || n < 1 || n > 65535) usageError('invalid --port value (expected 1-65535)');
+      opts.port = n;
+      i += 1;
+    }
     else if (a === '--test-command') { opts.testCommand = requireValue(args, i, a); i += 1; }
     else if (a === '--include-review') opts.includeReview = true;
     else if (a === '--config') { opts.configPath = requireValue(args, i, a); i += 1; }
@@ -156,6 +174,49 @@ function parseArgs(argv) {
   return opts;
 }
 
+async function runServe(root, serveOpts) {
+  const { startServe, DEFAULT_PORT } = require('./serve');
+  let stat;
+  try {
+    stat = fs.statSync(root);
+  } catch (_) {
+    console.error(`deadcode-map serve: no such directory: ${root}`);
+    process.exit(2);
+  }
+  if (!stat.isDirectory()) {
+    console.error('deadcode-map serve: path must be a directory, not a file');
+    process.exit(2);
+  }
+  const port = serveOpts.port || DEFAULT_PORT;
+  let running;
+  try {
+    running = await startServe(root, serveOpts);
+  } catch (e) {
+    console.error(`deadcode-map serve: could not start on port ${port} (${e.message}) — try --port <n>`);
+    process.exit(1);
+  }
+  console.log(`deadcode-map serve: map at ${running.url} — serving ${root}`);
+  console.log('Deletes are SAFE-only, inside this project only, and confirmed in the UI. Press Ctrl+C to stop.');
+}
+
+function parseServeArgs(argv) {
+  const out = { path: '.', port: null, javaSafe: false, includeFixtures: false };
+  const args = argv.slice(3);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--port') {
+      const n = parseInt(requireValue(args, i, a), 10);
+      if (Number.isNaN(n) || n < 1 || n > 65535) usageError('invalid --port value (expected 1-65535)');
+      out.port = n;
+      i += 1;
+    } else if (a === '--java-safe') out.javaSafe = true;
+    else if (a === '--include-fixtures') out.includeFixtures = true;
+    else if (a.startsWith('-')) { console.error(`Unknown option: ${a}\n${help()}`); process.exit(2); }
+    else out.path = a;
+  }
+  return out;
+}
+
 async function main() {
   if (process.argv[2] === 'mcp') {
     const { startMcpServer } = require('./mcp-server');
@@ -163,6 +224,12 @@ async function main() {
       console.error(`deadcode-map MCP server failed to start: ${e.message}`);
       process.exit(1);
     });
+    return;
+  }
+
+  if (process.argv[2] === 'serve') {
+    const serveArgs = parseServeArgs(process.argv);
+    await runServe(path.resolve(serveArgs.path), serveArgs);
     return;
   }
 
@@ -194,6 +261,10 @@ async function main() {
   }
   if (opts.updateBaseline && targetRel) {
     usageError('--update-baseline is not supported in single-file mode; run it on the project directory instead');
+  }
+  if (opts.serve) {
+    await runServe(root, { port: opts.port, javaSafe: opts.javaSafe, includeFixtures: opts.includeFixtures });
+    return;
   }
 
   const cacheOpts = { cache: opts.cache, noCache: opts.noCache, cacheStats: opts.cacheStats };
