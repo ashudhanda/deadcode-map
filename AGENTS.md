@@ -49,12 +49,14 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (689 findings,
-48 SAFE / 510 REVIEW / 131 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (709 findings,
+48 SAFE / 520 REVIEW / 141 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
-0 KEEP.)
+0 KEEP. Batch 56: the routes-gate fixture's 7 standalone SAFEs read
+REVIEW in the whole-repo scan for the same reason; scanned on its own
+it reports 7 SAFE / 1 REVIEW / 10 KEEP.)
 
 ## Rules for changes
 

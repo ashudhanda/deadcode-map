@@ -1,8 +1,9 @@
 // Hand-written NestJS controller case: the CLI has no NestJS pack,
 // so these @Get / @Render methods are not framework-kept — they
-// grade REVIEW (0 in-repo callers), even though the file sits under
-// src/views/. The old web analyzer kept the whole file's symbols
-// for sitting in a route directory. The unexported helper at the
+// grade REVIEW (0 in-repo callers). The file used to sit under
+// src/views/; batch 56 moved it to src/controllers/ because views/
+// is no longer an entry pattern at all (no framework invokes files
+// under a views/ directory by path). The unexported helper at the
 // bottom is the planted SAFE control.
 import { Controller, Get, Module, Param, Query, Render } from '@nestjs/common';
 

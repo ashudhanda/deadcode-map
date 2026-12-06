@@ -65,12 +65,12 @@ function loadFrameworks(dir) {
 // A pack may declare `requires`: detection signals that must hold for
 // the pack to apply at all. A pack with no `requires` always applies.
 // Each declared condition is an alternative (OR): the pack applies
-// when ANY of its signals is present in the repo. Today only next.json
-// declares requires — its entryPatterns (`app/`, `pages/`) and its
-// keepExports (`default`, `middleware`, `config`) match real code in
-// non-Next.js repos (a FastAPI `app/` package, a NestJS
-// `*.middleware.ts` file), so applying it unconditionally hid dead
-// code as KEEP. The signals are the two facts that actually identify
+// when ANY of its signals is present in the repo. Three packs declare
+// requires today: next.json, sveltekit.json and remix.json — their
+// entryPatterns (`app/`, `pages/`, `routes/`) and keepExports
+// (`default`, `middleware`, `config`, `load`, `GET`, `loader`, ...)
+// match real code in repos without the framework, so applying them
+// unconditionally hid dead code as KEEP. The signals are the two facts that actually identify
 // a Next.js repo: a `next` entry in a package.json dependency block,
 // or a `next.config.*` file. A `.tsx` file under `app/` / `pages/` is
 // deliberately NOT a signal: Vite, Gatsby and Remix apps have those
@@ -80,9 +80,20 @@ function packApplies(pack, signals) {
   const req = pack && pack.requires;
   if (!req || typeof req !== 'object') return true;
   let gated = false;
-  if (typeof req.packageDependency === 'string') {
+  // packageDependency may be one name or a list of alternatives
+  // (batch 56: Remix is identified by @remix-run/node OR
+  // @remix-run/react — either one is enough). A name that is not a
+  // string is ignored, never a match.
+  const depNames = Array.isArray(req.packageDependency)
+    ? req.packageDependency.filter((d) => typeof d === 'string')
+    : (typeof req.packageDependency === 'string' ? [req.packageDependency] : []);
+  if (depNames.length > 0) {
     gated = true;
-    if (signals && signals.deps && signals.deps.has(req.packageDependency)) return true;
+    if (signals && signals.deps) {
+      for (const name of depNames) {
+        if (signals.deps.has(name)) return true;
+      }
+    }
   }
   if (typeof req.configFile === 'string') {
     gated = true;

@@ -7,7 +7,7 @@
  *
  * (1) Route directories keep FILES, never symbols (NestJS + Django
  * opposite-direction diffs). The CLI's entry patterns make a file
- * under pages/ / app/ / routes/ / views/ an entry FILE, but only
+ * under pages/ / app/ / routes/ an entry FILE, but only
  * test / config / manual / framework files keep their SYMBOLS
  * (src/confidence.js: keepFile includes isEntry, keepSymbols does
  * not). The web used to put isRouteFile in keepSymbols too, so a
@@ -17,6 +17,10 @@
  * the 4 nestjs diffs and 2 of the 9 django opposite-direction
  * diffs; Next.js pages/ and app/ files still keep their symbols
  * through frameworks/next.json entryPatterns (fwKeepReason).
+ * (Batch 56 moved the NestJS controller fixture out of src/views/
+ * into src/controllers/: views/ is no longer an entry pattern at
+ * all, so the file itself now grades SAFE in both analyzers and the
+ * methods still grade REVIEW.)
  *
  * (2) Raw decorator text (Flask + Typer). The CLI's tree-sitter
  * decorator node is the whole text including arguments, and its
@@ -235,18 +239,29 @@ test('batch47 (py): known web gap — the CLI resolves framework decorator recei
     assert.ok(kept.reason.indexOf('via bp = Blueprint(...)') >= 0, `CLI reason must name the resolution, got: ${kept.reason}`);
   }
   const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
-  const isKnownGap = (f) => f.file.endsWith('flask_views.py') && (f.symbol === 'login' || f.symbol === 'logout');
-  agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'py-batch15-framework-keeps (excluding the batch-47 receiver gap)');
+  // Batch 56 adds a second gap on this fixture: views/ is no longer
+  // an entry pattern, so the CLI surfaces views/dates.py (nothing
+  // imports it) as a SAFE dead file while the web still hides it.
+  // The file is genuinely unimported — the SAFE is correct, not a
+  // false positive — and its methods stay REVIEW via the getattr
+  // demotion in both analyzers.
+  assert.ok(cli.find((f) => f.file.endsWith('views/dates.py') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: views/dates.py surfaces as a SAFE dead file once views/ stops being an entry pattern');
+  assert.equal(web.find((f) => f.file.endsWith('views/dates.py') && f.category === 'file'), undefined,
+    'web: views/dates.py still has no file finding (ungated entry pattern)');
+  const isKnownGap = (f) => (f.file.endsWith('flask_views.py') && (f.symbol === 'login' || f.symbol === 'logout'))
+    || (f.file.endsWith('views/dates.py') && f.category === 'file');
+  agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'py-batch15-framework-keeps (excluding the batch-47 receiver gap and the batch-56 views/ gap)');
 });
 
 // --- NestJS route file / Next.js pages --------------------------------------
 
-test('batch15 (ts): NestJS controller methods under src/views/ are REVIEW, not KEEP', () => {
+test('batch15 (ts): NestJS controller methods under src/controllers/ are REVIEW, not KEEP', () => {
   const f = webFindings('js-batch15-route-files');
   for (const symbol of ['page', 'section', 'decode', 'named']) {
-    assert.ok(bySymbol(f, 'src/views/views.module.ts', symbol, 'REVIEW'), `${symbol} must be REVIEW — a route directory keeps the file, never its symbols`);
+    assert.ok(bySymbol(f, 'src/controllers/views.module.ts', symbol, 'REVIEW'), `${symbol} must be REVIEW — the CLI has no NestJS pack, so the controller methods are not framework-kept`);
   }
-  assert.ok(bySymbol(f, 'src/views/views.module.ts', 'deadHelper', 'SAFE'), 'the unexported helper in the same file is still provably dead');
+  assert.ok(bySymbol(f, 'src/controllers/views.module.ts', 'deadHelper', 'SAFE'), 'the unexported helper in the same file is still provably dead');
 });
 
 test('batch15 (ts): Next.js pages/ exports stay KEEP after the route-file fix', () => {
@@ -337,6 +352,63 @@ test('batch54: known web gap — the CLI gates next.json on Next.js detection, t
     || (f.category === 'file' && ['app/orphan.py', 'pages/about.js', 'middleware.ts', 'proxy.ts', 'src/app/helper.ts', 'instrumentation.ts'].some((file) => f.file.endsWith(file)))
     || f.symbol === 'anonDefault';
   agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'framework-next-gate (excluding the batch-54 next.json gate gap)');
+});
+
+// --- Batch 56: known web gap — the CLI gates routes/ / views/ on framework detection, the web does not ---
+
+test('batch56: known web gap — the CLI gates routes/ and drops views/, the web still applies both unconditionally', () => {
+  // Batch 56 (CLI-only): the routes/ entry pattern in src/discover.js
+  // and the sveltekit.json / remix.json / ember.json packs apply only
+  // when the file's nearest package shows the framework, and views/
+  // is not an entry pattern at all. The web analyzer still applies
+  // its routes/ / views/ entry pattern unconditionally and has no
+  // sveltekit / remix / ember pack, so on fixtures/framework-routes-gate/
+  // it disagrees with the CLI in three measured ways. Web work is
+  // deprioritized (1 Dec 2026); port when web focus resumes (gate
+  // docs/analyzer.js ENTRY_PATTERNS / ROUTE_DIR and FRAMEWORK_KEEP_PATTERNS
+  // on the same detection, as the CLI does in src/discover.js and
+  // src/rules/frameworks.js).
+  const web = webFindings('framework-routes-gate');
+  const cli = cliFindings('framework-routes-gate');
+  // (1) Plain orphans: the web has no file finding for them (its
+  // routes/ / views/ entry pattern still marks them entries); the
+  // CLI surfaces them as SAFE dead files.
+  for (const file of ['plain-app/src/routes/orphan.js', 'plain-app/src/views/orphan.py', 'plain-lib/src/routes/orphan.js']) {
+    assert.equal(web.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `web: ${file} still has no file finding (ungated entry pattern)`);
+    assert.ok(cli.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
+      `CLI: ${file} surfaces as a SAFE dead file`);
+  }
+  // (2) SvelteKit route exports: the web grades load / GET SAFE (a
+  // false SAFE — it has no sveltekit pack); the CLI KEEPs them.
+  for (const [file, symbol] of [
+    ['sveltekit-app/src/routes/+layout.js', 'load'],
+    ['sveltekit-app/src/routes/+page.js', 'load'],
+    ['sveltekit-app/src/routes/+server.js', 'GET'],
+    ['sveltekit-app/src/routes/about/+page.js', 'load'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} still SAFE (no sveltekit pack)`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP via sveltekit.json`);
+  }
+  // (3) Ember / Remix route symbols: the web keeps them, but for the
+  // wrong reason — next.json's (^|/)app/ pattern matches the `app/`
+  // segment of ember-app/app/routes/ and remix-app/app/routes/,
+  // not any ember / remix pack. The CLI keeps them via ember.json /
+  // remix.json.
+  for (const [file, symbol, pack] of [
+    ['ember-app/app/routes/about.js', 'AboutRoute', 'ember.json'],
+    ['ember-app/app/routes/index.js', 'IndexRoute', 'ember.json'],
+    ['remix-app/app/routes/_index.tsx', 'Index', 'remix.json'],
+    ['remix-app/app/routes/home.tsx', 'Home', 'remix.json'],
+    ['remix-app/app/routes/home.tsx', 'loader', 'remix.json'],
+  ]) {
+    const w = bySymbol(web, file, symbol, 'KEEP');
+    assert.ok(w, `web: ${file} ${symbol} still KEEP`);
+    assert.ok(w.reason.indexOf('next.json') >= 0, `web KEEP reason must be the accidental next.json app/ match, got: ${w.reason}`);
+    const c = bySymbol(cli, file, symbol, 'KEEP');
+    assert.ok(c, `CLI: ${file} ${symbol} KEEP`);
+    assert.ok(c.reason.indexOf(pack) >= 0, `CLI KEEP reason must name ${pack}, got: ${c.reason}`);
+  }
 });
 
 // --- Drift guards: the web list must track the Django pack ------------------

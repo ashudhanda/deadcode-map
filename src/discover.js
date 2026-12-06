@@ -308,7 +308,6 @@ const ENTRY_BASENAMES = new Set([
 ]);
 
 const ENTRY_PATTERNS = [
-  /(^|\/)(routes|views)\//,
   /(^|\/)examples\//,
   /(^|\/)(scripts|tools)\//,
   /\.test\.[jt]sx?$/, /\.spec\.[jt]sx?$/, /\.test-d\.[jt]sx?$/, /\.e2e-spec\.[jt]sx?$/, /_test\.py$/, /test_[^/]+\.py$/,
@@ -338,13 +337,38 @@ function isManualScriptPath(rel) {
 // gate, src/rules/frameworks.js — same detection rule there: a
 // `next` dependency or a next.config.* file). Per package since
 // batch 55: a sibling package's `next` must not make this package's
-// `app/` a route directory. `routes/` and `views/` stay in
-// ENTRY_PATTERNS ungated: they are generic module directories whose
-// entry status is a separate, pre-existing judgment, and the batch-15
-// fixture relies on src/views/ being one.
+// `app/` a route directory.
+//
+// The same gate applies to `routes/` (batch 56): SvelteKit
+// (`src/routes/`), Remix (`app/routes/`) and Ember (`app/routes/`)
+// resolve those directories as routes, so nothing imports them —
+// but in every other repo `routes/` is an ordinary module directory
+// (Express route files, Django view packages, NestJS modules are
+// all imported by app code), and `views/` is one everywhere: no
+// framework in the scanned languages invokes files under a `views/`
+// directory by path, so it is not an entry pattern at all. Measured
+// before gating: dropping the ungated pattern changes nothing on
+// django / nestjs / express (byte-identical finding sets), while a
+// production SvelteKit app's 4 route files and a Remix app's 2
+// route files all flip to SAFE without the gate — the false
+// positives the gate exists to prevent. A plain Express app's
+// `src/routes/orphan.js` and `src/views/orphan.py` correctly surface
+// as SAFE once the pattern is gone.
 const NEXT_ROUTE_DIR_PATTERN = /(^|\/)(pages|app)\//;
+const ROUTES_DIR_PATTERN = /(^|\/)routes\//;
 
-function looksLikeEntry(rel, abs, pkgEntries, isNextJs) {
+// Dependencies that make a package's `routes/` directory
+// framework-resolved: SvelteKit, Remix, Ember. A SvelteKit app
+// declares @sveltejs/kit; a Remix app declares @remix-run/node or
+// @remix-run/react; an Ember app declares ember-source. Dep-only
+// detection (no config-file signal): a SvelteKit / Remix / Ember
+// app without its framework dependency cannot run, so there is no
+// config-only case to support the way next.config.* is for Next.js.
+const ROUTE_FRAMEWORK_DEPS = new Set([
+  '@sveltejs/kit', '@remix-run/node', '@remix-run/react', 'ember-source',
+]);
+
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -357,7 +381,11 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs) {
   // Next.js route directories (batch 54, per package since batch 55):
   // pages/ and app/ are entry points only when the file's nearest
   // package is Next.js (isNextJs) — see NEXT_ROUTE_DIR_PATTERN above.
+  // File-based-routing directories (batch 56, same per-package rule):
+  // routes/ is an entry point only when the file's nearest package
+  // is a SvelteKit / Remix / Ember app (isRouteFramework).
   if (isNextJs && NEXT_ROUTE_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${NEXT_ROUTE_DIR_PATTERN}` };
+  if (isRouteFramework && ROUTES_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${ROUTES_DIR_PATTERN}` };
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
   }
@@ -436,6 +464,7 @@ function discover(root, opts) {
   // repo-wide hasNextDependency / hasNextConfig of batch 54 are gone:
   // nextDirs is the per-directory form of the same two signals.
   const nextDirs = new Set(); // dirs that are Next.js apps
+  const routeDirs = new Set(); // dirs that are SvelteKit / Remix / Ember apps (batch 56)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -462,6 +491,7 @@ function discover(root, opts) {
       }
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
       if ('next' in deps) nextDirs.add(dir);
+      if ([...ROUTE_FRAMEWORK_DEPS].some((d) => d in deps)) routeDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -520,18 +550,23 @@ function discover(root, opts) {
   // next.config.* file with no package.json is a boundary of its own
   // (batch 54's config-only control). A package.json dir wins over a
   // config file above it: the nearer package is the file's package.
-  const isNextJsForFile = (abs) => {
+  // The same walk answers the routes/ gate (batch 56) against
+  // routeDirs: a file under routes/ is a framework route only when
+  // its nearest package declares a route framework.
+  const isFrameworkDirForFile = (abs, dirs) => {
     let dir = path.dirname(abs);
     for (;;) {
-      if (jsManifests.has(dir)) return nextDirs.has(dir);
-      if (nextDirs.has(dir)) return true;
+      if (jsManifests.has(dir)) return dirs.has(dir);
+      if (dirs.has(dir)) return true;
       if (dir === absRoot || path.dirname(dir) === dir) return false;
       dir = path.dirname(dir);
     }
   };
+  const isNextJsForFile = (abs) => isFrameworkDirForFile(abs, nextDirs);
+  const isRouteFrameworkForFile = (abs) => isFrameworkDirForFile(abs, routeDirs);
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f));
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).
