@@ -301,12 +301,35 @@ function resolvePyRelative(fromFile, source, names, level, existingFiles, files)
   return [...byTarget.entries()].map(([target, edgeNames]) => ({ target, names: edgeNames }));
 }
 
-/** Python bare import: `from utils import x` in the same directory or at the root. */
-function resolvePyModule(fromFile, source, existingFiles, root) {
+/**
+ * Python bare import: `from utils import x` in the same directory, from
+ * a package boundary, or at the root.
+ *
+ * A bare module name resolves against three kinds of import root, in
+ * order: the importing file's own directory (a sibling module), each
+ * ancestor package-boundary directory nearest first (a nested package's
+ * absolute import — `from app.util import x` inside packages/plain-lib/
+ * resolves from packages/plain-lib/, not only from the scan root), and
+ * the scan root itself. The boundary walk never climbs above the scan
+ * root, and nearest wins, so a sibling package's same-named module never
+ * shadows the importer's own package. A directory is a package boundary
+ * when it holds a package.json, a named pyproject.toml / setup.py /
+ * setup.cfg, or a Django manage.py (see discover.js manifestDirs).
+ */
+function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs) {
   const parts = source.split('.');
-  const dirs = [path.dirname(fromFile), root];
-  for (const dir of dirs) {
-    const base = path.join(dir, ...parts);
+  const dirs = [];
+  const addDir = (dir) => { if (dir && !dirs.includes(dir)) dirs.push(dir); };
+  addDir(path.dirname(fromFile));
+  let dir = path.dirname(fromFile);
+  while (dir === root || dir.startsWith(root + path.sep)) {
+    if (manifestDirs && manifestDirs.has(dir)) addDir(dir);
+    if (dir === root) break;
+    dir = path.dirname(dir);
+  }
+  addDir(root);
+  for (const d of dirs) {
+    const base = path.join(d, ...parts);
     for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
       if (existingFiles.has(cand)) return cand;
     }
@@ -557,7 +580,11 @@ function analyze(root, discovery, opts) {
         target = resolveRelative(f, imp.source, existingFiles);
       } else if (info.language === 'py' && imp.source) {
         // Python: a bare module name usually means a sibling file.
-        target = resolvePyModule(f, imp.source, existingFiles, root);
+        // discovery.root is the absolute scan root: the raw root
+        // argument may be relative (library callers), and a relative
+        // root would make the boundary walk below match nothing — and
+        // the old root fallback silently missed for the same reason.
+        target = resolvePyModule(f, imp.source, existingFiles, discovery.root || root, discovery.manifestDirs);
         if (!target) {
           if (!externalDeps.has(imp.source)) externalDeps.set(imp.source, new Set());
           externalDeps.get(imp.source).add(f);

@@ -411,6 +411,45 @@ test('batch56: known web gap — the CLI gates routes/ and drops views/, the web
   }
 });
 
+// --- Batch 57: known web gap — the CLI resolves nested-package Python absolute imports, the web does not ---
+
+test('batch57: known web gap — the CLI resolves nested-package absolute imports from the package root, the web does not', () => {
+  // Batch 57 (CLI-only): src/graph.js resolvePyModule tries each
+  // ancestor package-boundary directory (package.json, named
+  // pyproject.toml / setup.py / setup.cfg, Django manage.py) as a
+  // Python import root, so `from app.util import live_fn` inside
+  // packages/plain-lib/ resolves from packages/plain-lib/. The web
+  // analyzer's resolvePyModule tries only the importing file's
+  // directory and the scan root, so it never resolves the import —
+  // and its Python model keeps every module-level function anyway,
+  // so it cannot distinguish the imported util.py from the dead
+  // dead.py at all. Web work is deprioritized (1 Dec 2026); port
+  // when web focus resumes (teach docs/analyzer.js resolvePyModule
+  // the same ancestor-manifest walk, as the CLI does in src/graph.js
+  // with discover.js manifestDirs).
+  const web = webFindings('py-nested-imports');
+  const cli = cliFindings('py-nested-imports');
+  // The web still KEEPs live_fn exactly like the dead dead_fn control
+  // (both unimported exports in its model); the CLI reports nothing
+  // for live_fn in either package.
+  for (const pkg of ['plain-lib', 'plain-js']) {
+    const w = bySymbol(web, `packages/${pkg}/app/util.py`, 'live_fn', 'KEEP');
+    assert.ok(w, `web: ${pkg} live_fn still KEEP (nested absolute import unresolved)`);
+    assert.equal(bySymbol(cli, `packages/${pkg}/app/util.py`, 'live_fn'), undefined, `CLI: ${pkg} live_fn has no finding`);
+  }
+  // The web cannot distinguish the imported file from the dead one:
+  // neither gets a file finding, while the CLI flags dead.py and
+  // clears util.py.
+  for (const pkg of ['plain-lib', 'plain-js']) {
+    assert.equal(web.find((f) => f.file.endsWith(`packages/${pkg}/app/util.py`) && f.category === 'file'), undefined,
+      `web: ${pkg} util.py still has no file finding`);
+    assert.equal(web.find((f) => f.file.endsWith(`packages/${pkg}/app/dead.py`) && f.category === 'file'), undefined,
+      `web: ${pkg} dead.py still has no file finding`);
+    assert.ok(cli.find((f) => f.file.endsWith(`packages/${pkg}/app/dead.py`) && f.category === 'file'),
+      `CLI: ${pkg} dead.py surfaces as a dead file`);
+  }
+});
+
 // --- Drift guards: the web list must track the Django pack ------------------
 
 test('batch15 (py): every django.json keepDecorator keeps a definition in the web', () => {

@@ -511,6 +511,14 @@ function discover(root, opts) {
   }
   const isLibrary = Boolean(pkg && pkg.exports);
 
+  // Package-boundary directories: every directory holding a package
+  // manifest — a package.json, a named pyproject.toml / setup.py /
+  // setup.cfg, or a Django manage.py. graph.js tries each ancestor
+  // boundary as a Python import root (batch 57): a nested package's
+  // absolute import (`from app.util import x` inside packages/plain-lib/)
+  // resolves from its own package root, not only from the scan root.
+  const manifestDirs = new Set([...jsManifests.keys(), ...pyManifests.keys(), ...manageDirs]);
+
   const kindCache = new Map();
   function fileKind(abs) {
     if (kindCache.has(abs)) return kindCache.get(abs);
@@ -587,7 +595,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [

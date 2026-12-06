@@ -1166,6 +1166,30 @@ test('py-framework-app: a module-level framework app object is the server entry 
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 3, 'only the three genuinely dead files are SAFE');
 });
 
+test('py-nested-imports: a nested package absolute import resolves from its own package root (batch 57)', () => {
+  const f = findingsFor('py-nested-imports');
+  // The imported module is live in both packages: no file finding and
+  // no live_fn finding, even though nothing imports the package from
+  // outside the monorepo scan root. Before the fix both util.py files
+  // read as unimported (plain-js file SAFE, plain-lib file REVIEW).
+  assert.equal(byCategory(f, 'packages/plain-lib/app/util.py', 'file'), undefined, 'plain-lib util.py is imported by main.py and caller.py — no file finding');
+  assert.equal(bySymbol(f, 'packages/plain-lib/app/util.py', 'live_fn'), undefined, 'plain-lib live_fn is imported — no finding');
+  assert.equal(byCategory(f, 'packages/plain-js/app/util.py', 'file'), undefined, 'plain-js util.py is imported by main.py — no file finding');
+  assert.equal(bySymbol(f, 'packages/plain-js/app/util.py', 'live_fn'), undefined, 'plain-js live_fn is imported — no finding');
+  // Controls: the genuinely dead files still surface, in both kinds.
+  assert.equal(byCategory(f, 'packages/plain-js/app/dead.py', 'file').grade, 'SAFE', 'plain-js dead.py is genuinely unimported — still SAFE');
+  assert.equal(bySymbol(f, 'packages/plain-js/app/dead.py', 'dead_fn').grade, 'REVIEW', 'dead_fn stays REVIEW (exported but never imported)');
+  assert.equal(byCategory(f, 'packages/plain-lib/app/dead.py', 'file').grade, 'REVIEW', 'plain-lib dead.py is REVIEW — published library kind');
+  assert.equal(bySymbol(f, 'packages/plain-lib/app/dead.py', 'dead_fn').grade, 'REVIEW', 'plain-lib dead_fn stays REVIEW (public API)');
+  // The cross-directory importer is itself unimported (library REVIEW),
+  // but it is not a dead SAFE file, so the cascade does not kill util.py.
+  assert.equal(byCategory(f, 'packages/plain-lib/other/caller.py', 'file').grade, 'REVIEW', 'caller.py stays REVIEW (library, unimported)');
+  assert.equal(bySymbol(f, 'packages/plain-lib/other/caller.py', 'call_it').grade, 'REVIEW', 'call_it stays REVIEW (public API)');
+  // main.py is an entry (basename "main"); its run() is unimported.
+  assert.equal(bySymbol(f, 'packages/plain-js/app/main.py', 'run').grade, 'REVIEW', 'run() stays REVIEW — main.py is an entry but run itself is unimported');
+  assert.equal(f.filter((x) => x.grade === 'SAFE').length, 1, 'only the one genuinely dead file is SAFE');
+});
+
 test('config-referenced scripts are entries, never dead files', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-config-entries-'));
   const write = (rel, content) => {
