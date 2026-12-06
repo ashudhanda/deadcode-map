@@ -381,11 +381,13 @@ test('batch56: known web gap — the CLI gates routes/ and drops views/, the web
   }
   // (2) SvelteKit route exports: the web grades load / GET SAFE (a
   // false SAFE — it has no sveltekit pack); the CLI KEEPs them.
+  // Batch 60 adds the nested blog route to the same list.
   for (const [file, symbol] of [
     ['sveltekit-app/src/routes/+layout.js', 'load'],
     ['sveltekit-app/src/routes/+page.js', 'load'],
     ['sveltekit-app/src/routes/+server.js', 'GET'],
     ['sveltekit-app/src/routes/about/+page.js', 'load'],
+    ['sveltekit-app/src/routes/blog/+page.js', 'load'],
   ]) {
     assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} still SAFE (no sveltekit pack)`);
     assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP via sveltekit.json`);
@@ -409,6 +411,28 @@ test('batch56: known web gap — the CLI gates routes/ and drops views/, the web
     assert.ok(c, `CLI: ${file} ${symbol} KEEP`);
     assert.ok(c.reason.indexOf(pack) >= 0, `CLI KEEP reason must name ${pack}, got: ${c.reason}`);
   }
+  // (4) Batch 60: the plain helpers agree on symbols — both analyzers
+  // grade deadHelper / deadConst / deadBlogHelper SAFE — but the web
+  // still hides the dead helper FILES (its ungated routes/ entry
+  // pattern marks them entries); the CLI surfaces them as SAFE dead
+  // files now that the SvelteKit rule is +-prefixed.
+  for (const [file, symbol] of [
+    ['sveltekit-app/src/routes/helpers.js', 'deadHelper'],
+    ['sveltekit-app/src/routes/helpers.js', 'deadConst'],
+    ['sveltekit-app/src/routes/blog/helpers.js', 'deadBlogHelper'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+  for (const file of ['sveltekit-app/src/routes/helpers.js', 'sveltekit-app/src/routes/blog/helpers.js']) {
+    assert.equal(web.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `web: ${file} still has no file finding (ungated routes/ entry pattern)`);
+    assert.ok(cli.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
+      `CLI: ${file} surfaces as a SAFE dead file`);
+  }
+  // The live helper imported by +page.js has no finding on either side.
+  assert.equal(web.find((f) => f.symbol === 'liveHelper'), undefined, 'web: liveHelper has no finding');
+  assert.equal(cli.find((f) => f.symbol === 'liveHelper'), undefined, 'CLI: liveHelper has no finding');
 });
 
 // --- Batch 57: known web gap — the CLI resolves nested-package Python absolute imports, the web does not ---

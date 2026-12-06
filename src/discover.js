@@ -361,6 +361,21 @@ function isManualScriptPath(rel) {
 // imported — without a gate they grade file SAFE with every export
 // SAFE. The gate is Remix-specific (REMIX_ENTRY_FILE_PATTERN,
 // remixDirs) because no other framework loads those paths.
+//
+// SvelteKit precision (batch 60): only `+`-prefixed files under
+// `routes/` are route modules (`+page.js`, `+layout.js`,
+// `+server.js`, `+error.svelte`, ...). A plain helper under
+// `routes/` (`helpers.js`, `data.remote.js`) is an ordinary module
+// imported by route code, not loaded by the framework — the
+// whole-directory rule hid it as an entry. Measured before narrowing:
+// in the svelte-kit bench clone 100 of the 652 code files under
+// `routes/` are non-`+` (mostly `*.remote.js` files plus helpers
+// like `schema.js`), all currently hidden as entries. Remix and
+// Ember resolve every file under `routes/` by path, so the
+// whole-directory rule stays for them; only SvelteKit gets the
+// `+`-prefix test (isSvelteKitForFile, same per-package walk).
+// frameworks/sveltekit.json narrows its entryPatterns the same way,
+// so a plain helper's symbols grade normally too.
 const NEXT_ROUTE_DIR_PATTERN = /(^|\/)(pages|app)\//;
 const ROUTES_DIR_PATTERN = /(^|\/)routes\//;
 
@@ -390,7 +405,7 @@ const ROUTE_FRAMEWORK_DEPS = new Set([
 const REMIX_DEPS = new Set(['@remix-run/node', '@remix-run/react']);
 const REMIX_ENTRY_FILE_PATTERN = /(^|\/)app\/(root|entry\.client|entry\.server)\.[jt]sx?$/;
 
-function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix) {
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -405,9 +420,16 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemi
   // package is Next.js (isNextJs) — see NEXT_ROUTE_DIR_PATTERN above.
   // File-based-routing directories (batch 56, same per-package rule):
   // routes/ is an entry point only when the file's nearest package
-  // is a SvelteKit / Remix / Ember app (isRouteFramework).
+  // is a SvelteKit / Remix / Ember app (isRouteFramework). SvelteKit
+  // precision (batch 60): only +-prefixed files under routes/ are
+  // route modules — a plain helper is an ordinary module, not an
+  // entry, so it falls through to the patterns below (and to the
+  // normal import graph). Remix / Ember keep the whole-directory
+  // rule: they resolve every file under routes/ by path.
   if (isNextJs && NEXT_ROUTE_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${NEXT_ROUTE_DIR_PATTERN}` };
-  if (isRouteFramework && ROUTES_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${ROUTES_DIR_PATTERN}` };
+  if (isRouteFramework && ROUTES_DIR_PATTERN.test(posixRel)) {
+    if (!isSvelteKit || path.basename(abs).startsWith('+')) return { entry: true, reason: `matches entry pattern ${ROUTES_DIR_PATTERN}` };
+  }
   if (isRemix && REMIX_ENTRY_FILE_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${REMIX_ENTRY_FILE_PATTERN}` };
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
@@ -489,6 +511,7 @@ function discover(root, opts) {
   const nextDirs = new Set(); // dirs that are Next.js apps
   const routeDirs = new Set(); // dirs that are SvelteKit / Remix / Ember apps (batch 56)
   const remixDirs = new Set(); // dirs that are Remix apps (batch 59)
+  const sveltekitDirs = new Set(); // dirs that are SvelteKit apps (batch 60)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -517,6 +540,7 @@ function discover(root, opts) {
       if ('next' in deps) nextDirs.add(dir);
       if ([...ROUTE_FRAMEWORK_DEPS].some((d) => d in deps)) routeDirs.add(dir);
       if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
+      if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -598,9 +622,10 @@ function discover(root, opts) {
   const isNextJsForFile = (abs) => isFrameworkDirForFile(abs, nextDirs);
   const isRouteFrameworkForFile = (abs) => isFrameworkDirForFile(abs, routeDirs);
   const isRemixForFile = (abs) => isFrameworkDirForFile(abs, remixDirs);
+  const isSvelteKitForFile = (abs) => isFrameworkDirForFile(abs, sveltekitDirs);
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f));
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).

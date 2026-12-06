@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (738 findings,
-48 SAFE / 543 REVIEW / 147 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (744 findings,
+48 SAFE / 548 REVIEW / 148 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -65,7 +65,13 @@ for the same reason; scanned on its own it reports 6 findings, 0 SAFE /
 6 REVIEW.) Batch 59: the routes-gate fixture's Remix shell files add
 15 findings (6 KEEP + 9 REVIEW in the whole-repo scan — the 9 standalone
 SAFEs read REVIEW for the same reason; scanned on its own the fixture
-reports 33 findings, 16 SAFE / 1 REVIEW / 16 KEEP).
+reports 33 findings, 16 SAFE / 1 REVIEW / 16 KEEP). Batch 60: the
+routes-gate fixture's SvelteKit app gains a dead plain helper
+(`src/routes/helpers.js`, file + 2 symbols SAFE), a dead nested helper
+(`src/routes/blog/helpers.js`, file + 1 symbol SAFE), a nested live
+route (`src/routes/blog/+page.js`, load KEEP) and a live helper
+imported by `+page.js` (`live-helper.js`, no finding); scanned on its
+own the fixture reports 39 findings, 21 SAFE / 1 REVIEW / 17 KEEP.
 
 ## Rules for changes
 

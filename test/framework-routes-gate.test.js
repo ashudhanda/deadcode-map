@@ -41,6 +41,17 @@
  * layer), and a dead `DeadNav` component (SAFE). Audit 2026-12-04
  * §2.2 follow-up (b); research backlog 2026-12-06 ~10:09 entry,
  * step 2 (the Remix root.tsx / entry probe).
+ *
+ * Batch 60 narrows the SvelteKit side to `+`-prefixed route
+ * modules: only `+page` / `+layout` / `+server` / `+error` files
+ * under `routes/` are loaded by the framework. A plain helper
+ * (`src/routes/helpers.js`, `src/routes/blog/helpers.js`) is an
+ * ordinary module — it surfaces as SAFE with its dead symbols —
+ * and a helper imported by a route file (`live-helper.js`, imported
+ * by `+page.js`) stays live. Remix and Ember keep the
+ * whole-directory rule (their `orphan.tsx` / `about.js` route files
+ * are not `+`-prefixed and stay KEEP). Batch-56 follow-up,
+ * "SvelteKit `+`-prefix filename precision".
  */
 
 const test = require('node:test');
@@ -131,6 +142,12 @@ const GATE_EXPECTED_SAFE = new Set([
   'SAFE|function|remix-app/app/components/DeadNav.tsx|DeadNav',
   'SAFE|file|sveltekit-app/src/lib/dead.js|',
   'SAFE|function|sveltekit-app/src/lib/dead.js|neverCalled',
+  // Batch 60: plain helpers under routes/ are ordinary modules.
+  'SAFE|file|sveltekit-app/src/routes/helpers.js|',
+  'SAFE|function|sveltekit-app/src/routes/helpers.js|deadHelper',
+  'SAFE|variable|sveltekit-app/src/routes/helpers.js|deadConst',
+  'SAFE|file|sveltekit-app/src/routes/blog/helpers.js|',
+  'SAFE|function|sveltekit-app/src/routes/blog/helpers.js|deadBlogHelper',
 ]);
 
 const GATE_EXPECTED_REVIEW = new Set([
@@ -154,6 +171,8 @@ const GATE_EXPECTED_KEEP = new Set([
   'KEEP|function|sveltekit-app/src/routes/+page.js|load',
   'KEEP|function|sveltekit-app/src/routes/+server.js|GET',
   'KEEP|function|sveltekit-app/src/routes/about/+page.js|load',
+  // Batch 60: the nested route next to the dead blog helper stays KEEP.
+  'KEEP|function|sveltekit-app/src/routes/blog/+page.js|load',
 ]);
 
 test('batch56: framework apps keep their route files, plain apps surface theirs', () => {
@@ -161,7 +180,7 @@ test('batch56: framework apps keep their route files, plain apps surface theirs'
   const keys = new Set(findings.map(key));
   const expected = new Set([...GATE_EXPECTED_SAFE, ...GATE_EXPECTED_REVIEW, ...GATE_EXPECTED_KEEP]);
   assert.deepEqual(keys, expected, 'no other findings may appear on the gate fixture');
-  assert.equal(findings.length, 33, 'the gate fixture carries exactly 33 findings');
+  assert.equal(findings.length, 39, 'the gate fixture carries exactly 39 findings');
   // Every KEEP names its pack and a framework entry pattern (routes/,
   // or the batch-59 Remix app-shell patterns).
   for (const f of findings.filter((x) => x.grade === 'KEEP')) {
@@ -171,13 +190,19 @@ test('batch56: framework apps keep their route files, plain apps surface theirs'
   // Live controls: the imported route handler and its importer have no findings.
   assert.equal(findings.find((f) => f.symbol === 'liveHandler'), undefined, 'the imported liveHandler stays live');
   assert.equal(findings.find((f) => f.file.endsWith('plain-app/src/main.js')), undefined, 'main.js has no findings');
+  // Batch 60: the helper imported by +page.js stays live too.
+  assert.equal(findings.find((f) => f.symbol === 'liveHelper'), undefined, 'liveHelper imported by +page.js stays live');
   // Batch 59: Nav is imported only by root.tsx — it stays live only
   // because root.tsx is a framework entry (a reachability seed).
   assert.equal(findings.find((f) => f.symbol === 'Nav'), undefined, 'Nav imported only by root.tsx stays live');
-  // No route file in a framework app gets a file finding.
+  // No route file in a framework app gets a file finding — except a
+  // SvelteKit file under routes/ whose basename is not +-prefixed
+  // (batch 60: a plain helper is an ordinary module, not a route).
   for (const f of findings.filter((x) => x.category === 'file')) {
-    assert.ok(!/\/(routes)\//.test(f.file) || f.file.startsWith('plain-'),
-      `only plain packages may have a routes/ file finding, got: ${f.file}`);
+    const isSvelteKitHelper = f.file.startsWith('sveltekit-app/src/routes/')
+      && !path.basename(f.file).startsWith('+');
+    assert.ok(!/\/(routes)\//.test(f.file) || f.file.startsWith('plain-') || isSvelteKitHelper,
+      `only plain packages (or SvelteKit non-+ helpers) may have a routes/ file finding, got: ${f.file}`);
     assert.ok(!/remix-app\/app\/(root|entry\.client|entry\.server)\.tsx$/.test(f.file),
       `a Remix app-shell entry file must never get a file finding, got: ${f.file}`);
   }
@@ -290,4 +315,79 @@ test('batch59: a component imported only by root.tsx stays live (entry seeds rea
   const dead = findings.find((f) => f.symbol === 'Dead');
   assert.ok(dead, 'Dead must have a finding');
   assert.equal(dead.grade, 'SAFE', 'an unimported component next to root.tsx still surfaces');
+});
+
+// --- Batch 60: SvelteKit +-prefix precision ------------------------------
+
+test('batch60: sveltekit.json entryPatterns match only +-prefixed route modules', () => {
+  const patterns = (SVELTEKIT_PACK.entryPatterns || []).map((p) => new RegExp(p));
+  const matches = (rel) => patterns.some((re) => re.test(rel));
+  for (const rel of ['src/routes/+page.js', 'src/routes/+page.server.ts', 'src/routes/+layout.js', 'src/routes/+server.js', 'src/routes/+error.svelte', 'src/routes/blog/+page.js', 'src/routes/blog/[slug]/+page.server.js', 'apps/web/src/routes/+page.ts']) {
+    assert.ok(matches(rel), `${rel} must match a sveltekit.json entryPattern`);
+  }
+  for (const rel of ['src/routes/helpers.js', 'src/routes/blog/helpers.js', 'src/routes/data.remote.js', 'src/routes/foo+bar.js', 'src/lib/+page.js', 'routes.js', 'src/routes.js']) {
+    assert.ok(!matches(rel), `${rel} must not match any sveltekit.json entryPattern`);
+  }
+});
+
+test('batch60: a plain helper under routes/ surfaces in a SvelteKit app, a remote file too, a + file stays KEEP', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({ devDependencies: { '@sveltejs/kit': '^2.0.0', svelte: '^5.0.0' } }),
+    'src/routes/+page.js': 'import { liveHelper } from "./live-helper.js";\nexport function load() { return { x: liveHelper() }; }\n',
+    'src/routes/+server.js': 'export function GET() { return new Response("ok"); }\n',
+    'src/routes/live-helper.js': 'export function liveHelper() { return "live"; }\n',
+    'src/routes/helpers.js': 'export function deadHelper() { return 1; }\nexport const deadConst = 42;\n',
+    'src/routes/blog/+page.js': 'export function load() { return { blog: true }; }\n',
+    'src/routes/blog/helpers.js': 'export function deadBlogHelper() { return 2; }\n',
+    // A remote-function file is an ordinary module too: it is imported
+    // by page code, not loaded by path, so an unimported one surfaces.
+    'src/routes/data.remote.js': 'export const getData = () => { return 1; };\n',
+    // A + in the middle of the basename is not a route module.
+    'src/routes/foo+bar.js': 'export function fooBar() { return 3; }\n',
+  });
+  const findings = scan(dir).findings;
+  for (const symbol of ['load', 'GET']) {
+    const f = findings.find((x) => x.symbol === symbol);
+    assert.ok(f, `${symbol} must have a finding`);
+    assert.equal(f.grade, 'KEEP', `the route module's ${symbol} must stay KEEP, got ${f.grade}`);
+  }
+  assert.equal(findings.find((f) => f.symbol === 'liveHelper'), undefined, 'liveHelper imported by +page.js stays live');
+  for (const symbol of ['deadHelper', 'deadConst', 'deadBlogHelper', 'getData', 'fooBar']) {
+    const f = findings.find((x) => x.symbol === symbol);
+    assert.ok(f, `${symbol} must have a finding`);
+    assert.equal(f.grade, 'SAFE', `${symbol} must surface as SAFE, got ${f.grade}`);
+  }
+  for (const file of ['src/routes/helpers.js', 'src/routes/blog/helpers.js', 'src/routes/data.remote.js', 'src/routes/foo+bar.js']) {
+    const f = findings.find((x) => x.category === 'file' && x.file.endsWith(file));
+    assert.ok(f, `${file} must get a file finding`);
+    assert.equal(f.grade, 'SAFE', `${file} must surface as a SAFE file, got ${f.grade}`);
+  }
+  assert.equal(findings.find((f) => f.category === 'file' && path.basename(f.file).startsWith('+')), undefined,
+    'no +-prefixed route file may get a file finding');
+});
+
+test('batch60: a SvelteKit app next to a plain lib gates routes/ per package', () => {
+  const dir = mkRepo({
+    'apps/web/package.json': JSON.stringify({ devDependencies: { '@sveltejs/kit': '^2.0.0' } }),
+    'apps/web/src/routes/+page.js': 'export function load() { return { title: "home" }; }\n',
+    'apps/web/src/routes/helpers.js': 'export function deadWebHelper() { return 1; }\n',
+    'apps/lib/package.json': JSON.stringify({ name: 'plain-lib', private: true }),
+    'apps/lib/src/routes/+page.js': 'export function load() { return { title: "lib" }; }\n',
+    'apps/lib/src/routes/helpers.js': 'export function deadLibHelper() { return 2; }\n',
+  });
+  const findings = scan(dir).findings;
+  const webLoad = findings.find((x) => x.symbol === 'load' && x.file.includes('apps/web/'));
+  assert.ok(webLoad, 'the SvelteKit route load must have a finding');
+  assert.equal(webLoad.grade, 'KEEP', `the SvelteKit route load must stay KEEP, got ${webLoad.grade}`);
+  const webHelper = findings.find((x) => x.symbol === 'deadWebHelper');
+  assert.ok(webHelper, 'the SvelteKit plain helper must have a finding');
+  assert.equal(webHelper.grade, 'SAFE', `the SvelteKit plain helper must surface as SAFE, got ${webHelper.grade}`);
+  // The plain lib has no @sveltejs/kit dep, so even its +-prefixed
+  // file is ordinary code — the gate is per package, not per repo.
+  const libLoad = findings.find((x) => x.symbol === 'load' && x.file.includes('apps/lib/'));
+  assert.ok(libLoad, 'the plain lib load must have a finding');
+  assert.equal(libLoad.grade, 'SAFE', `the plain lib's +page.js is ordinary code, got ${libLoad.grade}`);
+  const libHelper = findings.find((x) => x.symbol === 'deadLibHelper');
+  assert.ok(libHelper, 'the plain lib helper must have a finding');
+  assert.equal(libHelper.grade, 'SAFE', `the plain lib helper must surface as SAFE, got ${libHelper.grade}`);
 });
