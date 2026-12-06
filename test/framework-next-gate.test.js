@@ -27,7 +27,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { scan } = require('../src/index');
-const { loadFrameworks, packApplies, detectFrameworkSignals, activePacks } = require('../src/rules/frameworks');
+const { discover } = require('../src/discover');
+const { loadFrameworks, packApplies, detectFrameworkSignals, activePacks, buildPackageSignalIndex, packageSignalsForFile, activePacksForFile } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
 const PACKS = loadFrameworks(path.join(ROOT, 'frameworks'));
@@ -77,7 +78,6 @@ test('batch54: detectFrameworkSignals reads deps from every package.json in the 
     'apps/web/next.config.js': 'module.exports = {};\n',
     'apps/web/pages/index.js': 'export default function HomePage() { return 1; }\n',
   });
-  const { discover } = require('../src/discover');
   const discovery = discover(dir);
   const signals = detectFrameworkSignals(discovery);
   assert.ok(signals.deps.has('next'), 'a nested devDependency counts — the same merge discover.js uses');
@@ -203,4 +203,125 @@ test('batch54: the audit probe — a FastAPI-style app/ package surfaces its dea
     assert.ok(f, `${symbol} must have a finding`);
     assert.equal(f.grade, 'REVIEW', `${symbol} must surface as REVIEW, got ${f.grade}`);
   }
+});
+
+// --- Batch 55: per-package (nearest-manifest) scoping ------------------
+// Batch 54 gated next.json repo-wide: one package.json anywhere naming
+// `next` made every package in the repo a Next.js app, so a plain
+// package sharing a monorepo with a Next.js app had its dead code
+// hidden as KEEP. The gate is now answered per file from its nearest
+// package.json (or next.config.*) directory: the Next.js package keeps
+// its routes, the plain package surfaces its dead code. The fixture
+// `fixtures/framework-next-monorepo/` is that monorepo in miniature:
+// a Next.js app next to a plain lib carrying the audit probe's shapes.
+// The plain lib's main.py uses `from util import live_fn` (same-dir
+// import) rather than the audit probe's `from app.util import live_fn`:
+// a package-absolute Python import does not resolve when the package
+// is nested below the scan root, which is a pre-existing resolver
+// limitation, not the gate — the fixture pins the gate, not the
+// resolver.
+
+test('batch55: signals come from the nearest package.json, not the repo', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'] }),
+    'packages/next-app/package.json': JSON.stringify({ dependencies: { next: '^14.0.0' } }),
+    'packages/next-app/app/page.tsx': 'export default function HomePage() { return 1; }\n',
+    'packages/plain-lib/package.json': JSON.stringify({ private: true }),
+    'packages/plain-lib/app/orphan.py': 'def orphan_fn():\n    return 4\n',
+  });
+  const discovery = discover(dir);
+  const index = buildPackageSignalIndex(PACKS, discovery);
+  const nextSig = packageSignalsForFile(index, path.join(dir, 'packages/next-app/app/page.tsx'));
+  assert.ok(nextSig.deps.has('next'), 'the Next.js package sees its own next dependency');
+  const plainSig = packageSignalsForFile(index, path.join(dir, 'packages/plain-lib/app/orphan.py'));
+  assert.equal(plainSig.deps.has('next'), false, 'the plain package must not inherit its sibling next dependency');
+  assert.equal(activePacksForFile(PACKS, discovery, path.join(dir, 'packages/next-app/app/page.tsx'), index).some((p) => p._file === 'next.json'), true);
+  assert.equal(activePacksForFile(PACKS, discovery, path.join(dir, 'packages/plain-lib/app/orphan.py'), index).some((p) => p._file === 'next.json'), false);
+});
+
+test('batch55: a next.config.* above a plain package does not make it Next.js', () => {
+  const dir = mkRepo({
+    'next.config.js': 'module.exports = {};\n',
+    'packages/lib/package.json': JSON.stringify({ private: true }),
+    'packages/lib/app/orphan.py': 'def orphan_fn():\n    return 4\n',
+    'pages/index.js': 'export default function HomePage() { return 1; }\n',
+  });
+  const discovery = discover(dir);
+  const index = buildPackageSignalIndex(PACKS, discovery);
+  assert.equal(activePacksForFile(PACKS, discovery, path.join(dir, 'pages/index.js'), index).some((p) => p._file === 'next.json'), true,
+    'a root file still sees the root next.config.* — the nearest boundary is the root');
+  assert.equal(activePacksForFile(PACKS, discovery, path.join(dir, 'packages/lib/app/orphan.py'), index).some((p) => p._file === 'next.json'), false,
+    'the nested plain package wins over the config file above it');
+});
+
+test('batch55: a file with no package boundary above it gets empty signals', () => {
+  const dir = mkRepo({
+    'app/orphan.py': 'def orphan_fn():\n    return 4\n',
+  });
+  const discovery = discover(dir);
+  const index = buildPackageSignalIndex(PACKS, discovery);
+  const sig = packageSignalsForFile(index, path.join(dir, 'app/orphan.py'));
+  assert.equal(sig.deps.size, 0);
+  assert.equal(sig.configFiles.size, 0);
+  assert.equal(activePacksForFile(PACKS, discovery, path.join(dir, 'app/orphan.py'), index).some((p) => p._file === 'next.json'), false);
+});
+
+test('batch55: a plain package inside a Next.js monorepo surfaces its dead code', () => {
+  const findings = scan(path.join(ROOT, 'fixtures', 'framework-next-monorepo')).findings;
+  for (const symbol of ['HomePage', 'deadPageHelper']) {
+    const f = findings.find((x) => x.file.endsWith('packages/next-app/app/page.tsx') && x.symbol === symbol);
+    assert.ok(f, `${symbol} must have a finding`);
+    assert.equal(f.grade, 'KEEP', `${symbol} must stay KEEP in the Next.js package, got ${f.grade}`);
+    assert.ok(f.reason.indexOf('next.json') >= 0, `KEEP reason must name next.json, got: ${f.reason}`);
+  }
+  const safe = findings.filter((f) => f.grade === 'SAFE').map((f) => `${f.file}|${f.symbol || ''}`);
+  assert.deepEqual(safe, ['packages/plain-lib/app/orphan.py|'], 'only the dead file is SAFE');
+  const review = new Set(findings.filter((f) => f.grade === 'REVIEW').map((f) => `${f.file}|${f.symbol || ''}`));
+  assert.deepEqual(review, new Set([
+    'packages/plain-lib/app/main.py|main',
+    'packages/plain-lib/app/orphan.py|orphan_fn',
+    'packages/plain-lib/app/util.py|dead_fn',
+    'packages/plain-lib/app/util.py|dead_var',
+  ]), 'the plain package grades exactly like the flat audit probe');
+  assert.equal(findings.find((f) => f.symbol === 'live_fn'), undefined, 'the imported live_fn stays live');
+  assert.equal(findings.length, 7, '2 KEEP + 4 REVIEW + 1 SAFE, nothing else');
+});
+
+test('batch55: a nested package without next inside a Next.js app is ordinary code', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({ dependencies: { next: '^14.0.0' } }),
+    'app/page.tsx': 'export default function HomePage() { return 1; }\n',
+    'packages/lib/package.json': JSON.stringify({ private: true }),
+    'packages/lib/app/main.py': 'from util import live_fn\n\ndef main():\n    return live_fn()\n',
+    'packages/lib/app/util.py': 'def live_fn():\n    return 1\n\ndef dead_fn():\n    return 2\n\ndead_var = 3\n',
+    'packages/lib/app/orphan.py': 'def orphan_fn():\n    return 4\n',
+  });
+  const findings = scan(dir).findings;
+  const home = findings.find((x) => x.file.endsWith('app/page.tsx') && x.symbol === 'HomePage');
+  assert.ok(home, 'HomePage must have a finding');
+  assert.equal(home.grade, 'KEEP', `the app's own page stays KEEP, got ${home.grade}`);
+  const orphan = findings.find((x) => x.file.endsWith('packages/lib/app/orphan.py') && x.category === 'file');
+  assert.ok(orphan, 'the nested dead file must get a file finding once it stops being an entry');
+  assert.equal(orphan.grade, 'SAFE', `the nested dead file must surface as SAFE, got ${orphan.grade}`);
+  const dead = findings.find((x) => x.symbol === 'dead_fn');
+  assert.ok(dead, 'dead_fn must have a finding');
+  assert.equal(dead.grade, 'REVIEW', `dead_fn must surface as REVIEW, got ${dead.grade}`);
+  assert.equal(findings.find((f) => f.symbol === 'live_fn'), undefined, 'the imported live_fn stays live');
+});
+
+test('batch55: a next.config.* in one package keeps only that package', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({ private: true }),
+    'packages/web/next.config.js': 'module.exports = {};\n',
+    'packages/web/pages/index.js': 'export default function HomePage() { return 1; }\nexport function unusedPageExport() { return 2; }\n',
+    'packages/lib/package.json': JSON.stringify({ private: true }),
+    'packages/lib/app/orphan.py': 'def orphan_fn():\n    return 4\n',
+  });
+  const findings = scan(dir).findings;
+  const home = findings.find((x) => x.file.endsWith('packages/web/pages/index.js') && x.symbol === 'HomePage');
+  assert.ok(home, 'HomePage must have a finding');
+  assert.equal(home.grade, 'KEEP', `the config-marked package keeps its pages, got ${home.grade}`);
+  const orphan = findings.find((x) => x.file.endsWith('packages/lib/app/orphan.py') && x.category === 'file');
+  assert.ok(orphan, 'the sibling dead file must get a file finding');
+  assert.equal(orphan.grade, 'SAFE', `the sibling dead file must surface as SAFE, got ${orphan.grade}`);
 });

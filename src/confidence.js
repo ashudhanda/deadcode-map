@@ -22,7 +22,7 @@ const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
-const { loadFrameworks, activePacks, frameworkKeepFile, frameworkKeepSymbol, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
+const { loadFrameworks, buildPackageSignalIndex, activePacksForFile, frameworkKeepFile, frameworkKeepSymbol, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
 
 /**
@@ -86,16 +86,52 @@ const CONFIG_FILE = /(\.config\.[jt]s|webpack\.config|vite\.config|jest\.config|
 
 function gradeFindings(ctx) {
   const { root, discovery, graph, git, coverage, isLibrary } = ctx;
-  // Framework packs with a `requires` field only apply when the repo
-  // shows the framework (batch 54): next.json's `app/` / `pages/`
-  // entry patterns hid dead code in FastAPI/Flask repos. Filter once
-  // here, before anything reads packs, so every grading path (file,
-  // symbol, decorator, app object, seeding) sees the same active set.
-  // prove.js re-grades in a worktree through this same function, so it
-  // gets the same gating. The parse cache is unaffected: it stores
-  // parses only, and grading is recomputed fresh every run.
-  let { packs } = ctx;
-  packs = activePacks(packs, discovery);
+  // Framework packs with a `requires` field only apply when the
+  // file's nearest package shows the framework (batch 55, per-package
+  // scoping of the batch-54 gate): next.json's `app/` / `pages/`
+  // entry patterns hid dead code in FastAPI/Flask repos, and the
+  // repo-wide batch-54 fix still hid it in any plain package that
+  // shared a monorepo with a Next.js app. The packs for a file are
+  // resolved once per file and memoized, so every grading path (file,
+  // symbol, decorator, app object, seeding) sees the same per-file
+  // active set. prove.js re-grades in a worktree through this same
+  // function, so it gets the same scoping. The parse cache is
+  // unaffected: it stores parses only, and grading is recomputed
+  // fresh every run.
+  const { packs: allPacks } = ctx;
+  const packIndex = buildPackageSignalIndex(allPacks, discovery);
+  const packsByFile = new Map(); // abs file -> filtered packs array
+  const packsForFile = (abs) => {
+    let p = packsByFile.get(abs);
+    if (!p) {
+      p = activePacksForFile(allPacks, discovery, abs, packIndex);
+      packsByFile.set(abs, p);
+    }
+    return p;
+  };
+  // Distinct filtered pack sets are few (one per package); identify
+  // each by object identity so the symbol memo below stays small.
+  const packSetIds = new Map(); // packs array -> small integer
+  const packSetIdFor = (arr) => {
+    let id = packSetIds.get(arr);
+    if (id === undefined) { id = packSetIds.size; packSetIds.set(arr, id); }
+    return id;
+  };
+  // Framework class stereotypes (pack keepClassAnnotations + the
+  // parse-java fallback set), per pack set — a gated pack's class
+  // annotations must not leak into a package the pack does not apply
+  // to. Only ungated packs declare them today, so the value is the
+  // same as the old once-per-scan union; this keeps it correct if a
+  // gated pack ever declares one.
+  const annSetsByPackSet = new Map(); // packs array -> Set
+  const classAnnotationsFor = (arr) => {
+    let s = annSetsByPackSet.get(arr);
+    if (!s) {
+      s = collectFrameworkClassAnnotations(arr, FRAMEWORK_CLASS_ANNOTATIONS);
+      annSetsByPackSet.set(arr, s);
+    }
+    return s;
+  };
   const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters } = graph;
 
   // Java SAFE is OFF by default (batch 9): measured precision on real
@@ -107,9 +143,6 @@ function gradeFindings(ctx) {
   // default is flipped back. Every Java SAFE below goes through
   // javaGrade, so the gate cannot be bypassed by a new call site.
   const javaSafeEnabled = Boolean(ctx.javaSafe);
-  // Framework class stereotypes (pack keepClassAnnotations + the
-  // parse-java fallback set), compiled once per scan.
-  const frameworkClassAnnotations = collectFrameworkClassAnnotations(packs, FRAMEWORK_CLASS_ANNOTATIONS);
   const javaGrade = (language, grade) => (language === 'java' && grade === 'SAFE' && !javaSafeEnabled ? 'REVIEW' : grade);
   const JAVA_SAFE_GATE = 'Java SAFE is disabled by default (batch 9: 0.3% precision on real repos) — review before deleting';
   const javaSafeReason = (reason) => (javaSafeEnabled ? reason : `${reason}. ${JAVA_SAFE_GATE}`);
@@ -118,14 +151,16 @@ function gradeFindings(ctx) {
   // (name, decorators, receivers) — the rel argument is unused — but it
   // was called once per definition per fixpoint round, re-looping every
   // pack's keepDecorators each time (100k calls on django). One entry
-  // per distinct (name, decorators, receivers) triple per scan; callers
-  // only read the returned array (length / [0]), never mutate it.
+  // per distinct (pack set, name, decorators, receivers) tuple per scan;
+  // the pack set is part of the key since batch 55 (the same symbol in
+  // two packages can see different packs). Callers only read the
+  // returned array (length / [0]), never mutate it.
   const fwSymMemo = new Map();
-  const fwSymCached = (rel, name, decorators, receivers) => {
-    const key = JSON.stringify([name || '', decorators || [], receivers || {}]);
+  const fwSymCached = (file, rel, name, decorators, receivers) => {
+    const key = JSON.stringify([packSetIdFor(packsForFile(file)), name || '', decorators || [], receivers || {}]);
     let reasons = fwSymMemo.get(key);
     if (!reasons) {
-      reasons = frameworkKeepSymbol(rel, name, decorators, packs, receivers);
+      reasons = frameworkKeepSymbol(rel, name, decorators, packsForFile(file), receivers);
       fwSymMemo.set(key, reasons);
     }
     return reasons;
@@ -462,11 +497,11 @@ function gradeFindings(ctx) {
     const rel = info.rel;
     if (TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)) return false;
     if (isManualScriptPath(rel)) return false;
-    if (frameworkKeepFile(rel, packs).length > 0) return false;
+    if (frameworkKeepFile(rel, packsForFile(f)).length > 0) return false;
     // A file defining a framework app object hosts the server entry
     // point (batch 48) — it is never seeded as a dead cycle member,
     // for the same reason entry files are not.
-    if (frameworkAppObjectReason(info.parsed.definitions, info.parsed.receiverAssignments, packs)) return false;
+    if (frameworkAppObjectReason(info.parsed.definitions, info.parsed.receiverAssignments, packsForFile(f))) return false;
     const kind = discovery.fileKind ? discovery.fileKind(f) : (isLibrary ? 'library' : 'unknown');
     if (kind === 'library') return false;
     const cov = covOf(f);
@@ -639,14 +674,14 @@ function gradeFindings(ctx) {
     const isTest = TEST_FILE.test(rel) || TEST_DIR.test(rel);
     const isConfig = CONFIG_FILE.test(rel);
     const isManualScript = isManualScriptPath(rel);
-    const fwReasons = frameworkKeepFile(rel, packs);
+    const fwReasons = frameworkKeepFile(rel, packsForFile(file));
     // A file defining a framework app object is an entry file (batch
     // 48): uvicorn / gunicorn loads the app by the "module:app"
     // string outside the repo, so the file is KEEP, hidden by
     // default — but its symbols are still graded normally (entry
     // semantics: keepFile, not keepSymbols, so a dead helper inside
     // main.py is still flagged).
-    const appObjectReason = frameworkAppObjectReason(parsed.definitions, parsed.receiverAssignments, packs);
+    const appObjectReason = frameworkAppObjectReason(parsed.definitions, parsed.receiverAssignments, packsForFile(file));
     // Library vs app, per file: a published library's exports are public
     // API (REVIEW at most); an app repo's exported-but-uncalled symbols
     // may be SAFE. Unknown (no manifest signal) keeps the old behaviour.
@@ -1017,7 +1052,7 @@ function gradeFindings(ctx) {
       // class (Runnable.run, ActionListener.actionPerformed) runs by
       // interface dispatch, never by name — all three are conduits.
       const baseKeepDef = (d) => keepSymbols
-        || fwSymCached(rel, d.name, d.decorators, parsed.receiverAssignments).length > 0
+        || fwSymCached(file, rel, d.name, d.decorators, parsed.receiverAssignments).length > 0
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -1379,7 +1414,7 @@ function gradeFindings(ctx) {
       // KEEP: framework / decorator / dunder / entry-file symbols.
       // Framework checks here are per-symbol: only THIS definition's own
       // decorators count, never another symbol's decorator in the same file.
-      const fwSym = fwSymCached(rel, def.name, def.decorators, parsed.receiverAssignments);
+      const fwSym = fwSymCached(file, rel, def.name, def.decorators, parsed.receiverAssignments);
       if (fwSym.length > 0) {
         add({ ...common, grade: 'KEEP', reason: fwSym[0] });
         continue;
@@ -1456,7 +1491,7 @@ function gradeFindings(ctx) {
       // an app object — the uvicorn "main:app" string is exactly the
       // kind of mention the keep exists for.
       if (def.kind === 'variable' && !def.local && !def.className) {
-        const appReason = frameworkAppObject(def.name, parsed.receiverAssignments, packs);
+        const appReason = frameworkAppObject(def.name, parsed.receiverAssignments, packsForFile(file));
         if (appReason) {
           add({ ...common, grade: 'KEEP', reason: appReason });
           continue;
@@ -1691,7 +1726,7 @@ function gradeFindings(ctx) {
         // reach here only when unread from live code. When arity data
         // is unavailable the method falls through to the "arity data
         // unavailable" REVIEW below instead.
-        const fwClassAnn = (def.classAnnotations || []).find((a) => frameworkClassAnnotations.has(a));
+        const fwClassAnn = (def.classAnnotations || []).find((a) => classAnnotationsFor(packsForFile(file)).has(a));
         if (fwClassAnn && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'REVIEW', reason: `enclosing class is annotated @${fwClassAnn} — the framework may invoke this member` });
           continue;
@@ -1779,7 +1814,7 @@ function gradeFindings(ctx) {
           // private helper is the most common real Java dead code,
           // and an annotated method is already base-kept when the
           // annotation is on the method itself.
-          const annClass = (def.classAnnotations || []).find((a) => !frameworkClassAnnotations.has(a));
+          const annClass = (def.classAnnotations || []).find((a) => !classAnnotationsFor(packsForFile(file)).has(a));
           if (annClass) {
             add({ ...common, grade: 'REVIEW', reason: `enclosing class is annotated @${annClass} — an annotation may enable framework use of this field by reflection, so it is never auto-deleted (PMD 6.50 rule)` });
             continue;

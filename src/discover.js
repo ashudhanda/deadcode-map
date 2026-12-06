@@ -330,13 +330,15 @@ function isManualScriptPath(rel) {
 }
 
 // Next.js file-based routing directories (batch 54): a file under
-// pages/ or app/ is an entry point ONLY when the repo is actually
-// Next.js — Next resolves those directories as routes, so nothing
-// imports them. A FastAPI `app/` package or a docs `pages/` tree is
-// ordinary code: marking every file under it an entry hid its dead
-// files (same bug class as the next.json pack gate,
-// src/rules/frameworks.js — same detection rule there: a `next`
-// dependency or a next.config.* file). `routes/` and `views/` stay in
+// pages/ or app/ is an entry point ONLY when the file's nearest
+// package is actually Next.js — Next resolves those directories as
+// routes, so nothing imports them. A FastAPI `app/` package or a
+// docs `pages/` tree is ordinary code: marking every file under it
+// an entry hid its dead files (same bug class as the next.json pack
+// gate, src/rules/frameworks.js — same detection rule there: a
+// `next` dependency or a next.config.* file). Per package since
+// batch 55: a sibling package's `next` must not make this package's
+// `app/` a route directory. `routes/` and `views/` stay in
 // ENTRY_PATTERNS ungated: they are generic module directories whose
 // entry status is a separate, pre-existing judgment, and the batch-15
 // fixture relies on src/views/ being one.
@@ -352,9 +354,9 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs) {
   // directories: a repo cloned under /app/, /examples/, /pages/,
   // /scripts/ or /tools/ had EVERY file marked as an entry, so no
   // dead code was ever reported for it.
-  // Next.js route directories (batch 54): pages/ and app/ are entry
-  // points only when the repo shows Next.js (isNextJs) — see
-  // NEXT_ROUTE_DIR_PATTERN above.
+  // Next.js route directories (batch 54, per package since batch 55):
+  // pages/ and app/ are entry points only when the file's nearest
+  // package is Next.js (isNextJs) — see NEXT_ROUTE_DIR_PATTERN above.
   if (isNextJs && NEXT_ROUTE_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${NEXT_ROUTE_DIR_PATTERN}` };
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
@@ -426,9 +428,14 @@ function discover(root, opts) {
   // Next.js detection for the route-directory entry rule and the
   // next.json pack gate (batch 54 — same rule in both places: a
   // `next` entry in a package.json dependency block, or a
-  // next.config.* file anywhere in the walk).
-  let hasNextDependency = false;
-  let hasNextConfig = false;
+  // next.config.* file). Per package, not repo-wide (batch 55): a
+  // directory is a Next.js app when its own package.json names
+  // `next` or it holds a next.config.* file, and a file is a Next.js
+  // route only when its NEAREST package is one — so a plain package
+  // inside a Next.js monorepo is scanned as ordinary code. The
+  // repo-wide hasNextDependency / hasNextConfig of batch 54 are gone:
+  // nextDirs is the per-directory form of the same two signals.
+  const nextDirs = new Set(); // dirs that are Next.js apps
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -440,7 +447,7 @@ function discover(root, opts) {
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
-    if (/^next\.config\./.test(base)) hasNextConfig = true;
+    if (/^next\.config\./.test(base)) nextDirs.add(dir);
     if (base === 'package.json') {
       const manifest = readJson(f);
       if (!manifest) continue;
@@ -454,7 +461,7 @@ function discover(root, opts) {
         subpathImports.push({ dir, imports: manifest.imports });
       }
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
-      if ('next' in deps) hasNextDependency = true;
+      if ('next' in deps) nextDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -506,12 +513,25 @@ function discover(root, opts) {
 
   const entries = new Map();
   // A file under pages/ or app/ is a Next.js route (an entry point)
-  // only when this repo shows Next.js (batch 54) — otherwise those
-  // directories hold ordinary code, and their dead files must surface.
-  const isNextJs = hasNextDependency || hasNextConfig;
+  // only when its nearest package is a Next.js app (batch 55) —
+  // otherwise those directories hold ordinary code, and their dead
+  // files must surface. The nearest package boundary is the nearest
+  // ancestor directory with a package.json; a directory holding a
+  // next.config.* file with no package.json is a boundary of its own
+  // (batch 54's config-only control). A package.json dir wins over a
+  // config file above it: the nearer package is the file's package.
+  const isNextJsForFile = (abs) => {
+    let dir = path.dirname(abs);
+    for (;;) {
+      if (jsManifests.has(dir)) return nextDirs.has(dir);
+      if (nextDirs.has(dir)) return true;
+      if (dir === absRoot || path.dirname(dir) === dir) return false;
+      dir = path.dirname(dir);
+    }
+  };
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJs);
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).

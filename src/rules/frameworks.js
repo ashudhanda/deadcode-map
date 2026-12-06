@@ -110,6 +110,12 @@ function packApplies(pack, signals) {
 // scan still detects the framework when the walk itself found no
 // package.json. A discovery without allFiles (a hand-built grading
 // context) yields no signals, so gated packs do not apply there.
+//
+// Repo-wide on purpose, and kept for callers that ask about the repo
+// as a whole (tests, tooling). Grading does NOT use it: a sibling
+// package's `next` dependency must not gate packs for an unrelated
+// package in the same monorepo, so grading uses the per-package
+// buildPackageSignalIndex below (batch 55).
 function detectFrameworkSignals(discovery) {
   const deps = new Set();
   const configFiles = new Set();
@@ -135,14 +141,106 @@ function detectFrameworkSignals(discovery) {
 
 // The packs that apply to this repo: every pack whose `requires`
 // (if any) is satisfied by the repo's detection signals. Packs with
-// no `requires` always apply. Grading calls this once per scan, so a
-// gated pack's entry patterns, keepExports, keepNames, keepDecorators
-// and app-object roles never fire in a repo that does not show the
-// framework — file, symbol, decorator and seeding paths all see the
-// same active set.
+// no `requires` always apply. This is the repo-wide answer, kept for
+// callers that ask about the repo as a whole. Grading uses
+// activePacksForFile below instead: the same question, answered per
+// file from that file's nearest package, so a gated pack's entry
+// patterns, keepExports, keepNames, keepDecorators and app-object
+// roles never fire in a package that does not show the framework —
+// file, symbol, decorator and seeding paths all see the same
+// per-file active set.
 function activePacks(packs, discovery) {
   const signals = detectFrameworkSignals(discovery);
   return (packs || []).filter((p) => packApplies(p, signals));
+}
+
+// Per-package detection signals (batch 55). A monorepo holds several
+// packages, and the framework gate must be answered per package: the
+// nearest manifest decides. The index maps each directory that holds
+// a package.json (its dependency names) or a pack config file (its
+// basename) to that directory's signals, then signalsForFile walks up
+// from a file and returns the FIRST such directory — the nearest
+// package boundary. A file with no package boundary above it (up to
+// the scan root) gets empty signals, so a gated pack does not apply
+// to it: with no manifest to attribute the framework to, hiding dead
+// code would be a guess. A next.config.* file alone marks its
+// directory (batch 54's config-only control still holds — a Next.js
+// app with no package.json keeps its pages). A package.json dir wins
+// over a config file in a higher directory: the nearer package is
+// the file's package, so a plain lib inside a Next.js monorepo is
+// scanned as ordinary code even when the repo root carries a
+// next.config.*. The root manifest (discovery.pkg) counts for the
+// scan root, so a single-package repo behaves exactly as before.
+function buildPackageSignalIndex(packs, discovery) {
+  const configRes = [];
+  for (const pack of packs || []) {
+    const req = pack && pack.requires;
+    if (req && typeof req.configFile === 'string') {
+      try { configRes.push(new RegExp(req.configFile)); } catch (_) { /* malformed regex — never a signal */ }
+    }
+  }
+  const pkgDirs = new Map(); // dir -> { deps: Set, configFiles: Set }
+  const entryFor = (dir) => {
+    let entry = pkgDirs.get(dir);
+    if (!entry) {
+      entry = { deps: new Set(), configFiles: new Set() };
+      pkgDirs.set(dir, entry);
+    }
+    return entry;
+  };
+  const addDeps = (entry, manifest) => {
+    if (!manifest || typeof manifest !== 'object') return;
+    for (const block of [manifest.dependencies, manifest.devDependencies]) {
+      if (block && typeof block === 'object') {
+        for (const name of Object.keys(block)) entry.deps.add(name);
+      }
+    }
+  };
+  const root = (discovery && discovery.root) || null;
+  if (discovery && discovery.pkg && root) addDeps(entryFor(root), discovery.pkg);
+  for (const f of (discovery && discovery.allFiles) || []) {
+    const base = path.basename(f);
+    if (base === 'package.json') {
+      try { addDeps(entryFor(path.dirname(f)), JSON.parse(fs.readFileSync(f, 'utf8'))); } catch (_) { /* unreadable manifest — skip it */ }
+    } else if (configRes.length > 0) {
+      for (const re of configRes) {
+        if (re.test(base)) { entryFor(path.dirname(f)).configFiles.add(base); break; }
+      }
+    }
+  }
+  // Plain data only — no methods on the index object. A method here
+  // would be a `local` definition used only through member access
+  // (`idx.signalsForFile(...)`), and the local rule counts bare uses
+  // only, so the tool would flag its own method REVIEW. The lookup
+  // below is a module-level function called bare instead.
+  return { pkgDirs, root };
+}
+
+const EMPTY_SIGNALS = { deps: new Set(), configFiles: new Set() };
+
+// The detection signals for one file: the signals of its nearest
+// package directory (see buildPackageSignalIndex), or empty signals
+// when the file has no package boundary above it.
+function packageSignalsForFile(index, absFile) {
+  const pkgDirs = (index && index.pkgDirs) || new Map();
+  const root = (index && index.root) || null;
+  let dir = path.dirname(absFile);
+  for (;;) {
+    const entry = pkgDirs.get(dir);
+    if (entry) return entry;
+    if (!root || dir === root || path.dirname(dir) === dir) return EMPTY_SIGNALS;
+    dir = path.dirname(dir);
+  }
+}
+
+// The packs that apply to one file: every pack whose `requires` (if
+// any) is satisfied by that file's nearest-package signals. Packs
+// with no `requires` always apply. Pass a prebuilt index (from
+// buildPackageSignalIndex) when grading many files; without one an
+// index is built for this single call.
+function activePacksForFile(packs, discovery, absFile, index) {
+  const idx = index || buildPackageSignalIndex(packs, discovery);
+  return (packs || []).filter((p) => packApplies(p, packageSignalsForFile(idx, absFile)));
 }
 
 function frameworkKeepFile(rel, packs) {
@@ -270,6 +368,9 @@ module.exports = {
   packApplies,
   detectFrameworkSignals,
   activePacks,
+  buildPackageSignalIndex,
+  packageSignalsForFile,
+  activePacksForFile,
   frameworkKeepFile,
   frameworkKeepSymbol,
   frameworkAppObject,
