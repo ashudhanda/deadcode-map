@@ -30,6 +30,17 @@
  * apps' route files must have no file finding and their symbols must
  * be KEEP; the plain app's and plain lib's orphan files must surface
  * as SAFE; dead lib code inside the SvelteKit app must still surface.
+ *
+ * Batch 59 extends the same fixture with Remix app-shell entry
+ * files: `app/root.tsx`, `app/entry.client.tsx` and
+ * `app/entry.server.tsx` in the Remix app (all KEEP, no file
+ * finding — the framework loads them by path), the same three paths
+ * in the plain app (all SAFE — no Remix dependency, so they are
+ * ordinary code), a `Nav` component imported only by root.tsx (live
+ * only because root.tsx is a reachability seed — the discover.js
+ * layer), and a dead `DeadNav` component (SAFE). Audit 2026-12-04
+ * §2.2 follow-up (b); research backlog 2026-12-06 ~10:09 entry,
+ * step 2 (the Remix root.tsx / entry probe).
  */
 
 const test = require('node:test');
@@ -104,11 +115,20 @@ test('batch56: packageDependency accepts a list — any entry matches, a non-str
 // --- End to end: the gate fixture ---------------------------------------
 
 const GATE_EXPECTED_SAFE = new Set([
+  'SAFE|file|plain-app/app/entry.client.tsx|',
+  'SAFE|function|plain-app/app/entry.client.tsx|hydrate',
+  'SAFE|file|plain-app/app/entry.server.tsx|',
+  'SAFE|function|plain-app/app/entry.server.tsx|handleRequest',
+  'SAFE|file|plain-app/app/root.tsx|',
+  'SAFE|function|plain-app/app/root.tsx|loader',
+  'SAFE|function|plain-app/app/root.tsx|App',
   'SAFE|file|plain-app/src/routes/orphan.js|',
   'SAFE|function|plain-app/src/routes/orphan.js|orphanHandler',
   'SAFE|file|plain-app/src/views/orphan.py|',
   'SAFE|file|plain-lib/src/routes/orphan.js|',
   'SAFE|function|plain-lib/src/routes/orphan.js|orphanHandler',
+  'SAFE|file|remix-app/app/components/DeadNav.tsx|',
+  'SAFE|function|remix-app/app/components/DeadNav.tsx|DeadNav',
   'SAFE|file|sveltekit-app/src/lib/dead.js|',
   'SAFE|function|sveltekit-app/src/lib/dead.js|neverCalled',
 ]);
@@ -121,6 +141,12 @@ const GATE_EXPECTED_KEEP = new Set([
   'KEEP|class|ember-app/app/routes/about.js|AboutRoute',
   'KEEP|class|ember-app/app/routes/index.js|IndexRoute',
   'KEEP|method|ember-app/app/routes/index.js|model',
+  'KEEP|function|remix-app/app/entry.client.tsx|hydrate',
+  'KEEP|function|remix-app/app/entry.server.tsx|handleRequest',
+  'KEEP|function|remix-app/app/root.tsx|links',
+  'KEEP|function|remix-app/app/root.tsx|loader',
+  'KEEP|function|remix-app/app/root.tsx|App',
+  'KEEP|function|remix-app/app/root.tsx|ErrorBoundary',
   'KEEP|function|remix-app/app/routes/_index.tsx|Index',
   'KEEP|function|remix-app/app/routes/home.tsx|Home',
   'KEEP|function|remix-app/app/routes/home.tsx|loader',
@@ -135,19 +161,25 @@ test('batch56: framework apps keep their route files, plain apps surface theirs'
   const keys = new Set(findings.map(key));
   const expected = new Set([...GATE_EXPECTED_SAFE, ...GATE_EXPECTED_REVIEW, ...GATE_EXPECTED_KEEP]);
   assert.deepEqual(keys, expected, 'no other findings may appear on the gate fixture');
-  assert.equal(findings.length, 18, 'the gate fixture carries exactly 18 findings');
-  // Every KEEP names its pack and the routes/ pattern.
+  assert.equal(findings.length, 33, 'the gate fixture carries exactly 33 findings');
+  // Every KEEP names its pack and a framework entry pattern (routes/,
+  // or the batch-59 Remix app-shell patterns).
   for (const f of findings.filter((x) => x.grade === 'KEEP')) {
-    assert.ok(/framework pack (sveltekit|remix|ember)\.json: matches \(\^|\/\)routes\//.test(f.reason),
-      `KEEP reason must name its pack and the routes/ pattern, got: ${f.reason}`);
+    assert.ok(/framework pack (sveltekit|remix|ember)\.json: matches \(\^|\/\)(routes\/|app\/(root|entry))/.test(f.reason),
+      `KEEP reason must name its pack and the entry pattern, got: ${f.reason}`);
   }
   // Live controls: the imported route handler and its importer have no findings.
   assert.equal(findings.find((f) => f.symbol === 'liveHandler'), undefined, 'the imported liveHandler stays live');
   assert.equal(findings.find((f) => f.file.endsWith('plain-app/src/main.js')), undefined, 'main.js has no findings');
+  // Batch 59: Nav is imported only by root.tsx — it stays live only
+  // because root.tsx is a framework entry (a reachability seed).
+  assert.equal(findings.find((f) => f.symbol === 'Nav'), undefined, 'Nav imported only by root.tsx stays live');
   // No route file in a framework app gets a file finding.
   for (const f of findings.filter((x) => x.category === 'file')) {
     assert.ok(!/\/(routes)\//.test(f.file) || f.file.startsWith('plain-'),
       `only plain packages may have a routes/ file finding, got: ${f.file}`);
+    assert.ok(!/remix-app\/app\/(root|entry\.client|entry\.server)\.tsx$/.test(f.file),
+      `a Remix app-shell entry file must never get a file finding, got: ${f.file}`);
   }
 });
 
@@ -196,4 +228,66 @@ test('batch56: a plain routes/ directory next to a SvelteKit app is ordinary cod
   const orphanFile = findings.find((x) => x.file.endsWith('apps/lib/src/routes/orphan.js') && x.category === 'file');
   assert.ok(orphanFile, 'the plain lib orphan must get a file finding');
   assert.equal(orphanFile.grade, 'SAFE', 'the sibling SvelteKit app must not gate the plain lib');
+});
+
+// --- Batch 59: Remix app-shell entry files ------------------------------
+
+test('batch59: remix.json entryPatterns cover root.tsx and entry.client/server.tsx', () => {
+  const patterns = (REMIX_PACK.entryPatterns || []).map((p) => new RegExp(p));
+  const matches = (rel) => patterns.some((re) => re.test(rel));
+  for (const rel of ['app/root.tsx', 'app/root.jsx', 'app/root.ts', 'app/root.js', 'app/entry.client.tsx', 'app/entry.server.jsx']) {
+    assert.ok(matches(rel), `${rel} must match a remix.json entryPattern`);
+  }
+  assert.ok(matches('app/routes/home.tsx'), 'routes/ still matches via its own pattern');
+  for (const rel of ['app/components/Nav.tsx', 'app/root.css', 'app/entry.worker.ts', 'app/entrypoint.tsx']) {
+    assert.ok(!matches(rel), `${rel} must not match any remix.json entryPattern`);
+  }
+  // The patterns use the (^|/) segment form shared with routes/ (so a
+  // monorepo app at apps/web/app/root.tsx matches); a nested src/app/
+  // path matches the same way, which is the accepted over-match of
+  // that form, not a separate case.
+  assert.ok(matches('apps/web/app/root.tsx'), 'a monorepo Remix app shell must match');
+});
+
+test('batch59: a Remix app next to a plain lib gates root.tsx per package', () => {
+  const dir = mkRepo({
+    'apps/web/package.json': JSON.stringify({ dependencies: { '@remix-run/node': '^2.0.0' } }),
+    'apps/web/app/root.tsx': 'export function loader() { return { ok: true }; }\nexport default function App() { return null; }\n',
+    'apps/web/app/entry.client.tsx': 'export default function hydrate() { return null; }\n',
+    'apps/web/app/entry.server.tsx': 'export default function handleRequest(request) { return null; }\n',
+    'apps/web/app/routes/_index.tsx': 'export default function Index() { return null; }\n',
+    'apps/lib/package.json': JSON.stringify({ name: 'plain-lib', private: true }),
+    'apps/lib/app/root.tsx': 'export function loader() { return { ok: true }; }\nexport default function App() { return null; }\n',
+    'apps/lib/app/entry.client.tsx': 'export default function hydrate() { return null; }\n',
+  });
+  const findings = scan(dir).findings;
+  for (const symbol of ['App', 'loader', 'hydrate', 'handleRequest', 'Index']) {
+    const f = findings.find((x) => x.symbol === symbol && x.file.includes('apps/web/'));
+    assert.ok(f, `${symbol} must have a finding in the Remix app`);
+    assert.equal(f.grade, 'KEEP', `the Remix app's ${symbol} must stay KEEP, got ${f.grade}`);
+  }
+  assert.equal(findings.find((f) => f.category === 'file' && f.file.includes('apps/web/')), undefined,
+    'no file in the Remix app may get a file finding');
+  for (const symbol of ['App', 'loader', 'hydrate']) {
+    const f = findings.find((x) => x.symbol === symbol && x.file.includes('apps/lib/'));
+    assert.ok(f, `${symbol} must have a finding in the plain lib`);
+    assert.equal(f.grade, 'SAFE', `the plain lib's ${symbol} must surface as SAFE, got ${f.grade}`);
+  }
+  const libRoot = findings.find((x) => x.category === 'file' && x.file.endsWith('apps/lib/app/root.tsx'));
+  assert.ok(libRoot, 'the plain lib root.tsx must get a file finding');
+  assert.equal(libRoot.grade, 'SAFE', 'the sibling Remix app must not gate the plain lib');
+});
+
+test('batch59: a component imported only by root.tsx stays live (entry seeds reachability)', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({ dependencies: { '@remix-run/react': '^2.0.0', react: '^18.0.0' } }),
+    'app/root.tsx': 'import { Nav } from "./components/Nav";\nexport default function App() { return <Nav />; }\n',
+    'app/components/Nav.tsx': 'export function Nav() { return null; }\n',
+    'app/components/Dead.tsx': 'export function Dead() { return null; }\n',
+  });
+  const findings = scan(dir).findings;
+  assert.equal(findings.find((f) => f.symbol === 'Nav'), undefined, 'Nav imported only by root.tsx stays live');
+  const dead = findings.find((f) => f.symbol === 'Dead');
+  assert.ok(dead, 'Dead must have a finding');
+  assert.equal(dead.grade, 'SAFE', 'an unimported component next to root.tsx still surfaces');
 });

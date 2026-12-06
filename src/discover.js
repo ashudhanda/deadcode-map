@@ -354,6 +354,13 @@ function isManualScriptPath(rel) {
 // positives the gate exists to prevent. A plain Express app's
 // `src/routes/orphan.js` and `src/views/orphan.py` correctly surface
 // as SAFE once the pattern is gone.
+//
+// Remix entry files (batch 59) are the same bug class one level up:
+// `app/root.tsx` (the app shell) and `app/entry.client.tsx` /
+// `app/entry.server.tsx` are loaded by the framework by path, never
+// imported — without a gate they grade file SAFE with every export
+// SAFE. The gate is Remix-specific (REMIX_ENTRY_FILE_PATTERN,
+// remixDirs) because no other framework loads those paths.
 const NEXT_ROUTE_DIR_PATTERN = /(^|\/)(pages|app)\//;
 const ROUTES_DIR_PATTERN = /(^|\/)routes\//;
 
@@ -368,7 +375,22 @@ const ROUTE_FRAMEWORK_DEPS = new Set([
   '@sveltejs/kit', '@remix-run/node', '@remix-run/react', 'ember-source',
 ]);
 
-function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework) {
+// Remix app-shell entry files (batch 59): Remix loads
+// `app/root.tsx` (the app shell, rendered for every route) and
+// `app/entry.client.tsx` / `app/entry.server.tsx` (the framework
+// calls their default exports at boot / per request) by path, so
+// nothing in the repo imports them. Measured before gating: in a
+// production-shaped Remix app all three grade file SAFE and their
+// exports (App, loader, links, ErrorBoundary, hydrate,
+// handleRequest) grade SAFE too — the framework's own entry files
+// look exactly like dead code. The gate is Remix-specific, not the
+// shared routes/ gate: SvelteKit and Ember have no such files, and
+// a plain repo's `app/root.tsx` is ordinary code that must surface.
+// The same per-package walk as batches 55/56 answers it.
+const REMIX_DEPS = new Set(['@remix-run/node', '@remix-run/react']);
+const REMIX_ENTRY_FILE_PATTERN = /(^|\/)app\/(root|entry\.client|entry\.server)\.[jt]sx?$/;
+
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -386,6 +408,7 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework) {
   // is a SvelteKit / Remix / Ember app (isRouteFramework).
   if (isNextJs && NEXT_ROUTE_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${NEXT_ROUTE_DIR_PATTERN}` };
   if (isRouteFramework && ROUTES_DIR_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${ROUTES_DIR_PATTERN}` };
+  if (isRemix && REMIX_ENTRY_FILE_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${REMIX_ENTRY_FILE_PATTERN}` };
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
   }
@@ -465,6 +488,7 @@ function discover(root, opts) {
   // nextDirs is the per-directory form of the same two signals.
   const nextDirs = new Set(); // dirs that are Next.js apps
   const routeDirs = new Set(); // dirs that are SvelteKit / Remix / Ember apps (batch 56)
+  const remixDirs = new Set(); // dirs that are Remix apps (batch 59)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -492,6 +516,7 @@ function discover(root, opts) {
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
       if ('next' in deps) nextDirs.add(dir);
       if ([...ROUTE_FRAMEWORK_DEPS].some((d) => d in deps)) routeDirs.add(dir);
+      if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -572,9 +597,10 @@ function discover(root, opts) {
   };
   const isNextJsForFile = (abs) => isFrameworkDirForFile(abs, nextDirs);
   const isRouteFrameworkForFile = (abs) => isFrameworkDirForFile(abs, routeDirs);
+  const isRemixForFile = (abs) => isFrameworkDirForFile(abs, remixDirs);
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f));
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).

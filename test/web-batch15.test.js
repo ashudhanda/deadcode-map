@@ -485,6 +485,66 @@ test('batch58: known web gap — the CLI resolves src-layout Python absolute imp
     'CLI: srclib dead.py surfaces as a dead file');
 });
 
+// --- Batch 59: known web gap — the CLI gates Remix app-shell entry files on Remix detection, the web does not ---
+
+test('batch59: known web gap — the CLI keeps Remix root.tsx / entry files and surfaces plain-app copies, the web keeps both', () => {
+  // Batch 59 (CLI-only): src/discover.js gates app/root.tsx and
+  // app/entry.client.tsx / app/entry.server.tsx on a Remix dependency
+  // in the file's nearest package (REMIX_ENTRY_FILE_PATTERN,
+  // remixDirs), and frameworks/remix.json keeps their symbols the
+  // same way. The web analyzer applies next.json's (^|/)app/
+  // entryPattern ungated, so every file under any app/ directory
+  // reads KEEP on the web — the right grade for the Remix shell for
+  // the wrong reason (accidental next.json match, not remix.json),
+  // and the wrong grade for the plain app's copies and for DeadNav
+  // (a dead component under app/, hidden by the same match). Web work
+  // is deprioritized (1 Dec 2026); port when web focus resumes (gate
+  // docs/analyzer.js ENTRY_PATTERNS / FRAMEWORK_KEEP_PATTERNS on the
+  // same per-package framework detection the CLI does, as batch 56
+  // already notes for routes/).
+  const web = webFindings('framework-routes-gate');
+  const cli = cliFindings('framework-routes-gate');
+  // (1) Plain-app copies: the web KEEPs them via the accidental
+  // next.json app/ match; the CLI surfaces them as SAFE dead files.
+  for (const [file, symbol] of [
+    ['plain-app/app/root.tsx', 'App'],
+    ['plain-app/app/root.tsx', 'loader'],
+    ['plain-app/app/entry.client.tsx', 'hydrate'],
+    ['plain-app/app/entry.server.tsx', 'handleRequest'],
+  ]) {
+    const w = bySymbol(web, file, symbol, 'KEEP');
+    assert.ok(w, `web: ${file} ${symbol} still KEEP`);
+    assert.ok(w.reason.indexOf('next.json') >= 0, `web KEEP reason must be the accidental next.json app/ match, got: ${w.reason}`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+    assert.ok(cli.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
+      `CLI: ${file} surfaces as a SAFE dead file`);
+    assert.equal(web.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `web: ${file} still has no file finding (ungated app/ entry pattern)`);
+  }
+  // (2) DeadNav: the web KEEPs it (it sits under app/); the CLI
+  // flags it SAFE — the web hides a genuinely dead component.
+  const wDead = bySymbol(web, 'remix-app/app/components/DeadNav.tsx', 'DeadNav', 'KEEP');
+  assert.ok(wDead, 'web: DeadNav still KEEP (accidental next.json app/ match)');
+  assert.ok(bySymbol(cli, 'remix-app/app/components/DeadNav.tsx', 'DeadNav', 'SAFE'), 'CLI: DeadNav SAFE');
+  // (3) Remix shell symbols: the web KEEPs them, but via next.json,
+  // not remix.json. The CLI keeps them via remix.json.
+  for (const [file, symbol] of [
+    ['remix-app/app/root.tsx', 'App'],
+    ['remix-app/app/root.tsx', 'loader'],
+    ['remix-app/app/root.tsx', 'links'],
+    ['remix-app/app/root.tsx', 'ErrorBoundary'],
+    ['remix-app/app/entry.client.tsx', 'hydrate'],
+    ['remix-app/app/entry.server.tsx', 'handleRequest'],
+  ]) {
+    const w = bySymbol(web, file, symbol, 'KEEP');
+    assert.ok(w, `web: ${file} ${symbol} still KEEP`);
+    assert.ok(w.reason.indexOf('next.json') >= 0, `web KEEP reason must be the accidental next.json app/ match, got: ${w.reason}`);
+    const c = bySymbol(cli, file, symbol, 'KEEP');
+    assert.ok(c, `CLI: ${file} ${symbol} KEEP`);
+    assert.ok(c.reason.indexOf('remix.json') >= 0, `CLI KEEP reason must name remix.json, got: ${c.reason}`);
+  }
+});
+
 // --- Drift guards: the web list must track the Django pack ------------------
 
 test('batch15 (py): every django.json keepDecorator keeps a definition in the web', () => {
