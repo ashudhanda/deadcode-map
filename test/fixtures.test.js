@@ -1190,6 +1190,26 @@ test('py-nested-imports: a nested package absolute import resolves from its own 
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 1, 'only the one genuinely dead file is SAFE');
 });
 
+test('py-src-layout: a src-layout package absolute import resolves from its manifest dir, flat layout wins over src/ (batch 58)', () => {
+  const f = findingsFor('py-src-layout');
+  // The src-layout import resolves: core.py and live_fn are live.
+  // Before the fix both read as unimported (file REVIEW + live_fn REVIEW).
+  assert.equal(byCategory(f, 'packages/srclib/src/mypkg/core.py', 'file'), undefined, 'srclib core.py is imported by main.py — no file finding');
+  assert.equal(bySymbol(f, 'packages/srclib/src/mypkg/core.py', 'live_fn'), undefined, 'srclib live_fn is imported — no finding');
+  // Controls: the genuinely dead src-layout file still surfaces.
+  assert.equal(byCategory(f, 'packages/srclib/src/mypkg/dead.py', 'file').grade, 'REVIEW', 'srclib dead.py is REVIEW — published library kind');
+  assert.equal(bySymbol(f, 'packages/srclib/src/mypkg/dead.py', 'dead_fn').grade, 'REVIEW', 'dead_fn stays REVIEW (public API)');
+  // Flat wins: the flat live.py resolves, the src/ shadow stays dead.
+  assert.equal(byCategory(f, 'packages/flatlib/flatpkg/live.py', 'file'), undefined, 'flat live.py is imported by main.py — no file finding');
+  assert.equal(bySymbol(f, 'packages/flatlib/flatpkg/live.py', 'live_fn'), undefined, 'flat live_fn is imported — no finding');
+  assert.equal(byCategory(f, 'packages/flatlib/src/flatpkg/live.py', 'file').grade, 'REVIEW', 'src/ shadow file stays unimported — flat wins');
+  assert.equal(bySymbol(f, 'packages/flatlib/src/flatpkg/live.py', 'live_fn').grade, 'REVIEW', 'src/ shadow live_fn stays REVIEW (public API)');
+  // main.py run() is unimported in both packages.
+  assert.equal(bySymbol(f, 'packages/srclib/src/mypkg/main.py', 'run').grade, 'REVIEW', 'run() stays REVIEW — main.py is an entry but run itself is unimported');
+  assert.equal(bySymbol(f, 'packages/flatlib/flatpkg/main.py', 'run').grade, 'REVIEW', 'run() stays REVIEW — main.py is an entry but run itself is unimported');
+  assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0, 'no SAFE findings in this fixture');
+});
+
 test('config-referenced scripts are entries, never dead files', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-config-entries-'));
   const write = (rel, content) => {

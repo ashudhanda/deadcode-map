@@ -450,6 +450,41 @@ test('batch57: known web gap — the CLI resolves nested-package absolute import
   }
 });
 
+// --- Batch 58: known web gap — the CLI resolves src-layout Python absolute imports, the web does not ---
+
+test('batch58: known web gap — the CLI resolves src-layout Python absolute imports from the manifest dir, the web does not', () => {
+  // Batch 58 (CLI-only): src/graph.js resolvePyModule tries <manifestDir>/src/<parts>
+  // after the flat <manifestDir>/<parts> candidate, so `from mypkg.core import live_fn`
+  // inside packages/srclib/ resolves to packages/srclib/src/mypkg/core.py. The web
+  // analyzer's resolvePyModule tries only the importing file's directory and the
+  // scan root, so it never resolves the import — and its Python model grades an
+  // unimported export REVIEW either way, so it cannot distinguish the imported
+  // core.py from the dead dead.py at all. (Unlike batch 57's fixture, this one
+  // lives under src/, not app/ — the web applies next.json's app/ entryPattern
+  // ungated, which is why the batch-57 web findings read KEEP instead of REVIEW.)
+  // Web work is deprioritized (1 Dec 2026); port when web focus resumes (teach
+  // docs/analyzer.js resolvePyModule the same manifest-dir + src/ walk the CLI
+  // does in src/graph.js with discover.js manifestDirs).
+  const web = webFindings('py-src-layout');
+  const cli = cliFindings('py-src-layout');
+  // The web grades live_fn exactly like the dead dead_fn control (both
+  // unimported exports in its model); the CLI reports nothing for live_fn.
+  const w = bySymbol(web, 'packages/srclib/src/mypkg/core.py', 'live_fn', 'REVIEW');
+  assert.ok(w, 'web: srclib live_fn still REVIEW (src-layout import unresolved)');
+  assert.equal(bySymbol(cli, 'packages/srclib/src/mypkg/core.py', 'live_fn'), undefined, 'CLI: srclib live_fn has no finding');
+  // The web cannot distinguish the imported file from the dead one:
+  // both get a library-kind file REVIEW, while the CLI clears core.py
+  // and flags dead.py.
+  assert.ok(web.find((f) => f.file.endsWith('packages/srclib/src/mypkg/core.py') && f.category === 'file'),
+    'web: srclib core.py still has a file finding');
+  assert.ok(web.find((f) => f.file.endsWith('packages/srclib/src/mypkg/dead.py') && f.category === 'file'),
+    'web: srclib dead.py still has a file finding');
+  assert.equal(cli.find((f) => f.file.endsWith('packages/srclib/src/mypkg/core.py') && f.category === 'file'), undefined,
+    'CLI: srclib core.py has no file finding');
+  assert.ok(cli.find((f) => f.file.endsWith('packages/srclib/src/mypkg/dead.py') && f.category === 'file'),
+    'CLI: srclib dead.py surfaces as a dead file');
+});
+
 // --- Drift guards: the web list must track the Django pack ------------------
 
 test('batch15 (py): every django.json keepDecorator keeps a definition in the web', () => {

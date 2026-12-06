@@ -315,6 +315,15 @@ function resolvePyRelative(fromFile, source, names, level, existingFiles, files)
  * shadows the importer's own package. A directory is a package boundary
  * when it holds a package.json, a named pyproject.toml / setup.py /
  * setup.cfg, or a Django manage.py (see discover.js manifestDirs).
+ *
+ * Each directory is also tried as a `src/`-layout root
+ * (`<dir>/src/<parts>`), after its flat form and before the next
+ * directory, so `from flask import x` in a repo whose package lives at
+ * `<manifestDir>/src/flask/` resolves. Flat always wins over `src/`
+ * within one directory, and the nearest directory wins overall — a
+ * repo with both a flat package and a `src/` package of the same
+ * top-level name resolves to the flat one, and a farther manifest's
+ * flat package never shadows the nearest manifest's `src/` package.
  */
 function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs) {
   const parts = source.split('.');
@@ -329,9 +338,11 @@ function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs) {
   }
   addDir(root);
   for (const d of dirs) {
-    const base = path.join(d, ...parts);
-    for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
-      if (existingFiles.has(cand)) return cand;
+    // Flat layout first, then the src/ layout under the same directory.
+    for (const base of [path.join(d, ...parts), path.join(d, 'src', ...parts)]) {
+      for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
+        if (existingFiles.has(cand)) return cand;
+      }
     }
   }
   return null;

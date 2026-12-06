@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (717 findings,
-48 SAFE / 528 REVIEW / 141 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (723 findings,
+48 SAFE / 534 REVIEW / 141 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -59,7 +59,10 @@ REVIEW in the whole-repo scan for the same reason; scanned on its own
 it reports 7 SAFE / 1 REVIEW / 10 KEEP. Batch 57: the nested-imports
 fixture's 8 findings all read REVIEW in the whole-repo scan for the same
 reason — its standalone SAFE (plain-js dead.py file) included; scanned on
-its own it reports 8 findings, 1 SAFE / 7 REVIEW.)
+its own it reports 8 findings, 1 SAFE / 7 REVIEW. Batch 58: the
+src-layout fixture's 6 findings all read REVIEW in the whole-repo scan
+for the same reason; scanned on its own it reports 6 findings, 0 SAFE /
+6 REVIEW.)
 
 ## Rules for changes
 
