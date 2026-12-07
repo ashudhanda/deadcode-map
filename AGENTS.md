@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (744 findings,
-48 SAFE / 548 REVIEW / 148 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (794 findings,
+48 SAFE / 567 REVIEW / 179 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -72,6 +72,14 @@ routes-gate fixture's SvelteKit app gains a dead plain helper
 route (`src/routes/blog/+page.js`, load KEEP) and a live helper
 imported by `+page.js` (`live-helper.js`, no finding); scanned on its
 own the fixture reports 39 findings, 21 SAFE / 1 REVIEW / 17 KEEP.
+Batch 63: the routes-gate fixture gains the SvelteKit hooks / params /
+instrumentation files and the Ember resolver modules (plus plain-package
+controls with the same filenames and an Ember `app/utils/` control);
+scanned on its own the fixture reports 89 findings, 36 SAFE / 5 REVIEW /
+48 KEEP. The 15 new standalone SAFEs read REVIEW in the whole-repo scan
+for the same reason as above (the 4 new standalone REVIEWs — plain-app
+`init` / `register` via the string net — read REVIEW there too), so the
+whole-repo figure moves only +19 REVIEW / +31 KEEP, with SAFE unchanged.
 
 ## Rules for changes
 

@@ -405,7 +405,54 @@ const ROUTE_FRAMEWORK_DEPS = new Set([
 const REMIX_DEPS = new Set(['@remix-run/node', '@remix-run/react']);
 const REMIX_ENTRY_FILE_PATTERN = /(^|\/)app\/(root|entry\.client|entry\.server)\.[jt]sx?$/;
 
-function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit) {
+// SvelteKit framework-loaded files (batch 63): SvelteKit loads
+// `src/hooks.server.js` / `src/hooks.client.js` / `src/hooks.js`
+// (handle, handleFetch, handleError, init, reroute, transport),
+// `src/params/*.{js,ts}` (v2 param matchers, `match`) and
+// `src/params.{js,ts}` (v3, `defineParams` + `params`), and
+// `src/instrumentation.server.{js,ts}` (`register`) by path at app
+// startup, so nothing in the repo imports them. Measured before
+// gating (research 2026-12-07): in a production-shaped SvelteKit
+// app every one of those files grades file SAFE and all of their
+// exports grade SAFE — live hooks are indistinguishable from the
+// planted dead helpers inside the same files. The gate is
+// SvelteKit-specific and per package (sveltekitDirs, same walk as
+// batches 55/56/59/60): the same filenames in a plain package
+// surface as SAFE. `src/service-worker.{js,ts}` is deliberately NOT
+// gated: it produces no finding today (a symbol-less file), so a
+// gate buys nothing. The matching entryPatterns live in
+// frameworks/sveltekit.json, so the hook exports are KEEP too —
+// the file rule alone leaves them SAFE (the app/app.js split the
+// research run documented for Ember).
+const SVELTEKIT_ENTRY_FILE_PATTERN = /(^|\/)src\/(hooks(\.server|\.client)?|params(\/[^/]+)?|instrumentation\.server)\.[jt]s$/;
+
+// Ember resolver-loaded modules (batch 63): Ember's resolver loads
+// every module under `app/` by path-derived lookup name
+// (`app/services/cart.js` is `service:cart`), so nothing imports
+// them — not just `app/routes/` (batch 56). Measured before gating
+// (research 2026-12-07): in a production-shaped Ember app every
+// file under `app/adapters/`, `app/components/`,
+// `app/controllers/`, `app/helpers/`, `app/models/`,
+// `app/services/` plus `app/app.js` (symbols only — the `app`
+// basename already makes it a file entry), `app/router.js` and
+// `app/resolver.js` grade file SAFE with their symbols SAFE. The
+// gate is Ember-specific and per package (emberDirs, same walk):
+// the same paths in a plain package surface as SAFE. A genuinely
+// dead resolver module (e.g. an unreferenced component) is hidden
+// by the gate — the same accepted trade-off as routes/ (batch 56),
+// recorded in the batch log. `app/utils/` is deliberately NOT
+// gated: utils are imported by app code, not resolver-loaded, so a
+// dead util still surfaces. `app/templates/` holds `.hbs`, not
+// scanned code. The matching entryPatterns live in
+// frameworks/ember.json, so the resolver modules' symbols are KEEP
+// too. An Ember app declares `ember-source`; an Ember addon (whose
+// `app/` files are resolver re-exports) declares `ember-cli` —
+// either one identifies an Ember package.
+const EMBER_DEPS = new Set(['ember-source', 'ember-cli']);
+const EMBER_RESOLVER_DIR_PATTERN = /(^|\/)app\/(adapters|components|controllers|helpers|initializers|instance-initializers|locations|models|modifiers|serializers|services|transforms)\//;
+const EMBER_ENTRY_FILE_PATTERN = /(^|\/)app\/(app|router|resolver)\.[jt]sx?$/;
+
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -431,6 +478,22 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemi
     if (!isSvelteKit || path.basename(abs).startsWith('+')) return { entry: true, reason: `matches entry pattern ${ROUTES_DIR_PATTERN}` };
   }
   if (isRemix && REMIX_ENTRY_FILE_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${REMIX_ENTRY_FILE_PATTERN}` };
+  // SvelteKit framework-loaded files (batch 63): hooks / params /
+  // instrumentation are loaded by the framework by path, never
+  // imported — only when the file's nearest package is a SvelteKit
+  // app (isSvelteKit). The same filenames in a plain package are
+  // ordinary code and fall through to the patterns below.
+  if (isSvelteKit && SVELTEKIT_ENTRY_FILE_PATTERN.test(posixRel)) return { entry: true, reason: `matches entry pattern ${SVELTEKIT_ENTRY_FILE_PATTERN}` };
+  // Ember resolver-loaded modules (batch 63): every module under
+  // the app-pattern directories, plus the app shell files, is
+  // loaded by the resolver by path — only when the file's nearest
+  // package is an Ember package (isEmber). `app/routes/` is already
+  // covered by the routes/ gate above; `app/utils/` is ordinary
+  // code and falls through.
+  if (isEmber && (EMBER_RESOLVER_DIR_PATTERN.test(posixRel) || EMBER_ENTRY_FILE_PATTERN.test(posixRel))) {
+    const re = EMBER_RESOLVER_DIR_PATTERN.test(posixRel) ? EMBER_RESOLVER_DIR_PATTERN : EMBER_ENTRY_FILE_PATTERN;
+    return { entry: true, reason: `matches entry pattern ${re}` };
+  }
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
   }
@@ -512,6 +575,7 @@ function discover(root, opts) {
   const routeDirs = new Set(); // dirs that are SvelteKit / Remix / Ember apps (batch 56)
   const remixDirs = new Set(); // dirs that are Remix apps (batch 59)
   const sveltekitDirs = new Set(); // dirs that are SvelteKit apps (batch 60)
+  const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -541,6 +605,7 @@ function discover(root, opts) {
       if ([...ROUTE_FRAMEWORK_DEPS].some((d) => d in deps)) routeDirs.add(dir);
       if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
       if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
+      if ([...EMBER_DEPS].some((d) => d in deps)) emberDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -623,9 +688,10 @@ function discover(root, opts) {
   const isRouteFrameworkForFile = (abs) => isFrameworkDirForFile(abs, routeDirs);
   const isRemixForFile = (abs) => isFrameworkDirForFile(abs, remixDirs);
   const isSvelteKitForFile = (abs) => isFrameworkDirForFile(abs, sveltekitDirs);
+  const isEmberForFile = (abs) => isFrameworkDirForFile(abs, emberDirs);
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f));
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).

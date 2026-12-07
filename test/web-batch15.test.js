@@ -569,6 +569,117 @@ test('batch59: known web gap — the CLI keeps Remix root.tsx / entry files and 
   }
 });
 
+// --- Batch 63: known web gap — the CLI gates SvelteKit hooks / params / instrumentation and Ember resolver modules, the web does not ---
+
+test('batch63: known web gap — the CLI keeps SvelteKit hooks and Ember resolver modules, the web false-SAFEs the first and accident-keeps the second', () => {
+  // Batch 63 (CLI-only): src/discover.js gates SvelteKit
+  // src/hooks.server.js / hooks.client.js / hooks.js, src/params/*
+  // and src/params.js, and src/instrumentation.server.js on an
+  // @sveltejs/kit dependency in the file's nearest package, and
+  // Ember app/adapters|components|controllers|helpers|initializers|
+  // instance-initializers|locations|models|modifiers|serializers|
+  // services|transforms plus app/app.js / router.js / resolver.js on
+  // an ember-source / ember-cli dependency; frameworks/sveltekit.json
+  // and frameworks/ember.json keep their symbols. The web analyzer
+  // has no sveltekit / ember pack and still applies next.json's
+  // (^|/)app/ entryPattern ungated, so on
+  // fixtures/framework-routes-gate/ it disagrees with the CLI in
+  // three measured ways. Web work is deprioritized (1 Dec 2026);
+  // port when web focus resumes (gate docs/analyzer.js
+  // ENTRY_PATTERNS / FRAMEWORK_KEEP_PATTERNS on the same per-package
+  // framework detection the CLI does, as batches 56/59 already
+  // note for routes/ and the Remix shell).
+  const web = webFindings('framework-routes-gate');
+  const cli = cliFindings('framework-routes-gate');
+  // (1) SvelteKit hooks / params / instrumentation live exports: the
+  // web grades them SAFE (false SAFEs — it has no sveltekit pack);
+  // the CLI KEEPs them. The planted dead helpers follow the same
+  // pattern (web SAFE, CLI KEEP — the accepted trade-off).
+  for (const [file, symbol] of [
+    ['sveltekit-app/src/hooks.server.js', 'handle'],
+    ['sveltekit-app/src/hooks.server.js', 'handleFetch'],
+    ['sveltekit-app/src/hooks.server.js', 'handleError'],
+    ['sveltekit-app/src/hooks.server.js', 'deadHelper'],
+    ['sveltekit-app/src/hooks.client.js', 'handleError'],
+    ['sveltekit-app/src/hooks.client.js', 'deadClientHelper'],
+    ['sveltekit-app/src/hooks.js', 'reroute'],
+    ['sveltekit-app/src/hooks.js', 'transport'],
+    ['sveltekit-app/src/hooks.js', 'deadUniversal'],
+    ['sveltekit-app/src/params.js', 'params'],
+    ['sveltekit-app/src/params.js', 'deadParamsHelper'],
+    ['sveltekit-app/src/params/slug.js', 'match'],
+    ['sveltekit-app/src/params/slug.js', 'deadParamHelper'],
+    ['sveltekit-app/src/instrumentation.server.js', 'deadInstrHelper'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} still SAFE (no sveltekit pack)`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP via sveltekit.json`);
+  }
+  // The web also flags the hooks files themselves SAFE; the CLI has
+  // no file finding for them.
+  for (const file of ['sveltekit-app/src/hooks.server.js', 'sveltekit-app/src/hooks.js', 'sveltekit-app/src/params.js', 'sveltekit-app/src/params/slug.js']) {
+    assert.ok(web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
+      `web: ${file} still surfaces as a SAFE dead file`);
+    assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `CLI: ${file} has no file finding`);
+  }
+  // (2) Ember resolver modules: the web keeps them, but for the wrong
+  // reason — next.json's (^|/)app/ pattern matches the `app/`
+  // segment, not any ember pack. The CLI keeps them via ember.json.
+  // The web's accident also hides the genuinely dead util and the
+  // plain-app controls, which the CLI surfaces as SAFE.
+  for (const [file, symbol] of [
+    ['ember-app/app/app.js', 'App'],
+    ['ember-app/app/app.js', 'deadAppExport'],
+    ['ember-app/app/router.js', 'Router'],
+    ['ember-app/app/adapters/application.js', 'ApplicationAdapter'],
+    ['ember-app/app/components/my-widget.js', 'MyWidgetComponent'],
+    ['ember-app/app/components/my-widget.js', 'deadComponentExport'],
+    ['ember-app/app/controllers/application.js', 'ApplicationController'],
+    ['ember-app/app/services/session.js', 'SessionService'],
+    ['ember-app/app/models/user.js', 'UserModel'],
+    ['ember-app/app/helpers/format-date.js', 'formatDate'],
+  ]) {
+    const w = bySymbol(web, file, symbol, 'KEEP');
+    assert.ok(w, `web: ${file} ${symbol} still KEEP`);
+    assert.ok(w.reason.indexOf('next.json') >= 0, `web KEEP reason must be the accidental next.json app/ match, got: ${w.reason}`);
+    const c = bySymbol(cli, file, symbol, 'KEEP');
+    assert.ok(c, `CLI: ${file} ${symbol} KEEP`);
+    assert.ok(c.reason.indexOf('ember.json') >= 0, `CLI KEEP reason must name ember.json, got: ${c.reason}`);
+  }
+  for (const [file, symbol] of [
+    ['ember-app/app/utils/dead-util.js', 'deadUtilFn'],
+    ['plain-app/app/components/widget.js', 'WidgetComponent'],
+    ['plain-app/app/services/session.js', 'SessionService'],
+  ]) {
+    const w = bySymbol(web, file, symbol, 'KEEP');
+    assert.ok(w, `web: ${file} ${symbol} still KEEP (accidental next.json app/ match)`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+  // (3) Plain-app hooks files agree on both sides — the gate is
+  // per package, so the same filenames without the framework dep
+  // surface as SAFE (and init / register grade REVIEW on both via
+  // the string net — console.log('init') / console.log('register')
+  // in the SvelteKit app's own files).
+  for (const [file, symbol] of [
+    ['plain-app/src/hooks.server.js', 'handle'],
+    ['plain-app/src/hooks.server.js', 'handleFetch'],
+    ['plain-app/src/hooks.server.js', 'handleError'],
+    ['plain-app/src/hooks.client.js', 'handleError'],
+    ['plain-app/src/hooks.js', 'reroute'],
+    ['plain-app/src/params/slug.js', 'match'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+  for (const [file, symbol] of [
+    ['plain-app/src/hooks.client.js', 'init'],
+    ['plain-app/src/instrumentation.server.js', 'register'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${file} ${symbol} REVIEW`);
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW`);
+  }
+});
+
 // --- Drift guards: the web list must track the Django pack ------------------
 
 test('batch15 (py): every django.json keepDecorator keeps a definition in the web', () => {
