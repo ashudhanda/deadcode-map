@@ -1210,6 +1210,38 @@ test('py-src-layout: a src-layout package absolute import resolves from its mani
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0, 'no SAFE findings in this fixture');
 });
 
+test('svelte-remote: modules imported only from .svelte components stay live, planted dead items surface SAFE (batch 64)', () => {
+  const f = findingsFor('svelte-remote');
+  assert.equal(f.length, 11, 'fixture reports 11 findings');
+  assert.equal(f.filter((x) => x.grade === 'SAFE').length, 7, '7 SAFE findings');
+  assert.equal(f.filter((x) => x.grade === 'KEEP').length, 2, '2 KEEP findings (the route loads)');
+  assert.equal(f.filter((x) => x.grade === 'REVIEW').length, 2, '2 REVIEW findings (the unimported deps)');
+  // Live remote exports: imported from +page.svelte, from route code,
+  // via an extensionless specifier, via a namespace import, via a
+  // lang="ts" script, and via a module script — none may be flagged.
+  for (const symbol of ['getPosts', 'createPost', 'deletePost', 'getUsers', 'getStats', 'getX', 'getTyped', 'moduleHelper']) {
+    assert.equal(f.find((x) => x.symbol === symbol), undefined, `${symbol} is live and must have no finding`);
+  }
+  // Planted dead items still surface as SAFE.
+  for (const [file, symbol] of [
+    ['src/routes/data.remote.js', 'deadRemote'],
+    ['src/routes/users.remote.js', 'deadUserFn'],
+    ['src/routes/stats.remote.js', 'deadStats'],
+    ['src/routes/typed.remote.js', 'deadTyped'],
+    ['src/lib/moduleHelper.js', 'deadModuleHelper'],
+    ['src/lib/deadLib.js', 'deadLib'],
+  ]) {
+    const found = bySymbol(f, file, symbol);
+    assert.ok(found, `${file} ${symbol} must have a finding`);
+    assert.equal(found.grade, 'SAFE', `${file} ${symbol} must surface as SAFE, got ${found.grade}`);
+  }
+  assert.equal(byCategory(f, 'src/lib/deadLib.js', 'file').grade, 'SAFE', 'deadLib.js surfaces as a SAFE dead file');
+  // No finding may name a .svelte file: components contribute imports
+  // only — no file finding (dynamic loading cannot be ruled out) and
+  // no dead-import finding (imports may be used in markup).
+  assert.equal(f.filter((x) => x.file.endsWith('.svelte')).length, 0, 'no finding may name a .svelte file');
+});
+
 test('config-referenced scripts are entries, never dead files', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-config-entries-'));
   const write = (rel, content) => {

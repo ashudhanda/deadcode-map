@@ -710,3 +710,61 @@ test('batch15 (py): every django.json keepName keeps a definition in the web', (
     assert.ok(found && found.grade === 'KEEP', `keepName "${name}" must keep a definition (got ${found ? found.grade : 'no finding'})`);
   }
 });
+
+// --- Batch 64: known web gap — the CLI follows .svelte <script> imports, the web does not ---
+
+test('batch64: known web gap — the CLI keeps modules imported only from .svelte components, the web false-SAFEs them', () => {
+  // Batch 64 (CLI-only): src/parse-svelte.js parses a .svelte file's
+  // <script> blocks with the JS/TS parser and records their imports,
+  // so a remote-function module imported only from a component goes
+  // live. The web analyzer does not parse .svelte files at all, so on
+  // fixtures/svelte-remote/ it false-SAFEs every export whose only
+  // importer is a component, and the route loads it has no sveltekit
+  // pack for. Web work is deprioritized (1 Dec 2026); port when web
+  // focus resumes (teach docs/analyzer.js the same script-block
+  // import extraction, or at least the .svelte file shape).
+  const web = webFindings('svelte-remote');
+  const cli = cliFindings('svelte-remote');
+  // (1) Live exports imported only from a component: web SAFE (false
+  // SAFEs — a --fix on the web's report would delete live remote
+  // functions); the CLI has no finding for them at all.
+  for (const [file, symbol] of [
+    ['src/routes/data.remote.js', 'getPosts'],
+    ['src/routes/data.remote.js', 'createPost'],
+    ['src/routes/data.remote.js', 'deletePost'],
+    ['src/routes/ns.remote.js', 'getX'],
+    ['src/routes/typed.remote.js', 'getTyped'],
+    ['src/lib/moduleHelper.js', 'moduleHelper'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} still SAFE (no .svelte parsing)`);
+    assert.equal(cli.find((f) => f.file.endsWith(file) && f.symbol === symbol), undefined,
+      `CLI: ${file} ${symbol} is live and must have no finding`);
+  }
+  // The module helper's file is SAFE on the web too (its only importer
+  // is a module script); the CLI has no file finding for it.
+  assert.ok(web.find((f) => f.file.endsWith('src/lib/moduleHelper.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'web: src/lib/moduleHelper.js still surfaces as a SAFE dead file');
+  assert.equal(cli.find((f) => f.file.endsWith('src/lib/moduleHelper.js') && f.category === 'file'), undefined,
+    'CLI: src/lib/moduleHelper.js has a live importer, so it gets no file finding');
+  // (2) The route loads: web SAFE (no sveltekit pack), CLI KEEP.
+  for (const file of ['src/routes/+page.js', 'src/routes/+page.server.js']) {
+    assert.ok(bySymbol(web, file, 'load', 'SAFE'), `web: ${file} load still SAFE (no sveltekit pack)`);
+    assert.ok(bySymbol(cli, file, 'load', 'KEEP'), `CLI: ${file} load KEEP via sveltekit.json`);
+  }
+  // (3) Agreement on the planted dead items: SAFE on both sides.
+  for (const [file, symbol] of [
+    ['src/routes/data.remote.js', 'deadRemote'],
+    ['src/routes/users.remote.js', 'deadUserFn'],
+    ['src/routes/stats.remote.js', 'deadStats'],
+    ['src/routes/typed.remote.js', 'deadTyped'],
+    ['src/lib/moduleHelper.js', 'deadModuleHelper'],
+    ['src/lib/deadLib.js', 'deadLib'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+  assert.ok(web.find((f) => f.file.endsWith('src/lib/deadLib.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'web: src/lib/deadLib.js still surfaces as a SAFE dead file');
+  assert.ok(cli.find((f) => f.file.endsWith('src/lib/deadLib.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: src/lib/deadLib.js surfaces as a SAFE dead file');
+});

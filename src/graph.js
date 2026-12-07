@@ -14,11 +14,19 @@ const { performance } = require('perf_hooks');
 const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
+const { parseSvelte } = require('./parse-svelte');
 const { toPosix } = require('./discover');
 
 const JS_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'];
 const PY_EXTS = ['.py'];
 const JAVA_EXTS = ['.java'];
+// A `.svelte` file is a parsed code file too (batch 64): its script
+// strings are indexed like a JS file's, and an unparseable one falls
+// back to raw text like any other code file. It is NOT in JS_EXTS:
+// import resolution never appends `.svelte` to an extensionless
+// specifier (Svelte imports name the file), and the parse dispatch
+// below branches on it explicitly.
+const isParsedCodeExt = (ext) => JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext) || ext === '.svelte';
 
 const WORD_CHAR = 'A-Za-z0-9_';
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -489,6 +497,7 @@ function analyze(root, discovery, opts) {
   const parseJsFn = parsers.parseJsTs || parseJsTs;
   const parsePyFn = parsers.parsePy || parsePy;
   const parseJavaFn = parsers.parseJava || parseJava;
+  const parseSvelteFn = parsers.parseSvelte || parseSvelte;
   const preparsed = options.preparsed || null; // optional Map<absPath, { parsed, src, parseError }>
 
   const existingFiles = new Set(discovery.codeFiles);
@@ -520,7 +529,7 @@ function analyze(root, discovery, opts) {
       // unparsed (parse-java.js sets hasErrors and returns no
       // definitions): its own findings are skipped, but its string
       // literals still protect the same names elsewhere.
-      parsed = JS_EXTS.includes(ext) ? parseJsFn(f, src, ext) : JAVA_EXTS.includes(ext) ? parseJavaFn(f, src) : parsePyFn(f, src);
+      parsed = ext === '.svelte' ? parseSvelteFn(f, src) : JS_EXTS.includes(ext) ? parseJsFn(f, src, ext) : JAVA_EXTS.includes(ext) ? parseJavaFn(f, src) : parsePyFn(f, src);
     } catch (e) {
       // A parse failure must never kill the whole run; the file is skipped
       // with a warning and treated as live (never flagged).
@@ -860,7 +869,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
-      if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
+      if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
           // Import specifiers are not free string mentions (batch 31):
@@ -891,7 +900,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
-      if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
+      if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
           // String literals only — comments and sentences in docstrings
@@ -922,7 +931,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
-      if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
+      if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
           // String literals only — comments and sentences in docstrings
@@ -1061,7 +1070,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
-      if (JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext)) {
+      if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
           for (const s of info.parsed.strings || []) recordPathString(f, s);

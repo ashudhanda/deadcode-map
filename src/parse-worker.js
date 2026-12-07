@@ -11,6 +11,7 @@ const { parentPort } = require('worker_threads');
 const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
+const { parseSvelte } = require('./parse-svelte');
 const { serializeParsed, computeContentHash } = require('./cache');
 
 const JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
@@ -28,11 +29,13 @@ function parseOne(file) {
   let parsed = null;
   let parseError = null;
   try {
-    parsed = JS_EXTS.has(ext)
-      ? parseJsTs(file, src, ext)
-      : ext === '.java'
-        ? parseJava(file, src)
-        : parsePy(file, src);
+    parsed = ext === '.svelte'
+      ? parseSvelte(file, src)
+      : JS_EXTS.has(ext)
+        ? parseJsTs(file, src, ext)
+        : ext === '.java'
+          ? parseJava(file, src)
+          : parsePy(file, src);
   } catch (_) {
     parsed = null;
     parseError = 'parse failed';

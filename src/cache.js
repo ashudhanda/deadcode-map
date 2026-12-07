@@ -322,6 +322,10 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
       const rel = path.relative(path.resolve(root), file);
       return wrapParse(rel, src, () => origParseJava(file, src));
     },
+    parseSvelte(file, src, origParseSvelte) {
+      const rel = path.relative(path.resolve(root), file);
+      return wrapParse(rel, src, () => origParseSvelte(file, src));
+    },
     /**
      * Non-counting cache read for the parallel parser pool's pre-pass:
      * returns the cached parse (or null) without touching hit/miss

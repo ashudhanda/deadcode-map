@@ -493,6 +493,7 @@ function gradeFindings(ctx) {
     const info = files.get(f);
     if (!info || info.parseError || !info.parsed) return false;
     if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
+    if (info.parsed.isSvelteFile) return false; // batch 64: a component file is never a dead-file candidate
     if (discovery.entries.has(f)) return false;
     const rel = info.rel;
     if (TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)) return false;
@@ -728,7 +729,16 @@ function gradeFindings(ctx) {
     // unimported (whole dead classes are out of scope). Symbol
     // findings inside Java files still apply.
     const isJavaFile = info.parsed && info.parsed.language === 'java';
-    if (!isJavaFile && !reachable.has(file) && importerCount === 0) {
+    // A `.svelte` file never gets a file finding of its own (batch
+    // 64): it carries no definitions, and a component can be loaded
+    // dynamically (`<svelte:component>`, a variable dynamic import)
+    // with no static edge — flagging an unimported component SAFE
+    // would be a false positive the graph cannot rule out. The file
+    // still contributes its script imports, which is what this batch
+    // is for; and it still counts as a live importer of the modules
+    // it imports (it never enters deadFiles).
+    const isSvelteFile = info.parsed && info.parsed.isSvelteFile === true;
+    if (!isJavaFile && !isSvelteFile && !reachable.has(file) && importerCount === 0) {
       if (keepFile) {
         // KEEP findings are recorded but hidden by default.
         add({
@@ -2029,7 +2039,11 @@ function gradeFindings(ctx) {
       }
       topLevelDefNames.add(d.name);
     }
-    for (const imp of parsed.imports) {
+    // A `.svelte` file's imports may be used in its markup, which is
+    // not parsed (see parse-svelte.js) — an import that looks unused
+    // in the script blocks is never a dead import here. The import
+    // edge itself still counts: the target's exports are live.
+    for (const imp of isSvelteFile ? [] : parsed.imports) {
       if (imp.sideEffect || imp.reExport) continue;
       for (const n of imp.names || []) {
         if (n.kind === 'namespace') continue; // import * as ns — usage is via ns.x

@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (794 findings,
-48 SAFE / 567 REVIEW / 179 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (803 findings,
+48 SAFE / 574 REVIEW / 181 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -80,6 +80,17 @@ scanned on its own the fixture reports 89 findings, 36 SAFE / 5 REVIEW /
 for the same reason as above (the 4 new standalone REVIEWs — plain-app
 `init` / `register` via the string net — read REVIEW there too), so the
 whole-repo figure moves only +19 REVIEW / +31 KEEP, with SAFE unchanged.
+Batch 64: the svelte-remote fixture (`fixtures/svelte-remote/`, a
+production-shaped SvelteKit app: remote-function files imported from
+`+page.svelte`, from route code, and via an extensionless specifier,
+plus namespace / `lang="ts"` / module-script component imports and an
+orphan component) reports 11 findings standalone, 7 SAFE / 2 KEEP /
+2 REVIEW. In the whole-repo scan it adds +7 REVIEW / +2 KEEP with SAFE
+unchanged: the 7 standalone SAFEs read REVIEW for the documented
+string-mention reason (test/svelte.test.js names them), and the 2 dep
+REVIEWs do not appear at all — the same test file string-mentions both
+dep names (`@sveltejs/kit`, `svelte`), so the depsnap sees them as
+referenced. No finding names a `.svelte` file, in either scan.
 
 ## Rules for changes
 
