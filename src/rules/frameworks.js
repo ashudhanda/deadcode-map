@@ -65,9 +65,10 @@ function loadFrameworks(dir) {
 // A pack may declare `requires`: detection signals that must hold for
 // the pack to apply at all. A pack with no `requires` always applies.
 // Each declared condition is an alternative (OR): the pack applies
-// when ANY of its signals is present in the repo. Three packs declare
-// requires today: next.json, sveltekit.json and remix.json — their
-// entryPatterns (`app/`, `pages/`, `routes/`) and keepExports
+// when ANY of its signals is present in the repo. Five packs declare
+// requires today: next.json, sveltekit.json, remix.json and ember.json
+// (packageDependency) and ember-addon.json (packageKeyword). Their
+// entryPatterns (`app/`, `pages/`, `routes/`, `addon/`) and keepExports
 // (`default`, `middleware`, `config`, `load`, `GET`, `loader`, ...)
 // match real code in repos without the framework, so applying them
 // unconditionally hid dead code as KEEP. The signals are the two facts that actually identify
@@ -95,6 +96,23 @@ function packApplies(pack, signals) {
       }
     }
   }
+  // packageKeyword may be one keyword or a list of alternatives
+  // (batch 65: an Ember addon declares the `ember-addon` keyword in
+  // package.json — Knip's isAddon test. A dependency alone cannot
+  // tell an addon from an app, so the addon pack is keyword-gated
+  // while ember.json stays dep-gated). A keyword that is not a
+  // string is ignored, never a match.
+  const keywordNames = Array.isArray(req.packageKeyword)
+    ? req.packageKeyword.filter((k) => typeof k === 'string')
+    : (typeof req.packageKeyword === 'string' ? [req.packageKeyword] : []);
+  if (keywordNames.length > 0) {
+    gated = true;
+    if (signals && signals.keywords) {
+      for (const name of keywordNames) {
+        if (signals.keywords.has(name)) return true;
+      }
+    }
+  }
   if (typeof req.configFile === 'string') {
     gated = true;
     try {
@@ -115,7 +133,9 @@ function packApplies(pack, signals) {
 // the discovery of one scan. `deps` is every dependency name in every
 // package.json found in the walk (dependencies + devDependencies —
 // the same merge discover.js uses for its app-framework signal, so a
-// `next` devDependency counts); `configFiles` is every file basename
+// `next` devDependency counts); `keywords` is every package.json
+// `keywords` entry found the same way (batch 65: the `ember-addon`
+// keyword identifies an Ember addon package); `configFiles` is every file basename
 // in the walk, so a pack's configFile regex can match `next.config.ts`
 // at any depth. The root manifest (discovery.pkg) is read too, so a
 // scan still detects the framework when the walk itself found no
@@ -129,6 +149,7 @@ function packApplies(pack, signals) {
 // buildPackageSignalIndex below (batch 55).
 function detectFrameworkSignals(discovery) {
   const deps = new Set();
+  const keywords = new Set();
   const configFiles = new Set();
   const addDeps = (manifest) => {
     if (!manifest || typeof manifest !== 'object') return;
@@ -136,6 +157,9 @@ function detectFrameworkSignals(discovery) {
       if (block && typeof block === 'object') {
         for (const name of Object.keys(block)) deps.add(name);
       }
+    }
+    if (Array.isArray(manifest.keywords)) {
+      for (const k of manifest.keywords) if (typeof k === 'string') keywords.add(k);
     }
   };
   addDeps(discovery && discovery.pkg);
@@ -147,7 +171,7 @@ function detectFrameworkSignals(discovery) {
       try { addDeps(JSON.parse(fs.readFileSync(f, 'utf8'))); } catch (_) { /* unreadable manifest — skip it */ }
     }
   }
-  return { deps, configFiles };
+  return { deps, keywords, configFiles };
 }
 
 // The packs that apply to this repo: every pack whose `requires`
@@ -190,11 +214,11 @@ function buildPackageSignalIndex(packs, discovery) {
       try { configRes.push(new RegExp(req.configFile)); } catch (_) { /* malformed regex — never a signal */ }
     }
   }
-  const pkgDirs = new Map(); // dir -> { deps: Set, configFiles: Set }
+  const pkgDirs = new Map(); // dir -> { deps: Set, keywords: Set, configFiles: Set }
   const entryFor = (dir) => {
     let entry = pkgDirs.get(dir);
     if (!entry) {
-      entry = { deps: new Set(), configFiles: new Set() };
+      entry = { deps: new Set(), keywords: new Set(), configFiles: new Set() };
       pkgDirs.set(dir, entry);
     }
     return entry;
@@ -205,6 +229,9 @@ function buildPackageSignalIndex(packs, discovery) {
       if (block && typeof block === 'object') {
         for (const name of Object.keys(block)) entry.deps.add(name);
       }
+    }
+    if (Array.isArray(manifest.keywords)) {
+      for (const k of manifest.keywords) if (typeof k === 'string') entry.keywords.add(k);
     }
   };
   const root = (discovery && discovery.root) || null;
@@ -227,7 +254,7 @@ function buildPackageSignalIndex(packs, discovery) {
   return { pkgDirs, root };
 }
 
-const EMPTY_SIGNALS = { deps: new Set(), configFiles: new Set() };
+const EMPTY_SIGNALS = { deps: new Set(), keywords: new Set(), configFiles: new Set() };
 
 // The detection signals for one file: the signals of its nearest
 // package directory (see buildPackageSignalIndex), or empty signals

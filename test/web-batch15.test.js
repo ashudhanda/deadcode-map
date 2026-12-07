@@ -768,3 +768,86 @@ test('batch64: known web gap — the CLI keeps modules imported only from .svelt
   assert.ok(cli.find((f) => f.file.endsWith('src/lib/deadLib.js') && f.category === 'file' && f.grade === 'SAFE'),
     'CLI: src/lib/deadLib.js surfaces as a SAFE dead file');
 });
+
+// --- Batch 65: known web gap — the CLI gates Ember addon/ on the ember-addon keyword, the web does not ---
+
+test('batch65: known web gap — the CLI keeps Ember addon modules, the web false-SAFEs them', () => {
+  // Batch 65 (CLI-only): src/discover.js gates addon/ and
+  // addon-test-support/ on the ember-addon keyword in the file's
+  // nearest package.json, and frameworks/ember-addon.json keeps
+  // their symbols (requires.packageKeyword). The web analyzer has
+  // no ember-addon pack and applies next.json's (^|/)app/ pattern
+  // ungated, so on fixtures/framework-ember-addon/ it disagrees
+  // with the CLI in the measured ways below. Web work is
+  // deprioritized (1 Dec 2026); port when web focus resumes (gate
+  // docs/analyzer.js on the same per-package keyword detection and
+  // add the ember-addon entryPatterns, as the CLI does in
+  // src/discover.js and frameworks/ember-addon.json).
+  const web = webFindings('framework-ember-addon');
+  const cli = cliFindings('framework-ember-addon');
+  // (1) Live addon symbols: the web grades them SAFE (false SAFEs —
+  // it has no ember-addon pack); the CLI KEEPs them.
+  for (const [file, symbol] of [
+    ['ember-addon/addon/components/my-widget.js', 'MyWidget'],
+    ['ember-addon/addon/components/my-widget.js', 'widgetHelper'],
+    ['ember-addon/addon/helpers/format-date.js', 'formatDate'],
+    ['ember-addon/addon/services/cart.js', 'Cart'],
+    ['ember-addon/addon/services/cart.js', 'CART_KEY'],
+    ['ember-addon/addon-test-support/helpers/wait-for.js', 'waitFor'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} still SAFE (no ember-addon pack)`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP via ember-addon.json`);
+  }
+  // (2) The addon files themselves: the web flags them (SAFE for the
+  // planted-dead files, REVIEW for the live ones — its file branch
+  // counts the live importers); the CLI has no file finding for any
+  // of them (the keyword gate makes them entries).
+  for (const [file, grade] of [
+    ['ember-addon/addon/components/dead-widget.js', 'SAFE'],
+    ['ember-addon/addon/components/my-widget.js', 'REVIEW'],
+    ['ember-addon/addon/helpers/format-date.js', 'REVIEW'],
+    ['ember-addon/addon/services/cart.js', 'REVIEW'],
+    ['ember-addon/addon/utils/dead-util.js', 'SAFE'],
+    ['ember-addon/addon-test-support/helpers/wait-for.js', 'SAFE'],
+  ]) {
+    assert.ok(web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === grade),
+      `web: ${file} still surfaces as a ${grade} file`);
+    assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `CLI: ${file} has no file finding`);
+  }
+  // (3) The planted dead addon items are the one place the web is
+  // more accurate than the CLI: it surfaces them SAFE while the CLI
+  // KEEPs them (the gate's hiding cost, recorded in the batch log).
+  for (const [file, symbol] of [
+    ['ember-addon/addon/components/dead-widget.js', 'DeadWidget'],
+    ['ember-addon/addon/components/dead-widget.js', 'deadWidgetHelper'],
+    ['ember-addon/addon/utils/dead-util.js', 'deadUtil'],
+    ['ember-addon/addon/helpers/format-date.js', 'deadHelperInLiveFile'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP (gate hides it)`);
+  }
+  // (4) The Ember-app control's stray addon/ dir: the web grades its
+  // file REVIEW (its file branch counts the app/ component's
+  // same-named class); the CLI surfaces it as a SAFE dead file.
+  assert.ok(web.find((f) => f.file.endsWith('ember-app-with-addon/addon/components/my-widget.js') && f.category === 'file' && f.grade === 'REVIEW'),
+    'web: the Ember-app addon file still surfaces as a REVIEW file');
+  assert.ok(cli.find((f) => f.file.endsWith('ember-app-with-addon/addon/components/my-widget.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: the Ember-app addon file surfaces as a SAFE dead file');
+  // The plain addon's app/ re-export file: the web has no file
+  // finding for it (its ungated app/ pattern marks it an entry —
+  // the known batch-56 gap); the CLI surfaces it as a SAFE dead file.
+  assert.equal(web.find((f) => f.file.endsWith('plain-addon/app/components/my-widget.js') && f.category === 'file'), undefined,
+    'web: the plain app/ re-export still has no file finding (ungated app/ pattern)');
+  assert.ok(cli.find((f) => f.file.endsWith('plain-addon/app/components/my-widget.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: the plain app/ re-export surfaces as a SAFE dead file');
+  // Agreement: the util imported by the entry component stays live on
+  // both sides, and the addon's own app/ re-exports have no finding
+  // on either side.
+  assert.equal(web.find((f) => f.symbol === 'liveUtil'), undefined, 'web: liveUtil has no finding');
+  assert.equal(cli.find((f) => f.symbol === 'liveUtil'), undefined, 'CLI: liveUtil has no finding');
+  assert.equal(web.find((f) => f.file.endsWith('ember-addon/app/components/my-widget.js')), undefined,
+    'web: the addon app/ re-export has no finding');
+  assert.equal(cli.find((f) => f.file.endsWith('ember-addon/app/components/my-widget.js')), undefined,
+    'CLI: the addon app/ re-export has no finding');
+});

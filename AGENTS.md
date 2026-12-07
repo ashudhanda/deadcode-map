@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (803 findings,
-48 SAFE / 574 REVIEW / 181 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (831 findings,
+48 SAFE / 585 REVIEW / 198 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -91,6 +91,16 @@ string-mention reason (test/svelte.test.js names them), and the 2 dep
 REVIEWs do not appear at all — the same test file string-mentions both
 dep names (`@sveltejs/kit`, `svelte`), so the depsnap sees them as
 referenced. No finding names a `.svelte` file, in either scan.
+Batch 65: the ember-addon fixture (`fixtures/framework-ember-addon/`, a
+production-shaped Ember addon + a plain package + an Ember app with a
+stray addon/ dir, all with the same layout) reports 28 findings
+standalone, 9 SAFE / 2 REVIEW / 17 KEEP. In the whole-repo scan it
+adds +11 REVIEW / +17 KEEP with SAFE unchanged: the 9 standalone
+SAFEs read REVIEW for the same string-mention reason
+(test/framework-ember-addon.test.js names them). The planted dead
+addon modules (dead-widget.js, dead-util.js, deadHelperInLiveFile)
+grade KEEP in both scans — the gate's hiding cost, recorded in the
+batch log.
 
 ## Rules for changes
 

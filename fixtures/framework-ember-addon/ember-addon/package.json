@@ -1,0 +1,16 @@
+{
+  "name": "my-addon",
+  "version": "1.0.0",
+  "keywords": [
+    "ember-addon"
+  ],
+  "ember-addon": {
+    "version": 1,
+    "type": "addon",
+    "configPath": "tests/dummy/config"
+  },
+  "devDependencies": {
+    "ember-cli": "^5.0.0",
+    "ember-source": "^5.0.0"
+  }
+}

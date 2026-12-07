@@ -451,8 +451,41 @@ const SVELTEKIT_ENTRY_FILE_PATTERN = /(^|\/)src\/(hooks(\.server|\.client)?|para
 const EMBER_DEPS = new Set(['ember-source', 'ember-cli']);
 const EMBER_RESOLVER_DIR_PATTERN = /(^|\/)app\/(adapters|components|controllers|helpers|initializers|instance-initializers|locations|models|modifiers|serializers|services|transforms)\//;
 const EMBER_ENTRY_FILE_PATTERN = /(^|\/)app\/(app|router|resolver)\.[jt]sx?$/;
+// Ember addon modules (batch 65): an Ember addon's own code lives under
+// `addon/` (components, services, helpers, utils — everything a host app
+// imports through the addon namespace, `my-addon/components/my-widget`)
+// and its test support under `addon-test-support/` (imported by
+// consuming tests through the same namespace). Nothing inside the addon
+// repo imports them: the `app/` re-export files import the addon
+// namespace, not a relative path, so no import edge reaches them —
+// measured before gating (research 2026-12-07, probe at
+// hidden_files/ember-addon-measure-2026-12-07/): in a production-shaped
+// addon every live addon/ module graded file SAFE with its symbols
+// SAFE (12 false SAFEs, including the test-support helper and a util
+// imported only by a component). Knip treats the same surface as
+// production entries (`addon/**/*.{js,ts,gjs,gts}` plus
+// `addon-test-support/**/*`, packages/knip/src/plugins/ember/index.ts,
+// `production`), and its addon test is the `ember-addon` keyword in
+// package.json (`isAddon`). The gate here is that keyword, per package
+// (emberAddonDirs, same walk) — NOT the ember dependency: an Ember app
+// declares ember-source too, and a stray addon/ directory inside an
+// app is ordinary code (the probe's Ember-app control still surfaces
+// SAFE). A v1 addon always declares ember-cli as a devDependency, so
+// the ember.json pack (dep-gated) applies to its app/ re-exports and
+// the ember-addon.json pack (keyword-gated, same signal) keeps the
+// addon symbols; the keyword gate only decides the file entry. A genuinely dead addon
+// module (an unreferenced component or util) is hidden by the gate —
+// the same accepted trade-off as routes/ (batch 56), recorded in the
+// batch log. The `app/` re-export import edge is deliberately NOT
+// resolved to addon/ (no alias rule): the gate, not the edge, is what
+// keeps directly-consumed addon modules live, and resolving it would
+// change no grade. v2 addons have no addon/ directory (src/ +
+// package.json exports) — a separate surface, measure first.
+const EMBER_ADDON_KEYWORD = 'ember-addon';
+const EMBER_ADDON_DIR_PATTERN = /(^|\/)addon\//;
+const EMBER_ADDON_TEST_SUPPORT_PATTERN = /(^|\/)addon-test-support\//;
 
-function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber) {
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -492,6 +525,17 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemi
   // code and falls through.
   if (isEmber && (EMBER_RESOLVER_DIR_PATTERN.test(posixRel) || EMBER_ENTRY_FILE_PATTERN.test(posixRel))) {
     const re = EMBER_RESOLVER_DIR_PATTERN.test(posixRel) ? EMBER_RESOLVER_DIR_PATTERN : EMBER_ENTRY_FILE_PATTERN;
+    return { entry: true, reason: `matches entry pattern ${re}` };
+  }
+  // Ember addon modules (batch 65): every file under addon/ and
+  // addon-test-support/ is the addon's public surface, imported by
+  // host apps and their tests through the addon namespace — only
+  // when the file's nearest package declares itself an addon
+  // (isEmberAddon, the `ember-addon` keyword). The same directories
+  // in a plain package or an Ember app are ordinary code and fall
+  // through to the patterns below.
+  if (isEmberAddon && (EMBER_ADDON_DIR_PATTERN.test(posixRel) || EMBER_ADDON_TEST_SUPPORT_PATTERN.test(posixRel))) {
+    const re = EMBER_ADDON_DIR_PATTERN.test(posixRel) ? EMBER_ADDON_DIR_PATTERN : EMBER_ADDON_TEST_SUPPORT_PATTERN;
     return { entry: true, reason: `matches entry pattern ${re}` };
   }
   for (const re of ENTRY_PATTERNS) {
@@ -576,6 +620,7 @@ function discover(root, opts) {
   const remixDirs = new Set(); // dirs that are Remix apps (batch 59)
   const sveltekitDirs = new Set(); // dirs that are SvelteKit apps (batch 60)
   const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
+  const emberAddonDirs = new Set(); // dirs that declare the ember-addon keyword (batch 65)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -606,6 +651,7 @@ function discover(root, opts) {
       if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
       if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
       if ([...EMBER_DEPS].some((d) => d in deps)) emberDirs.add(dir);
+      if (Array.isArray(manifest.keywords) && manifest.keywords.includes(EMBER_ADDON_KEYWORD)) emberAddonDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
@@ -689,9 +735,10 @@ function discover(root, opts) {
   const isRemixForFile = (abs) => isFrameworkDirForFile(abs, remixDirs);
   const isSvelteKitForFile = (abs) => isFrameworkDirForFile(abs, sveltekitDirs);
   const isEmberForFile = (abs) => isFrameworkDirForFile(abs, emberDirs);
+  const isEmberAddonForFile = (abs) => isFrameworkDirForFile(abs, emberAddonDirs);
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f));
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).
