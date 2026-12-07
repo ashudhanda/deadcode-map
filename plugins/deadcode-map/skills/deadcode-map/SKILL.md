@@ -18,7 +18,7 @@ deadcode-map [path] --json report.json
 deadcode-map [path] --json -    # JSON report on stdout, for piping
 ```
 
-`scan_repo` returns at most 100 findings. For the full list, use the CLI `--json` output. Default grade filter is `REVIEW`, which returns SAFE + REVIEW. KEEP findings are live code and are hidden from the summary.
+`scan_repo` pages through findings: 100 per call by default (set `limit`, max 500), starting at `offset` 0 — call again with a larger `offset` until `truncated` is false to see every finding. Default grade filter is `REVIEW`, which returns SAFE + REVIEW. KEEP findings are live code and are hidden from the summary.
 
 ### 2. Triage SAFE first
 

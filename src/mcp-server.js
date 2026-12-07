@@ -25,7 +25,8 @@ const { summarize } = require('./output');
 const { isGitRepo, defaultTestCommand } = require('./git');
 
 const VERSION = require('../package.json').version;
-const MAX_FINDINGS = 100;
+const DEFAULT_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 500;
 const MAX_CACHE_ENTRIES = 8;
 
 function textResult(text) {
@@ -175,10 +176,12 @@ function createServer() {
   };
 
   server.registerTool('scan_repo', {
-    description: 'Scan a JS/TS, Python, or Java repo for dead code. Returns confidence-graded findings (SAFE = provably dead, REVIEW = needs a human eye). Lists at most 100 findings; use get_map or the CLI --json for the full set.',
+    description: 'Scan a JS/TS, Python, or Java repo for dead code. Returns confidence-graded findings (SAFE = provably dead, REVIEW = needs a human eye). Paged: at most `limit` findings per call (default 100, max 500) starting at `offset` (default 0); the response reports `total` and whether more pages remain, so call again with a larger offset to reach every finding.',
     inputSchema: {
       ...commonScanFields,
       minGrade: z.enum(['SAFE', 'REVIEW']).optional().default('REVIEW').describe('Minimum grade to return: REVIEW returns SAFE + REVIEW, SAFE returns SAFE only'),
+      offset: z.number().int().min(0).optional().default(0).describe('Zero-based index of the first finding to return (page through large scans by increasing this)'),
+      limit: z.number().int().min(1).max(MAX_PAGE_SIZE).optional().default(DEFAULT_PAGE_SIZE).describe(`Maximum findings to return in this page (1-${MAX_PAGE_SIZE})`),
       refresh: z.boolean().optional().default(false).describe('Bypass in-memory cache and force a fresh scan'),
     },
   }, async (args) => {
@@ -191,16 +194,26 @@ function createServer() {
       }, args.refresh);
       const visible = findings.filter(gradeFilter(args.minGrade));
       const summary = summarize(visible);
-      const shown = visible.slice(0, MAX_FINDINGS).map(findingSummary);
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? DEFAULT_PAGE_SIZE;
+      const page = visible.slice(offset, offset + limit);
+      const shown = page.map(findingSummary);
+      const hasMore = offset + shown.length < visible.length;
+      let note;
+      if (hasMore) {
+        note = `Showing findings ${offset + 1}-${offset + shown.length} of ${visible.length}. Call scan_repo again with offset ${offset + shown.length} for the next page.`;
+      } else if (offset >= visible.length && visible.length > 0) {
+        note = `Offset ${offset} is past the end of the ${visible.length} findings; nothing to show.`;
+      }
       const payload = {
         root,
         summary,
         total: visible.length,
         shown: shown.length,
-        truncated: visible.length > MAX_FINDINGS,
-        note: visible.length > MAX_FINDINGS
-          ? `Showing the first ${MAX_FINDINGS} of ${visible.length} findings. Run deadcode-map --json report.json for the full list.`
-          : undefined,
+        offset,
+        limit,
+        truncated: hasMore,
+        note,
         findings: shown,
       };
       return textResult(JSON.stringify(payload, null, 2));

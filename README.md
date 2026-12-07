@@ -124,13 +124,13 @@ False-positive defences, in order: a real import/call graph built from entry poi
 
 ## Measured results
 
-Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, every planted dead item is found at SAFE or REVIEW — **0% SAFE false positives on the fixtures**, enforced by `npm test` (673 tests, 672 pass, 1 skipped).
+Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, every planted dead item is found at SAFE or REVIEW — **0% SAFE false positives on the fixtures**, enforced by `npm test` (674 tests, 673 pass, 1 skipped).
 
 On real repos the SAFE count fell as the defences landed: umami went from 1,044 SAFE findings to 53, date-fns from 100 to 2, fastapi from 71 to 0. SAFE precision is hand-sampled per repo, not asserted from the count — the 38 umami SAFEs found in batch 3 were all verified true by hand.
 
 ## Use with AI tools
 
-An MCP server (stdio) exposes six tools — `scan_repo`, `explain_finding`, `prove_safe`, `fix_safe`, `get_map`, `status` — plus a `cleanup-dead-code` prompt and a `deadcode://map/{path}` resource. `fix_safe` deletes SAFE findings only and refuses unless you pass `confirm: true`.
+An MCP server (stdio) exposes six tools — `scan_repo`, `explain_finding`, `prove_safe`, `fix_safe`, `get_map`, `status` — plus a `cleanup-dead-code` prompt and a `deadcode://map/{path}` resource. `fix_safe` deletes SAFE findings only and refuses unless you pass `confirm: true`. `scan_repo` pages through findings with `offset` / `limit` (100 per page by default, max 500), so an MCP-only client can reach every finding on a large repo.
 
 ```sh
 /plugin marketplace add ashudhanda/deadcode-map

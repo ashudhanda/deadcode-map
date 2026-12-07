@@ -143,6 +143,56 @@ test('MCP: scan_repo findings match the CLI scan on the same repo', async () => 
   });
 });
 
+test('MCP: scan_repo pages through findings with offset/limit', async () => {
+  // Synthetic repo with 183 SAFE findings (3 files x 60 dead functions + 3 dead-file findings).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-mcp-paging-'));
+  for (let f = 0; f < 3; f++) {
+    let src = '';
+    for (let i = 0; i < 60; i++) src += `function dead${f}_${i}() { return ${i}; }\n`;
+    fs.writeFileSync(path.join(dir, `dead${f}.js`), src);
+  }
+  await withClient(MCP_BIN, [], async (c) => {
+    // Default page: first 100 of 183, truncated, note points at the next offset (not the CLI).
+    const first = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: dir })));
+    assert.equal(first.total, 183);
+    assert.equal(first.shown, 100);
+    assert.equal(first.offset, 0);
+    assert.equal(first.limit, 100);
+    assert.equal(first.truncated, true);
+    assert.match(first.note, /offset 100/);
+    assert.doesNotMatch(first.note, /--json/);
+    // Second page: the remaining 83, no longer truncated.
+    const second = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: dir, offset: 100 })));
+    assert.equal(second.shown, 83);
+    assert.equal(second.truncated, false);
+    assert.equal(second.note, undefined);
+    // Pages are disjoint and cover the whole set.
+    const ids = [...first.findings, ...second.findings].map((f) => f.id);
+    assert.equal(new Set(ids).size, 183);
+    // An explicit small page is the same window as the default page.
+    const small = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: dir, offset: 10, limit: 5 })));
+    assert.equal(small.shown, 5);
+    assert.equal(small.offset, 10);
+    assert.equal(small.limit, 5);
+    assert.deepEqual(small.findings.map((f) => f.id), first.findings.slice(10, 15).map((f) => f.id));
+    // A limit above the total returns everything in one page.
+    const all = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: dir, limit: 500 })));
+    assert.equal(all.shown, 183);
+    assert.equal(all.truncated, false);
+    // An offset past the end is an empty page, not an error.
+    const past = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: dir, offset: 183 })));
+    assert.equal(past.shown, 0);
+    assert.equal(past.truncated, false);
+    assert.match(past.note, /past the end/);
+    // Invalid paging args are validation errors (isError tool results, not crashes).
+    for (const bad of [{ limit: 0 }, { limit: 501 }, { offset: -1 }]) {
+      const badResult = await c.callTool('scan_repo', { path: dir, ...bad });
+      assert.equal(badResult.isError, true, JSON.stringify(bad));
+      assert.match(c.toolText(badResult), /Input validation error/);
+    }
+  });
+});
+
 test('MCP: explain_finding returns the full record with evidence and deleteDiff', async () => {
   const dir = copyFixture('js-basic');
   await withClient(MCP_BIN, [], async (c) => {
