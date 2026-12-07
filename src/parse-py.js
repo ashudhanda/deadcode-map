@@ -888,11 +888,23 @@ function parsePy(filePath, src) {
     if (!left || text(left, src) !== '__all__') continue;
     const right = childByField(assign, 'right');
     if (!right) continue;
+    // A name listed here is an EXPORT, not a use — except when it is an
+    // imported binding re-exported for downstream code (`from typing
+    // import Annotated` + `__all__ = (..., "Annotated", ...)` is a live
+    // re-export, not a dead import). The old code addRef'd every name,
+    // so a local definition listed in __all__ looked used and never got
+    // a finding at all (batch 53's §5 leftover) — it grades REVIEW as an
+    // exported-but-unimported public name, like any other top-level
+    // public definition. The entry records the string literal's own
+    // range (not the file root) and a fromAll marker so --fix can
+    // remove the name from the list when it deletes the definition.
+    const localDefs = new Set(result.definitions.map((d) => d.name));
     walk(right, (n) => {
       if (n.type !== 'string_content') return;
       const name = text(n, src);
-      result.exports.push({ name, local: name, kind: 'named', range: rangeOf(root), isDefault: false });
-      addRef(name, null, n.startIndex);
+      const strNode = n.parent && n.parent.type === 'string' ? n.parent : n;
+      result.exports.push({ name, local: name, kind: 'named', range: rangeOf(strNode), isDefault: false, fromAll: true });
+      if (!localDefs.has(name)) addRef(name, null, n.startIndex);
     });
   }
   // In Python every top-level public name is importable, so treat top-level

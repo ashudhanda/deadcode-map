@@ -600,6 +600,23 @@ function parseJsTs(filePath, src, ext) {
           }
         }
       }
+      // `exports.NAME = <rhs>` / `module.exports.NAME = <rhs>` is an
+      // export assignment, not a use of the right-hand side: without an
+      // export entry the definition never got a finding at all (the RHS
+      // bare identifier counted as a use, batch 53's §5 leftover). The
+      // local is the RHS bare identifier when there is one (an anonymous
+      // function / arrow / literal exports no local definition — the
+      // file finding covers it). The "Mark exported definitions" pass
+      // below picks these entries up like any other export.
+      const assignMatch = left && /^exports\.([A-Za-z_$][\w$]*)$/.test(text(left, src))
+        ? text(left, src).match(/^exports\.([A-Za-z_$][\w$]*)$/)
+        : left && /^module\.exports\.([A-Za-z_$][\w$]*)$/.test(text(left, src))
+          ? text(left, src).match(/^module\.exports\.([A-Za-z_$][\w$]*)$/)
+          : null;
+      if (assignMatch && right) {
+        const local = right.type === 'identifier' ? text(right, src) : null;
+        result.exports.push({ name: assignMatch[1], local, kind: 'named', range: rangeOf(node), isDefault: false });
+      }
     }
   });
 
@@ -789,6 +806,40 @@ function parseJsTs(filePath, src, ext) {
     return Boolean(left && text(left, src) === 'module.exports');
   };
 
+  // True when the property name is the left side of an
+  // `exports.NAME = ...` / `module.exports.NAME = ...` export
+  // assignment: the member name IS the export name, not a use of a
+  // local of that name — without this, a same-name export
+  // (`exports.deadFn = deadFn`) made the definition look used by its
+  // own file and it never got a finding.
+  const isExportsAssignmentName = (node) => {
+    const member = node.parent;
+    if (!member || member.type !== 'member_expression') return false;
+    if (!sameNode(childByField(member, 'property'), node)) return false;
+    const assign = member.parent;
+    if (!assign || assign.type !== 'assignment_expression') return false;
+    if (!sameNode(childByField(assign, 'left'), member)) return false;
+    const t = text(childByField(assign, 'left'), src);
+    return /^exports\.[A-Za-z_$][\w$]*$/.test(t) || /^module\.exports\.[A-Za-z_$][\w$]*$/.test(t);
+  };
+
+  // True when the identifier is the right-hand side of an
+  // `exports.NAME = <rhs>` / `module.exports.NAME = <rhs>` export
+  // assignment: the RHS is the exported value, not a use of the local
+  // binding — same rule as isModuleExportsPairValue above, and as the
+  // `export default foo;` branch below (re-exporting an IMPORTED
+  // binding still counts as a use of the import, so the caller checks
+  // importLocals before skipping).
+  const isExportsAssignmentValue = (node) => {
+    const assign = node.parent;
+    if (!assign || assign.type !== 'assignment_expression') return false;
+    if (!sameNode(childByField(assign, 'right'), node)) return false;
+    const left = childByField(assign, 'left');
+    if (!left) return false;
+    const t = text(left, src);
+    return /^exports\.[A-Za-z_$][\w$]*$/.test(t) || /^module\.exports\.[A-Za-z_$][\w$]*$/.test(t);
+  };
+
   const isDefinitionSite = (node) => {
     const p = node.parent;
     if (!p) return false;
@@ -822,6 +873,12 @@ function parseJsTs(filePath, src, ext) {
         // `module.exports = { dead: deadFn }` — the value is the export,
         // not a use of the local binding. (The shorthand `{ dead }`
         // form is handled in the shorthand_property_identifier branch.)
+      } else if (isExportsAssignmentValue(node)) {
+        // `exports.dead = deadFn` — the RHS is the exported value, not
+        // a use of the local binding. Re-exporting an IMPORTED binding
+        // still counts as a use of the import, like `export default foo`
+        // above, so the re-export keeps the import live.
+        if (importLocals.has(text(node, src))) addRef(text(node, src), node);
       } else if (!isDefinitionSite(node)) addBareRef(text(node, src), node);
       else if (node.parent && node.parent.type === 'export_specifier'
         && sameNode(childByField(node.parent, 'name'), node)
@@ -852,8 +909,10 @@ function parseJsTs(filePath, src, ext) {
       // not a use: without this, every method looked used by its own
       // declaration line and methods never got findings at all (e.g. a
       // class's neverCalled() was invisible). Object-literal keys and
-      // member-access names still count as references.
-      if (!isPropertyDefinitionSite(node)) addRef(text(node, src), node);
+      // member-access names still count as references. The member name
+      // on the left of an `exports.NAME = ...` assignment is an export
+      // name, not a use either (isExportsAssignmentName above).
+      if (!isPropertyDefinitionSite(node) && !isExportsAssignmentName(node)) addRef(text(node, src), node);
     } else if (node.type === 'jsx_identifier' || node.type === 'jsx_namespace_name') {
       addBareRef(text(node, src), node);
     } else if (node.type === 'comment') {
@@ -874,10 +933,14 @@ function parseJsTs(filePath, src, ext) {
     } else if (node.type === 'shorthand_property_identifier') {
       // { graph, findings } in an object literal IS a use of those variables.
       // Except in `module.exports = { foo }`, where it is an export, not a use.
+      // The left side must be exactly `module.exports` (the exports object
+      // itself): `exports.foo = { bar }` / `module.exports.foo = { bar }`
+      // export an OBJECT whose shorthand property IS a use of the local
+      // bar — the old `/^exports\./` prefix match wrongly excluded it.
       const obj = node.parent;
       const assign = obj && obj.parent;
       const isModuleExports = assign && assign.type === 'assignment_expression'
-        && (() => { const left = childByField(assign, 'left'); return left && /^module\.exports|^exports\./.test(text(left, src)); })();
+        && (() => { const left = childByField(assign, 'left'); return left && text(left, src) === 'module.exports'; })();
       if (!isModuleExports) addBareRef(text(node, src), node);
     } else if (node.type === 'string' || node.type === 'template_string') {
       result.strings.push(text(node, src));

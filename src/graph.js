@@ -1122,6 +1122,22 @@ function analyze(root, discovery, opts) {
 
   // --- per-symbol usage ---
   // usage: Map<file, Map<symbolName, { importedBy:Set, calledIn:Set, stringIn:Set, sameFile:boolean }>>
+  // Export-name -> local-name aliases per file, from the parsers' export
+  // entries (`export { liveFn as live }`, `module.exports = { live:
+  // liveFn }`, `exports.live = liveFn`): an importer names the EXPORT
+  // name, but symbolUsage is keyed by the LOCAL definition name, so
+  // without this map an aliased live export graded REVIEW "exported but
+  // never imported" even while imported (batch 66 probe: pair.js
+  // liveFn). Same-name exports need no entry — the name already matches.
+  const exportAliases = new Map(); // file -> Map<exportedName, localName>
+  for (const [f, info] of files) {
+    if (!info.parsed) continue;
+    for (const e of info.parsed.exports || []) {
+      if (e.reExport || !e.name || !e.local || e.name === e.local) continue;
+      if (!exportAliases.has(f)) exportAliases.set(f, new Map());
+      exportAliases.get(f).set(e.name, e.local);
+    }
+  }
   const symbolUsage = new Map();
   for (const [f, info] of files) {
     if (!info.parsed) continue;
@@ -1170,6 +1186,11 @@ function analyze(root, discovery, opts) {
           if (!isSelfImport) for (const u of targetMap.values()) u.importedBy.add(f);
         } else if (targetMap.has(n.imported)) {
           if (!isSelfImport) targetMap.get(n.imported).importedBy.add(f);
+        } else if (!isSelfImport && exportAliases.get(e.target)?.has(n.imported)
+          && targetMap.has(exportAliases.get(e.target).get(n.imported))) {
+          // Aliased export: the importer names the export (`live`), the
+          // definition is the local (`liveFn`) — credit the local.
+          targetMap.get(exportAliases.get(e.target).get(n.imported)).importedBy.add(f);
         } else if (n.imported === 'default') {
           if (!isSelfImport) for (const [name, u] of targetMap) {
             const def = files.get(e.target).parsed.definitions.find((d) => d.name === name);
@@ -1208,6 +1229,13 @@ function analyze(root, discovery, opts) {
         const isMemberUse = (name) => memberNames.has(name) || memberCalled(name);
         for (const [name, u] of targetMap) {
           if (isMemberUse(name)) u.importedBy.add(f);
+        }
+        // Aliased exports under member use (`mod.live()` where the file
+        // exports `live` for local `liveFn`): the member name is the
+        // export name, the usage key is the local — credit through the
+        // alias map, same as the named-import branch above.
+        for (const [exported, local] of exportAliases.get(e.target) || []) {
+          if (targetMap.has(local) && isMemberUse(exported)) targetMap.get(local).importedBy.add(f);
         }
         // Re-exported modules: an importer that reaches a package
         // through its __init__ (`import typer`, `from typer import

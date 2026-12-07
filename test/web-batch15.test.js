@@ -85,6 +85,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { scan } = require('../src/index');
+const os = require('os');
 const { analyzeFiles, parsePy } = require('../docs/analyzer');
 
 const ROOT = path.join(__dirname, '..');
@@ -850,4 +851,79 @@ test('batch65: known web gap — the CLI keeps Ember addon modules, the web fals
     'web: the addon app/ re-export has no finding');
   assert.equal(cli.find((f) => f.file.endsWith('ember-addon/app/components/my-widget.js')), undefined,
     'CLI: the addon app/ re-export has no finding');
+});
+
+// --- Batch 66: known web gap — the CLI records exports.X assignments and __all__ exports, the web does not ---
+
+test('batch66: known web gap — the CLI grades exports.X / __all__ exports REVIEW, the web leaves them invisible', () => {
+  // Batch 66 (CLI-only): src/parse-js.js records `exports.NAME = ...`
+  // / `module.exports.NAME = ...` as export entries and no longer
+  // counts the RHS (or the left member name) as a use, and
+  // src/parse-py.js no longer addRefs a local definition listed in
+  // `__all__` — so the definitions grade REVIEW as exported-but-
+  // unimported. The web analyzer records no export entry for either
+  // shape and counts the assignment RHS / __all__ string as a use,
+  // so the same definitions get no finding at all there. Web work is
+  // deprioritized (1 Dec 2026); port when web focus resumes (record
+  // exports.X assignments in the web JS parser and stop counting
+  // __all__ strings as uses of local definitions in parsePy).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-web66-'));
+  const write = (rel, content) => {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  };
+  write('package.json', '{"name": "probe", "version": "1.0.0", "type": "commonjs", "main": "index.js"}\n');
+  write('mixed.js',
+    'function deadFn() { return 1; }\n'
+    + 'exports.deadFn = deadFn;\n'
+    + 'function liveFn() { return 2; }\n'
+    + 'module.exports.liveFn = liveFn;\n'
+    + 'function aliasedLive() { return 3; }\n'
+    + 'exports.aliased = aliasedLive;\n');
+  write('index.js', "const mod = require('./mixed.js');\nconsole.log(mod.liveFn(), mod.aliased());\n");
+  write('py/mod.py',
+    'def dead_fn():\n'
+    + '    return 1\n'
+    + '\n'
+    + 'def live_fn():\n'
+    + '    return 2\n'
+    + '\n'
+    + 'def aliased_fn():\n'
+    + '    return 3\n'
+    + '\n'
+    + '__all__ = ["dead_fn", "live_fn", "aliased_fn"]\n');
+  write('py/__main__.py', 'from mod import live_fn\nprint(live_fn())\n');
+  write('py/reexport.py', 'from typing import Annotated\n\n__all__ = ["Annotated"]\n');
+  const files = [];
+  (function walk(d) {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) walk(full);
+      else files.push({ path: path.relative(dir, full).split(path.sep).join('/'), content: fs.readFileSync(full, 'utf8') });
+    }
+  })(dir);
+  const web = analyzeFiles(files).findings;
+  const cli = scan(dir).findings;
+  // (1) The batch-66 shapes: CLI REVIEW, web invisible.
+  assert.ok(bySymbol(cli, 'mixed.js', 'deadFn', 'REVIEW'), 'CLI: deadFn REVIEW via the exports.X entry');
+  assert.equal(bySymbol(web, 'mixed.js', 'deadFn'), undefined, 'web: deadFn still invisible (no exports.X entry)');
+  for (const symbol of ['dead_fn', 'aliased_fn']) {
+    assert.ok(bySymbol(cli, 'py/mod.py', symbol, 'REVIEW'), `CLI: ${symbol} REVIEW via the __all__ entry`);
+    assert.equal(bySymbol(web, 'py/mod.py', symbol), undefined, `web: ${symbol} still invisible (__all__ string counts as a use)`);
+  }
+  // (2) Agreement: the live exports stay live on both sides.
+  for (const [file, symbol] of [['mixed.js', 'liveFn'], ['mixed.js', 'aliasedLive'], ['py/mod.py', 'live_fn']]) {
+    assert.equal(bySymbol(web, file, symbol), undefined, `web: ${symbol} has no finding`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${symbol} has no finding`);
+  }
+  assert.equal(bySymbol(web, 'py/reexport.py', 'Annotated'), undefined, 'web: the __all__ re-export import stays live');
+  assert.equal(bySymbol(cli, 'py/reexport.py', 'Annotated'), undefined, 'CLI: the __all__ re-export import stays live');
+  // (3) Agreement: the re-export module's file finding and the __all__ KEEP.
+  assert.ok(web.find((f) => f.file.endsWith('py/reexport.py') && f.category === 'file' && f.grade === 'SAFE'),
+    'web: reexport.py still surfaces as a SAFE file');
+  assert.ok(cli.find((f) => f.file.endsWith('py/reexport.py') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: reexport.py still surfaces as a SAFE file');
+  assert.ok(bySymbol(web, 'py/mod.py', '__all__', 'KEEP'), 'web: __all__ KEEP');
+  assert.ok(bySymbol(cli, 'py/mod.py', '__all__', 'KEEP'), 'CLI: __all__ KEEP');
 });

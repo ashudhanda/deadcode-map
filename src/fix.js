@@ -219,7 +219,7 @@ function exportDeletionFor(def, info, src, slated) {
   const extra = [];
   for (const e of entries) {
     const text = src.slice(e.range.startIndex, e.range.endIndex);
-    if (/^module\.exports\b/.test(text)) {
+    if (/^module\.exports\s*=\s*\{/.test(text)) {
       // `module.exports = { dead, live }`: remove just the property.
       const open = text.indexOf('{');
       if (open === -1) return { statement: null, extra: [], skip: `could not locate ${def.name} in the module.exports object — remove it by hand`, subsumesDef: false };
@@ -229,6 +229,21 @@ function exportDeletionFor(def, info, src, slated) {
       if (!hit) return { statement: null, extra: [], skip: `could not locate ${def.name} in the module.exports object — remove it by hand`, subsumesDef: false };
       extra.push(hit);
       continue;
+    }
+    if (/^(?:module\.exports|exports)\.[A-Za-z_$][\w$]*\s*=/.test(text)) {
+      // `exports.dead = deadFn` / `module.exports.dead = deadFn`: the
+      // whole statement exports only this definition — delete it with
+      // the definition. Refuse when the assignment shares its line
+      // with other code (a comma sequence, a one-line `if`), where
+      // deleting to end-of-line would eat live code.
+      const lineStart = src.lastIndexOf('\n', e.range.startIndex - 1) + 1;
+      const prefix = src.slice(lineStart, e.range.startIndex);
+      const lineEnd = src.indexOf('\n', e.range.endIndex);
+      const rest = src.slice(e.range.endIndex, lineEnd === -1 ? src.length : lineEnd).replace(/^;/, '');
+      if (!/^\s*$/.test(prefix) || !/^\s*$/.test(rest)) {
+        return { statement: null, extra: [], skip: `could not remove the ${def.name} export assignment safely — it shares its line with other code; remove it by hand`, subsumesDef: false };
+      }
+      return { statement: [e.range.startIndex, expandToLineEnd(src, e.range.endIndex)], extra, skip: null, subsumesDef: false };
     }
     if (/^\s*export\s*\{/.test(text)) {
       // `export { dead, live }`: remove just the specifier.
@@ -302,7 +317,13 @@ function unlinkGuard(rel, abs, info, allFindings, unlinkCandidates, graph, root,
   if (usage) {
     for (const e of parsed.exports || []) {
       if (e.reExport) continue;
-      const key = e.isDefault ? e.local : e.name;
+      // Look the usage up by the LOCAL name: usage is keyed by
+      // definition name, while an aliased export (`exports.live =
+      // liveFn`, `export { liveFn as live }`) is named differently.
+      // The old key (the export name) missed live aliased exports, so
+      // the guard could let --fix unlink a file whose aliased export
+      // is still imported.
+      const key = e.local || e.name;
       const u = usage.get(key);
       if (!u || !u.importedBy) continue;
       for (const importer of u.importedBy) {
@@ -688,6 +709,18 @@ function applyFix(root, graph, findings, opts) {
         // Fall through: the definition itself is deleted by the normal
         // path below (the export statement / list entry / property is
         // already slated for removal above).
+      }
+
+      // Python __all__: a deleted definition listed in the module's
+      // __all__ must leave the list too, or the module exports a name
+      // that no longer exists. Remove just the string chunk; when it
+      // is the last entry, leave an empty `__all__ = []` — deleting
+      // the statement would change `import *` to import every public
+      // name instead of none.
+      if (info.language === 'py') {
+        for (const e of info.parsed.exports || []) {
+          if (e.fromAll && e.local === def.name) ranges.push(commaRange(e.range.startIndex, e.range.endIndex));
+        }
       }
 
       if (def.isParameter || def.multiDeclarator || def.chainAssignment) {
