@@ -742,6 +742,50 @@ function setupHasName(file, text) {
   return /\[metadata\][\s\S]*?^\s*name\s*=\s*\S/m.test(text);
 }
 
+/**
+ * Cross-package Python imports (batch 68): the workspace-package
+ * index — top-level package name -> absolute package directory — for
+ * packages a manifest provides that the importing file cannot reach
+ * through its own ancestors (a sibling package in the same repo:
+ * `pydantic/` importing `pydantic_core` from `pydantic-core/`).
+ * The Python analogue of the JS workspace self-ref in graph.js
+ * loadWorkspacePackages, tried only after the ancestor walk fails.
+ *
+ * A package counts as provided when a directory holding an
+ * `__init__.py` sits directly under one of a manifest's import
+ * roots: the flat manifest dir, a config-declared package dir
+ * (batch 67 `pyPackageDirs`), or `src/`. A bare `python/` or `lib/`
+ * dir with no declaration provides nothing — the config is the
+ * authority, never a directory-name guess. Namespace packages
+ * (no `__init__.py`) and lone top-level `.py` modules are not
+ * indexed: the measured gap is packages only, and indexing a lone
+ * module would let a stray `conftest.py` or `setup.py` shadow a real
+ * package. A name provided by two manifests resolves to the first
+ * in sorted manifest-dir order (a repo error, same as the JS
+ * workspace's first-manifest-wins); the ancestor walk in
+ * resolvePyModule always wins over the index, so a nearer
+ * manifest's same-named package is never shadowed by it.
+ */
+function buildPyWorkspacePackages(allFiles, manifestDirs, pyPackageDirs) {
+  const index = new Map();
+  const initDirs = [...new Set(
+    (allFiles || []).filter((f) => path.basename(f) === '__init__.py').map((f) => path.dirname(f)),
+  )].sort();
+  for (const mdir of [...(manifestDirs || [])].sort()) {
+    const roots = [mdir];
+    for (const r of (pyPackageDirs && pyPackageDirs.get(mdir)) || []) roots.push(path.join(mdir, r));
+    roots.push(path.join(mdir, 'src'));
+    for (const rootDir of roots) {
+      for (const pkgDir of initDirs) {
+        if (path.dirname(pkgDir) !== rootDir) continue;
+        const name = path.basename(pkgDir);
+        if (!index.has(name)) index.set(name, pkgDir);
+      }
+    }
+  }
+  return index;
+}
+
 function discover(root, opts) {
   const absRoot = path.resolve(root);
   const includeFixtures = Boolean(opts && opts.includeFixtures);
@@ -864,6 +908,10 @@ function discover(root, opts) {
   // resolves from its own package root, not only from the scan root.
   const manifestDirs = new Set([...jsManifests.keys(), ...pyManifests.keys(), ...manageDirs]);
 
+  // Cross-package Python imports (batch 68): the workspace-package
+  // index, built from the walk above — no extra filesystem reads.
+  const pyWorkspacePackages = buildPyWorkspacePackages(allFiles, manifestDirs, pyPackageDirs);
+
   const kindCache = new Map();
   function fileKind(abs) {
     if (kindCache.has(abs)) return kindCache.get(abs);
@@ -944,7 +992,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -974,4 +1022,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages };

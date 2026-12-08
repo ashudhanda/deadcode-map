@@ -344,8 +344,17 @@ function resolvePyRelative(fromFile, source, names, level, existingFiles, files)
  * declared dir is tried — an undeclared `python/` or `lib/` dir is
  * not an import root, so a wrong-package shadow can only come from a
  * config the project itself wrote.
+ *
+ * Finally, a cross-package import (batch 68): the top-level package
+ * may be provided by a manifest that is not an ancestor of the
+ * importing file — a sibling package in the same repo (`pydantic/`
+ * importing `pydantic_core` from `pydantic-core/python/`). discover.js
+ * builds that workspace-package index (`pyWorkspacePackages`, top
+ * segment -> package dir) from every manifest's import roots, and it
+ * is tried only after the whole ancestor walk fails, so a nearer
+ * manifest's own package always wins over a sibling's.
  */
-function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs, pyPackageDirs) {
+function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs, pyPackageDirs, pyWorkspacePackages) {
   const parts = source.split('.');
   const dirs = [];
   const addDir = (dir) => { if (dir && !dirs.includes(dir)) dirs.push(dir); };
@@ -369,6 +378,16 @@ function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs, py
       for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
         if (existingFiles.has(cand)) return cand;
       }
+    }
+  }
+  // Cross-package import (batch 68): the top-level package is provided
+  // by a manifest that is not an ancestor of the importing file. The
+  // index maps the top segment to its package dir, so the rest of the
+  // dotted path resolves under it exactly like a flat package.
+  if (pyWorkspacePackages && pyWorkspacePackages.has(parts[0])) {
+    const base = path.join(pyWorkspacePackages.get(parts[0]), ...parts.slice(1));
+    for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
+      if (existingFiles.has(cand)) return cand;
     }
   }
   return null;
@@ -622,7 +641,7 @@ function analyze(root, discovery, opts) {
         // argument may be relative (library callers), and a relative
         // root would make the boundary walk below match nothing — and
         // the old root fallback silently missed for the same reason.
-        target = resolvePyModule(f, imp.source, existingFiles, discovery.root || root, discovery.manifestDirs, discovery.pyPackageDirs);
+        target = resolvePyModule(f, imp.source, existingFiles, discovery.root || root, discovery.manifestDirs, discovery.pyPackageDirs, discovery.pyWorkspacePackages);
         if (!target) {
           if (!externalDeps.has(imp.source)) externalDeps.set(imp.source, new Set());
           externalDeps.get(imp.source).add(f);

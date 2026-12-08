@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (860 findings,
-48 SAFE / 606 REVIEW / 206 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (869 findings,
+48 SAFE / 612 REVIEW / 209 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -101,6 +101,7 @@ SAFEs read REVIEW for the same string-mention reason
 addon modules (dead-widget.js, dead-util.js, deadHelperInLiveFile)
 grade KEEP in both scans — the gate's hiding cost, recorded in the
 batch log.
+Batch 68: the py-workspace-imports fixture (`fixtures/py-workspace-imports/`, a monorepo root with a maturin `core-lib` package, an `app` package importing it, duplicate-name `dup-a` / `dup-b` packages providing `shared`, and a no-config `plain` package with an undeclared `python/` dir) reports 9 findings standalone, 0 SAFE / 6 REVIEW / 3 KEEP. In the whole-repo scan it adds +6 REVIEW / +3 KEEP with SAFE unchanged: all 9 standalone findings appear with identical grades (the fixture's live cross-package imports resolve in both scans).
 Batch 67: the py-package-dirs fixture (`fixtures/py-package-dirs/`, one
 sub-app per config-declared Python package dir — maturin `python-source`,
 setuptools `packages.find where` / `package-dir`, hatch `packages`,

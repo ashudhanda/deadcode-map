@@ -965,3 +965,45 @@ test('batch67: known web gap — the CLI resolves config-declared Python package
   assert.ok(cli.find((f) => f.file.endsWith('maturin-app/python/mypkg/dead.py') && f.category === 'file'),
     'CLI: maturin dead.py surfaces as a dead file');
 });
+
+// --- Batch 68: known web gap — the CLI resolves cross-package Python imports through the workspace-package index, the web does not ---
+
+test('batch68: known web gap — the CLI resolves cross-package Python imports (sibling package), the web does not', () => {
+  // Batch 68 (CLI-only): src/discover.js builds a workspace-package
+  // index (top-level package name -> package dir, from every
+  // manifest's import roots) and src/graph.js resolvePyModule tries
+  // it after the ancestor-manifest walk fails, so `from corelib
+  // import live_fn` in app/main.py resolves to
+  // core-lib/python/corelib/__init__.py. The web analyzer's
+  // resolvePyModule tries only the importing file's directory and
+  // the scan root, so it never resolves the import — and its Python
+  // model grades an unimported export REVIEW either way, so it
+  // cannot distinguish the imported core.py from the dead dead.py at
+  // all. Web work is deprioritized (1 Dec 2026); port when web focus
+  // resumes (teach docs/analyzer.js resolvePyModule the same
+  // workspace-package index the CLI builds in src/discover.js
+  // buildPyWorkspacePackages).
+  const web = webFindings('py-workspace-imports');
+  const cli = cliFindings('py-workspace-imports');
+  // The web grades the cross-package live functions exactly like the
+  // dead controls (both unimported exports in its model); the CLI
+  // reports nothing for them.
+  for (const [file, symbol] of [
+    ['core-lib/python/corelib/core.py', 'core_fn'],
+    ['dup-a/shared/__init__.py', 'a_fn'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${symbol} still REVIEW (cross-package import unresolved)`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${symbol} has no finding`);
+  }
+  // The web cannot distinguish the imported file from the dead one:
+  // core.py gets a file finding on the web and none on the CLI, while
+  // the dead controls agree (b_fn and ghost_helper REVIEW on both).
+  assert.ok(web.find((f) => f.file.endsWith('core-lib/python/corelib/core.py') && f.category === 'file'),
+    'web: corelib core.py still has a file finding');
+  assert.equal(cli.find((f) => f.file.endsWith('core-lib/python/corelib/core.py') && f.category === 'file'), undefined,
+    'CLI: corelib core.py has no file finding');
+  assert.ok(bySymbol(web, 'dup-b/shared/__init__.py', 'b_fn', 'REVIEW'), 'web: dup-b b_fn still REVIEW');
+  assert.ok(bySymbol(cli, 'dup-b/shared/__init__.py', 'b_fn', 'REVIEW'), 'CLI: dup-b b_fn still REVIEW');
+  assert.ok(bySymbol(web, 'plain/python/ghostpkg/__init__.py', 'ghost_helper', 'REVIEW'), 'web: ghost_helper still REVIEW');
+  assert.ok(bySymbol(cli, 'plain/python/ghostpkg/__init__.py', 'ghost_helper', 'REVIEW'), 'CLI: ghost_helper still REVIEW');
+});

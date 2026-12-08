@@ -1,0 +1,7 @@
+[project]
+name = "core-lib"
+version = "0.1.0"
+
+[tool.maturin]
+python-source = "python"
+module-name = "corelib._corelib"
