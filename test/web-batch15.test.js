@@ -1059,3 +1059,63 @@ test('batch69: known web gap — the CLI resolves workspace subpath imports thro
   assert.equal(cli.find((f) => f.file.endsWith('my-addon/addon-main.cjs') && f.category === 'file'), undefined,
     'CLI: my-addon-v2 addon-main.cjs has no file finding');
 });
+
+// --- Batch 70: known web gap — the CLI credits constructors through barrel re-exports, the web does not ---
+
+test('batch70: known web gap — the CLI credits constructors called through a barrel re-export, the web still REVIEWs them', () => {
+  // Batch 70 (CLI-only): src/graph.js creditCtorThrough follows a
+  // barrel's re-export edges to the file that defines the class, so
+  // `new Cart2()` / `new Plain2()` / `new CjsOnly()` through a barrel
+  // credit the constructor. The web analyzer has no barrel
+  // follow-through for constructor calls (and no barrel import credit
+  // for the classes themselves), so on fixtures/ctor-barrel/ it still
+  // REVIEWs the constructors the CLI now clears — and the classes
+  // whose only importer is the barrel. Web work is deprioritized
+  // (1 Dec 2026); port when web focus resumes (teach docs/analyzer.js
+  // the same re-export follow-through the CLI does in src/graph.js).
+  const web = webFindings('ctor-barrel');
+  const cli = cliFindings('ctor-barrel');
+  // (1) Constructors the web still REVIEWs; the CLI has no finding.
+  for (const [file, symbol] of [
+    ['lib/cart.js', 'constructor'],
+    ['lib/plain.js', 'constructor'],
+    ['lib/cjsonly.js', 'constructor'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${file} ${symbol} still REVIEW (no barrel follow-through)`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${file} ${symbol} is called via the barrel — no finding`);
+  }
+  // The classes themselves: the web still REVIEWs them as unimported
+  // (its general missing-barrel-import-credit gap, same shape as the
+  // batch-69 web gap); the CLI clears them via the barrel edge.
+  for (const [file, symbol] of [
+    ['lib/plain.js', 'Plain'],
+    ['lib/cjsonly.js', 'CjsOnly'],
+    ['lib/dead.js', 'Dead'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${file} ${symbol} still REVIEW (barrel import unresolved)`);
+  }
+  assert.equal(bySymbol(cli, 'lib/plain.js', 'Plain'), undefined, 'CLI: Plain is imported via the barrel — no finding');
+  assert.equal(bySymbol(cli, 'lib/cjsonly.js', 'CjsOnly'), undefined, 'CLI: CjsOnly is imported via the barrel — no finding');
+  assert.equal(bySymbol(cli, 'lib/dead.js', 'Dead'), undefined, 'CLI: Dead is re-exported by the barrel — no finding');
+  // (2) Agreement: the planted dead constructor and the precision
+  // negative stay REVIEW on both sides.
+  for (const [file, symbol] of [
+    ['lib/dead.js', 'constructor'],
+    ['lib/mixed2.js', 'constructor'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${file} ${symbol} REVIEW`);
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW`);
+  }
+  assert.ok(bySymbol(web, 'lib/mixed2.js', 'Other2', 'REVIEW'), 'web: Other2 REVIEW');
+  assert.ok(bySymbol(cli, 'lib/mixed2.js', 'Other2', 'REVIEW'), 'CLI: Other2 REVIEW');
+  // (3) Agreement: the constructors both analyzers already credit
+  // (namespace / star blanket credits) have no finding either side.
+  for (const [file, symbol] of [
+    ['lib/badge.js', 'constructor'],
+    ['lib/star.js', 'constructor'],
+    ['lib/mixed.js', 'constructor'],
+  ]) {
+    assert.equal(bySymbol(web, file, symbol), undefined, `web: ${file} ${symbol} has no finding`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${file} ${symbol} has no finding`);
+  }
+});

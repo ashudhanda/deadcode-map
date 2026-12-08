@@ -1248,6 +1248,53 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // Constructor calls through a barrel re-export (batch 70): `new
+  // Badge2()` where Badge2 is imported from a barrel that re-exports
+  // the class (`export { default as Badge } from './badge.js'`) must
+  // credit the class file's `constructor`, not the barrel's (which has
+  // none). Follow the barrel's re-export edges to the file that
+  // defines the class, translating the name at each hop (the
+  // barrel-visible name is the re-export's local; the name in the
+  // next file is its imported name). The class check keeps it
+  // precise: a barrel that re-exports a plain function under a
+  // class-like name must not credit a co-located class's constructor
+  // (probe: mixed.js exports helperFn and class Other; `new
+  // Widget()` constructs the function, never Other). A star
+  // re-export provides every named export under its own name, never
+  // the default; `export * as ns` provides only the namespace object
+  // itself, which is never a class, so it is not followed. Chained
+  // barrels recurse (visited set breaks cycles). Known limit: an
+  // anonymous default class (`export default class { ... }`) has no
+  // class definition to match, so its constructor through a barrel
+  // stays REVIEW — the conservative direction, never a wrong credit.
+  const creditCtorThrough = (file, exportName, caller, seen = new Set()) => {
+    if (!file || seen.has(file)) return;
+    seen.add(file);
+    const info = files.get(file);
+    if (!info || !info.parsed) return;
+    // The class must be an export of this file: a namespace member
+    // (`ns.Badge`) only exists for exported names, so an unexported
+    // same-named class must not take the credit.
+    const isClass = (info.parsed.definitions || []).some((d) => d.kind === 'class' && d.exported
+      && (d.name === exportName || (exportName === 'default' && d.isDefault)));
+    if (isClass) {
+      const map = symbolUsage.get(file);
+      if (map && map.has('constructor')) map.get('constructor').calledIn.add(caller);
+      return;
+    }
+    for (const re of importsByFile.get(file) || []) {
+      if (!re.reExport) continue;
+      for (const rn of re.names || []) {
+        if (rn.imported === '*') {
+          if (rn.local !== '*' || exportName === 'default') continue;
+          creditCtorThrough(re.target, exportName, caller, seen);
+        } else if (rn.local === exportName) {
+          creditCtorThrough(re.target, rn.imported, caller, seen);
+        }
+      }
+    }
+  };
+
   // Cross-file: importers of a file that name a symbol.
   for (const [f, edges] of importsByFile) {
     for (const e of edges) {
@@ -1358,9 +1405,34 @@ function analyze(root, discovery, opts) {
       for (const call of importerInfo.parsed.calls || []) {
         if (call.name !== 'constructor' || !call.forClass) continue;
         for (const e of edges) {
-          if (!(e.names || []).some((n) => n.local === call.forClass || n.imported === call.forClass)) continue;
-          const targetMap = symbolUsage.get(e.target);
-          if (targetMap && targetMap.has('constructor')) targetMap.get('constructor').calledIn.add(f);
+          // Direct import: the binding is the constructed class. The
+          // credit stays unconditional here (as before): the target
+          // may define an anonymous default class, which has no class
+          // definition to match, and tightening this branch would
+          // lose that credit.
+          const direct = (e.names || []).find((n) => n.local === call.forClass || n.imported === call.forClass);
+          if (direct) {
+            const targetMap = symbolUsage.get(e.target);
+            if (targetMap && targetMap.has('constructor')) targetMap.get('constructor').calledIn.add(f);
+            // The target may be a barrel: follow its re-export of the
+            // name the consumer imported (an alias renames the class,
+            // so the barrel-visible name is the imported name, not
+            // the local one).
+            creditCtorThrough(e.target, direct.imported, f);
+          }
+          // Namespace member: `new ns.Badge()` — the class is an
+          // export of the imported namespace, so the constructed name
+          // is the export name to follow through the target (which
+          // may itself be a barrel). JS only: Java on-demand imports
+          // (`import com.foo.*`) use the same namespace record shape
+          // but are bare-name construction, a separate question —
+          // the old code credited nothing there, and this batch
+          // keeps it that way.
+          if (importerInfo.language !== 'js') continue;
+          for (const n of e.names || []) {
+            if (n.kind !== 'namespace') continue;
+            creditCtorThrough(e.target, call.forClass, f);
+          }
         }
       }
     }

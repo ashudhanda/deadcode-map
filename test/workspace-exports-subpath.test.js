@@ -76,9 +76,9 @@ test('workspace-exports-subpath: exportsMapCoversSubpath matches exact and wildc
 
 test('workspace-exports-subpath: subpath imports resolve to src/, dead code still surfaces (batch 69)', () => {
   const f = findingsFor('workspace-exports-subpath');
-  assert.equal(f.length, 47, 'fixture reports 47 findings');
+  assert.equal(f.length, 45, 'fixture reports 45 findings (47 at batch 69; batch 70 credits the 2 barrel constructors)');
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 1, '1 SAFE finding (the no-exports control file)');
-  assert.equal(f.filter((x) => x.grade === 'REVIEW').length, 43, '43 REVIEW findings');
+  assert.equal(f.filter((x) => x.grade === 'REVIEW').length, 41, '41 REVIEW findings (43 at batch 69; batch 70 credits the 2 barrel constructors)');
   assert.equal(f.filter((x) => x.grade === 'KEEP').length, 3, '3 KEEP findings (the test-app Ember files)');
   // The subpath imports resolve: the live modules gain an importer
   // from the test-app route and lose their "no importers" file
@@ -115,15 +115,16 @@ test('workspace-exports-subpath: subpath imports resolve to src/, dead code stil
   }
   // The bare-name re-export variant is untouched by this batch: its
   // src/index.js still resolves the bare import, and its modules grade
-  // exactly as they did at batch-67 HEAD (13 findings). One pinned
-  // pre-existing gap: the constructor call through the barrel
-  // re-export (`new Badge2(1)`) does NOT credit the constructor —
-  // my-addon2-v2 badge.js keeps its constructor REVIEW while the direct
-  // default import above loses it. That is a follow-up (measure the
-  // constructor-call channel through aliased re-exports), not this fix.
+  // exactly as they did at batch-67 HEAD (13 findings).
   assert.equal(byCategory(f, 'my-addon2/src/index.js', 'file'), undefined, 'my-addon2-v2 src/index.js is imported by bare name — no file finding');
   assert.equal(bySymbol(f, 'my-addon2/src/components/badge.js', 'Badge'), undefined, 'my-addon2-v2 Badge is imported via the barrel — no finding');
-  assert.equal(bySymbol(f, 'my-addon2/src/components/badge.js', 'constructor').grade, 'REVIEW', 'my-addon2-v2 Badge constructor stays REVIEW — barrel re-export does not credit constructor calls (pre-existing gap, follow-up)');
+  // Batch 70 closes the pinned gap below: the constructor call
+  // through the barrel re-export (`new Badge2(1)`) now credits the
+  // constructor (graph.js creditCtorThrough), so it has no finding.
+  // The old pinned assertion (constructor REVIEW) is replaced, not
+  // deleted — the gap it pinned is the batch-70 fix.
+  assert.equal(bySymbol(f, 'my-addon2/src/components/badge.js', 'constructor'), undefined, 'my-addon2-v2 Badge constructor is called via the barrel — no finding (batch 70)');
+  assert.equal(bySymbol(f, 'my-addon2/src/services/cart.js', 'constructor'), undefined, 'my-addon2-v2 CartService constructor is called via the barrel — no finding (batch 70)');
   assert.equal(bySymbol(f, 'my-addon2/src/utils/format-date.js', 'deadFormatHelper').grade, 'REVIEW', 'my-addon2-v2 deadFormatHelper stays REVIEW');
   // Flat-wins control: the flat file takes the import, the src/ file
   // with the same module path stays unimported.
