@@ -1133,15 +1133,27 @@ test('batch71: known web gap — the CLI follows imports out of .gjs/.gts compon
   // symbols. Web work is deprioritized (1 Dec 2026); port when web
   // focus resumes (teach docs/analyzer.js the same template-tag
   // import salvage, or at least the .gjs/.gts file shape).
+  //
+  // Batch 72 update: the CLI now fully parses template-bearing files
+  // (the transform in parse-gjs.js), so dead components surface on
+  // the CLI and the plain-package cascade applies — widget.gjs is
+  // itself dead (unimported in a plain package), so its only
+  // importee helper.js loses its only live importer and the CLI
+  // grades it file SAFE too. The web's helper.js file SAFE is still
+  // a false positive (no .gjs parsing at all: the web never sees
+  // the import edge); the CLI's is the honest cascade (the edge
+  // exists — asserted in test/gjs-template-tag.test.js). The live
+  // proof on the CLI is now the addon/app modules below.
   const web = webFindings('gjs-template-tag');
   const cli = cliFindings('gjs-template-tag');
   // (1) Live module imported only from a component: the web false-SAFEs
-  // its file (a --fix on the web's report would delete live code);
-  // the CLI has no finding for it at all.
+  // its file (a --fix on the web's report would delete live code).
+  // The CLI grades it file SAFE only through the cascade: its only
+  // importer, widget.gjs, is itself dead in this plain package.
   assert.ok(web.find((f) => f.file.endsWith('gjs-plain/src/helper.js') && f.category === 'file' && f.grade === 'SAFE'),
     'web: gjs-plain/src/helper.js still surfaces as a SAFE dead file (no .gjs parsing)');
-  assert.equal(cli.find((f) => f.file.endsWith('gjs-plain/src/helper.js') && f.category === 'file'), undefined,
-    'CLI: gjs-plain/src/helper.js has a live importer, so it gets no file finding');
+  assert.ok(cli.find((f) => f.file.endsWith('gjs-plain/src/widget.gjs') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: gjs-plain/src/widget.gjs is dead (unimported plain-package component), so helper.js cascades dead with it');
   // (2) Live symbols imported only from a component: the web grades
   // them REVIEW (wrong evidence, safe direction); the CLI has no
   // finding for them at all.
@@ -1153,8 +1165,10 @@ test('batch71: known web gap — the CLI follows imports out of .gjs/.gts compon
     assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${file} ${symbol} is live and must have no finding`);
   }
   // (3) The web sees no .gjs/.gts file at all — not even the
-  // template-less .gts modules the CLI fully parses. The CLI REVIEWs
-  // the dead exports inside them; the web has no finding.
+  // template-less .gts modules the CLI fully parses, and not the dead
+  // components the CLI now surfaces (batch 72). The CLI REVIEWs the
+  // dead exports inside the .gts modules and the dead components; the
+  // web has no finding for any of them.
   assert.equal(web.filter((f) => f.file.includes('.gjs') || f.file.includes('.gts')).length, 0,
     'web: no finding names a .gjs/.gts file');
   for (const [file, symbol] of [
@@ -1165,6 +1179,10 @@ test('batch71: known web gap — the CLI follows imports out of .gjs/.gts compon
     assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW (template-less .gts fully parsed)`);
     assert.equal(bySymbol(web, file, symbol), undefined, `web: ${file} ${symbol} has no finding (.gts invisible)`);
   }
+  assert.ok(cli.find((f) => f.file.endsWith('gjs-addon/src/components/dead-widget.gjs') && f.category === 'file' && f.grade === 'REVIEW'),
+    'CLI: dead addon component surfaces as file REVIEW (batch 72 transform)');
+  assert.equal(web.find((f) => f.file.endsWith('gjs-addon/src/components/dead-widget.gjs')), undefined,
+    'web: dead addon component invisible (.gjs not parsed)');
   // (4) Agreement on the planted dead .js controls and the route file.
   assert.ok(web.find((f) => f.file.endsWith('gjs-plain/src/dead-plain2.js') && f.category === 'file' && f.grade === 'SAFE'),
     'web: gjs-plain/src/dead-plain2.js file SAFE');

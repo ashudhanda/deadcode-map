@@ -494,7 +494,11 @@ function gradeFindings(ctx) {
     if (!info || info.parseError || !info.parsed) return false;
     if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
     if (info.parsed.isSvelteFile) return false; // batch 64: a component file is never a dead-file candidate
-    if (info.parsed.isGjsFile) return false; // batch 71: same rule for a template-bearing .gjs/.gts component
+    // Batch 72: only the import-only salvage (a file the transform
+    // could not handle — see parse-gjs.js) is exempt here. A
+    // template-bearing file parsed through the transform has real
+    // definitions and grades like any JS/TS file, including seeding.
+    if (info.parsed.gjsImportOnly) return false;
     if (discovery.entries.has(f)) return false;
     const rel = info.rel;
     if (TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)) return false;
@@ -739,13 +743,22 @@ function gradeFindings(ctx) {
     // is for; and it still counts as a live importer of the modules
     // it imports (it never enters deadFiles).
     // A template-bearing `.gjs` / `.gts` file follows the same rule
-    // (batch 71): it carries no definitions, and a component can be
-    // loaded by the Ember resolver or invoked dynamically with no
-    // static edge. A template-less `.gjs` / `.gts` file is fully
-    // parsed and graded like plain JS/TS (see parse-gjs.js).
+    // (batch 71) ONLY on the import-only salvage path (batch 72):
+    // it carries no definitions, and a component can be loaded by
+    // the Ember resolver or invoked dynamically with no static edge.
+    // A transformed file (the normal path since batch 72) has real
+    // definitions and exports, so it grades like plain JS/TS — a
+    // dead component surfaces (REVIEW in a library, KEEP in an
+    // Ember app, SAFE in a plain package). A template-less `.gjs` /
+    // `.gts` file is fully parsed and graded like plain JS/TS (see
+    // parse-gjs.js).
     const isSvelteFile = info.parsed && info.parsed.isSvelteFile === true;
+    const gjsImportOnly = info.parsed && info.parsed.gjsImportOnly === true;
+    // `isGjsFile` is still needed below: the dead-import skip applies
+    // to every template-bearing file, transformed or salvaged, since
+    // its imports may be used in the `<template>` markup.
     const isGjsFile = info.parsed && info.parsed.isGjsFile === true;
-    if (!isJavaFile && !isSvelteFile && !isGjsFile && !reachable.has(file) && importerCount === 0) {
+    if (!isJavaFile && !isSvelteFile && !gjsImportOnly && !reachable.has(file) && importerCount === 0) {
       if (keepFile) {
         // KEEP findings are recorded but hidden by default.
         add({

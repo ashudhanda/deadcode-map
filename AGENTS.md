@@ -49,8 +49,12 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (921 findings,
-48 SAFE / 661 REVIEW / 212 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (948 findings,
+48 SAFE / 681 REVIEW / 219 KEEP, 0 in `src/`); that is expected.
+(Correction: the 921 figure quoted here until batch 72 was stale since
+batch 70 — the batch-71 baseline, measured in the batch-72 run by
+stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
+214 KEEP.)
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -119,6 +123,23 @@ template-less `.gts` modules grade normally (`deadFormatInLiveFile` /
 `deadTypedInLiveFile` REVIEW, `dead-util.gts` file + symbol REVIEW),
 while no finding names any `.gjs` file (the import-only trade-off:
 planted dead components produce no finding).
+Batch 72: the same fixture reports 29 findings standalone, 5 SAFE /
+14 REVIEW / 10 KEEP — the transform grades the components, so the
+planted dead ones surface (dead-widget.gjs file + class + helper
+REVIEW via the library floor, dead-only.gjs file REVIEW, dead-local.gjs
+class KEEP via the resolver gate, widget.gjs file SAFE in the plain
+package) and the live ones stay live (avatar.gjs, typed.gts class,
+badge.gjs class — no finding; only the markup-only `label` getters
+grade REVIEW). In the whole-repo scan it contributes 27 findings (20 REVIEW /
+7 KEEP, SAFE unchanged — +15 on batch 71's 12): the 2 standalone
+findings on helper.js read as no finding at all — in the whole-repo
+scan widget.gjs reads REVIEW via the test files' string mentions, so
+it counts as a live importer there and the cascade does not fire; the
+other standalone SAFEs (dead-local-util.js file + symbol, dead-plain2.js
+file, widget.gjs file) read REVIEW for the documented string-mention
+reason. The plain-package cascade is the honest grade, not a false
+SAFE: widget.gjs is itself dead, so helper.js loses its only live
+importer (see the batch-72 test header).
 Batch 70: the ctor-barrel fixture (`fixtures/ctor-barrel/`, a lib with
 five barrels — aliased default, named, default, star and CJS-require
 re-exports — plus a planted dead class and a function/class precision
