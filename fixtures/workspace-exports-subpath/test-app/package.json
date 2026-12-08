@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "ember-source": "^5.12.0",
+    "flat-pkg": "*",
+    "my-addon-v2": "*",
+    "my-addon2-v2": "*",
+    "noexports-pkg": "*",
+    "plain-addon": "*"
+  },
+  "name": "test-app",
+  "private": true,
+  "version": "0.0.0"
+}

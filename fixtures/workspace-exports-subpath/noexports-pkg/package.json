@@ -1,0 +1,6 @@
+{
+  "description": "No-exports control: the package declares NO exports map, so a subpath import naming it has no public surface to consult and the src/ fallback must NOT fire \u2014 the module under src/utils/ stays unimported.",
+  "license": "MIT",
+  "name": "noexports-pkg",
+  "version": "1.0.0"
+}

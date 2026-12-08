@@ -1,0 +1,13 @@
+{
+  "name": "workspace-exports-subpath",
+  "private": true,
+  "version": "0.0.0",
+  "workspaces": [
+    "my-addon",
+    "my-addon2",
+    "test-app",
+    "plain-addon",
+    "flat-pkg",
+    "noexports-pkg"
+  ]
+}

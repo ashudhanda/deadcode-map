@@ -438,16 +438,67 @@ function loadWorkspacePackages(discovery, existingFiles) {
         if (existingFiles.has(cand)) { sourceEntry = cand; break; }
       }
     }
-    byName.set(manifest.name, { dir, sourceEntry });
+    byName.set(manifest.name, { dir, sourceEntry, exports: manifest.exports });
   }
   return [...byName.entries()].sort((a, b) => b[0].length - a[0].length); // longest name first
+}
+
+/**
+ * Does a package.json `exports` map cover the subpath `rest` (the part
+ * after `<name>/` in a `<name>/<rest>` import)? A subpath key is `./` +
+ * rest, matched exactly or through a `*` wildcard pattern
+ * (`./*`, `./features/*`); condition names (`import`, `node`, `default`)
+ * are not subpaths, but a subpath map nested under a condition object
+ * still counts — Node lets conditions wrap subpath maps. A string or
+ * array `exports` value names no subpath, so it covers nothing. The
+ * check is key-only: the values point at the build output (`dist/`),
+ * which is skipped from scans and absent in a fresh checkout, so the
+ * authoring source under `src/` is the resolvable target, never the
+ * value itself.
+ */
+function exportsMapCoversSubpath(exportsMap, rest) {
+  const keys = [];
+  const collect = (v) => {
+    if (!v || typeof v !== 'object') return;
+    for (const [k, val] of Object.entries(v)) {
+      if (k.startsWith('./')) keys.push(k);
+      else if (val && typeof val === 'object') collect(val);
+    }
+  };
+  collect(exportsMap);
+  const key = './' + rest;
+  for (const pattern of keys) {
+    if (pattern === key) return true;
+    const star = pattern.indexOf('*');
+    if (star < 0) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (key.startsWith(prefix) && key.endsWith(suffix) && key.length >= prefix.length + suffix.length) return true;
+  }
+  return false;
 }
 
 function resolveWorkspaceSelfRef(source, workspacePackages, existingFiles) {
   for (const [name, pkg] of workspacePackages) {
     if (source === name) return pkg.sourceEntry;
     if (source.startsWith(name + '/')) {
-      return resolveFromBase(path.join(pkg.dir, source.slice(name.length + 1)), existingFiles);
+      const rest = source.slice(name.length + 1);
+      const flat = resolveFromBase(path.join(pkg.dir, rest), existingFiles);
+      if (flat) return flat;
+      // No file at `<pkg>/<rest>`: a package whose `exports` map
+      // covers this subpath publishes it from the build output
+      // (`./dist/<rest>`), so the authoring source is `<pkg>/src/<rest>`
+      // (batch 69 — v2 Ember addons and plain libraries both author in
+      // src/ and build to dist/). Flat wins over src/, so a package
+      // that ships a flat file is never re-routed; a package with no
+      // `exports` map at all gets no src/ fallback — the map is the
+      // authority that the subpath is public, not a directory guess.
+      // dist/ itself stays unresolvable by design (SKIP_DIRS, and it
+      // is absent in a fresh checkout).
+      if (exportsMapCoversSubpath(pkg.exports, rest)) {
+        return resolveFromBase(path.join(pkg.dir, 'src', rest), existingFiles);
+      }
+      return null;
     }
   }
   return null;
@@ -1389,4 +1440,4 @@ function analyze(root, discovery, opts) {
   };
 }
 
-module.exports = { analyze, resolveRelative, mentionRegExp, depMentionRegExp };
+module.exports = { analyze, resolveRelative, mentionRegExp, depMentionRegExp, exportsMapCoversSubpath };

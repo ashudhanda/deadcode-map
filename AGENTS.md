@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (869 findings,
-48 SAFE / 612 REVIEW / 209 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (916 findings,
+48 SAFE / 656 REVIEW / 212 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -102,6 +102,7 @@ addon modules (dead-widget.js, dead-util.js, deadHelperInLiveFile)
 grade KEEP in both scans — the gate's hiding cost, recorded in the
 batch log.
 Batch 68: the py-workspace-imports fixture (`fixtures/py-workspace-imports/`, a monorepo root with a maturin `core-lib` package, an `app` package importing it, duplicate-name `dup-a` / `dup-b` packages providing `shared`, and a no-config `plain` package with an undeclared `python/` dir) reports 9 findings standalone, 0 SAFE / 6 REVIEW / 3 KEEP. In the whole-repo scan it adds +6 REVIEW / +3 KEEP with SAFE unchanged: all 9 standalone findings appear with identical grades (the fixture's live cross-package imports resolve in both scans).
+Batch 69: the workspace-exports-subpath fixture (`fixtures/workspace-exports-subpath/`, a v2 Ember addon + a plain library + a bare-name barrel variant, all consumed by subpath imports from a test-app, plus a flat-wins control and a no-exports control; the addon packages are named `my-addon-v2` / `my-addon2-v2` because the batch-65 fixture already provides two packages named `my-addon` and first-manifest-wins would shadow this fixture's in the whole-repo scan) reports 47 findings standalone, 1 SAFE / 43 REVIEW / 3 KEEP. In the whole-repo scan it adds +44 REVIEW / +3 KEEP with SAFE unchanged: the 1 standalone SAFE (the no-exports control file) reads REVIEW for the documented string-mention reason (test/workspace-exports-subpath.test.js names it); every other finding appears with identical grades (the live subpath imports resolve in both scans).
 Batch 67: the py-package-dirs fixture (`fixtures/py-package-dirs/`, one
 sub-app per config-declared Python package dir — maturin `python-source`,
 setuptools `packages.find where` / `package-dir`, hatch `packages`,

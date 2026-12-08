@@ -1007,3 +1007,55 @@ test('batch68: known web gap — the CLI resolves cross-package Python imports (
   assert.ok(bySymbol(web, 'plain/python/ghostpkg/__init__.py', 'ghost_helper', 'REVIEW'), 'web: ghost_helper still REVIEW');
   assert.ok(bySymbol(cli, 'plain/python/ghostpkg/__init__.py', 'ghost_helper', 'REVIEW'), 'CLI: ghost_helper still REVIEW');
 });
+
+// --- Batch 69: known web gap — the CLI resolves workspace subpath imports through the package.json exports map, the web does not ---
+
+test('batch69: known web gap — the CLI resolves workspace subpath imports through exports to src/, the web does not', () => {
+  // Batch 69 (CLI-only): src/graph.js resolveWorkspaceSelfRef consults
+  // a workspace package's `exports` map when `<name>/<subpath>` misses
+  // at `<pkg>/<subpath>` and tries the authoring source
+  // `<pkg>/src/<subpath>` — so `import Badge from
+  // 'my-addon-v2/components/badge'` in test-app resolves to
+  // my-addon/src/components/badge.js. The web analyzer has no
+  // workspace-package model at all (its bare-specifier imports are
+  // external), so it cannot distinguish the live subpath modules
+  // from the planted dead ones: both get a file REVIEW and the
+  // imported symbol grades REVIEW there. Web work is deprioritized
+  // (1 Dec 2026); port when web focus resumes (teach
+  // docs/analyzer.js the same exports-map-to-src/ fallback the CLI
+  // reads in src/graph.js exportsMapCoversSubpath).
+  const web = webFindings('workspace-exports-subpath');
+  const cli = cliFindings('workspace-exports-subpath');
+  // The web grades every live subpath module exactly like the planted
+  // dead modules (file REVIEW + imported symbol REVIEW); the CLI
+  // reports nothing for the imported file or symbol.
+  for (const [pkg, file, symbol] of [
+    ['my-addon-v2', 'my-addon/src/components/badge.js', 'Badge'],
+    ['my-addon-v2', 'my-addon/src/utils/format-date.js', 'formatDate'],
+    ['my-addon-v2', 'my-addon/src/services/cart.js', 'CartService'],
+    ['plain-addon', 'plain-addon/src/components/badge.js', 'Badge'],
+    ['plain-addon', 'plain-addon/src/utils/format-date.js', 'formatDate'],
+    ['plain-addon', 'plain-addon/src/services/cart.js', 'CartService'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${pkg} ${symbol} still REVIEW (subpath import unresolved)`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${pkg} ${symbol} has no finding`);
+    assert.ok(web.find((f) => f.file.endsWith(file) && f.category === 'file'), `web: ${pkg} ${file} still has a file finding`);
+    assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined, `CLI: ${pkg} ${file} has no file finding`);
+  }
+  // The planted dead controls agree on both analyzers.
+  for (const [file, symbol] of [
+    ['my-addon/src/components/dead-widget.js', 'DeadWidget'],
+    ['my-addon/src/utils/dead-util.js', 'deadUtil'],
+    ['plain-addon/src/components/dead-widget.js', 'DeadWidget'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${symbol} still REVIEW`);
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${symbol} still REVIEW`);
+  }
+  // Same gap, second shape: the web has no package.json `main` entry
+  // model either, so addon-main.cjs (the v2 addon's published main)
+  // gets a file REVIEW there and none on the CLI.
+  assert.ok(web.find((f) => f.file.endsWith('my-addon/addon-main.cjs') && f.category === 'file'),
+    'web: my-addon-v2 addon-main.cjs still has a file finding');
+  assert.equal(cli.find((f) => f.file.endsWith('my-addon/addon-main.cjs') && f.category === 'file'), undefined,
+    'CLI: my-addon-v2 addon-main.cjs has no file finding');
+});
