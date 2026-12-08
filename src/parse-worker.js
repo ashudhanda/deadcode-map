@@ -12,9 +12,11 @@ const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
 const { parseSvelte } = require('./parse-svelte');
+const { parseGjs } = require('./parse-gjs');
 const { serializeParsed, computeContentHash } = require('./cache');
 
 const JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
+const GJS_EXTS = new Set(['.gjs', '.gts']);
 
 function parseOne(file) {
   const ext = path.extname(file).toLowerCase();
@@ -31,11 +33,13 @@ function parseOne(file) {
   try {
     parsed = ext === '.svelte'
       ? parseSvelte(file, src)
-      : JS_EXTS.has(ext)
-        ? parseJsTs(file, src, ext)
-        : ext === '.java'
-          ? parseJava(file, src)
-          : parsePy(file, src);
+      : GJS_EXTS.has(ext)
+        ? parseGjs(file, src)
+        : JS_EXTS.has(ext)
+          ? parseJsTs(file, src, ext)
+          : ext === '.java'
+            ? parseJava(file, src)
+            : parsePy(file, src);
   } catch (_) {
     parsed = null;
     parseError = 'parse failed';

@@ -1119,3 +1119,59 @@ test('batch70: known web gap — the CLI credits constructors called through a b
     assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${file} ${symbol} has no finding`);
   }
 });
+
+// --- Batch 71: known web gap — the CLI parses .gjs/.gts template-tag files, the web does not ---
+
+test('batch71: known web gap — the CLI follows imports out of .gjs/.gts components, the web does not parse them', () => {
+  // Batch 71 (CLI-only): src/parse-gjs.js salvages the imports of a
+  // template-bearing .gjs/.gts file from the raw tree-sitter parse, so
+  // a module imported only from a component goes live (and a
+  // template-less .gts file is fully parsed with normal grading). The
+  // web analyzer does not parse .gjs/.gts files at all, so on
+  // fixtures/gjs-template-tag/ it false-SAFEs a live module imported
+  // only from a component and sees none of the template-less .gts
+  // symbols. Web work is deprioritized (1 Dec 2026); port when web
+  // focus resumes (teach docs/analyzer.js the same template-tag
+  // import salvage, or at least the .gjs/.gts file shape).
+  const web = webFindings('gjs-template-tag');
+  const cli = cliFindings('gjs-template-tag');
+  // (1) Live module imported only from a component: the web false-SAFEs
+  // its file (a --fix on the web's report would delete live code);
+  // the CLI has no finding for it at all.
+  assert.ok(web.find((f) => f.file.endsWith('gjs-plain/src/helper.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'web: gjs-plain/src/helper.js still surfaces as a SAFE dead file (no .gjs parsing)');
+  assert.equal(cli.find((f) => f.file.endsWith('gjs-plain/src/helper.js') && f.category === 'file'), undefined,
+    'CLI: gjs-plain/src/helper.js has a live importer, so it gets no file finding');
+  // (2) Live symbols imported only from a component: the web grades
+  // them REVIEW (wrong evidence, safe direction); the CLI has no
+  // finding for them at all.
+  for (const [file, symbol] of [
+    ['gjs-addon/src/utils/live-only-from-gjs.js', 'liveOnlyFromGjs'],
+    ['gjs-addon/src/utils/gallery-only.js', 'liveOnlyFromGallery'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'REVIEW'), `web: ${file} ${symbol} still REVIEW (import from .gjs invisible)`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${file} ${symbol} is live and must have no finding`);
+  }
+  // (3) The web sees no .gjs/.gts file at all — not even the
+  // template-less .gts modules the CLI fully parses. The CLI REVIEWs
+  // the dead exports inside them; the web has no finding.
+  assert.equal(web.filter((f) => f.file.includes('.gjs') || f.file.includes('.gts')).length, 0,
+    'web: no finding names a .gjs/.gts file');
+  for (const [file, symbol] of [
+    ['gjs-addon/src/utils/format-date.gts', 'deadFormatInLiveFile'],
+    ['gjs-addon/src/utils/typed-helper.gts', 'deadTypedInLiveFile'],
+    ['gjs-addon/src/utils/dead-util.gts', 'deadFormat'],
+  ]) {
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW (template-less .gts fully parsed)`);
+    assert.equal(bySymbol(web, file, symbol), undefined, `web: ${file} ${symbol} has no finding (.gts invisible)`);
+  }
+  // (4) Agreement on the planted dead .js controls and the route file.
+  assert.ok(web.find((f) => f.file.endsWith('gjs-plain/src/dead-plain2.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'web: gjs-plain/src/dead-plain2.js file SAFE');
+  assert.ok(cli.find((f) => f.file.endsWith('gjs-plain/src/dead-plain2.js') && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: gjs-plain/src/dead-plain2.js file SAFE');
+  assert.ok(bySymbol(web, 'gjs-plain/src/dead-plain2.js', 'deadPlain2', 'REVIEW'), 'web: deadPlain2 REVIEW');
+  assert.ok(bySymbol(cli, 'gjs-plain/src/dead-plain2.js', 'deadPlain2', 'REVIEW'), 'CLI: deadPlain2 REVIEW');
+  assert.ok(bySymbol(web, 'gjs-app/app/routes/index.js', 'IndexRoute', 'KEEP'), 'web: IndexRoute KEEP');
+  assert.ok(bySymbol(cli, 'gjs-app/app/routes/index.js', 'IndexRoute', 'KEEP'), 'CLI: IndexRoute KEEP');
+});

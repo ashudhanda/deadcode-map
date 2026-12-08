@@ -27,7 +27,7 @@ const FIXTURE_DIRS = new Set(['fixtures', '__fixtures__']);
 
 const SKIP_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']);
 
-const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.java', '.svelte']);
+const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.java', '.svelte', '.gjs', '.gts']);
 const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.vue', '.xml', '.properties']);
 
 /** Normalize OS-specific path separators to POSIX forward slashes. */

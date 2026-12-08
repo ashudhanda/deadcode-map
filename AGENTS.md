@@ -103,6 +103,22 @@ grade KEEP in both scans — the gate's hiding cost, recorded in the
 batch log.
 Batch 68: the py-workspace-imports fixture (`fixtures/py-workspace-imports/`, a monorepo root with a maturin `core-lib` package, an `app` package importing it, duplicate-name `dup-a` / `dup-b` packages providing `shared`, and a no-config `plain` package with an undeclared `python/` dir) reports 9 findings standalone, 0 SAFE / 6 REVIEW / 3 KEEP. In the whole-repo scan it adds +6 REVIEW / +3 KEEP with SAFE unchanged: all 9 standalone findings appear with identical grades (the fixture's live cross-package imports resolve in both scans).
 Batch 69: the workspace-exports-subpath fixture (`fixtures/workspace-exports-subpath/`, a v2 Ember addon + a plain library + a bare-name barrel variant, all consumed by subpath imports from a test-app, plus a flat-wins control and a no-exports control; the addon packages are named `my-addon-v2` / `my-addon2-v2` because the batch-65 fixture already provides two packages named `my-addon` and first-manifest-wins would shadow this fixture's in the whole-repo scan) reports 45 findings standalone, 1 SAFE / 41 REVIEW / 3 KEEP (47 / 1 / 43 / 3 at batch 69; batch 70 credits the 2 barrel constructors). In the whole-repo scan it adds +42 REVIEW / +3 KEEP with SAFE unchanged: the 1 standalone SAFE (the no-exports control file) reads REVIEW for the documented string-mention reason (test/workspace-exports-subpath.test.js names it); every other finding appears with identical grades (the live subpath imports resolve in both scans).
+Batch 71: the gjs-template-tag fixture (`fixtures/gjs-template-tag/`, a
+production-shaped v2 Ember addon + Ember test-app + plain package, all
+with `.gjs`/`.gts` components) reports 12 findings standalone, 3 SAFE /
+7 REVIEW / 2 KEEP. In the whole-repo scan it adds +10 REVIEW / +2 KEEP
+with SAFE unchanged: the 3 standalone SAFEs read REVIEW for the
+documented string-mention reason (test/gjs-template-tag.test.js names
+them); every other finding appears with identical grades. The fixture's
+sharp proofs are the live modules imported only from a `.gjs` file
+(`live-only-from-gjs.js`, `only-from-gjs.js`, `helper.js` — no finding),
+the barrel re-export (`gallery-only.js` — no finding, live only through
+`gallery.gjs`'s re-export) and the dynamic import (`dynamic-target.js`
+— no finding, live only via `import()` from `helper-user.gjs`); the
+template-less `.gts` modules grade normally (`deadFormatInLiveFile` /
+`deadTypedInLiveFile` REVIEW, `dead-util.gts` file + symbol REVIEW),
+while no finding names any `.gjs` file (the import-only trade-off:
+planted dead components produce no finding).
 Batch 70: the ctor-barrel fixture (`fixtures/ctor-barrel/`, a lib with
 five barrels — aliased default, named, default, star and CJS-require
 re-exports — plus a planted dead class and a function/class precision

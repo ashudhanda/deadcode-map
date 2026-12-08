@@ -1,0 +1,1 @@
+{"name":"gjs-app","private":true,"version":"0.0.0","dependencies":{"ember-source":"^5.12.0","gjs-addon":"*"}}

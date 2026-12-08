@@ -1134,4 +1134,4 @@ function parseJsTs(filePath, src, ext) {
   return result;
 }
 
-module.exports = { parseJsTs, hasSyntaxErrors };
+module.exports = { parseJsTs, hasSyntaxErrors, parserFor, parseSource };

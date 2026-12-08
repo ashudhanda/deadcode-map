@@ -494,6 +494,7 @@ function gradeFindings(ctx) {
     if (!info || info.parseError || !info.parsed) return false;
     if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
     if (info.parsed.isSvelteFile) return false; // batch 64: a component file is never a dead-file candidate
+    if (info.parsed.isGjsFile) return false; // batch 71: same rule for a template-bearing .gjs/.gts component
     if (discovery.entries.has(f)) return false;
     const rel = info.rel;
     if (TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)) return false;
@@ -737,8 +738,14 @@ function gradeFindings(ctx) {
     // still contributes its script imports, which is what this batch
     // is for; and it still counts as a live importer of the modules
     // it imports (it never enters deadFiles).
+    // A template-bearing `.gjs` / `.gts` file follows the same rule
+    // (batch 71): it carries no definitions, and a component can be
+    // loaded by the Ember resolver or invoked dynamically with no
+    // static edge. A template-less `.gjs` / `.gts` file is fully
+    // parsed and graded like plain JS/TS (see parse-gjs.js).
     const isSvelteFile = info.parsed && info.parsed.isSvelteFile === true;
-    if (!isJavaFile && !isSvelteFile && !reachable.has(file) && importerCount === 0) {
+    const isGjsFile = info.parsed && info.parsed.isGjsFile === true;
+    if (!isJavaFile && !isSvelteFile && !isGjsFile && !reachable.has(file) && importerCount === 0) {
       if (keepFile) {
         // KEEP findings are recorded but hidden by default.
         add({
@@ -2043,7 +2050,10 @@ function gradeFindings(ctx) {
     // not parsed (see parse-svelte.js) — an import that looks unused
     // in the script blocks is never a dead import here. The import
     // edge itself still counts: the target's exports are live.
-    for (const imp of isSvelteFile ? [] : parsed.imports) {
+    // Same for a template-bearing `.gjs` / `.gts` file (batch 71):
+    // its imports may be used in its `<template>` markup, which is
+    // not parsed (see parse-gjs.js).
+    for (const imp of (isSvelteFile || isGjsFile) ? [] : parsed.imports) {
       if (imp.sideEffect || imp.reExport) continue;
       for (const n of imp.names || []) {
         if (n.kind === 'namespace') continue; // import * as ns — usage is via ns.x
