@@ -1,0 +1,7 @@
+[project]
+name = "maturin-app"
+version = "0.1.0"
+
+[tool.maturin]
+python-source = "python"
+module-name = "mypkg._mypkg"

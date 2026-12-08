@@ -565,6 +565,177 @@ function pyprojectHasProjectName(text) {
   return /^\s*name\s*=\s*["'][^"']+["']/m.test(section);
 }
 
+/**
+ * Config-declared Python package roots (batch 67): a pyproject.toml may
+ * put the importable package under a directory other than the manifest
+ * root or src/ — maturin `python-source`, setuptools `packages.find
+ * where`, setuptools `package-dir`, hatch `packages`, poetry `packages
+ * ... from`. Those dirs are extra import-root candidates in graph.js
+ * resolvePyModule, after the flat form and before the src/ fallback.
+ * A dir is returned only when the config actually declares it: no
+ * config means no candidate — a bare `python/` dir with no declaration
+ * resolves nothing (the blind-guess control in
+ * fixtures/py-package-dirs). `.` and `src` are never returned: `.` is
+ * the flat candidate already, `src` is the existing fallback.
+ *
+ * TOML is read with section-scoped regexes, the same approach as
+ * pyprojectHasProjectName — no TOML dependency. A malformed or
+ * unrecognised value is skipped, never guessed.
+ */
+function tomlSectionLines(text, header) {
+  if (!text) return null;
+  const lines = text.split('\n');
+  let inSection = false;
+  const out = [];
+  for (const line of lines) {
+    const m = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (m) {
+      if (inSection) break;
+      inSection = m[1].trim() === header;
+      continue;
+    }
+    if (inSection) out.push(line);
+  }
+  return inSection ? out : null;
+}
+
+function quotedStrings(s) {
+  const out = [];
+  const re = /"([^"]*)"|'([^']*)'/g;
+  let m;
+  while ((m = re.exec(s)) !== null) out.push(m[1] !== undefined ? m[1] : m[2]);
+  return out;
+}
+
+function cleanPyPackageRoot(v) {
+  if (typeof v !== 'string') return null;
+  const t = v.trim().replace(/\/+$/, '');
+  if (!t || t === '.' || t === 'src') return null;
+  if (t.startsWith('/') || t.includes('\\') || /(^|\/)\.\.(\/|$)/.test(t)) return null;
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$/.test(t)) return null;
+  return t;
+}
+
+function pyPackageRootsFromPyproject(text) {
+  const roots = [];
+  const seen = new Set();
+  const add = (v) => {
+    const c = cleanPyPackageRoot(v);
+    if (c && !seen.has(c)) { seen.add(c); roots.push(c); }
+  };
+  if (!text) return roots;
+  // Maturin: [tool.maturin] python-source = "python" (pydantic-core).
+  const maturin = tomlSectionLines(text, 'tool.maturin');
+  if (maturin) {
+    const m = maturin.join('\n').match(/^\s*python-source\s*=\s*(.+)$/m);
+    if (m) add(quotedStrings(m[1])[0]);
+  }
+  // Setuptools: [tool.setuptools.packages.find] where = ["python", ...]
+  // (a list, usually one line; a bare string is accepted defensively).
+  // No `where` means the project root — flat layout, no candidate.
+  const find = tomlSectionLines(text, 'tool.setuptools.packages.find');
+  if (find) {
+    const body = find.join('\n');
+    const list = body.match(/where\s*=\s*\[([\s\S]*?)\]/);
+    if (list) {
+      for (const v of quotedStrings(list[1])) add(v);
+    } else {
+      const single = body.match(/where\s*=\s*(.+)$/m);
+      if (single) add(quotedStrings(single[1])[0]);
+    }
+  }
+  // Setuptools: [tool.setuptools] package-dir = {"" = "python"} — only
+  // the "" (root) mapping is an import root; per-package mappings name
+  // a package, not a root, and are ignored.
+  const setuptools = tomlSectionLines(text, 'tool.setuptools');
+  if (setuptools) {
+    const body = setuptools.join('\n');
+    const table = body.match(/package-dir\s*=\s*\{([^}]*)\}/);
+    if (table) {
+      const qs = quotedStrings(table[1]);
+      for (let i = 0; i + 1 < qs.length; i += 2) {
+        if (qs[i] === '') add(qs[i + 1]);
+      }
+    }
+  }
+  // Hatch: [tool.hatch.build(.targets.wheel)] packages = ["dir/pkg"] —
+  // the package dir is the parent of each listed package path.
+  for (const header of ['tool.hatch.build.targets.wheel', 'tool.hatch.build']) {
+    const sec = tomlSectionLines(text, header);
+    if (!sec) continue;
+    const list = sec.join('\n').match(/packages\s*=\s*\[([\s\S]*?)\]/);
+    if (!list) continue;
+    for (const p of quotedStrings(list[1])) {
+      const slash = p.lastIndexOf('/');
+      if (slash > 0) add(p.slice(0, slash));
+    }
+  }
+  // Poetry: [tool.poetry] packages = [{include = "x", from = "lib"}] —
+  // each `from` is a package dir.
+  const poetry = tomlSectionLines(text, 'tool.poetry');
+  if (poetry) {
+    const list = poetry.join('\n').match(/packages\s*=\s*\[([\s\S]*?)\]/);
+    if (list) {
+      const re = /from\s*=\s*"([^"]*)"|from\s*=\s*'([^']*)'/g;
+      let m;
+      while ((m = re.exec(list[1])) !== null) add(m[1] !== undefined ? m[1] : m[2]);
+    }
+  }
+  return roots;
+}
+
+function iniSectionLines(text, header) {
+  if (!text) return null;
+  const lines = text.split('\n');
+  let inSection = false;
+  const out = [];
+  for (const line of lines) {
+    const m = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (m) {
+      if (inSection) break;
+      inSection = m[1].trim() === header;
+      continue;
+    }
+    if (inSection) out.push(line);
+  }
+  return inSection ? out : null;
+}
+
+/**
+ * setup.cfg package dirs (batch 67): [options] package_dir maps the
+ * root package (empty key) to a directory, and
+ * [options.packages.find] where names the search dir. Same rules as
+ * the pyproject parser: only a declared dir is a candidate.
+ */
+function pyPackageRootsFromSetupCfg(text) {
+  const roots = [];
+  const seen = new Set();
+  const add = (v) => {
+    const c = cleanPyPackageRoot(v);
+    if (c && !seen.has(c)) { seen.add(c); roots.push(c); }
+  };
+  if (!text) return roots;
+  const options = iniSectionLines(text, 'options');
+  if (options) {
+    const body = options.join('\n');
+    const m = body.match(/^[ \t]*package_dir[ \t]*=[ \t]*(.*(?:\n[ \t]+.*)*)/m);
+    if (m) {
+      for (const line of m[1].split('\n')) {
+        const kv = line.match(/^[ \t]*=[ \t]*([^\s#]+)/);
+        if (kv) add(kv[1]);
+      }
+    }
+  }
+  const find = iniSectionLines(text, 'options.packages.find');
+  if (find) {
+    const m = find.join('\n').match(/^[ \t]*where[ \t]*=[ \t]*(.+)$/m);
+    if (m) {
+      for (const tok of m[1].split(/[,\s]+/)) add(tok);
+    }
+  }
+  return roots;
+}
+
 function setupHasName(file, text) {
   if (!text) return false;
   if (file.endsWith('setup.py')) return /\bname\s*=\s*["'][^"']+["']/.test(text);
@@ -604,6 +775,12 @@ function discover(root, opts) {
   const jsManifests = new Map();
   const pyManifests = new Map();
   const manageDirs = new Set();
+  // Config-declared Python package dirs (batch 67): manifest dir ->
+  // [relative dirs] holding the importable packages (maturin
+  // python-source, setuptools where / package-dir, hatch packages,
+  // poetry packages ... from, setup.cfg package_dir). graph.js tries
+  // each as an import root for that package only.
+  const pyPackageDirs = new Map();
   const pkgEntries = new Set();
   // Next.js detection for the route-directory entry rule and the
   // next.json pack gate (batch 54 — same rule in both places: a
@@ -660,9 +837,17 @@ function discover(root, opts) {
         hasAppDir: fs.existsSync(path.join(dir, 'app')) || fs.existsSync(path.join(dir, 'src', 'app')),
       });
     } else if (base === 'pyproject.toml') {
-      pyManifests.set(dir, { isLibrary: pyprojectHasProjectName(readText(f)) });
+      const text = readText(f);
+      pyManifests.set(dir, { isLibrary: pyprojectHasProjectName(text) });
+      const roots = pyPackageRootsFromPyproject(text);
+      if (roots.length) pyPackageDirs.set(dir, roots);
     } else if (base === 'setup.py' || base === 'setup.cfg') {
-      if (setupHasName(f, readText(f))) pyManifests.set(dir, { isLibrary: true });
+      const text = readText(f);
+      if (setupHasName(f, text)) pyManifests.set(dir, { isLibrary: true });
+      if (base === 'setup.cfg') {
+        const roots = pyPackageRootsFromSetupCfg(text);
+        if (roots.length) pyPackageDirs.set(dir, roots);
+      }
     } else if (base === 'manage.py') {
       manageDirs.add(dir);
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
@@ -759,7 +944,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -789,4 +974,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg };

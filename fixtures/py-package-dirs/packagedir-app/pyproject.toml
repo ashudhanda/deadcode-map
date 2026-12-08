@@ -1,0 +1,6 @@
+[project]
+name = "packagedir-app"
+version = "0.1.0"
+
+[tool.setuptools]
+package-dir = {"" = "pylib"}

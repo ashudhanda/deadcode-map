@@ -332,8 +332,20 @@ function resolvePyRelative(fromFile, source, names, level, existingFiles, files)
  * repo with both a flat package and a `src/` package of the same
  * top-level name resolves to the flat one, and a farther manifest's
  * flat package never shadows the nearest manifest's `src/` package.
+ *
+ * A package may also declare its own package dir in its config
+ * (batch 67): maturin `python-source`, setuptools `packages.find
+ * where` / `package-dir`, hatch `packages`, poetry `packages ...
+ * from`, setup.cfg `package_dir`. discover.js reads those into
+ * `pyPackageDirs` (manifest dir -> [relative dirs]); each declared dir
+ * is tried after the flat form and before the `src/` fallback, so
+ * `from pydantic_core import x` resolves to
+ * `<manifestDir>/python/pydantic_core/` in pydantic-core. Only a
+ * declared dir is tried — an undeclared `python/` or `lib/` dir is
+ * not an import root, so a wrong-package shadow can only come from a
+ * config the project itself wrote.
  */
-function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs) {
+function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs, pyPackageDirs) {
   const parts = source.split('.');
   const dirs = [];
   const addDir = (dir) => { if (dir && !dirs.includes(dir)) dirs.push(dir); };
@@ -346,8 +358,14 @@ function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs) {
   }
   addDir(root);
   for (const d of dirs) {
-    // Flat layout first, then the src/ layout under the same directory.
-    for (const base of [path.join(d, ...parts), path.join(d, 'src', ...parts)]) {
+    // Flat layout first, then the package dirs this package's own
+    // config declares, then the src/ fallback (batch 58).
+    const bases = [path.join(d, ...parts)];
+    for (const r of (pyPackageDirs && pyPackageDirs.get(d)) || []) {
+      if (r !== 'src') bases.push(path.join(d, r, ...parts));
+    }
+    bases.push(path.join(d, 'src', ...parts));
+    for (const base of bases) {
       for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
         if (existingFiles.has(cand)) return cand;
       }
@@ -604,7 +622,7 @@ function analyze(root, discovery, opts) {
         // argument may be relative (library callers), and a relative
         // root would make the boundary walk below match nothing — and
         // the old root fallback silently missed for the same reason.
-        target = resolvePyModule(f, imp.source, existingFiles, discovery.root || root, discovery.manifestDirs);
+        target = resolvePyModule(f, imp.source, existingFiles, discovery.root || root, discovery.manifestDirs, discovery.pyPackageDirs);
         if (!target) {
           if (!externalDeps.has(imp.source)) externalDeps.set(imp.source, new Set());
           externalDeps.get(imp.source).add(f);

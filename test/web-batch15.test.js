@@ -927,3 +927,41 @@ test('batch66: known web gap — the CLI grades exports.X / __all__ exports REVI
   assert.ok(bySymbol(web, 'py/mod.py', '__all__', 'KEEP'), 'web: __all__ KEEP');
   assert.ok(bySymbol(cli, 'py/mod.py', '__all__', 'KEEP'), 'CLI: __all__ KEEP');
 });
+
+// --- Batch 67: known web gap — the CLI resolves Python absolute imports from config-declared package dirs, the web does not ---
+
+test('batch67: known web gap — the CLI resolves config-declared Python package dirs (maturin python-source etc.), the web does not', () => {
+  // Batch 67 (CLI-only): src/graph.js resolvePyModule tries each
+  // package dir the package's own config declares (maturin
+  // python-source, setuptools packages.find where / package-dir,
+  // hatch packages, poetry packages ... from, setup.cfg package_dir)
+  // as an import root, so `from mypkg.core import live_fn` inside
+  // maturin-app/ resolves to maturin-app/python/mypkg/core.py. The
+  // web analyzer's resolvePyModule tries only the importing file's
+  // directory and the scan root, so it never resolves the import —
+  // and its Python model grades an unimported export REVIEW either
+  // way, so it cannot distinguish the imported core.py from the dead
+  // dead.py at all. Web work is deprioritized (1 Dec 2026); port when
+  // web focus resumes (teach docs/analyzer.js resolvePyModule the
+  // same config-declared package dirs the CLI reads in
+  // src/discover.js pyPackageRootsFromPyproject /
+  // pyPackageRootsFromSetupCfg).
+  const web = webFindings('py-package-dirs');
+  const cli = cliFindings('py-package-dirs');
+  // The web grades live_fn exactly like the dead dead_fn control (both
+  // unimported exports in its model); the CLI reports nothing for live_fn.
+  const w = bySymbol(web, 'maturin-app/python/mypkg/core.py', 'live_fn', 'REVIEW');
+  assert.ok(w, 'web: maturin live_fn still REVIEW (python/ import unresolved)');
+  assert.equal(bySymbol(cli, 'maturin-app/python/mypkg/core.py', 'live_fn'), undefined, 'CLI: maturin live_fn has no finding');
+  // The web cannot distinguish the imported file from the dead one:
+  // both get a library-kind file REVIEW, while the CLI clears core.py
+  // and flags dead.py.
+  assert.ok(web.find((f) => f.file.endsWith('maturin-app/python/mypkg/core.py') && f.category === 'file'),
+    'web: maturin core.py still has a file finding');
+  assert.ok(web.find((f) => f.file.endsWith('maturin-app/python/mypkg/dead.py') && f.category === 'file'),
+    'web: maturin dead.py still has a file finding');
+  assert.equal(cli.find((f) => f.file.endsWith('maturin-app/python/mypkg/core.py') && f.category === 'file'), undefined,
+    'CLI: maturin core.py has no file finding');
+  assert.ok(cli.find((f) => f.file.endsWith('maturin-app/python/mypkg/dead.py') && f.category === 'file'),
+    'CLI: maturin dead.py surfaces as a dead file');
+});

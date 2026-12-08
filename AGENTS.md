@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (831 findings,
-48 SAFE / 585 REVIEW / 198 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (860 findings,
+48 SAFE / 606 REVIEW / 206 KEEP, 0 in `src/`); that is expected.
 (Batch 55: detection is per package, so the gate fixture's items surface
 in this whole-repo scan too — as REVIEW, because the test files name
 them as strings; scanned on its own it reports 10 SAFE / 18 REVIEW /
@@ -101,6 +101,14 @@ SAFEs read REVIEW for the same string-mention reason
 addon modules (dead-widget.js, dead-util.js, deadHelperInLiveFile)
 grade KEEP in both scans — the gate's hiding cost, recorded in the
 batch log.
+Batch 67: the py-package-dirs fixture (`fixtures/py-package-dirs/`, one
+sub-app per config-declared Python package dir — maturin `python-source`,
+setuptools `packages.find where` / `package-dir`, hatch `packages`,
+poetry `packages ... from`, setup.cfg `package_dir` — plus a flat-wins
+control and a no-config `python/` control) reports 29 findings
+standalone, 0 SAFE / 21 REVIEW / 8 KEEP. In the whole-repo scan it
+adds +21 REVIEW / +8 KEEP with SAFE unchanged (the 8 KEEP are the
+fixture's test files; there are no standalone SAFEs to re-read).
 
 ## Rules for changes
 
