@@ -40,6 +40,65 @@ const APP = {
   'entry.js': "const { live } = require('./index');\nconsole.log(live());\n",
 };
 
+function makeEmptyRepo(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-git-empty-'));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  for (const [name, content] of Object.entries(files || {})) {
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+  return dir;
+}
+
+// Capture anything written to process.stderr while fn runs (synchronous).
+function captureStderr(fn) {
+  const orig = process.stderr.write;
+  let out = '';
+  process.stderr.write = (chunk, ...rest) => { out += String(chunk); return true; };
+  try {
+    fn();
+  } finally {
+    process.stderr.write = orig;
+  }
+  return out;
+}
+
+test('git: a zero-commit repo reports no history and prints nothing to stderr', () => {
+  const dir = makeEmptyRepo(APP);
+  assert.equal(isGitRepo(dir), true);
+  let result;
+  const leaked = captureStderr(() => {
+    result = gitInfo(dir, [path.join(dir, 'index.js'), path.join(dir, 'entry.js')]);
+  });
+  assert.equal(leaked, '', 'git rev-list / git log must not leak fatal lines to stderr');
+  assert.equal(result.isRepo, true);
+  assert.equal(result.info.size, 0, 'no commits means no per-file git info');
+});
+
+test('CLI: scanning a zero-commit repo prints nothing to stderr', () => {
+  const dir = makeEmptyRepo(APP);
+  const r = spawnSync(process.execPath, [BIN, dir, '--json', '-', '--no-cache'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '', 'a fresh git init must scan silently');
+  const report = JSON.parse(r.stdout);
+  const dead = report.findings.find((f) => f.symbol === 'dead');
+  assert.ok(dead, 'dead symbol must be found');
+  assert.equal(dead.grade, 'SAFE', 'grade must not change: git is evidence only');
+  assert.equal(dead.evidence.gitAgeDays, null);
+  assert.equal(dead.evidence.gitCommits, null);
+  assert.equal(dead.evidence.gitLastCommit, null);
+});
+
+test('CLI: --diff on a zero-commit repo fails with one clean error, no raw git fatal lines', () => {
+  const dir = makeEmptyRepo(APP);
+  const r = spawnSync(process.execPath, [BIN, dir, '--diff', 'HEAD', '--json', '-', '--no-cache'], { encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stderr);
+  assert.ok(r.stderr.includes('--diff failed for ref "HEAD"'), 'the CLI error itself must still explain the failure');
+  assert.ok(!r.stderr.includes('your current branch'), 'the git log leak must be gone');
+  assert.ok(!r.stderr.includes('Not a valid object name HEAD'), 'the merge-base leak must be gone');
+  const fatalCount = (r.stderr.match(/fatal: ambiguous argument 'HEAD'/g) || []).length;
+  assert.equal(fatalCount, 1, 'the ambiguous-HEAD text survives only once, inside the CLI error message');
+});
+
 test('git: a non-repo reports isRepo false with no per-file info', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-git-plain-'));
   fs.writeFileSync(path.join(dir, 'a.js'), 'module.exports = 1;\n');

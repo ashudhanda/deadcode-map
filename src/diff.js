@@ -61,9 +61,13 @@ function getGitDiff(root, baseRef) {
     // Compare working tree against merge-base when possible; fall back to direct ref diff.
     let target = baseRef;
     try {
+      // stderr is piped, never inherited: on a repo with zero commits
+      // `merge-base` fails, and git's "fatal:" lines would otherwise
+      // print on the user's terminal before the CLI's own --diff error.
       const mb = execFileSync('git', ['-C', root, 'merge-base', baseRef, 'HEAD'], {
         encoding: 'utf8',
         timeout: 15000,
+        stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
       if (mb) target = mb;
     } catch (_) {
@@ -72,7 +76,7 @@ function getGitDiff(root, baseRef) {
     diffText = execFileSync(
       'git',
       ['-C', root, '-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', target],
-      { encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 },
+      { encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     );
   } catch (e) {
     throw new Error(`--diff failed for ref "${baseRef}": ${e.message}`);
@@ -85,7 +89,7 @@ function getGitDiff(root, baseRef) {
     const untracked = execFileSync(
       'git',
       ['-C', root, '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard'],
-      { encoding: 'utf8', timeout: 15000, maxBuffer: 16 * 1024 * 1024 },
+      { encoding: 'utf8', timeout: 15000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     for (const rel of untracked.split('\n')) {
       const clean = toPosix(rel.trim());

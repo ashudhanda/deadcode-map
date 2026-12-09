@@ -17,7 +17,11 @@ function isGitRepo(root) {
 
 function historyDepth(root) {
   try {
-    const out = execFileSync('git', ['-C', root, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8', timeout: 5000 });
+    // stderr is piped, never inherited: on a repo with zero commits
+    // `rev-list --count HEAD` fails, and git's "fatal: ambiguous
+    // argument 'HEAD'" would otherwise print on the user's terminal
+    // even though the scan itself is fine (null = no history).
+    const out = execFileSync('git', ['-C', root, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
     const n = parseInt(out.trim(), 10);
     return Number.isNaN(n) ? null : n;
   } catch (_) {
@@ -37,10 +41,13 @@ function gitInfo(root, files) {
   const now = Date.now();
   let out;
   try {
+    // Same stderr rule as historyDepth: on a zero-commit repo `git log`
+    // fails with "fatal: your current branch ... does not have any commits
+    // yet", which must not leak onto the user's terminal.
     out = execFileSync(
       'git',
       ['-C', root, '-c', 'core.quotepath=false', 'log', '--format=COMMIT:%ct', '--name-only', '--'],
-      { encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 },
+      { encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     );
   } catch (_) {
     return { isRepo: true, info };
