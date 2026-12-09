@@ -1246,3 +1246,56 @@ test('batch75: known web gap — the CLI parses .pyi type stubs, the web does no
     assert.ok(wf, `web: ${file} ${symbol || '(file)'} ${grade}`);
   }
 });
+
+// --- Batch 77: the CLI recovers import-type generic calls; the web already did ---
+
+test('batch77: web/CLI agreement on import-type generic calls — the CLI recovers, the web never choked (batch 77)', () => {
+  // Batch 77 (CLI-only): the tree-sitter-typescript grammar fails on
+  // a generic call whose first type argument is an import type
+  // (`importOriginal<typeof import('flags/next')>()`), so the CLI
+  // dropped the whole file pre-fix. The web analyzer is regex-based
+  // and never choked on that syntax, so it already recovered the
+  // same files — this batch closes the gap from the CLI side, and the
+  // two analyzers now agree on 20 of 21 fixture findings. The one
+  // remaining diff is a web-only miss, not the import-type gap: the
+  // web does not record `annotated`, a `const` whose type annotation
+  // is a union containing `typeof import(...)`
+  // (`const annotated: typeof import('./flags') | null = null`).
+  // Web work is deprioritized (1 Dec 2026); port when web focus
+  // resumes (teach the web's JS declaration regex the union-annotation
+  // shape).
+  const web = webFindings('ts-import-type-arg');
+  const cli = cliFindings('ts-import-type-arg');
+  assert.equal(web.length, 20, 'web: 20 findings on the fixture');
+  assert.equal(cli.length, 21, 'CLI: 21 findings on the fixture');
+  // Agreement on every finding except `annotated`.
+  for (const f of web) {
+    assert.ok(cli.find((c) => c.grade === f.grade && c.category === f.category && c.file === f.file && (c.symbol || '') === (f.symbol || '') && c.startLine === f.startLine),
+      `CLI must agree with web on ${f.grade} ${f.file}::${f.symbol || '(file)'}`);
+  }
+  assert.ok(bySymbol(cli, 'src/generic.ts', 'annotated', 'REVIEW'), 'CLI: annotated REVIEW (annotation control surfaces)');
+  assert.equal(bySymbol(web, 'src/generic.ts', 'annotated'), undefined, 'web: annotated has no finding (union-annotation miss)');
+  // The recovered files agree exactly on both sides — the sharp
+  // proof that the CLI fix and the web's regex see the same code.
+  for (const [file, symbol, grade] of [
+    ['src/mocks.ts', null, 'SAFE'],
+    ['src/mocks.ts', 'mockHelper', 'REVIEW'],
+    ['src/mocks.ts', 'deadMockHelper', 'REVIEW'],
+    ['src/mock-component.tsx', null, 'SAFE'],
+    ['src/generic.ts', null, 'SAFE'],
+    ['src/generic.ts', 'chained', 'REVIEW'],
+    ['src/generic.ts', 'multi', 'REVIEW'],
+    ['src/generic.ts', 'runGeneric', 'REVIEW'],
+    ['src/mocks.test.ts', 'testMockHelper', 'KEEP'],
+    ['src/typeof-only.ts', null, 'SAFE'],
+  ]) {
+    const wf = symbol === null
+      ? web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === grade)
+      : bySymbol(web, file, symbol, grade);
+    const cf = symbol === null
+      ? cli.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === grade)
+      : bySymbol(cli, file, symbol, grade);
+    assert.ok(wf, `web: ${file} ${symbol || '(file)'} ${grade}`);
+    assert.ok(cf, `CLI: ${file} ${symbol || '(file)'} ${grade}`);
+  }
+});

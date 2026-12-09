@@ -95,6 +95,17 @@ function walk(node, fn) {
   for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i), fn);
 }
 
+// True when the tree contains an ERROR or MISSING node (the same
+// check pass 0 makes, factored out so a retry can test a rewritten
+// parse without duplicating the walk).
+function hasErrorNodes(root) {
+  let found = false;
+  walk(root, (node) => {
+    if (node.type === 'ERROR' || node.isMissing) found = true;
+  });
+  return found;
+}
+
 function firstNamed(node, type) {
   for (let i = 0; i < node.namedChildCount; i++) {
     const c = node.namedChild(i);
@@ -175,9 +186,202 @@ function sameNode(a, b) {
   return Boolean(a && b && a.startIndex === b.startIndex && a.endIndex === b.endIndex);
 }
 
+// --- `import<typeof import('x')>()` rewrite (tree-sitter-typescript gap) ---
+//
+// The bundled tree-sitter-typescript grammar (0.23.2, the latest
+// published) fails on a generic CALL whose FIRST type argument is an
+// import type: `importOriginal<typeof import('flags/next')>()`
+// (vitest's `vi.mock` importOriginal pattern, used in umami's tests),
+// `foo<import('y')>()`, `a.b<typeof import('y')>()`,
+// `await g<typeof import('y')>()`. The `<` is misread as less-than
+// and the closing `>()` becomes an ERROR node, so pass 0 drops the
+// whole file — its imports, definitions and exports all vanish. The
+// same import type parses fine as a later type argument, in `new`,
+// and in type annotations: only the first type argument of a generic
+// call fails (measured 2026-12-09, probe at
+// hidden_files/import-typeof-measure-2026-12-09/).
+//
+// The rewrite replaces that first type argument with the module
+// specifier as a string-literal type (`foo<'./y'>()`): type arguments
+// are erased at runtime, so the runtime meaning is unchanged, and the
+// specifier string stays in the source for the string net. The
+// replacement is padded with spaces to the EXACT length of the
+// removed span, so every byte offset — and therefore every finding
+// range `--fix` relies on — is unchanged.
+//
+// Safety: the rewrite runs only when the first parse already failed,
+// and its result is used only when the re-parse is error-free;
+// otherwise the file keeps its original hasErrors result. A candidate
+// is accepted only when the `<` follows a call callee, is not inside
+// a string literal on its line, and the type-argument list provably
+// closes with `>` followed by the call paren, so a comparison with a
+// dynamic import (`x < import('y')`) is never rewritten. Known limits:
+// the one shape the guard cannot distinguish is a comparison of a
+// dynamic import against a parenthesized value
+// (`a < import('y') > (b)`); that shape does not occur in real code
+// (dynamic imports are awaited, not compared), and the specifier
+// string is preserved even there. A template-literal type with
+// `${...}` inside the same list, or an `=>` function type after the
+// import type, aborts that candidate — the file then stays hasErrors
+// rather than being rewritten wrongly.
+function rewriteImportTypeArgs(src) {
+  const isIdentChar = (c) => Boolean(c) && /[A-Za-z0-9_$]/.test(c);
+  const isSpace = (c) => Boolean(c) && /\s/.test(c);
+  const skipSpace = (p) => { while (p < src.length && isSpace(src[p])) p++; return p; };
+  // Skip one string literal starting at p (quote ' or "); returns the
+  // index just past the closing quote, or -1 when unterminated.
+  const skipString = (p) => {
+    const q = src[p];
+    let k = p + 1;
+    while (k < src.length) {
+      if (src[k] === '\\') { k += 2; continue; }
+      if (src[k] === q) return k + 1;
+      if (src[k] === '\n') return -1;
+      k++;
+    }
+    return -1;
+  };
+  // From just past an import-type candidate, confirm the enclosing
+  // type-argument list closes with `>` followed by the call paren.
+  // Returns true only for a genuine generic call; a comparison with
+  // a dynamic import bails out (it hits `;` / `{` / `}` / EOF, or a
+  // `>` not followed by `(`).
+  const closesAsGenericCall = (p) => {
+    let depth = 1;
+    while (p < src.length) {
+      const c = src[p];
+      if (c === "'" || c === '"') {
+        const end = skipString(p);
+        if (end === -1) return false;
+        p = end;
+        continue;
+      }
+      if (c === '`') return false;
+      if (c === '/' && src[p + 1] === '/') {
+        while (p < src.length && src[p] !== '\n') p++;
+        continue;
+      }
+      if (c === '/' && src[p + 1] === '*') {
+        const end = src.indexOf('*/', p + 2);
+        if (end === -1) return false;
+        p = end + 2;
+        continue;
+      }
+      if (c === '=' && src[p + 1] === '>') { p += 2; continue; }
+      if (c === '<') { depth++; p++; continue; }
+      if (c === '>') {
+        depth--;
+        if (depth === 0) {
+          // The list the import type sits in just closed. It may be
+          // nested (`foo<Bar<typeof import('y')>>()`): a `>` here
+          // closes one more enclosing list, a `,` continues the
+          // enclosing list's arguments — keep scanning for the
+          // outermost close. Only `(` right after it proves the
+          // generic call.
+          const after = skipSpace(p + 1);
+          if (src[after] === '(') return true;
+          if (src[after] === '>') { depth = 1; p = after; continue; }
+          if (src[after] === ',') { depth = 1; p = after + 1; continue; }
+          return false;
+        }
+        p++;
+        continue;
+      }
+      if (c === ';' || c === '{' || c === '}') return false;
+      p++;
+    }
+    return false;
+  };
+
+  // True when pos sits inside a '...' or "..." string literal on its
+  // own line: a candidate there is string content, not code, and must
+  // not be rewritten (the specifier string is preserved either way,
+  // but the literal's text would change). Line-scoped because those
+  // strings cannot span lines; block comments are ignored — rewriting
+  // comment text is harmless, comments are invisible to the parser.
+  const insideLineString = (pos) => {
+    let lineStart = src.lastIndexOf('\n', pos - 1) + 1;
+    let state = null;
+    for (let p = lineStart; p < pos; p++) {
+      const c = src[p];
+      if (state) {
+        if (c === '\\') { p++; continue; }
+        if (c === state) state = null;
+        continue;
+      }
+      if (c === '/' && src[p + 1] === '/') return false;
+      if (c === "'" || c === '"') state = c;
+    }
+    return state !== null;
+  };
+
+  let out = '';
+  // Two cursors: `emitted` marks how much of src is already copied
+  // into out, `search` where the next `<` hunt starts. A rejected
+  // candidate advances only `search` — advancing `emitted` past it
+  // would drop the text between the two (found by the generic.ts
+  // fixture: its `run<T>` method definition sits before the first
+  // failing call, and the first version of this loop lost it).
+  let emitted = 0;
+  let search = 0;
+  let changed = false;
+  while (search < src.length) {
+    const lt = src.indexOf('<', search);
+    if (lt === -1) break;
+    if (insideLineString(lt)) { search = lt + 1; continue; }
+    // The `<` must follow a call callee: the previous non-space
+    // character is an identifier character (`foo<`, `a.b<`).
+    let prev = lt - 1;
+    while (prev >= 0 && isSpace(src[prev])) prev--;
+    if (prev < 0 || !isIdentChar(src[prev])) { search = lt + 1; continue; }
+    let j = skipSpace(lt + 1);
+    const spanStart = j;
+    if (src.startsWith('typeof', j) && isSpace(src[j + 6] || '')) {
+      j = skipSpace(j + 6);
+    }
+    if (!src.startsWith('import', j) || !/[\s(]/.test(src[j + 6] || '')) { search = lt + 1; continue; }
+    j = skipSpace(j + 6);
+    if (src[j] !== '(') { search = lt + 1; continue; }
+    j = skipSpace(j + 1);
+    if (src[j] !== "'" && src[j] !== '"') { search = lt + 1; continue; }
+    const literalEnd = skipString(j);
+    if (literalEnd === -1) { search = lt + 1; continue; }
+    const literal = src.slice(j, literalEnd);
+    const spanEnd = skipSpace(literalEnd);
+    if (src[spanEnd] !== ')') { search = lt + 1; continue; }
+    const afterSpan = spanEnd + 1;
+    if (!closesAsGenericCall(afterSpan)) { search = lt + 1; continue; }
+    // Length-preserving replacement: the literal type plus spaces.
+    const replacement = literal + ' '.repeat(afterSpan - spanStart - literal.length);
+    out += src.slice(emitted, spanStart) + replacement;
+    emitted = afterSpan;
+    search = afterSpan;
+    changed = true;
+  }
+  if (!changed) return null;
+  out += src.slice(emitted);
+  return out;
+}
+
 function parseJsTs(filePath, src, ext) {
   const parser = parserFor(ext);
-  const tree = parseSource(parser, src);
+  let tree = parseSource(parser, src);
+  let importTypeArgsRewritten = false;
+  // A failed .ts / .tsx parse may be the import-type gap above, not a
+  // real syntax error: retry with the rewrite, and keep it only when
+  // the re-parse is error-free. Files that parse clean the first time
+  // never reach the rewrite, so their results are byte-identical.
+  if ((ext === '.ts' || ext === '.tsx') && hasErrorNodes(tree.rootNode)) {
+    const rewritten = rewriteImportTypeArgs(src);
+    if (rewritten) {
+      const retry = parseSource(parser, rewritten);
+      if (!hasErrorNodes(retry.rootNode)) {
+        tree = retry;
+        src = rewritten;
+        importTypeArgsRewritten = true;
+      }
+    }
+  }
   const root = tree.rootNode;
 
   // --- JSX-pragma decision (kept identical in src/parse-js.js and
@@ -248,6 +452,10 @@ function parseJsTs(filePath, src, ext) {
     // True when the parse contains ERROR / MISSING nodes: the file is
     // treated as unparsed (see pass 0 below).
     hasErrors: false,
+    // True when the import-type rewrite above recovered this file:
+    // its ranges refer to the rewritten source, which is padded to
+    // the same length, so byte offsets match the original file.
+    importTypeArgsRewritten,
   };
 
   // --- pass 0: ERROR / MISSING nodes fail the file open. ---
@@ -1134,4 +1342,4 @@ function parseJsTs(filePath, src, ext) {
   return result;
 }
 
-module.exports = { parseJsTs, hasSyntaxErrors, parserFor, parseSource };
+module.exports = { parseJsTs, hasSyntaxErrors, parserFor, parseSource, rewriteImportTypeArgs };

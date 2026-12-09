@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (960 findings,
-48 SAFE / 691 REVIEW / 221 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (981 findings,
+48 SAFE / 710 REVIEW / 223 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -177,6 +177,24 @@ control and a no-config `python/` control) reports 29 findings
 standalone, 0 SAFE / 21 REVIEW / 8 KEEP. In the whole-repo scan it
 adds +21 REVIEW / +8 KEEP with SAFE unchanged (the 8 KEEP are the
 fixture's test files; there are no standalone SAFEs to re-read).
+
+Batch 77: the ts-import-type-arg fixture (`fixtures/ts-import-type-arg/`, a
+plain package: the umami `vi.mock` importOriginal shape + chained /
+awaited / multi-arg generic calls with an import type as the first type
+argument + second-position / annotation controls + a .tsx copy + a
+typeof-only module with a plain-dead control) reports 21 findings
+standalone, 5 SAFE / 14 REVIEW / 2 KEEP. In the whole-repo scan it
+adds +19 REVIEW / +2 KEEP with SAFE unchanged: the 5 standalone SAFEs
+read REVIEW for the documented string-mention reason
+(test/ts-import-type-arg.test.js names them). The sharp proofs are the
+recovered mock files (their dead exports surface; pre-fix the files
+were invisible), the live modules imported only from them (`flags.ts`,
+`mock-factory.ts` — no finding), and the typeof-only module grading
+identically to the plain-dead control (the typeof import creates no
+importer edge). The web analyzer already recovered the same files
+(regex-based, never choked), so web/CLI agree on 20 of 21 — the one
+diff is the web missing the `annotated` variable (pinned in
+test/web-batch15.test.js, not ported).
 
 ## Rules for changes
 
