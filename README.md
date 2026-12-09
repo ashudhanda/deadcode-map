@@ -81,7 +81,7 @@ deadcode-map serve                       # http://127.0.0.1:8123/
 deadcode-map serve ./my-app --port 8123  # localhost only, never a public address
 ```
 
-It serves the same map and adds a Delete button to every SAFE item and to every file's SAFE findings. The UI asks for confirmation before deleting, then re-scans and shows the file clean. Only SAFE findings are deletable, never REVIEW or KEEP, and only inside the scanned project. Ctrl+C stops the server. (`--serve` works as a flag too.)
+It serves the same map and adds a Delete button to every SAFE item and to every file's SAFE findings. The UI asks for confirmation before deleting, then re-scans and shows the file clean. Only SAFE findings are deletable, never REVIEW or KEEP, and only inside the scanned project. Ctrl+C stops the server. (`--serve` works as a flag too.) In-UI deletes are git-backed like `--fix`: on a project that is not a git repository the server refuses deletes and the page hides the Delete buttons, because there is no git history to review or undo — run `git init` first, or start serve with `--force`.
 
 ![Serve mode: Delete buttons on SAFE items, with confirmation before anything is removed.](docs/demo-serve.png)
 
@@ -94,7 +94,7 @@ It serves the same map and adds a Delete button to every SAFE item and to every 
 | `deadcode-map --prove` | Prove SAFE deletions: delete in a scratch git worktree, run your tests, report proven / breaks / skipped |
 | `deadcode-map --map <file>` | Write the single-file offline HTML map |
 | `deadcode-map --json <file>` | Write the full JSON report (`--json -` writes it to stdout) |
-| `deadcode-map serve [path] [--port N]` | Live map with in-UI deletion (localhost only, default port 8123) |
+| `deadcode-map serve [path] [--port N] [--force]` | Live map with in-UI deletion (localhost only, default port 8123; refuses deletes outside a git repo unless `--force`) |
 | `deadcode-map --fail-on safe` | CI: exit 1 when new SAFE dead code exists |
 | `deadcode-map --baseline` / `--update-baseline` | Hide / record grandfathered findings in `.deadcode-map.json` |
 | `deadcode-map --diff <baseRef>` | Only findings in files changed vs a git ref (e.g. `origin/main`) |
@@ -124,7 +124,7 @@ False-positive defences, in order: a real import/call graph built from entry poi
 
 ## Measured results
 
-Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, and every planted dead item is found at SAFE or REVIEW — except dead items inside framework-gated files, which the gate keeps by design (a live and a dead module in the same gated file cannot be told apart) — **0% SAFE false positives on the fixtures**, enforced by `npm test` (746 tests, 745 pass, 1 skipped).
+Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, and every planted dead item is found at SAFE or REVIEW — except dead items inside framework-gated files, which the gate keeps by design (a live and a dead module in the same gated file cannot be told apart) — **0% SAFE false positives on the fixtures**, enforced by `npm test` (751 tests, 750 pass, 1 skipped).
 
 On real repos the SAFE count fell as the defences landed: umami went from 1,044 SAFE findings to 53, date-fns from 100 to 2, fastapi from 71 to 0. SAFE precision is hand-sampled per repo, not asserted from the count — the 38 umami SAFEs found in batch 3 were all verified true by hand.
 

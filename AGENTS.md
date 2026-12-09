@@ -190,7 +190,10 @@ fixture's test files; there are no standalone SAFEs to re-read).
   without an explicit user request, and never silently. They are also
   git-backed: both refuse outside a git repository unless the caller
   explicitly opts out (`--force` / `allowNoGit: true`), because deletions
-  there cannot be reviewed with git diff or undone.
+  there cannot be reviewed with git diff or undone. Serve-mode in-UI
+  deletes follow the same rule (batch 76): the server refuses deletes
+  on a non-git project (409) and the served page hides the Delete
+  buttons, unless serve was started with `--force`.
 - Java policy (batch 10, see README "Java scope"): a private
   constructor of an all-static utility class is KEEP — it is an
   instantiation guard, not dead code (deleting it exposes a public

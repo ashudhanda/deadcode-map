@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync, spawnSync } = require('child_process');
+const { execFileSync, spawnSync, spawn } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
 const BIN = path.join(ROOT, 'bin', 'deadcode-map.js');
@@ -230,6 +230,75 @@ test('CLI: --fix --cascade refuses on a non-git repo too', () => {
   assert.equal(r.status, 2, `expected exit 2, got ${r.status}: ${r.stdout} ${r.stderr}`);
   assert.match(r.stderr, /not a git repository/);
   assert.ok(fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file must survive a refused cascade fix');
+});
+
+// Serve is long-running, so its startup lines need spawn (not
+// spawnSync): wait for the expected startup line, then kill the
+// server. The "map at" line and the git-status line arrive in
+// separate stdout chunks, so readiness is the line the test asserts
+// on, not the first line out.
+function startServeCli(dir, args, port, readyPattern) {
+  const child = spawn(process.execPath, [BIN, 'serve', dir, '--port', String(port), ...args], { encoding: 'utf8' });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`serve did not start in time: ${out}`)), 10000);
+    const onData = () => {
+      if (readyPattern.test(out)) {
+        clearTimeout(timer);
+        child.stdout.off('data', onData);
+        resolve();
+      }
+    };
+    child.stdout.on('data', onData);
+  });
+  return { child, ready, output: () => out };
+}
+
+async function stopServeCli(child) {
+  child.kill('SIGTERM');
+  const hardKill = setTimeout(() => child.kill('SIGKILL'), 5000);
+  await new Promise((resolve) => child.on('exit', resolve));
+  clearTimeout(hardKill);
+}
+
+test('CLI: serve on a non-git repo says in-UI deletes are disabled, and the server refuses them', async () => {
+  const dir = copyFixture('js-basic');
+  const port = 18771;
+  const { child, ready, output } = startServeCli(dir, [], port, /In-UI deletes are disabled/);
+  try {
+    await ready;
+    assert.match(output(), /In-UI deletes are disabled/, 'startup must say deletes are disabled');
+    assert.match(output(), /not a git repository/);
+    assert.match(output(), /--force/, 'startup must name the opt-out flag');
+    const state = await (await fetch(`http://127.0.0.1:${port}/api/state`)).json();
+    assert.equal(state.ok, true, 'the server itself must still serve the map');
+    const safe = state.data.findingsList.find((f) => f.grade === 'SAFE');
+    assert.ok(safe, 'fixture must have a SAFE finding for the refusal check');
+    const res = await fetch(`http://127.0.0.1:${port}/api/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: safe.id }),
+    });
+    assert.equal(res.status, 409, 'the CLI-started server must refuse the delete too');
+    assert.ok(fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'refused delete must leave the file on disk');
+  } finally {
+    await stopServeCli(child);
+  }
+});
+
+test('CLI: serve --force on a non-git repo warns instead of disabling deletes', async () => {
+  const dir = copyFixture('js-basic');
+  const port = 18772;
+  const { child, ready, output } = startServeCli(dir, ['--force'], port, /Warning: this project is not a git repository/);
+  try {
+    await ready;
+    assert.doesNotMatch(output(), /In-UI deletes are disabled/);
+    assert.match(output(), /Warning: this project is not a git repository/, 'the --force run must warn that deletions cannot be reviewed or undone');
+  } finally {
+    await stopServeCli(child);
+  }
 });
 
 test('CLI: --prove proves a deletion when tests pass', () => {

@@ -507,13 +507,14 @@ const CLIENT_SCRIPT = `
   // backslash escapes: the template literal eats a lone backslash,
   // so a regex escape would arrive in the browser broken.
   // Placeholders are replaced by buildClientScript in src/map.js:
-  // the scan data, the serve-mode flag, and the sources of the two
-  // pure functions the browser must run itself (tree layout and
-  // fix-command builder) are injected at render time. The tokens
-  // themselves appear exactly once each, on the lines below, so a
-  // plain string replace reaches the code, not a comment.
+  // the scan data, the serve-mode flag, the deletes-enabled flag, and
+  // the sources of the two pure functions the browser must run itself
+  // (tree layout and fix-command builder) are injected at render time.
+  // The tokens themselves appear exactly once each, on the lines below,
+  // so a plain string replace reaches the code, not a comment.
   let DATA = __MAP_DATA__;
   const SERVE = __SERVE_MODE__;
+  const DELETES_ENABLED = __DELETES_ENABLED__;
   const layoutTree = __LAYOUT_FN__;
   const fixCommandForFile = __FIX_CMD_FN__;
 
@@ -751,7 +752,7 @@ const CLIENT_SCRIPT = `
     }
     parts.push('<div class="action-row">');
     parts.push('<button type="button" class="action-btn" data-copy-cmd="' + esc(cmd) + '">Copy fix command</button>');
-    if (SERVE && sym.grade === 'SAFE') {
+    if (SERVE && DELETES_ENABLED && sym.grade === 'SAFE') {
       parts.push('<button type="button" class="action-btn danger" data-delete-id="' + esc(sym.findingId || '') + '" data-delete-label="' + esc(sym.label) + '">Delete this item</button>');
     }
     parts.push('</div></div>');
@@ -777,7 +778,7 @@ const CLIENT_SCRIPT = `
     if (safe.length) {
       parts.push('<div class="action-row">');
       parts.push('<button type="button" class="action-btn" data-copy-cmd="' + esc(fixCommandForFile(path)) + '">Copy fix command</button>');
-      if (SERVE) {
+      if (SERVE && DELETES_ENABLED) {
         parts.push('<button type="button" class="action-btn danger" data-delete-file="' + esc(path) + '">Delete all ' + safe.length + ' SAFE in this file</button>');
       }
       parts.push('</div>');
@@ -787,6 +788,12 @@ const CLIENT_SCRIPT = `
       parts.push('<p class="reason">Nothing removable here — no SAFE findings in this file.</p>');
     } else {
       parts.push('<p class="reason">No dead code findings in this file.</p>');
+    }
+    if (SERVE && !DELETES_ENABLED && safe.length) {
+      // The server refuses deletes on a non-git project (no diff to
+      // review, no undo), so the UI says so up front instead of
+      // letting the user confirm a delete that will only fail.
+      parts.push('<p class="reason">In-UI deletion is disabled: this project is not a git repository, so deletions could not be reviewed or undone. Run <code>git init</code> in the project and restart serve, or restart serve with <code>--force</code>.</p>');
     }
     if (review.length) {
       parts.push('<details><summary>REVIEW — look, do not delete (' + review.length + ')</summary>');
@@ -1040,7 +1047,7 @@ const CLIENT_SCRIPT = `
 })();
 `;
 
-function buildClientScript(data, serve) {
+function buildClientScript(data, serve, deletesEnabled) {
   const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/-->/g, '--\\u003e');
   let script = CLIENT_SCRIPT;
   // split/join, not String.replace: the JSON payload can contain `$`
@@ -1048,6 +1055,10 @@ function buildClientScript(data, serve) {
   // token must be replaced wherever it occurs.
   script = script.split('__MAP_DATA__').join(json);
   script = script.split('__SERVE_MODE__').join(serve ? 'true' : 'false');
+  // Deletes default to enabled: the static map and the MCP get_map
+  // callers never pass the flag, and neither shows Delete buttons
+  // anyway (SERVE is false there) — only serve passes false.
+  script = script.split('__DELETES_ENABLED__').join(deletesEnabled === false ? 'false' : 'true');
   script = script.split('__LAYOUT_FN__').join(computeTreeLayout.toString());
   script = script.split('__FIX_CMD_FN__').join(fixCommandForFile.toString());
   return script;
@@ -1055,7 +1066,7 @@ function buildClientScript(data, serve) {
 
 function renderHtml(data, opts) {
   const serve = Boolean(opts && opts.serve);
-  const clientScript = buildClientScript(data, serve);
+  const clientScript = buildClientScript(data, serve, opts && opts.deletesEnabled);
   const s = data.summary || { files: 0, imports: 0, safe: 0, review: 0, safeFiles: 0, reviewFiles: 0 };
   const strip = 'Start here: <strong>' + s.safe + ' SAFE</strong> dead items in ' + s.safeFiles
     + ' files · ' + s.review + ' REVIEW to check after · ' + s.files + ' files scanned';

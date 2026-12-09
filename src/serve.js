@@ -17,6 +17,7 @@ const path = require('path');
 const { scanAsync } = require('./index');
 const { buildMapData, renderHtml } = require('./map');
 const { applyFix, isWithinRoot } = require('./fix');
+const { isGitRepo } = require('./git');
 
 const DEFAULT_PORT = 8123;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -26,7 +27,18 @@ async function scanState(root, scanOpts) {
   return { graph, findings, data: buildMapData(root, graph, findings) };
 }
 
-async function handleDelete(root, state, scanOpts, body) {
+async function handleDelete(root, state, scanOpts, body, deletesEnabled) {
+  // In-UI deletion is the same irreversible hazard as --fix (batch 73):
+  // without git history there is no diff to review and no undo. The
+  // server refuses before touching the filesystem; the UI confirms
+  // before calling here, and the served page hides the Delete buttons
+  // when deletes are disabled, so this refusal is the backstop.
+  if (!deletesEnabled) {
+    return {
+      error: `refused: ${root} is not a git repository — in-UI deletes are disabled because there is no git history to review or undo. Run "git init" in the project first, or restart serve with --force to delete without that safety net`,
+      status: 409,
+    };
+  }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: 'expected a JSON object with "id" or "file"', status: 400 };
   }
@@ -70,6 +82,11 @@ async function startServe(root, opts) {
     includeFixtures: Boolean(options.includeFixtures),
     javaSafe: Boolean(options.javaSafe),
   };
+  // The git check runs once at startup: the server holds one project
+  // root for its lifetime, and a repo does not gain git history
+  // mid-serve. --force is the same explicit opt-out as CLI --fix.
+  const gitBacked = isGitRepo(root);
+  const deletesEnabled = gitBacked || Boolean(options.force);
   let state = await scanState(root, scanOpts);
 
   const sendJson = (res, status, obj) => {
@@ -102,7 +119,7 @@ async function startServe(root, opts) {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       if (req.method === 'GET' && url.pathname === '/') {
-        const html = renderHtml(state.data, { serve: true });
+        const html = renderHtml(state.data, { serve: true, deletesEnabled });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
         res.end(html);
         return;
@@ -124,7 +141,7 @@ async function startServe(root, opts) {
           sendJson(res, 400, { ok: false, error: 'invalid JSON body' });
           return;
         }
-        const result = await handleDelete(root, state, scanOpts, body);
+        const result = await handleDelete(root, state, scanOpts, body, deletesEnabled);
         if (result.error) {
           sendJson(res, result.status || 400, { ok: false, error: result.error });
           return;
@@ -153,6 +170,8 @@ async function startServe(root, opts) {
     server,
     port: address.port,
     url: `http://127.0.0.1:${address.port}/`,
+    gitBacked,
+    deletesEnabled,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

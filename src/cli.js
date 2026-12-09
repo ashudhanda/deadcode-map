@@ -14,7 +14,10 @@
  *
  * --fix deletes files and code, so it is git-backed: outside a git
  * repository it refuses unless --force is passed, because there is no
- * git history to review the deletions or undo them.
+ * git history to review the deletions or undo them. Serve-mode
+ * in-UI deletes follow the same rule (same applyFix, same hazard):
+ * on a non-git project the server refuses deletes and the served page
+ * hides the Delete buttons, unless serve was started with --force.
  *
  * The path may be a directory or a single file. A single file still
  * scans its whole project (a function can be called from another file),
@@ -43,7 +46,7 @@ function help() {
 Usage:
   deadcode-map [path] [options]
   deadcode-map mcp                 Start the MCP server on stdio (for AI tools)
-  deadcode-map serve [path] [--port N]
+  deadcode-map serve [path] [--port N] [--force]
                                    Live map on http://127.0.0.1:8123/ — delete SAFE findings from the UI
 
   Run with no path in a project to scan the current directory.
@@ -66,7 +69,7 @@ Options:
   --update-baseline                Write current findings to .deadcode-map.json and exit 0
   --show-baseline                  Show baseline findings too (default: hidden with --baseline)
   --fix                            Delete SAFE findings only (git-backed, one file at a time; refuses outside a git repo unless --force)
-  --force                          With --fix: allow deleting in a project that is not a git repository (deletions cannot be reviewed or undone)
+  --force                          With --fix or serve: allow deleting in a project that is not a git repository (deletions cannot be reviewed or undone)
   --prove                          Delete SAFE findings in a scratch git worktree and run tests
   --serve                          Same as the serve subcommand: live map with in-UI deletion (localhost only)
   --port <n>                       Port for serve mode (default 8123, localhost only)
@@ -203,10 +206,18 @@ async function runServe(root, serveOpts) {
   }
   console.log(`deadcode-map serve: map at ${running.url} — serving ${root}`);
   console.log('Deletes are SAFE-only, inside this project only, and confirmed in the UI. Press Ctrl+C to stop.');
+  // In-UI deletes are git-backed like --fix (batch 73): without git
+  // history there is no diff to review and no undo. Say so at startup
+  // instead of letting the user discover it from a failed delete.
+  if (!running.deletesEnabled) {
+    console.log(`In-UI deletes are disabled: ${root} is not a git repository — deletions cannot be reviewed or undone. Run "git init" in the project first, or restart serve with --force.`);
+  } else if (!running.gitBacked) {
+    console.log('Warning: this project is not a git repository — in-UI deletions cannot be reviewed with git diff or undone.');
+  }
 }
 
 function parseServeArgs(argv) {
-  const out = { path: '.', port: null, javaSafe: false, includeFixtures: false };
+  const out = { path: '.', port: null, javaSafe: false, includeFixtures: false, force: false };
   const args = argv.slice(3);
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -217,6 +228,7 @@ function parseServeArgs(argv) {
       i += 1;
     } else if (a === '--java-safe') out.javaSafe = true;
     else if (a === '--include-fixtures') out.includeFixtures = true;
+    else if (a === '--force') out.force = true;
     else if (a.startsWith('-')) { console.error(`Unknown option: ${a}\n${help()}`); process.exit(2); }
     else out.path = a;
   }
@@ -269,7 +281,7 @@ async function main() {
     usageError('--update-baseline is not supported in single-file mode; run it on the project directory instead');
   }
   if (opts.serve) {
-    await runServe(root, { port: opts.port, javaSafe: opts.javaSafe, includeFixtures: opts.includeFixtures });
+    await runServe(root, { port: opts.port, javaSafe: opts.javaSafe, includeFixtures: opts.includeFixtures, force: opts.force });
     return;
   }
 
