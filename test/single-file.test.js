@@ -40,6 +40,16 @@ function run(args, opts) {
   return spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf8', ...(opts || {}) });
 }
 
+// --fix is git-backed (refuses outside a git repo unless --force), so
+// tests that exercise a real --fix need a committed repo.
+function initGit(dir) {
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', dir, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', dir, 'add', '.']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'init']);
+}
+
 function jsonReport(dir, target, extra) {
   const out = path.join(dir, 'report.json');
   const r = run([target, '--json', out, '--no-color', ...(extra || [])], { cwd: dir });
@@ -83,6 +93,7 @@ test('Single-file: a clean file reports 0 findings and --fail-on passes', () => 
 
 test('Single-file: --fix deletes only the target file\'s SAFE items', () => {
   const dir = makeProject();
+  initGit(dir);
   const r = run(['src/utils.js', '--fix', '--no-color'], { cwd: dir });
   assert.equal(r.status, 0, r.stderr);
   const utils = fs.readFileSync(path.join(dir, 'src', 'utils.js'), 'utf8');
@@ -100,6 +111,7 @@ test('Single-file: --fix deletes only the target file\'s SAFE items', () => {
 
 test('Single-file: --fix --cascade also stays inside the target file', () => {
   const dir = makeProject();
+  initGit(dir);
   const r = run(['src/utils.js', '--fix', '--cascade', '--no-color'], { cwd: dir });
   assert.equal(r.status, 0, r.stderr);
   const other = fs.readFileSync(path.join(dir, 'src', 'other.js'), 'utf8');
@@ -151,6 +163,7 @@ test('Single-file: a map or report written inside the project does not poison th
   assert.equal(report.findings.find((f) => f.symbol === 'dead').grade, 'SAFE',
     'the tool\'s own outputs must not count as string mentions');
   // And --fix still works after mapping.
+  initGit(dir);
   r = run(['src/utils.js', '--fix', '--no-color'], { cwd: dir });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /removed 2 SAFE/);

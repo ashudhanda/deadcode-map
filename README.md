@@ -37,7 +37,7 @@ Run it with no path, inside your project. It scans the current directory:
 
 ```sh
 deadcode-map           # list findings, graded SAFE / REVIEW / KEEP
-deadcode-map --fix     # delete SAFE findings only (git-backed, review with git diff; every edit is re-parsed — an edit that would break the file is rolled back, and a file holding live code is never deleted)
+deadcode-map --fix     # delete SAFE findings only (git-backed: refuses outside a git repo unless --force; review with git diff; every edit is re-parsed — an edit that would break the file is rolled back, and a file holding live code is never deleted)
 ```
 
 One file only — the whole project is still scanned (a function can be called from another file), but only that file's findings are reported, fixed, or mapped:
@@ -130,7 +130,7 @@ On real repos the SAFE count fell as the defences landed: umami went from 1,044 
 
 ## Use with AI tools
 
-An MCP server (stdio) exposes six tools — `scan_repo`, `explain_finding`, `prove_safe`, `fix_safe`, `get_map`, `status` — plus a `cleanup-dead-code` prompt and a `deadcode://map/{path}` resource. `fix_safe` deletes SAFE findings only and refuses unless you pass `confirm: true`. `scan_repo` pages through findings with `offset` / `limit` (100 per page by default, max 500), so an MCP-only client can reach every finding on a large repo.
+An MCP server (stdio) exposes six tools — `scan_repo`, `explain_finding`, `prove_safe`, `fix_safe`, `get_map`, `status` — plus a `cleanup-dead-code` prompt and a `deadcode://map/{path}` resource. `fix_safe` deletes SAFE findings only and refuses unless you pass `confirm: true`. Both `--fix` and `fix_safe` refuse when the project is not a git repository (`--force` / `allowNoGit: true` opts out) — without git there is no diff to review and no undo. `scan_repo` pages through findings with `offset` / `limit` (100 per page by default, max 500), so an MCP-only client can reach every finding on a large repo.
 
 ```sh
 /plugin marketplace add ashudhanda/deadcode-map

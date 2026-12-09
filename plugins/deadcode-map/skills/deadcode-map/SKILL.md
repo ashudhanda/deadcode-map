@@ -47,7 +47,7 @@ Use the `fix_safe` MCP tool with `confirm: true`, or the CLI:
 deadcode-map [path] --fix
 ```
 
-`fix_safe` and `--fix` act on SAFE findings only. They never touch REVIEW or KEEP. After deleting, run the test suite and show the user the `git diff` for review before committing.
+`fix_safe` and `--fix` act on SAFE findings only. They never touch REVIEW or KEEP. Both refuse when the project is not a git repository (`--fix` needs `--force`, `fix_safe` needs `allowNoGit: true`) — without git there is no diff to review and no undo, so say so before deleting. After deleting, run the test suite and show the user the `git diff` for review before committing.
 
 ### 5. See the map
 

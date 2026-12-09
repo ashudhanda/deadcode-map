@@ -279,11 +279,12 @@ function createServer() {
   });
 
   server.registerTool('fix_safe', {
-    description: 'Delete SAFE findings only (never REVIEW or KEEP). Requires confirm=true. If findingIds is omitted, all SAFE findings are removed. Review the change with git diff before committing.',
+    description: 'Delete SAFE findings only (never REVIEW or KEEP). Requires confirm=true. Refuses when the project is not a git repository unless allowNoGit=true — without git there is no diff to review and no undo. If findingIds is omitted, all SAFE findings are removed. Review the change with git diff before committing.',
     inputSchema: {
       ...commonScanFields,
       findingIds: z.array(z.string()).optional().describe('Finding ids to delete; omit to delete all SAFE findings'),
       confirm: z.boolean().describe('Must be true. The tool refuses to delete anything unless confirm is true.'),
+      allowNoGit: z.boolean().optional().describe('Allow deleting in a project that is not a git repository. Deletions are then irreversible: no git diff to review, no undo. Only set this after telling the user.'),
     },
   }, async (args) => {
     try {
@@ -291,6 +292,14 @@ function createServer() {
         return errorResult('refused: confirm must be true to delete anything. Re-run fix_safe with confirm=true after reviewing the findings.');
       }
       const root = resolveDir(args.path);
+      // The git history is the safety net for deletions (review with
+      // git diff, revert with git checkout). Without it there is no
+      // undo, so refuse unless the caller explicitly opts out — and
+      // the opt-out must name this risk, not just confirm the delete.
+      const gitBacked = isGitRepo(root);
+      if (!gitBacked && args.allowNoGit !== true) {
+        return errorResult(`refused: ${root} is not a git repository — fix_safe deletes files and there is no git history to review or undo. Run "git init" in the project first, or pass allowNoGit=true to delete without that safety net.`);
+      }
       const { graph, findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
@@ -322,7 +331,9 @@ function createServer() {
         removed: result.appliedCount ?? result.safeCount,
         deletedFiles: result.deletedFiles,
         changed: result.changed,
-        note: 'Review the change with git diff before committing. Run the test suite to confirm nothing broke.',
+        note: gitBacked
+          ? 'Review the change with git diff before committing. Run the test suite to confirm nothing broke.'
+          : 'Warning: this project is not a git repository — these deletions cannot be reviewed with git diff or undone. Run the test suite to confirm nothing broke.',
       };
       return textResult(JSON.stringify(payload, null, 2));
     } catch (e) {
@@ -398,7 +409,7 @@ function createServer() {
           + '1. Run scan_repo on this path first and report the counts by grade (SAFE / REVIEW / KEEP).\n'
           + '2. Triage SAFE findings first: for each one, call explain_finding and check its evidence (0 importers, 0 callers, no string refs).\n'
           + '3. Before deleting anything, prove it with prove_safe (or the CLI --prove flag) — it deletes SAFE candidates in a scratch git worktree and runs the test suite without modifying the working tree.\n'
-          + '4. Delete SAFE findings only, with fix_safe and confirm=true. Never delete a REVIEW finding without asking me first, and never delete KEEP.\n'
+          + '4. Delete SAFE findings only, with fix_safe and confirm=true. Never delete a REVIEW finding without asking me first, and never delete KEEP. fix_safe refuses when the project is not a git repository unless allowNoGit is set — if the project has no git history, say so before deleting, because there is no diff to review and no undo.\n'
           + '5. After deleting, run the test suite and show me the git diff for review.\n'
           + '6. If the repo has a visual map, read it from the deadcode://map resource (via get_map) and mention the worst files.',
       },

@@ -233,6 +233,34 @@ test('MCP: fix_safe with confirm:false refuses and deletes nothing', async () =>
   });
 });
 
+test('MCP: fix_safe refuses on a non-git repo and deletes nothing', async () => {
+  // Audit §3.2, MCP side: fix_safe is the same irreversible delete as
+  // CLI --fix, and a host that launches the server elsewhere gives the
+  // AI no git history to review or undo in.
+  const dir = copyFixture('js-basic');
+  await withClient(MCP_BIN, [], async (c) => {
+    const result = await c.callTool('fix_safe', { path: dir, confirm: true });
+    assert.equal(result.isError, true);
+    assert.match(c.toolText(result), /not a git repository/, 'refusal must name the missing git repo');
+    assert.match(c.toolText(result), /allowNoGit/, 'refusal must name the opt-out flag');
+    assert.match(c.toolText(result), /git init/, 'refusal must name the remedy');
+    assert.ok(fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file must survive a refused fix');
+  });
+});
+
+test('MCP: fix_safe with allowNoGit:true deletes and warns there is no git safety net', async () => {
+  const dir = copyFixture('js-basic');
+  await withClient(MCP_BIN, [], async (c) => {
+    const result = await c.callTool('fix_safe', { path: dir, confirm: true, allowNoGit: true });
+    assert.equal(result.isError, undefined, c.toolText(result));
+    const payload = JSON.parse(c.toolText(result));
+    assert.equal(payload.removed, 5);
+    assert.ok(!fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file should be deleted with allowNoGit');
+    assert.ok(!payload.note.includes('Review the change with git diff'), 'no git-diff promise on a non-git project');
+    assert.match(payload.note, /cannot be reviewed with git diff/, 'the allowNoGit run must warn that deletions cannot be reviewed or undone');
+  });
+});
+
 test('MCP: fix_safe with confirm:true deletes SAFE only, in a scratch git repo', async () => {
   const dir = copyFixture('js-basic');
   execFileSync('git', ['init', '-q'], { cwd: dir });

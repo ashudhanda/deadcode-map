@@ -10,7 +10,11 @@
  *     [--fix] [--prove] [--test-command "npm test"]
  *     [--include-review] [--include-fixtures] [--top N] [--no-color]
  *     [--config deadcode-map.config.json] [--diff <baseRef>]
- *     [--sarif report.sarif] [--cascade]
+ *     [--sarif report.sarif] [--cascade] [--force]
+ *
+ * --fix deletes files and code, so it is git-backed: outside a git
+ * repository it refuses unless --force is passed, because there is no
+ * git history to review the deletions or undo them.
  *
  * The path may be a directory or a single file. A single file still
  * scans its whole project (a function can be called from another file),
@@ -29,7 +33,7 @@ const { applyFix, applyFixCascade } = require('../src/fix');
 const { getGitDiff, filterFindingsByDiff } = require('../src/diff');
 const { writeSarif } = require('../src/sarif');
 const { prove } = require('../src/prove');
-const { defaultTestCommand } = require('../src/git');
+const { defaultTestCommand, isGitRepo } = require('../src/git');
 
 const VERSION = require('../package.json').version;
 
@@ -61,7 +65,8 @@ Options:
   --baseline                       Hide findings already recorded in .deadcode-map.json
   --update-baseline                Write current findings to .deadcode-map.json and exit 0
   --show-baseline                  Show baseline findings too (default: hidden with --baseline)
-  --fix                            Delete SAFE findings only (git-backed, one file at a time)
+  --fix                            Delete SAFE findings only (git-backed, one file at a time; refuses outside a git repo unless --force)
+  --force                          With --fix: allow deleting in a project that is not a git repository (deletions cannot be reviewed or undone)
   --prove                          Delete SAFE findings in a scratch git worktree and run tests
   --serve                          Same as the serve subcommand: live map with in-UI deletion (localhost only)
   --port <n>                       Port for serve mode (default 8123, localhost only)
@@ -108,7 +113,7 @@ function parseArgs(argv) {
     fix: false, prove: false, testCommand: null, includeReview: false,
     includeFixtures: false, noGitignore: false, top: 10, color: true,
     javaSafe: false, cache: false, noCache: false, cacheStats: false,
-    timing: false,
+    timing: false, force: false,
     coveragePath: null, noCoverage: false,
     configPath: null, diff: null, diffScope: 'hunk', sarif: null, cascade: false,
     serve: false, port: null,
@@ -134,6 +139,7 @@ function parseArgs(argv) {
     else if (a === '--update-baseline') opts.updateBaseline = true;
     else if (a === '--show-baseline') opts.showBaseline = true;
     else if (a === '--fix') opts.fix = true;
+    else if (a === '--force') opts.force = true;
     else if (a === '--prove') opts.prove = true;
     else if (a === '--serve') opts.serve = true;
     else if (a === '--port') {
@@ -358,6 +364,15 @@ async function main() {
   }
 
   if (opts.fix) {
+    // --fix deletes files and code with no undo of its own: the git
+    // history is the safety net (review with git diff, revert with
+    // git checkout). Outside a git repository there is no net, so
+    // refuse unless the caller explicitly opts out with --force.
+    // The scan above still ran and its report still stands — only the
+    // destructive step is refused.
+    if (!isGitRepo(root) && !opts.force) {
+      usageError(`--fix refused: ${root} is not a git repository — --fix deletes files and there is no git history to review or undo. Run "git init" in the project first, or re-run with --force to delete without that safety net`);
+    }
     const label = opts.includeReview ? 'SAFE/REVIEW' : 'SAFE';
     if (opts.cascade) {
       const result = applyFixCascade(
@@ -386,7 +401,11 @@ async function main() {
       info(`--fix: removed ${result.appliedCount} ${label} finding(s); ${result.deletedFiles.length} file(s) deleted.`);
       for (const c of result.changed) info(`  ${c.file}: removed ${c.removed} item(s)${c.error ? ` (error: ${c.error})` : ''}`);
     }
-    info('Review the diff with git before committing.');
+    // The "review with git" line is only true in a git repo. With
+    // --force on a non-git project, say so plainly instead: the
+    // deletions above cannot be reviewed or undone.
+    if (isGitRepo(root)) info('Review the diff with git before committing.');
+    else info('Warning: this project is not a git repository — the deletions above cannot be reviewed with git diff or undone.');
   }
 
   if (opts.prove) {

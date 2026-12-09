@@ -23,6 +23,17 @@ function run(dir, args) {
   return r;
 }
 
+// --fix is git-backed: it refuses outside a git repository unless
+// --force is passed, so tests that exercise a real --fix need a
+// committed repo (mirrors the --prove tests below).
+function initGit(dir) {
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', dir, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'fixture']);
+}
+
 test('CLI: --json - writes pure JSON to stdout', () => {
   const dir = copyFixture('js-basic');
   const r = run(dir, ['--json', '-']);
@@ -112,6 +123,7 @@ test('CLI: --include-fixtures scans fixture dirs, default excludes them', () => 
 
 test('CLI: --fix deletes SAFE items only and leaves live code alone', () => {
   const dir = copyFixture('js-basic');
+  initGit(dir);
   const r = run(dir, ['--fix']);
   assert.equal(r.status, 0, r.stderr);
   assert.ok(!fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file should be deleted');
@@ -131,6 +143,7 @@ test('CLI: --fix removes a dead dotted import without touching the live one or m
   fs.writeFileSync(path.join(dir, 'unused_imports.py'),
     'import os.path, json\n\n\ndef alive():\n    return json.dumps({"a": 1})\n');
   const before = fs.readFileSync(path.join(dir, 'pkg', '__init__.py'), 'utf8');
+  initGit(dir);
   const r = run(dir, ['--fix']);
   assert.equal(r.status, 0, r.stderr);
   const fixed = fs.readFileSync(path.join(dir, 'unused_imports.py'), 'utf8');
@@ -153,6 +166,7 @@ test('CLI: --fix on a CRLF file removes a dead require() without leaving a bare 
   // deleting from the record start used to leave `const const used = ...`.
   fs.writeFileSync(path.join(dir, 'src', 'a.js'),
     "const unused = require('./dead');\r\nconst used = require('./used');\r\nconsole.log(used());\r\n");
+  initGit(dir);
   const r = run(dir, ['--fix']);
   assert.equal(r.status, 0, r.stderr);
   const fixed = fs.readFileSync(path.join(dir, 'src', 'a.js'));
@@ -175,6 +189,7 @@ test('CLI: --fix removes only the dead declarator when require()s share one `con
   fs.writeFileSync(path.join(dir, 'src', 'used.js'), 'module.exports = () => 2;\n');
   fs.writeFileSync(path.join(dir, 'src', 'a.js'),
     "const used = require('./used'), unused = require('./dead');\nconsole.log(used());\n");
+  initGit(dir);
   const r = run(dir, ['--fix']);
   assert.equal(r.status, 0, r.stderr);
   const fixed = fs.readFileSync(path.join(dir, 'src', 'a.js'), 'utf8');
@@ -182,6 +197,39 @@ test('CLI: --fix removes only the dead declarator when require()s share one `con
   assert.ok(fixed.includes("const used = require('./used');"), 'live declarator must survive intact');
   assert.ok(fixed.includes('console.log(used())'), 'live code must survive');
   execFileSync(process.execPath, ['--check', path.join(dir, 'src', 'a.js')]);
+});
+
+test('CLI: --fix refuses on a non-git repo and deletes nothing', () => {
+  // Audit §3.2: on probe-py-nogit/ --fix deleted the SAFE file and
+  // printed "Review the diff with git" — there was no git, no diff,
+  // no undo. The deletion was irreversible and silent about it.
+  const dir = copyFixture('js-basic');
+  const r = run(dir, ['--fix']);
+  assert.equal(r.status, 2, `expected exit 2, got ${r.status}: ${r.stdout} ${r.stderr}`);
+  assert.match(r.stderr, /not a git repository/, 'refusal must name the missing git repo');
+  assert.match(r.stderr, /--force/, 'refusal must name the opt-out flag');
+  assert.match(r.stderr, /git init/, 'refusal must name the remedy');
+  assert.ok(!r.stdout.includes('Review the diff with git'), 'the false git-diff line must not print');
+  assert.ok(fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file must survive a refused fix');
+  const used = fs.readFileSync(path.join(dir, 'src', 'used.js'), 'utf8');
+  assert.ok(used.includes('unusedImport'), 'dead import must survive a refused fix');
+});
+
+test('CLI: --fix --force deletes on a non-git repo and warns instead of promising a git diff', () => {
+  const dir = copyFixture('js-basic');
+  const r = run(dir, ['--fix', '--force']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file should be deleted with --force');
+  assert.ok(!r.stdout.includes('Review the diff with git'), 'no git-diff promise on a non-git project');
+  assert.match(r.stdout, /not a git repository/, 'the --force run must warn that deletions cannot be reviewed or undone');
+});
+
+test('CLI: --fix --cascade refuses on a non-git repo too', () => {
+  const dir = copyFixture('js-basic');
+  const r = run(dir, ['--fix', '--cascade']);
+  assert.equal(r.status, 2, `expected exit 2, got ${r.status}: ${r.stdout} ${r.stderr}`);
+  assert.match(r.stderr, /not a git repository/);
+  assert.ok(fs.existsSync(path.join(dir, 'src', 'dead-file.js')), 'dead file must survive a refused cascade fix');
 });
 
 test('CLI: --prove proves a deletion when tests pass', () => {

@@ -173,7 +173,10 @@ fixture's test files; there are no standalone SAFEs to re-read).
   in `fixtures/` must never be flagged SAFE, every planted dead item must be
   found at SAFE or REVIEW. `npm test` enforces this.
 - `--fix` and `fix_safe` are SAFE-only, always. Never widen them to REVIEW
-  without an explicit user request, and never silently.
+  without an explicit user request, and never silently. They are also
+  git-backed: both refuse outside a git repository unless the caller
+  explicitly opts out (`--force` / `allowNoGit: true`), because deletions
+  there cannot be reviewed with git diff or undone.
 - Java policy (batch 10, see README "Java scope"): a private
   constructor of an all-static utility class is KEEP — it is an
   instantiation guard, not dead code (deleting it exposes a public
