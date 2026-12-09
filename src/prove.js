@@ -76,6 +76,31 @@ function defaultTimeoutMs(testCmd, overrideMs) {
   return 300000;
 }
 
+// A line that starts the failing part of a test run's output: the
+// assertion / error header, a runner's FAIL line, or a Python
+// traceback header.
+const FAILURE_MARKER = /AssertionError|ReferenceError|TypeError|SyntaxError|RangeError|\bError\b|FAIL\b|FAILED\b|✕|✖|\bnot ok\b|Traceback \(most recent call last\)|tests? failed/i;
+
+/**
+ * Pull the useful head out of a failed test run's output: the failing
+ * test / assertion and the first stack frame naming it. The raw tail
+ * (`output.slice(-500)`) is usually a mid-stack fragment — the test
+ * file and the assertion message are cut off, so an AI reading the
+ * `breaks` reason cannot tell why the deletion broke the suite.
+ * Falls back to the tail when no failure marker is found (never
+ * empty: a failed run with no output still gets a reason).
+ * A Python traceback longer than the 8-line window may cut before its
+ * exception line — the frame file:line still names the failing test.
+ */
+function extractFailureReason(output) {
+  const text = (output || '').trim();
+  if (!text) return 'test command failed with no output';
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => FAILURE_MARKER.test(l));
+  if (start === -1) return text.slice(-500);
+  return lines.slice(start, start + 8).join('\n').trim().slice(0, 500);
+}
+
 function prove(root, graph, findings, opts) {
   const options = opts || {};
   const testCmd = options.testCommand || null;
@@ -129,7 +154,7 @@ function prove(root, graph, findings, opts) {
     if (!baseline.ok) {
       return {
         status: 'skipped',
-        reason: `baseline test suite failed on HEAD before any deletions: ${baseline.output.slice(-300).trim()}`,
+        reason: `baseline test suite failed on HEAD before any deletions: ${extractFailureReason(baseline.output)}`,
         results: [],
         proven: 0,
         breaks: 0,
@@ -191,7 +216,7 @@ function prove(root, graph, findings, opts) {
         } else if (res.ok) {
           results.push({ cluster: `${rel}:${f.symbol || f.category}`, status: 'proven', reason: 'tests pass without this item alone', findings: 1 });
         } else {
-          results.push({ cluster: `${rel}:${f.symbol || f.category}`, status: 'breaks', reason: res.output.slice(-500), findings: 1 });
+          results.push({ cluster: `${rel}:${f.symbol || f.category}`, status: 'breaks', reason: extractFailureReason(res.output), findings: 1 });
         }
         return;
       }
@@ -234,7 +259,7 @@ function prove(root, graph, findings, opts) {
         results.push({
           cluster: `${rel}:${f.symbol || f.category}`,
           status: 'breaks',
-          reason: clusterTest.output.slice(-500),
+          reason: extractFailureReason(clusterTest.output),
           findings: 1,
         });
       } else {
@@ -263,4 +288,4 @@ function prove(root, graph, findings, opts) {
   };
 }
 
-module.exports = { prove };
+module.exports = { prove, extractFailureReason };

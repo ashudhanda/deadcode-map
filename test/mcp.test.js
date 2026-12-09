@@ -19,8 +19,8 @@ const PLUGIN_DIR = path.join(ROOT, 'plugins', 'deadcode-map');
 
 /** Minimal JSON-RPC client over a spawned MCP server's stdio. */
 class McpClient {
-  constructor(script, args) {
-    this.proc = spawn(process.execPath, [script, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  constructor(script, args, opts) {
+    this.proc = spawn(process.execPath, [script, ...args], { stdio: ['pipe', 'pipe', 'pipe'], cwd: (opts && opts.cwd) || undefined });
     this.buf = '';
     this.nextId = 1;
     this.pending = new Map();
@@ -85,8 +85,8 @@ function copyFixture(name) {
   return dir;
 }
 
-async function withClient(script, args, fn) {
-  const client = new McpClient(script, args);
+async function withClient(script, args, fn, opts) {
+  const client = new McpClient(script, args, opts);
   try {
     await client.start();
     await fn(client);
@@ -220,6 +220,68 @@ test('MCP: scan_repo on a missing path returns an error, not a crash', async () 
     // The server is still alive after the error.
     const tools = await c.request('tools/list', {});
     assert.ok(tools.tools.some((t) => t.name === 'scan_repo'));
+  });
+});
+
+test('MCP: scan_repo on a missing relative path tells the caller to use an absolute path', async () => {
+  // Audit §3.1 Trap 1: a host may launch the server with a working
+  // directory that is not the caller's project, so a relative path
+  // resolves against the server cwd — the error must say so and name
+  // the directory it resolved against, or the AI retries blindly.
+  const serverCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-mcp-cwd-'));
+  await withClient(MCP_BIN, [], async (c) => {
+    const result = await c.callTool('scan_repo', { path: 'probe-js' });
+    assert.equal(result.isError, true);
+    const text = c.toolText(result);
+    assert.match(text, /no such directory: .*probe-js/);
+    assert.match(text, /absolute path/, 'error must tell the caller to use an absolute path');
+    assert.ok(text.includes(serverCwd), `error must name the server working directory it resolved against (${serverCwd})`);
+  }, { cwd: serverCwd });
+});
+
+test('MCP: a relative path resolves against the server working directory (pinned behaviour)', async () => {
+  // The other half of Trap 1: a relative path that DOES exist under
+  // the server cwd silently scans that repo, not the caller's project.
+  // The resolution itself is correct and documented — pin it so a
+  // future change cannot silently re-anchor it.
+  const serverCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-mcp-cwd-'));
+  fs.cpSync(path.join(ROOT, 'fixtures', 'js-basic'), path.join(serverCwd, 'proj'), { recursive: true });
+  await withClient(MCP_BIN, [], async (c) => {
+    const scanned = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: 'proj' })));
+    assert.equal(scanned.root, path.join(serverCwd, 'proj'));
+    assert.ok(scanned.total > 0, 'the repo under the server cwd must be scanned');
+  }, { cwd: serverCwd });
+});
+
+test('MCP: prove_safe breaks reason names the failing test and assertion', async () => {
+  // Audit §3.1 Trap 3, end to end: the probe's test counts the export
+  // list without naming the dead export, so deleting the genuinely
+  // SAFE export breaks the suite — and the reason must say why.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-mcp-prove-'));
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name: 'probe-prove-breaks', private: true, version: '1.0.0',
+    main: 'src/index.js', scripts: { test: 'node test.js' },
+  }, null, 2));
+  fs.writeFileSync(path.join(dir, 'src', 'index.js'), "'use strict';\nconst { liveFn } = require('./helper');\nconsole.log(liveFn('world'));\n");
+  fs.writeFileSync(path.join(dir, 'src', 'helper.js'), "'use strict';\n\nfunction liveFn(name) {\n  return `hello ${name}`;\n}\n\nfunction deadFn(name) {\n  return `goodbye ${name}`;\n}\n\nmodule.exports = { liveFn, deadFn };\n");
+  fs.writeFileSync(path.join(dir, 'test.js'), "'use strict';\nconst assert = require('node:assert');\nconst helper = require('./src/helper');\nassert.strictEqual(helper.liveFn('world'), 'hello world');\nassert.strictEqual(Object.keys(helper).length, 2, 'export surface must stay at 2 names');\nconsole.log('test.js: ok');\n");
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', dir, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'probe']);
+  await withClient(MCP_BIN, [], async (c) => {
+    const scanned = JSON.parse(c.toolText(await c.callTool('scan_repo', { path: dir })));
+    assert.equal(scanned.summary.byGrade.SAFE, 1, 'the dead export must grade SAFE');
+    const proved = JSON.parse(c.toolText(await c.callTool('prove_safe', { path: dir })));
+    assert.equal(proved.status, 'mixed');
+    assert.equal(proved.breaks, 1);
+    const reason = proved.results[0].reason;
+    assert.match(reason, /export surface must stay at 2 names/, 'reason must name the failing assertion');
+    assert.match(reason, /test\.js:5/, 'reason must name the failing test file and line');
+    assert.doesNotMatch(reason, /loader:2060/, 'reason must not be the old mid-stack fragment');
+    assert.ok(fs.existsSync(path.join(dir, 'src', 'helper.js')), 'prove must not modify the working tree');
   });
 });
 

@@ -42,14 +42,20 @@ function resolveDir(input) {
   if (typeof input !== 'string' || !input.trim()) {
     throw new Error('path is required and must be a non-empty string');
   }
+  // Audit §3.1 Trap 1: a host may launch this server with a working
+  // directory that is not the caller's project, so a relative path
+  // silently scans the wrong repo (or fails here). Say so in the
+  // error, with the directory the path was resolved against, so the
+  // caller can retry with an absolute path.
+  const hint = `use an absolute path (relative paths resolve against the server working directory: ${process.cwd()})`;
   const abs = path.resolve(process.cwd(), input);
   let stat;
   try {
     stat = fs.statSync(abs);
   } catch (_) {
-    throw new Error(`no such directory: ${abs}`);
+    throw new Error(`no such directory: ${abs} — ${hint}`);
   }
-  if (!stat.isDirectory()) throw new Error(`not a directory: ${abs}`);
+  if (!stat.isDirectory()) throw new Error(`not a directory: ${abs} — ${hint}`);
   return abs;
 }
 
@@ -169,7 +175,7 @@ function createServer() {
   );
 
   const commonScanFields = {
-    path: z.string().describe('Path to the repo directory to scan (relative paths resolve against the server working directory)'),
+    path: z.string().describe('Absolute path to the repo directory to scan. Relative paths resolve against the server working directory, which is usually not your project directory — prefer an absolute path so the server scans the repo you mean.'),
     includeFixtures: z.boolean().optional().default(false).describe('Also scan fixture/test-data directories (fixtures/, __fixtures__/); excluded by default'),
     javaSafe: z.boolean().optional().default(false).describe('Opt in to SAFE grades for Java findings'),
     configPath: z.string().optional().describe('Optional path to deadcode-map.config.json'),
@@ -247,7 +253,7 @@ function createServer() {
   });
 
   server.registerTool('prove_safe', {
-    description: 'Prove SAFE findings are truly dead by deleting them in an isolated scratch git worktree and running the repo test suite (leaves your working tree untouched).',
+    description: 'Prove SAFE findings are truly dead by deleting them in an isolated scratch git worktree and running the repo test suite (leaves your working tree untouched). A `breaks` result names the failing test and assertion, so you can tell why the deletion broke the suite.',
     inputSchema: {
       ...commonScanFields,
       findingIds: z.array(z.string()).optional().describe('Optional subset of SAFE finding ids to prove; omit to prove all SAFE findings'),
@@ -398,7 +404,7 @@ function createServer() {
     title: 'Clean up dead code',
     description: 'Guided dead-code cleanup for a repo: scan, triage SAFE first, prove before deleting, never delete REVIEW without asking.',
     argsSchema: {
-      path: z.string().describe('Path to the repo directory to clean up'),
+      path: z.string().describe('Absolute path to the repo directory to clean up (relative paths resolve against the server working directory — prefer absolute)'),
     },
   }, async ({ path: repoPath }) => ({
     messages: [{

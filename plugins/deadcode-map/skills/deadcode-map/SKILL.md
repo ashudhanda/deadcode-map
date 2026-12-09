@@ -18,6 +18,8 @@ deadcode-map [path] --json report.json
 deadcode-map [path] --json -    # JSON report on stdout, for piping
 ```
 
+Pass an absolute path to `scan_repo` — relative paths resolve against the server working directory, not your project, so they can scan the wrong repo or fail.
+
 `scan_repo` pages through findings: 100 per call by default (set `limit`, max 500), starting at `offset` 0 — call again with a larger `offset` until `truncated` is false to see every finding. Default grade filter is `REVIEW`, which returns SAFE + REVIEW. KEEP findings are live code and are hidden from the summary.
 
 ### 2. Triage SAFE first
