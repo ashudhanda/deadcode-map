@@ -19,7 +19,14 @@ const { parseGjs } = require('./parse-gjs');
 const { toPosix } = require('./discover');
 
 const JS_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'];
-const PY_EXTS = ['.py'];
+// `.pyi` is a Python source file too (batch 75): a type stub is
+// syntactically valid Python (PEP 561) and the only source a compiled
+// extension module ships, so it is parsed, string-indexed and resolved
+// exactly like `.py` — but always AFTER `.py`: the `.py` file is the
+// runtime module, the stub is the fallback when no runtime source
+// exists (resolving to the stub first would re-grade every repo that
+// ships stubs next to source for no accuracy gain).
+const PY_EXTS = ['.py', '.pyi'];
 const JAVA_EXTS = ['.java'];
 // A `.gjs` / `.gts` file is a parsed code file too (batch 71): its
 // salvaged imports are real edges, and its strings are indexed like
@@ -86,6 +93,7 @@ function resolveFromBase(base, existingFiles) {
   for (const ext of [...JS_EXTS, ...GJS_EXTS, ...PY_EXTS]) candidates.push(base + ext);
   for (const ext of [...JS_EXTS, ...GJS_EXTS, ...PY_EXTS]) candidates.push(path.join(base, 'index' + ext));
   candidates.push(path.join(base, '__init__.py'));
+  candidates.push(path.join(base, '__init__.pyi'));
   for (const c of candidates) if (existingFiles.has(c)) return c;
   return null;
 }
@@ -254,9 +262,9 @@ function resolveAlias(fromFile, source, aliases, existingFiles) {
   return null;
 }
 
-/** A Python module path without an extension: try `<path>.py`, then `<path>/__init__.py`. */
+/** A Python module path without an extension: try `<path>.py`, then `<path>/__init__.py` — then the `.pyi` stub forms, in the same `.py`-first order as resolvePyModule (batch 75). Without the stub candidates, a relative re-export from a stub-only package (`from ._ext import Foo` in `mylib/__init__.py` — the pydantic-core shape) never resolves, even though the absolute import from outside the package does. */
 function pyModuleFile(dir, existingFiles) {
-  for (const cand of [dir + '.py', path.join(dir, '__init__.py')]) {
+  for (const cand of [dir + '.py', path.join(dir, '__init__.py'), dir + '.pyi', path.join(dir, '__init__.pyi')]) {
     if (existingFiles.has(cand)) return cand;
   }
   return null;
@@ -384,7 +392,7 @@ function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs, py
     }
     bases.push(path.join(d, 'src', ...parts));
     for (const base of bases) {
-      for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
+      for (const cand of [base + '.py', path.join(base, '__init__.py'), base + '.pyi', path.join(base, '__init__.pyi')]) {
         if (existingFiles.has(cand)) return cand;
       }
     }
@@ -395,7 +403,7 @@ function resolvePyModule(fromFile, source, existingFiles, root, manifestDirs, py
   // dotted path resolves under it exactly like a flat package.
   if (pyWorkspacePackages && pyWorkspacePackages.has(parts[0])) {
     const base = path.join(pyWorkspacePackages.get(parts[0]), ...parts.slice(1));
-    for (const cand of [base + '.py', path.join(base, '__init__.py')]) {
+    for (const cand of [base + '.py', path.join(base, '__init__.py'), base + '.pyi', path.join(base, '__init__.pyi')]) {
       if (existingFiles.has(cand)) return cand;
     }
   }

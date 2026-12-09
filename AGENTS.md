@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (948 findings,
-48 SAFE / 681 REVIEW / 219 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (960 findings,
+48 SAFE / 691 REVIEW / 221 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -140,6 +140,20 @@ file, widget.gjs file) read REVIEW for the documented string-mention
 reason. The plain-package cascade is the honest grade, not a false
 SAFE: widget.gjs is itself dead, so helper.js loses its only live
 importer (see the batch-72 test header).
+Batch 75: the py-stubs fixture (`fixtures/py-stubs/`, a compiled-extension
+package mirroring the 2026-12-09 measurement probe — `mylib/_ext/__init__.pyi`
+stub with a live `Foo` class / `helper` + planted dead `dead_stub_fn` and
+private `_private_stub_fn`, a `mylib/both.py` + `mylib/both.pyi` control, an
+unimported `mylib/unused.pyi`, a planted dead `mylib/dead.py`, and two apps
+consuming them) reports 12 findings standalone, 0 SAFE / 10 REVIEW / 2 KEEP.
+In the whole-repo scan it contributes exactly those 12 with identical grades
+(SAFE unchanged at 48): the test file's string mentions change nothing here,
+since the fixture carries no SAFE to demote. The sharp proofs are the live
+stub symbols imported only through the stub (`Foo`, `helper` — no finding),
+the `.py`-wins control (`both_fn` live from `both.py`, the stub's
+`both_stub_fn` REVIEW), the REVIEW floor pin (`_private_stub_fn` REVIEW with
+the stub reason — SAFE without the floor), and the file exemption (no finding
+names any `.pyi` file, not even the unimported stub).
 Batch 70: the ctor-barrel fixture (`fixtures/ctor-barrel/`, a lib with
 five barrels — aliased default, named, default, star and CJS-require
 re-exports — plus a planted dead class and a function/class precision

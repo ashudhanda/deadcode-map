@@ -494,6 +494,7 @@ function gradeFindings(ctx) {
     if (!info || info.parseError || !info.parsed) return false;
     if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
     if (info.parsed.isSvelteFile) return false; // batch 64: a component file is never a dead-file candidate
+    if (f.endsWith('.pyi')) return false; // batch 75: a type stub describes a compiled module — never a dead-cycle seed
     // Batch 72: only the import-only salvage (a file the transform
     // could not handle — see parse-gjs.js) is exempt here. A
     // template-bearing file parsed through the transform has real
@@ -758,7 +759,13 @@ function gradeFindings(ctx) {
     // to every template-bearing file, transformed or salvaged, since
     // its imports may be used in the `<template>` markup.
     const isGjsFile = info.parsed && info.parsed.isGjsFile === true;
-    if (!isJavaFile && !isSvelteFile && !gjsImportOnly && !reachable.has(file) && importerCount === 0) {
+    // A `.pyi` type stub is never a dead-file candidate (batch 75):
+    // it describes a compiled module that exists whether or not this
+    // repo imports it, so an unimported stub is not dead code — it is
+    // the public API surface of shipped compiled code. Its symbols
+    // still grade below, floored at REVIEW.
+    const isPyiFile = file.endsWith('.pyi');
+    if (!isJavaFile && !isSvelteFile && !gjsImportOnly && !isPyiFile && !reachable.has(file) && importerCount === 0) {
       if (keepFile) {
         // KEEP findings are recorded but hidden by default.
         add({
@@ -1992,6 +1999,22 @@ function gradeFindings(ctx) {
           'array-destructure': 'unused array-destructured binding — removing it would shift the positions of later elements; remove the whole destructuring instead',
         };
         add({ ...common, grade: 'REVIEW', reason: bindingReasons[def.bindingForm] || 'unused binding target — removing it alone would corrupt the statement' });
+        continue;
+      }
+      // A `.pyi` stub definition is type information for a compiled
+      // module that exists outside this repo (batch 75): an unimported
+      // stub symbol is REVIEW at most — never SAFE, never auto-deleted.
+      // This sits after the KEEP branches above (a stub dunder keeps
+      // its KEEP reason) and after the method / binding REVIEW
+      // branches, so it only ever catches what would otherwise grade
+      // SAFE: an unexported stub symbol with 0 callers and 0 string
+      // mentions (usually a private name like `_T_co` — a public name
+      // already floors at REVIEW through the exported branches above).
+      // An unimported stub symbol stays REVIEW forever unless a human
+      // removes it from the stub — that is the correct conservatism
+      // for compiled code, not a missed finding.
+      if (isPyiFile) {
+        add({ ...common, grade: 'REVIEW', reason: 'defined in a type stub (.pyi) for a compiled module — the symbol exists in compiled code outside this repo, review before deleting' });
         continue;
       }
       // Unexported, 0 references, 0 string refs, no dynamic use — or an

@@ -1193,3 +1193,56 @@ test('batch71: known web gap — the CLI follows imports out of .gjs/.gts compon
   assert.ok(bySymbol(web, 'gjs-app/app/routes/index.js', 'IndexRoute', 'KEEP'), 'web: IndexRoute KEEP');
   assert.ok(bySymbol(cli, 'gjs-app/app/routes/index.js', 'IndexRoute', 'KEEP'), 'CLI: IndexRoute KEEP');
 });
+
+test('batch75: known web gap — the CLI parses .pyi type stubs, the web does not see them at all', () => {
+  // Batch 75 (CLI-only): `.pyi` joins CODE_EXTS and the Python
+  // resolvers try the stub candidates after the `.py` ones, so a
+  // compiled extension's stub contributes its import edges and its
+  // definitions (floored at REVIEW). The web analyzer does not parse
+  // `.pyi` files at all, so on fixtures/py-stubs/ it sees none of the
+  // 7 CLI stub findings — the stub symbols are invisible there, and
+  // the imports into the stub stay unresolved (safe direction: the
+  // web grades the affected .py names REVIEW, it false-SAFEs nothing
+  // on this fixture). Web work is deprioritized (1 Dec 2026); port
+  // when web focus resumes (teach docs/analyzer.js the `.pyi`
+  // extension and the stub candidates in its Python resolver).
+  const web = webFindings('py-stubs');
+  const cli = cliFindings('py-stubs');
+  // (1) The web sees no .pyi file at all — none of the 7 CLI stub
+  // findings (5 symbols + 2 dunder/method REVIEWs, plus the __all__
+  // KEEP) has a web counterpart.
+  assert.equal(web.filter((f) => f.file.includes('.pyi')).length, 0,
+    'web: no finding names a .pyi file');
+  assert.equal(cli.filter((f) => f.file.includes('.pyi')).length, 7,
+    'CLI: 7 findings name a .pyi file');
+  for (const [file, symbol] of [
+    ['mylib/_ext/__init__.pyi', 'dead_stub_fn'],
+    ['mylib/_ext/__init__.pyi', '_private_stub_fn'],
+    ['mylib/_ext/__init__.pyi', 'greet'],
+    ['mylib/_ext/__init__.pyi', 'value'],
+    ['mylib/both.pyi', 'both_stub_fn'],
+    ['mylib/unused.pyi', 'unused_stub_fn'],
+  ]) {
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW`);
+    assert.equal(bySymbol(web, file, symbol), undefined, `web: ${file} ${symbol} has no finding (.pyi invisible)`);
+  }
+  assert.ok(bySymbol(cli, 'mylib/_ext/__init__.pyi', '__all__', 'KEEP'), 'CLI: stub __all__ KEEP');
+  assert.equal(bySymbol(web, 'mylib/_ext/__init__.pyi', '__all__'), undefined, 'web: stub __all__ invisible');
+  // (2) Agreement on the shared .py findings: the web grades the
+  // same 5 findings (same grade, category, file, symbol, line) — the
+  // stub gap costs evidence, not a grade, on this fixture.
+  assert.equal(web.length, 5, 'web: exactly the 5 shared .py findings');
+  assert.equal(cli.length, 12, 'CLI: 12 findings (5 shared + 7 stub)');
+  for (const [file, symbol, grade] of [
+    ['app2.py', null, 'REVIEW'],
+    ['app2.py', 'x', 'REVIEW'],
+    ['mylib/__init__.py', '__all__', 'KEEP'],
+    ['mylib/dead.py', null, 'REVIEW'],
+    ['mylib/dead.py', 'never_called', 'REVIEW'],
+  ]) {
+    const wf = symbol === null
+      ? web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === grade)
+      : bySymbol(web, file, symbol, grade);
+    assert.ok(wf, `web: ${file} ${symbol || '(file)'} ${grade}`);
+  }
+});

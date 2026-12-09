@@ -441,6 +441,16 @@ function applyFix(root, graph, findings, opts) {
       changed.push({ file: rel, removed: 0, error: `refused: ${rel} resolves outside the scanned root` });
       continue;
     }
+    // A `.pyi` stub describes a compiled module (batch 75): deleting
+    // stub text does not delete the compiled symbol, it breaks type
+    // checking — so --fix never touches a stub file, even with
+    // --include-review (the grader floors stub findings at REVIEW, so
+    // plain --fix never selects them; this is the backstop, and it
+    // covers serve-mode deletes too — they share applyFix).
+    if (path.extname(rel) === '.pyi') {
+      changed.push({ file: rel, removed: 0, error: `skipped ${rel}: type stub (.pyi) — definitions describe compiled code and are never auto-deleted` });
+      continue;
+    }
     const fileFindings = items.filter((f) => f.category !== 'file' && f.category !== 'dependency');
     const fileFinding = items.find((f) => f.category === 'file');
     const info = graph.files ? graph.files.get(abs) : undefined;

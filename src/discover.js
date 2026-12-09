@@ -27,7 +27,7 @@ const FIXTURE_DIRS = new Set(['fixtures', '__fixtures__']);
 
 const SKIP_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']);
 
-const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.java', '.svelte', '.gjs', '.gts']);
+const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts']);
 const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.vue', '.xml', '.properties']);
 
 /** Normalize OS-specific path separators to POSIX forward slashes. */
@@ -921,7 +921,7 @@ function discover(root, opts) {
     let sawPrivate = false;
     let exhausted = false;
     while (true) {
-      if (ext === '.py') {
+      if (ext === '.py' || ext === '.pyi') {
         if (pyManifests.has(dir)) {
           kind = pyManifests.get(dir).isLibrary ? 'library' : 'unknown';
           break;
