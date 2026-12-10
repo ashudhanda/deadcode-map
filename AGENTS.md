@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1015 findings,
-48 SAFE / 728 REVIEW / 239 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1051 findings,
+54 SAFE / 745 REVIEW / 252 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -195,6 +195,36 @@ importer edge). The web analyzer already recovered the same files
 (regex-based, never choked), so web/CLI agree on 20 of 21 — the one
 diff is the web missing the `annotated` variable (pinned in
 test/web-batch15.test.js, not ported).
+
+Batch 81: the py-test-namespace fixture (`fixtures/py-test-namespace/`,
+a production-shaped package: src-layout `mylib` with a fixtures/live
+split, `tests/` with conftest/hooks/helpers/test_imports, and
+`examples/demo.py`) reports 30 findings standalone, 9 SAFE / 6 REVIEW /
+15 KEEP. In the whole-repo scan it contributes exactly those 30 with
+the grades 6 SAFE / 9 REVIEW / 15 KEEP: the 3 standalone SAFEs read
+REVIEW for the documented string-mention reason
+(test/py-test-namespace.test.js names them). The sharp proofs are the
+dead test-file imports and locals grading SAFE (the Skylos 5.11.0
+folder-roles port), the namespace imports KEEP with their own reasons
+(TestCase subclass, test* name, pytest hook in conftest), the fixture
+imports requested by parameter name (no finding), the
+augmented-assignment control (`live_list += [1]`, no finding), the
+decorated nested function KEEP (decorator guard) and the undecorated
+one SAFE, and the four guard controls REVIEW (noqa, call-init,
+string-forward-ref). The js-test-locals fixture
+(`fixtures/js-test-locals/`, a vitest test file with the JS/TS guard
+shapes) reports 6 findings standalone, 2 SAFE / 4 REVIEW / 0 KEEP; in
+the whole-repo scan it contributes 6 REVIEW with SAFE unchanged (the 2
+standalone SAFEs read REVIEW for the same string-mention reason). The
+java-basic fixture gains a `@SuppressWarnings("unused")` local
+(`suppressed`, REVIEW even with --java-safe — the stacked-annotation
+walk pins the junit5 shape) inside a new unused private method
+(`suppressedLocal`, SAFE standalone, REVIEW in the whole-repo scan).
+The web analyzer has no test-file import/locals change and no guards,
+so it false-KEEPS the 6 flipped findings and the 4 guard controls
+(pinned in test/web-batch15.test.js, not ported), and it false-SAFEs
+the suppressed Java local (pinned in test/web-analyzer.test.js, not
+ported).
 
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with

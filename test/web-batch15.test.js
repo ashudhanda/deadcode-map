@@ -1433,3 +1433,76 @@ test('batch80: known web gap — the CLI keeps Astro image-service entrypoints, 
   assert.ok(exactFile(cli, 'packages/plain/src/my-image-service.ts', 'SAFE'),
     'CLI: plain control file SAFE');
 });
+
+// --- Batch 81: Skylos test-namespace imports / locals are CLI-only ---
+
+test('batch81: known web gap — the CLI grades dead test imports and locals SAFE, the web keeps them', () => {
+  // Batch 81 (CLI-only): unused imports and function locals in
+  // Python test files grade SAFE on the CLI (Skylos 5.11.0 folder
+  // roles), with a namespace guard keeping the names pytest/unittest
+  // read from the test module. The web analyzer keeps the blanket
+  // test-file KEEP for imports and symbols, so on
+  // fixtures/py-test-namespace/ it false-KEEPS the 6 findings the
+  // CLI surfaces as SAFE — and it also false-KEEPS the 4 guard
+  // controls, which the CLI grades REVIEW (noqa / call-init /
+  // string-forward-ref). Web work is deprioritized (1 Dec 2026);
+  // port when web focus resumes (teach docs/analyzer.js the
+  // namespace guard + the locals rule + the guards).
+  const web = webFindings('py-test-namespace');
+  const cli = cliFindings('py-test-namespace');
+  assert.equal(web.length, 34, 'web: 34 findings on the fixture');
+  assert.equal(cli.length, 30, 'CLI: 30 findings on the fixture');
+  // (1) The 6 flips: SAFE on the CLI, KEEP on the web.
+  for (const [file, symbol] of [
+    ['tests/test_imports.py', 'json'],
+    ['tests/test_imports.py', 'os'],
+    ['tests/conftest.py', 'json'],
+    ['tests/helpers.py', 'os'],
+    ['tests/test_imports.py', 'unused_local'],
+    ['tests/test_imports.py', 'never_called'],
+  ]) {
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(web, file, symbol, 'KEEP'), `web: ${file} ${symbol} KEEP (false negative)`);
+  }
+  // (1b) The 4 guard controls: REVIEW on the CLI, KEEP on the web
+  // (the web has no guard, so it blanket-KEEPS them too).
+  for (const [file, symbol] of [
+    ['tests/test_imports.py', 'marked_unused'],
+    ['tests/test_imports.py', 'started'],
+    ['tests/test_imports.py', 'JSONObj'],
+    ['tests/test_imports.py', 'JSONSeq'],
+  ]) {
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW`);
+    assert.ok(bySymbol(web, file, symbol, 'KEEP'), `web: ${file} ${symbol} KEEP (false negative)`);
+  }
+  // (2) Agreement: the non-test-file SAFEs, the REVIEWs, and the
+  // namespace / decorator KEEPs read the same grade on both.
+  for (const [file, symbol, grade] of [
+    ['examples/demo.py', 'json', 'SAFE'],
+    ['examples/demo.py', 'sys', 'SAFE'],
+    ['examples/demo.py', 'unused_local', 'SAFE'],
+    ['examples/demo.py', 'run', 'REVIEW'],
+    ['src/mylib/fixtures.py', 'plain_helper', 'REVIEW'],
+    ['src/mylib/fixtures.py', 'never_requested', 'KEEP'],
+    ['tests/test_imports.py', 'SharedCase', 'KEEP'],
+    ['tests/test_imports.py', 'test_helper', 'KEEP'],
+    ['tests/conftest.py', 'pytest_collection_modifyitems', 'KEEP'],
+    ['tests/test_imports.py', 'registered', 'KEEP'],
+  ]) {
+    assert.ok(bySymbol(cli, file, symbol, grade), `CLI: ${file} ${symbol} ${grade}`);
+    assert.ok(bySymbol(web, file, symbol, grade), `web: ${file} ${symbol} ${grade}`);
+  }
+  // (3) Pre-existing web divergences, not CLI gaps: the web does
+  // not resolve the src-layout package import (`from mylib.live
+  // import ...`), so live.py reads file SAFE + its symbols REVIEW
+  // there while the CLI has no finding at all; fixtures.py reads
+  // file REVIEW on the web (string mention) while the CLI sees its
+  // importers; and `db` reads KEEP on the web (fixture decorator)
+  // while the CLI sees the parameter-name reference.
+  assert.ok(bySymbol(web, 'src/mylib/live.py', 'live_fn', 'REVIEW'), 'web: live_fn REVIEW (unresolved src import)');
+  assert.ok(bySymbol(web, 'src/mylib/live.py', 'live_list', 'REVIEW'), 'web: live_list REVIEW (unresolved src import)');
+  assert.equal(bySymbol(cli, 'src/mylib/live.py', 'live_fn'), undefined, 'CLI: live_fn no finding');
+  assert.equal(bySymbol(cli, 'src/mylib/live.py', 'live_list'), undefined, 'CLI: live_list no finding');
+  assert.ok(bySymbol(web, 'src/mylib/fixtures.py', 'db', 'KEEP'), 'web: db KEEP (decorator)');
+  assert.equal(bySymbol(cli, 'src/mylib/fixtures.py', 'db'), undefined, 'CLI: db no finding');
+});

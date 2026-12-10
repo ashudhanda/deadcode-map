@@ -84,6 +84,92 @@ const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^
 const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
 const CONFIG_FILE = /(\.config\.[jt]s|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
 
+// A function's own local that the file-level keep does NOT cover
+// (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,
+// or an operator never reads a function's own locals — only the
+// function itself is resolved by them). A local variable is only
+// readable inside its function, so it grades on its own reads. An
+// undecorated nested function has no registration path without a
+// reference, so it grades normally too. A nested function WITH a
+// decorator stays covered: the decorator may register it (Flask
+// `@app.teardown_appcontext`, Click `@cli.command`, pytest-benchmark
+// `@benchmark` — all live through the decorator, and the framework
+// packs do not list every such decorator). Nested classes and methods
+// stay covered as well: their registration shapes are unmeasured.
+function localGradesNormally(def) {
+  if (!def.local) return false;
+  if (def.kind === 'variable') return true;
+  if (def.kind === 'function' && !(def.decorators && def.decorators.length)) return true;
+  return false;
+}
+
+// An author-marked intentional unused name (batch 81): the author
+// knows the name is unused and wrote it anyway — a keep-alive
+// reference (`_rast = gdal.GDALRaster(...)  # noqa: F841`, the raster
+// must stay alive or GDAL deletes it), a value stripped from a rest
+// object, a test-only name. The marker sits on the definition's own
+// line or the line above: Python `# noqa` (bare, or with F841 in its
+// code list), JS/TS `eslint-disable` (bare, or with no-unused-vars) /
+// `@ts-ignore` / `@ts-expect-error`, Java `@SuppressWarnings` (with
+// "unused"). Returns the marker text for the reason, or null.
+function suppressionMarker(lines, def) {
+  if (!lines || !def.startLine) return null;
+  // The def's own lines first: a Java local's range INCLUDES its
+  // annotations, so @SuppressWarnings sits inside the range (below
+  // the first annotation line), not above it. Then the lines above
+  // that belong to the declaration's prefix: annotations and
+  // directive comments. A Java @SuppressWarnings may sit two lines
+  // up, behind another annotation (`@Testable` then
+  // `@SuppressWarnings("unused")` — the junit5 `var var = "var"`
+  // shape, whose def range starts at the declaration, not the
+  // annotations). The walk stops at the first line that is not
+  // blank, an annotation, or a comment, so a marker for a
+  // different declaration cannot leak in.
+  const near = [];
+  for (let i = def.startLine - 1; i < Math.min(lines.length, (def.endLine || def.startLine)); i++) {
+    near.push(lines[i]);
+  }
+  for (let i = def.startLine - 2; i >= Math.max(0, def.startLine - 5); i--) {
+    const line = lines[i];
+    if (!line) break;
+    const t = line.trim();
+    if (t === '' || t.startsWith('@') || t.startsWith('//') || t.startsWith('#') || t.startsWith('/*') || t.startsWith('*')) {
+      near.push(line);
+    } else break;
+  }
+  for (const line of near.filter(Boolean)) {
+    // A real marker is a trailing comment: the marker (with optional
+    // codes) reaches the end of the line. The end anchor matters —
+    // a prose comment that merely MENTIONS the marker (e.g. "# noqa
+    // — only the string guard...") must not match.
+    const noqa = /#\s*noqa(?::\s*([A-Za-z0-9, ]+))?\s*$/i.exec(line);
+    if (noqa && (!noqa[1] || noqa[1].split(',').map((c) => c.trim().toUpperCase()).includes('F841'))) return '# noqa';
+    const eslint = /eslint-disable(?:-next-line|-line)?(?:\s+([a-z0-9/,\s-]+?))?\s*(?:\*\/)?\s*$/.exec(line);
+    if (eslint && (!eslint[1] || /no-unused-vars/.test(eslint[1]))) return 'eslint-disable';
+    if (/\/\/\s*@ts-(?:ignore|expect-error)\s*$/.test(line)) return '@ts-ignore';
+    if (/@SuppressWarnings\b/.test(line) && /unused/i.test(line)) return '@SuppressWarnings("unused")';
+  }
+  return null;
+}
+
+// True when a local's name appears as a quoted string (exact, or as
+// the last dotted segment) on a line outside the definition's own
+// lines (batch 81): a string forward reference (`Union[..., 'JSONObj',
+// ...]` resolves JSONObj by name at runtime), which the bare-name
+// reference set cannot see. Only names of 3+ characters: a 1–2
+// character name in a string is noise. REVIEW, never SAFE.
+function sameFileStringUse(lines, def) {
+  if (!lines || !def.local || !def.name || def.name.length < 3) return false;
+  const name = def.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`["'](?:[\\w.]*\\.)?${name}["']`);
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    if (lineNo >= def.startLine && lineNo <= def.endLine) continue;
+    if (re.test(lines[i])) return true;
+  }
+  return false;
+}
+
 function gradeFindings(ctx) {
   const { root, discovery, graph, git, coverage, isLibrary } = ctx;
   // Framework packs with a `requires` field only apply when the
@@ -314,6 +400,19 @@ function gradeFindings(ctx) {
       if (!documentedClassAttrs.has(key)) documentedClassAttrs.set(key, relOf(f));
     }
   }
+  // Source lines per file, split lazily and cached: the suppression
+  // and same-file-string checks (batch 81) read the definition's own
+  // line and its neighbours, but only for findings that reach the
+  // SAFE decision — splitting every file up front would waste the
+  // parse phase on files with no candidates.
+  const srcLinesCache = new Map();
+  const srcLinesFor = (absFile) => {
+    if (!srcLinesCache.has(absFile)) {
+      const f = files.get(absFile);
+      srcLinesCache.set(absFile, f && f.src ? f.src.split('\n') : []);
+    }
+    return srcLinesCache.get(absFile);
+  };
   // Resolve a base-class name to the class that defines it: the same
   // file first, then an import edge of the importing file — following
   // re-exports through package __init__ files, e.g. `from
@@ -369,6 +468,63 @@ function gradeFindings(ctx) {
     }
     ancestorsCache.set(key, out);
     return out;
+  };
+  // Is an unused import in a Python test file a name pytest/unittest
+  // reads from the test module's namespace without a visible read?
+  // (batch 81, Skylos 5.11.0 folder roles: test paths no longer
+  // blanket-keep unused imports, so these names are the guard that
+  // keeps the change from flagging them.) Returns the keep reason, or
+  // null when the import is ordinary dead code. A fixture requested by
+  // parameter name needs no guard here: the parameter name already
+  // counts as a reference to the import, so such an import never
+  // reaches this check.
+  const testNamespaceReason = (fromFile, rel, imp, n) => {
+    const binding = n.local;
+    // pytest collects test names from the test module.
+    if (/^(test|Test)/.test(binding)) return 'pytest collects test names from the test module';
+    // pytest hooks imported into conftest.py.
+    if (/(^|\/)conftest\.py$/.test(rel) && binding.startsWith('pytest_')) return 'pytest hook imported into conftest.py';
+    // Provider-resolved checks: find the import edge, then the
+    // provider definition. An import that does not resolve to a repo
+    // file has no provider to inspect, so it is not guarded here.
+    let target = null;
+    let imported = null;
+    for (const e of importsByFile.get(fromFile) || []) {
+      if (e.source !== imp.source) continue;
+      const hit = (e.names || []).find((x) => x.local === binding);
+      if (hit) { target = e.target; imported = hit.imported; break; }
+    }
+    if (!target) return null;
+    const info = files.get(target);
+    const parsed = info && info.parsed;
+    if (!parsed) return null;
+    // An imported @pytest.fixture: importing it into a test module
+    // registers it for that module's tests.
+    const def = (parsed.definitions || []).find((d) => d.name === imported);
+    if (def && (def.decorators || []).some((d) => d.replace(/^@/, '').replace(/\(.*$/, '').split('.').pop() === 'fixture')) {
+      return 'pytest fixture imported into a test module';
+    }
+    // An imported TestCase subclass: unittest collects TestCase
+    // classes from the test module's namespace. The class itself, or
+    // any ancestor, may carry the TestCase name — directly
+    // (`class MyCase(TestCase)`) or through a dotted base
+    // (`class SharedCase(unittest.TestCase)`, whose bare `bases`
+    // inventory only keeps the leading `unittest`, so the full dotted
+    // base from `fullBases` is what carries the signal).
+    const resolved = resolveClass(fromFile, binding, new Set());
+    if (resolved) {
+      const chain = [resolved, ...ancestorsOf(resolved.file, resolved.name).values()];
+      for (const { file, name } of chain) {
+        if (name.endsWith('TestCase')) return 'unittest collects TestCase classes from the test module';
+        const cinfo = files.get(file);
+        const cls = cinfo && cinfo.parsed && (cinfo.parsed.classes || []).find((c) => c.name === name);
+        for (const fb of (cls && cls.fullBases) || []) {
+          const last = fb.replace(/\[.*$/, '').split('.').pop();
+          if (last && last.endsWith('TestCase')) return 'unittest collects TestCase classes from the test module';
+        }
+      }
+    }
+    return null;
   };
   // Transitive descendants, via the inverted parent links.
   const childrenOf = new Map(); // "file\0class" -> Set<"file\0class">
@@ -700,7 +856,11 @@ function gradeFindings(ctx) {
     // framework or test runner, not by imports. Manually-run scripts
     // (scripts/ or tools/) keep their symbols too: their functions are
     // invoked by the operator, not by the import graph — see
-    // isManualScriptPath in discover.js.
+    // isManualScriptPath in discover.js. A function's own locals are the
+    // exception (batch 81): a local variable is only readable inside its
+    // function, and an undecorated nested function has no registration
+    // path without a reference — so the symbol branch below lets those
+    // grade normally instead of keeping them.
     const keepFile = isEntry || isTest || isConfig || fwReasons.length > 0 || !!appObjectReason;
     const keepSymbols = isTest || isConfig || isManualScript || fwReasons.length > 0;
     // In a later cascade pass, a file already graded SAFE-dead keeps its
@@ -1508,8 +1668,8 @@ function gradeFindings(ctx) {
         add({ ...common, grade: 'KEEP', reason: `module dunder ${def.name} — read by the import system / packaging tooling, never auto-deleted` });
         continue;
       }
-      if (keepSymbols) {
-        add({ ...common, grade: 'KEEP', reason: isTest ? 'in a test file' : isConfig ? 'in a config file' : isManualScript ? 'in a manually-run script (scripts/ or tools/) — invoked by the operator, not by imports' : fwReasons[0] || 'framework / entry file' });
+      if (keepSymbols && !localGradesNormally(def)) {
+        add({ ...common, grade: 'KEEP', reason: isTest ? (def.local && (def.decorators || []).length ? 'in a test file — decorated nested function, kept: the decorator may register it' : 'in a test file') : isConfig ? 'in a config file' : isManualScript ? 'in a manually-run script (scripts/ or tools/) — invoked by the operator, not by imports' : fwReasons[0] || 'framework / entry file' });
         continue;
       }
       // Framework app object (batch 48, research 2026-12-05 step 2):
@@ -1657,6 +1817,18 @@ function gradeFindings(ctx) {
         // reads resolve to the binding, not the name.
         if (def.local) {
           if ((def.readCount || 0) > 0) continue; // read somewhere: live, no finding
+          // An author suppression marker (@SuppressWarnings("unused")
+          // on the line or the line above, batch 81) means the author
+          // knows this local is unused and means to keep it — a
+          // deliberate test, not an oversight. REVIEW, never SAFE.
+          // Checked here, before the parameter/initHasEffect/SAFE
+          // branches below, because the Java local branch returns
+          // before the generic suppression cap is reached.
+          const marker = suppressionMarker(srcLinesFor(file), def);
+          if (marker) {
+            add({ ...common, grade: 'REVIEW', reason: `unused local variable, but author-marked intentional (${marker}) — the author knows this name is unused; review before deleting` });
+            continue;
+          }
           if (def.isParameter) {
             // An unused parameter is never SAFE: deleting it changes
             // the method's arity, so every call site would break, and
@@ -1988,7 +2160,10 @@ function gradeFindings(ctx) {
       // case capture is part of its pattern, and removing an array
       // element shifts the positions of later elements. A human removes
       // the whole statement instead. (Object-pattern bindings are
-      // name-keyed and deletable, so they can still go SAFE.)
+      // name-keyed and deletable, so they can still go SAFE — unless
+      // the pattern has a rest sibling, which makes them
+      // 'rest-destructure': removing one would put the property back
+      // into the rest object.)
       if (def.bindingForm) {
         const bindingReasons = {
           unpack: 'unused unpacking target — removing it would change what the other targets receive; remove the whole assignment instead',
@@ -1997,6 +2172,7 @@ function gradeFindings(ctx) {
           alias: 'unused with/except alias — removing it alone would corrupt the clause',
           match: 'unused match-case binding — removing it alone would corrupt the pattern; remove the whole case instead',
           'array-destructure': 'unused array-destructured binding — removing it would shift the positions of later elements; remove the whole destructuring instead',
+          'rest-destructure': 'unused object-destructured binding next to a rest element — removing it would put the property back into the rest object; remove the whole destructuring instead',
         };
         add({ ...common, grade: 'REVIEW', reason: bindingReasons[def.bindingForm] || 'unused binding target — removing it alone would corrupt the statement' });
         continue;
@@ -2015,6 +2191,58 @@ function gradeFindings(ctx) {
       // for compiled code, not a missed finding.
       if (isPyiFile) {
         add({ ...common, grade: 'REVIEW', reason: 'defined in a type stub (.pyi) for a compiled module — the symbol exists in compiled code outside this repo, review before deleting' });
+        continue;
+      }
+      // Author-marked intentional (batch 81): a `# noqa` / eslint
+      // disable / @ts-ignore / @SuppressWarnings("unused") on the
+      // definition's line or the line above means the author knows the
+      // name is unused — a keep-alive reference, a stripped rest
+      // value, a test-only name. REVIEW, never SAFE: the tool must not
+      // auto-delete what the author deliberately kept.
+      const marker = suppressionMarker(srcLinesFor(file), def);
+      if (marker) {
+        add({ ...common, grade: 'REVIEW', reason: `unused, but author-marked intentional (${marker}) — the author knows this name is unused; review before deleting` });
+        continue;
+      }
+      // A never-called generic function is often a type test (batch
+      // 81): date-fns defines `function _test<T>(...)` inside `it`
+      // blocks to assert generic type inference — the body must
+      // type-check even though it never runs, so deleting it would
+      // silently drop the assertion. REVIEW, never SAFE.
+      if (def.typeParams) {
+        add({ ...common, grade: 'REVIEW', reason: 'generic function with 0 callers — likely a type test (its body must type-check even though it never runs); review before deleting' });
+        continue;
+      }
+      // An unused variable whose initializer may run user code (batch
+      // 81): a call, a constructor, an await — the JS/TS and Python
+      // analogue of the Java FJ-3 initHasEffect rule. Deleting the
+      // declaration would remove the call, so REVIEW, never SAFE.
+      // Exported names are excluded: an exported value's initializer
+      // is the module's public surface (a SvelteKit `query(...)`
+      // remote function, a factory export), and the tool's contract
+      // is that an unused export in an app repo can go SAFE — the
+      // export, not the call, is what the grader judges there.
+      if (def.kind === 'variable' && def.callInit && !def.exported) {
+        add({ ...common, grade: 'REVIEW', reason: 'unused variable, but its initializer calls a function or creates an object — the call may have side effects, so deleting the declaration would remove the call' });
+        continue;
+      }
+      // An unused variable with an explicit type annotation (batch
+      // 81): `const x: boolean = expr` asserts expr is assignable
+      // to the annotation — deleting the declaration removes that
+      // check (the date-fns `_assign` shape, a deliberate type
+      // assertion in a test). REVIEW, never SAFE. A variable with
+      // no annotation is a plain value. Exported names are excluded
+      // for the same reason as callInit above.
+      if (def.kind === 'variable' && def.typeAnnotation && !def.exported) {
+        add({ ...common, grade: 'REVIEW', reason: 'unused variable, but it carries an explicit type annotation — the annotation asserts the initializer has that type, so deleting the declaration would remove the check' });
+        continue;
+      }
+      // A local used by name as a string in the same file (batch 81):
+      // a string forward reference (`Union[..., 'JSONObj', ...]`
+      // resolves the name at runtime), which the bare-name reference
+      // set cannot see. REVIEW, never SAFE.
+      if (def.local && sameFileStringUse(srcLinesFor(file), def)) {
+        add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string in this file (a string forward reference) — review before deleting' });
         continue;
       }
       // Unexported, 0 references, 0 string refs, no dynamic use — or an
@@ -2103,13 +2331,22 @@ function gradeFindings(ctx) {
           // import in a try block looks identical, so a human checks.
           // Java imports are REVIEW while the Java SAFE gate is off.
           const javaImportGated = parsed.language === 'java' && !javaSafeEnabled;
-          const grade = isTestFile ? 'KEEP' : (imp.inTryExcept || javaImportGated) ? 'REVIEW' : 'SAFE';
+          // Python test files (batch 81, Skylos 5.11.0 folder roles):
+          // an unused import there is dead code like anywhere else —
+          // except the names pytest/unittest read from the test
+          // module's namespace, which stay KEEP (testNamespaceReason).
+          // Other languages keep the blanket test-file KEEP: only
+          // Python has the namespace mechanism.
+          const isPyTestFile = isTestFile && parsed.language === 'py';
+          const namespaceReason = isPyTestFile ? testNamespaceReason(file, rel, imp, n) : null;
+          const keptAsTestFile = isTestFile && (!isPyTestFile || namespaceReason);
+          const grade = keptAsTestFile ? 'KEEP' : (imp.inTryExcept || javaImportGated) ? 'REVIEW' : 'SAFE';
           add({
             category: 'import', file: rel, symbol: n.local, grade,
             startLine: imp.range.startLine, endLine: imp.range.endLine,
             rangeStart: imp.range.startIndex,
             size: imp.range.endIndex - imp.range.startIndex,
-            reason: isTestFile ? 'unused import in a test file (kept)' : imp.inTryExcept ? `imported "${n.imported}" from "${imp.source}" inside try/except but never referenced — the import itself may be the availability probe` : javaImportGated ? `imported "${n.imported}" from "${imp.source}" but never referenced in this file. ${JAVA_SAFE_GATE}` : `imported "${n.imported}" from "${imp.source}" but never referenced in this file`,
+            reason: keptAsTestFile ? (namespaceReason ? `unused import in a test file — kept: ${namespaceReason}` : 'unused import in a test file (kept)') : imp.inTryExcept ? `imported "${n.imported}" from "${imp.source}" inside try/except but never referenced — the import itself may be the availability probe` : javaImportGated ? `imported "${n.imported}" from "${imp.source}" but never referenced in this file. ${JAVA_SAFE_GATE}` : `imported "${n.imported}" from "${imp.source}" but never referenced in this file`,
             evidence: { importers: 0, callers: 0, stringRefs: [], exported: false, coveragePct: null, ...evidenceBase },
             deleteDiff: `remove "${n.local}" from import of "${imp.source}" in ${rel}`,
           });

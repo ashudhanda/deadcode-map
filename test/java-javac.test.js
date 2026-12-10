@@ -116,7 +116,7 @@ test('java: --fix output parses cleanly (static verification, runs without javac
   }
   const before = scan(dir, { javaSafe: true });
   const safe = before.findings.filter((x) => x.grade === 'SAFE');
-  assert.equal(safe.length, 16, `the fixture exact SAFE set must be 16 before --fix, got ${safe.length}`);
+  assert.equal(safe.length, 17, `the fixture exact SAFE set must be 17 before --fix, got ${safe.length}`);
   const result = applyFix(dir, before.graph, safe);
   assert.equal(result.safeCount, safe.length);
   for (const file of listJavaFiles(dir)) {
@@ -144,7 +144,7 @@ test('java: javac compiles fixtures before and after --fix', {
   compileMainSources(compileCopyWithStubs(path.join(dir, MAIN_JAVA)), 'before --fix');
   const before = scan(dir, { javaSafe: true });
   const safe = before.findings.filter((x) => x.grade === 'SAFE');
-  assert.equal(safe.length, 16, `the fixture exact SAFE set must be 16 before --fix, got ${safe.length}`);
+  assert.equal(safe.length, 17, `the fixture exact SAFE set must be 17 before --fix, got ${safe.length}`);
   const result = applyFix(dir, before.graph, safe);
   assert.equal(result.safeCount, safe.length);
   // After --fix: the same sources must still compile — a fix that

@@ -66,6 +66,19 @@ public class BasicService {
     return counter;
   }
 
+  // Batch 81: an author suppression marker means the author knows
+  // the local is unused and means to keep it — REVIEW, never SAFE,
+  // even with --java-safe (the junit5 `var var = "var"` shape).
+  // The marker sits behind another annotation (@Deprecated), so the
+  // suppression check must walk the annotation stack, not just the
+  // line directly above the declaration.
+  private int suppressedLocal() {
+    @Deprecated
+    @SuppressWarnings("unused")
+    String suppressed = "unused";
+    return counter;
+  }
+
   private int deadMethod() {
     return 1;
   }

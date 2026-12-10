@@ -465,6 +465,26 @@ function parsePy(filePath, src) {
     const lines = srcLines.slice(Math.max(0, node.startPosition.row - 1), node.endPosition.row + 1);
     return lines.some((line) => /#\s*noqa\b/i.test(line));
   };
+  // True when an initializer expression may run user code: it contains
+  // a call or an await anywhere inside it, except inside a nested
+  // lambda (which does not run at assignment). Deleting a variable
+  // with such an initializer would remove the call, so the grader caps
+  // it at REVIEW (batch 81; the Python analogue of the Java FJ-3
+  // initHasEffect rule). A walrus (named_expression) is an effect too:
+  // it binds a name, so deleting the initializer would remove that
+  // binding.
+  const initHasEffect = (node) => {
+    if (!node) return false;
+    let effect = false;
+    const visit = (n) => {
+      if (!n || effect) return;
+      if (n.type === 'lambda') return;
+      if (n.type === 'call' || n.type === 'await' || n.type === 'named_expression') { effect = true; return; }
+      for (let i = 0; i < n.namedChildCount; i++) visit(n.namedChild(i));
+    };
+    visit(node);
+    return effect;
+  };
   // A re-export / backwards-compatibility comment marks ONE name, not
   // the whole statement: requests' sessions.py imports REDIRECT_STATI
   // and should_bypass_proxies in one statement, but only the latter
@@ -601,7 +621,15 @@ function parsePy(filePath, src) {
       }
       case 'function_definition': {
         const nameNode = childByField(node, 'name');
-        if (nameNode) addDef(text(nameNode, src), 'function', node);
+        // PEP 695 generic functions (`def f[T](x: T)`) carry a
+        // `type_parameter` child: a never-called generic function is
+        // often a type test, so the grader caps it at REVIEW
+        // (batch 81; see hasTypeParameters in parse-js.js).
+        let typeParams = false;
+        for (let i = 0; i < node.namedChildCount; i++) {
+          if (node.namedChild(i).type === 'type_parameter') { typeParams = true; break; }
+        }
+        if (nameNode) addDef(text(nameNode, src), 'function', node, typeParams ? { typeParams: true } : undefined);
         break;
       }
       case 'class_definition': {
@@ -692,9 +720,17 @@ function parsePy(filePath, src) {
           // outermost statement range for the fix.js siblings check
           // (when every target is slated, the whole statement goes).
           const isChain = (node.parent && node.parent.type === 'assignment') || (right && right.type === 'assignment');
+          // A chained assignment (`a = b = f()`) does not get
+          // callInit: deleting one target leaves the chain (and the
+          // call) intact — fix.js removes one target at a time, and
+          // only removes the whole statement when every target is
+          // slated, which is the designed chain behaviour (the audit
+          // tests pin both). Marking the targets callInit would cap
+          // them at REVIEW and the chain would never be fixed.
           const extra = {
             ...((terminal && terminal.type === 'identifier') ? { chainedAliasOf: text(terminal, src) } : {}),
             ...(isChain ? { chainAssignment: true, statementRange: rangeOf(top) } : {}),
+            ...(initHasEffect(terminal) && !isChain ? { callInit: true } : {}),
           };
           addDef(text(left, src), kind, isChain ? left : node, Object.keys(extra).length ? extra : undefined);
         } else if (left && (left.type === 'pattern_list' || left.type === 'tuple' || left.type === 'list_pattern') && right) {
@@ -797,10 +833,31 @@ function parsePy(filePath, src) {
     if (cur.trim()) parts.push(cur);
     return parts.map((p) => (p.trim().match(/^[A-Za-z_][A-Za-z0-9_]*/) || [])[0]).filter(Boolean);
   };
+  // Full dotted base text per entry (`unittest.TestCase`,
+  // `CallbackDict[str, t.Any]`), same split as baseNamesOf. The bare
+  // `bases` above lose the dotted suffix, so they cannot tell
+  // `unittest.TestCase` from a plain `unittest` import — the full text
+  // is what the TestCase-subclass check (batch 81) reads.
+  const fullBaseNamesOf = (classNode) => {
+    const supers = childByField(classNode, 'superclasses');
+    if (!supers) return [];
+    const raw = text(supers, src).replace(/^\(|\)$/g, '');
+    const parts = [];
+    let depth = 0;
+    let cur = '';
+    for (const ch of raw) {
+      if (ch === '[' || ch === '(') depth += 1;
+      if (ch === ']' || ch === ')') depth -= 1;
+      if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+    }
+    if (cur.trim()) parts.push(cur);
+    return parts.map((p) => p.trim()).filter(Boolean);
+  };
   for (const info of classInfos) {
     const nameNode = childByField(info.node, 'name');
     info.name = nameNode ? text(nameNode, src) : null;
     info.bases = baseNamesOf(info.node);
+    info.fullBases = fullBaseNamesOf(info.node);
     info.externalBase = info.bases.some((b) => externalImportLocals.has(b));
     // Methods of this class, by range containment: a method defined
     // under `if` / `try` in the class body is still a method of the
@@ -858,10 +915,12 @@ function parsePy(filePath, src) {
     delete d._classStart;
   }
   // Class inventory for the confidence engine's override rules (FP-6):
-  // per class, its name, direct bases (bare names as written), and
-  // range. Plain JSON, so the cache round-trips it unchanged.
+  // per class, its name, direct bases (bare names as written), the full
+  // dotted base text (batch 81: `unittest.TestCase`, for the TestCase
+  // check — the bare bases lose the dotted suffix), and range. Plain
+  // JSON, so the cache round-trips it unchanged.
   result.classes = classInfos.map((info) => ({
-    name: info.name, bases: info.bases || [], range: rangeOf(info.node),
+    name: info.name, bases: info.bases || [], fullBases: info.fullBases || [], range: rangeOf(info.node),
   }));
 
   // __all__ = [...] (or (...) — typer's _typing.py uses a tuple, and
@@ -1081,7 +1140,18 @@ function parsePy(filePath, src) {
     // to itself and looks used.
     let anc = node.parent;
     while (anc) {
-      if (anc.type === 'assignment' || anc.type === 'augmented_assignment') {
+      // A plain assignment target is a definition site, never a read.
+      // An augmented assignment (`x += y`) is different: it READS the
+      // old value before writing back, so its target is a reference —
+      // `from m import lst; lst += [...]` reads (and mutates) the
+      // imported list, and treating the target as a definition site hid
+      // that read and flagged the import unused (django
+      // tests/auth_tests/urls_admin.py `urlpatterns += [...]`,
+      // batch 81). A tuple/list target cannot appear under `+=` (a
+      // syntax error), so only the plain-assignment branch needs the
+      // pattern check. The same read is why `lst.append(1)` already
+      // counts as a use: `+=` on a mutable is the same operation.
+      if (anc.type === 'assignment') {
         const left = childByField(anc, 'left');
         if (left && (left.type === 'identifier' || left.type === 'pattern_list' || left.type === 'tuple' || left.type === 'list_pattern') && isPatternTarget(node, left)) return true;
       }

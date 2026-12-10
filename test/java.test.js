@@ -59,6 +59,10 @@ test('java-basic: planted dead items are found at SAFE', () => {
   }
   // Unused local in a live private method, unused imports, unreachable.
   assert.equal(bySymbol(f, BASIC, 'unusedLocal').grade, 'SAFE');
+  // An author-suppressed local is REVIEW even with --java-safe.
+  const suppressed = bySymbol(f, BASIC, 'suppressed');
+  assert.equal(suppressed.grade, 'REVIEW', 'suppressed must be REVIEW, not SAFE');
+  assert.match(suppressed.reason, /SuppressWarnings/, 'suppressed REVIEW reason names the marker');
   assert.equal(bySymbol(f, BASIC, 'Map').grade, 'SAFE');
   assert.equal(bySymbol(f, BASIC, 'Map').category, 'import');
   assert.equal(bySymbol(f, BASIC, 'PI').grade, 'SAFE');
@@ -75,6 +79,7 @@ test('java-basic: SAFE false-positive rate is 0%', () => {
     `method:${BASIC}:deadMethod`, `method:${BASIC}:recursiveMethod`,
     `method:${BASIC}:format`, `method:${BASIC}:privateStaticDead`,
     `method:${BASIC}:documentedDead`, `method:${BASIC}:constructor`,
+    `method:${BASIC}:suppressedLocal`, // unused private method — SAFE; its suppressed local is REVIEW
     `variable:${BASIC}:deadCounter`, `variable:${BASIC}:unusedLabel`,
     `variable:${BASIC}:multiA`, `variable:${BASIC}:multiB`,
     `variable:${BASIC}:mixedDead`, `variable:${BASIC}:unusedLocal`,

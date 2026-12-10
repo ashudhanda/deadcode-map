@@ -118,33 +118,72 @@ function childByField(node, field) {
   try { return node.childForFieldName(field); } catch (_) { return null; }
 }
 
+// True when a function node carries generic type parameters
+// (`function _test<T>(...)`, `const f = <T>(x: T) => ...` — a
+// `type_parameters` child). A never-called generic function is often
+// a type test: its body must type-check even though it never runs, so
+// the grader caps it at REVIEW (batch 81).
+function hasTypeParameters(node) {
+  if (!node) return false;
+  for (let i = 0; i < node.namedChildCount; i++) {
+    if (node.namedChild(i).type === 'type_parameters') return true;
+  }
+  return false;
+}
+
+// True when an initializer expression may run user code: it contains
+// a call / new / await / tagged template / assignment / update
+// anywhere inside it, except inside a nested function body (which
+// does not run at initialization). Deleting a variable with such an
+// initializer would remove the call, so the grader caps it at REVIEW
+// (batch 81; the JS/TS analogue of the Java FJ-3 initHasEffect rule).
+function initHasEffect(node) {
+  if (!node) return false;
+  let effect = false;
+  const visit = (n) => {
+    if (!n || effect) return;
+    if (n.type === 'arrow_function' || n.type === 'function_expression' || n.type === 'function_declaration' || n.type === 'method_definition') return;
+    if (['call_expression', 'new_expression', 'await_expression', 'tagged_template_expression', 'assignment_expression', 'update_expression'].includes(n.type)) { effect = true; return; }
+    for (let i = 0; i < n.namedChildCount; i++) visit(n.namedChild(i));
+  };
+  visit(node);
+  return effect;
+}
+
 // Bound identifiers in a destructuring pattern:
 // `const { a, b: c, ...rest } = obj`, `const [a, , b = 1, ...t] = arr`.
-// Each entry is { name, node, positional }: `node` is the smallest
-// deletable unit (the pair `a: b`, the default `b = 1`, the rest
+// Each entry is { name, node, positional, restSibling }: `node` is the
+// smallest deletable unit (the pair `a: b`, the default `b = 1`, the rest
 // `...rest` — never just the bare identifier, or --fix would leave
-// `a: ` behind), and `positional` is true when the binding is a
-// direct element of an array pattern — removing it would shift the
-// positions of later elements, so it is REVIEW at most (see
-// `bindingForm` in confidence.js). Bindings nested inside an object
-// are name-keyed and safely removable.
-function collectPatternBindings(pattern, src, out, parentIsArray) {
+// `a: ` behind), `positional` is true when the binding is a direct
+// element of an array pattern — removing it would shift the positions
+// of later elements, so it is REVIEW at most (see `bindingForm` in
+// confidence.js) — and `restSibling` is true when the binding is a
+// named binding in an object pattern that also has a rest element:
+// removing it would put the property back into the rest object, so it
+// is REVIEW at most too (batch 81: `const { accessCode:
+// _accessCode, ...rest } = team` strips the access code from the
+// response — deleting `_accessCode` would leak it). The rest binding
+// itself is safely removable, so it never carries the flag. Bindings
+// nested inside an object are name-keyed and safely removable, unless
+// their own pattern has a rest sibling.
+function collectPatternBindings(pattern, src, out, parentIsArray, restSibling) {
   if (!pattern) return;
   if (pattern.type === 'identifier') {
-    out.push({ name: text(pattern, src), node: pattern, positional: Boolean(parentIsArray) });
+    out.push({ name: text(pattern, src), node: pattern, positional: Boolean(parentIsArray), restSibling: Boolean(restSibling) });
     return;
   }
   if (pattern.type === 'shorthand_property_identifier_pattern') {
-    out.push({ name: text(pattern, src), node: pattern, positional: false });
+    out.push({ name: text(pattern, src), node: pattern, positional: false, restSibling: Boolean(restSibling) });
     return;
   }
   if (pattern.type === 'rest_pattern') {
     const arg = childByField(pattern, 'argument') || pattern.namedChild(0);
     if (!arg) return;
     if (arg.type === 'identifier') {
-      out.push({ name: text(arg, src), node: pattern, positional: Boolean(parentIsArray) });
+      out.push({ name: text(arg, src), node: pattern, positional: Boolean(parentIsArray), restSibling: false });
     } else {
-      collectPatternBindings(arg, src, out, parentIsArray);
+      collectPatternBindings(arg, src, out, parentIsArray, false);
     }
     return;
   }
@@ -152,9 +191,9 @@ function collectPatternBindings(pattern, src, out, parentIsArray) {
     const left = childByField(pattern, 'left') || pattern.namedChild(0);
     if (!left) return;
     if (left.type === 'identifier') {
-      out.push({ name: text(left, src), node: pattern, positional: Boolean(parentIsArray) });
+      out.push({ name: text(left, src), node: pattern, positional: Boolean(parentIsArray), restSibling: Boolean(restSibling) });
     } else {
-      collectPatternBindings(left, src, out, parentIsArray);
+      collectPatternBindings(left, src, out, parentIsArray, restSibling);
     }
     return;
   }
@@ -162,18 +201,22 @@ function collectPatternBindings(pattern, src, out, parentIsArray) {
     const value = childByField(pattern, 'value') || pattern.namedChild(1);
     if (!value) return;
     if (value.type === 'identifier') {
-      out.push({ name: text(value, src), node: pattern, positional: false });
+      out.push({ name: text(value, src), node: pattern, positional: false, restSibling: Boolean(restSibling) });
     } else {
-      collectPatternBindings(value, src, out, false);
+      collectPatternBindings(value, src, out, false, restSibling);
     }
     return;
   }
   if (pattern.type === 'object_pattern') {
-    for (let i = 0; i < pattern.namedChildCount; i++) collectPatternBindings(pattern.namedChild(i), src, out, false);
+    let hasRest = false;
+    for (let i = 0; i < pattern.namedChildCount; i++) {
+      if (pattern.namedChild(i).type === 'rest_pattern') { hasRest = true; break; }
+    }
+    for (let i = 0; i < pattern.namedChildCount; i++) collectPatternBindings(pattern.namedChild(i), src, out, false, hasRest);
     return;
   }
   if (pattern.type === 'array_pattern') {
-    for (let i = 0; i < pattern.namedChildCount; i++) collectPatternBindings(pattern.namedChild(i), src, out, true);
+    for (let i = 0; i < pattern.namedChildCount; i++) collectPatternBindings(pattern.namedChild(i), src, out, true, false);
   }
 }
 
@@ -669,7 +712,7 @@ function parseJsTs(filePath, src, ext) {
       }
       case 'function_declaration': {
         const nameNode = childByField(node, 'name');
-        if (nameNode) addDef(text(nameNode, src), 'function', node);
+        if (nameNode) addDef(text(nameNode, src), 'function', node, hasTypeParameters(node) ? { typeParams: true } : undefined);
         break;
       }
       case 'class_declaration':
@@ -698,18 +741,42 @@ function parseJsTs(filePath, src, ext) {
         }
         if (nameNode && nameNode.type === 'identifier') {
           const vtype = valueNode ? valueNode.type : '';
+          const isFnValue = vtype === 'arrow_function' || vtype === 'function_expression';
           let kind = 'variable';
-          if (vtype === 'arrow_function' || vtype === 'function_expression') kind = 'function';
+          if (isFnValue) kind = 'function';
           else if (vtype === 'class_expression') kind = 'class';
+          // A call / new / await / tagged-template initializer may run
+          // user code (a constructor, a factory, a timer install): an
+          // unused variable with such an initializer is REVIEW, never
+          // SAFE — deleting the declaration would remove the call
+          // (batch 81; the JS/TS analogue of the Java FJ-3 rule). The
+          // walk covers calls nested inside the initializer (an object
+          // literal containing a call still runs it); calls inside a
+          // nested function body do not run at initialization, so they
+          // do not count. A pure initializer (a literal, an
+          // object/array literal with no calls, a name) stays
+          // flaggable. A generic function value is a type test
+          // candidate (see hasTypeParameters).
+          const extra = {};
+          if (initHasEffect(valueNode)) extra.callInit = true;
+          if (isFnValue && hasTypeParameters(valueNode)) extra.typeParams = true;
+          // An explicit type annotation (`const x: boolean = expr`,
+          // batch 81) is a type assertion: deleting the declaration
+          // removes the check that expr is assignable to the
+          // annotation (the date-fns `_assign` shape). Recorded so
+          // the grader can cap annotated variables at REVIEW.
+          for (let i = 0; i < node.namedChildCount; i++) {
+            if (node.namedChild(i).type === 'type_annotation') { extra.typeAnnotation = true; break; }
+          }
           // `const a = 1, b = 2` — the definitions share one statement,
           // so --fix must delete one declarator (commaRange), never the
           // whole line. The declarator node is the definition's range;
           // the statement range lets fix.js delete the whole statement
           // only when every sibling is slated. (Mirrors parse-java.js.)
           if (declaratorCount > 1 && parentDecl) {
-            addDef(text(nameNode, src), kind, node, { multiDeclarator: true, statementRange: rangeOf(parentDecl) });
+            addDef(text(nameNode, src), kind, node, { multiDeclarator: true, statementRange: rangeOf(parentDecl), ...extra });
           } else {
-            addDef(text(nameNode, src), kind, node.parent && node.parent.type === 'lexical_declaration' ? node.parent : node);
+            addDef(text(nameNode, src), kind, node.parent && node.parent.type === 'lexical_declaration' ? node.parent : node, Object.keys(extra).length ? extra : undefined);
           }
         } else if (nameNode && (nameNode.type === 'object_pattern' || nameNode.type === 'array_pattern')) {
           // Destructured bindings (`const { dead } = obj`,
@@ -725,6 +792,7 @@ function parseJsTs(filePath, src, ext) {
           for (const b of bound) {
             const extra = { multiDeclarator: true, statementRange: parentDecl ? rangeOf(parentDecl) : rangeOf(node) };
             if (b.positional) extra.bindingForm = 'array-destructure';
+            else if (b.restSibling) extra.bindingForm = 'rest-destructure';
             addDef(b.name, 'variable', b.node, extra);
           }
         }

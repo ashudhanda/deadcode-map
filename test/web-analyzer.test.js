@@ -1930,15 +1930,20 @@ function loadFixtureAsync(dir, options) {
   return analyzeFilesAsync(files, options);
 }
 
-// The CLI's javaSafe:true findings for the Java fixtures, derived from
-// src/index scan (see the batch-10 work notes). The web checker IS the
-// opted-in surface, so it must match these exactly — same findings,
-// same grades, same SAFE sets. The counts below are the CLI's own:
-// java-basic 65 (16 SAFE / 36 REVIEW / 13 KEEP), arity 13 (2 / 11 / 0),
+// The web checker's findings for the Java fixtures. The web checker
+// IS the opted-in surface, so it must match these exactly — same
+// findings, same grades, same SAFE sets. The counts below are the
+// WEB's own (not the CLI's: the CLI's java-basic is 65 findings,
+// 17 SAFE / 37 REVIEW / 11 KEEP — the web finds 2 extra KEEPs, a
+// pre-existing regex-analyzer divergence, and grades the
+// @SuppressWarnings local `suppressed` SAFE because it has no
+// suppression guard, while the CLI grades it REVIEW — batch 81,
+// pinned here, not ported per the local-first direction):
+// java-basic 67 (18 SAFE / 36 REVIEW / 13 KEEP), arity 13 (2 / 11 / 0),
 // policy 35 (7 / 20 / 8), fields 8 (2 / 6 / 0), gate 16 (6 / 10 / 0),
 // fj7 20 (9 / 11 / 0).
 const JAVA_FIXTURE_EXPECTATIONS = {
-  'java-basic': { total: 65, safe: 16, review: 36, keep: 13, safeKeys: new Set([
+  'java-basic': { total: 67, safe: 18, review: 36, keep: 13, safeKeys: new Set([
     'import:src/main/java/com/example/BasicService.java:Map',
     'import:src/main/java/com/example/BasicService.java:PI',
     'method:src/main/java/com/example/BasicService.java:constructor',
@@ -1947,12 +1952,14 @@ const JAVA_FIXTURE_EXPECTATIONS = {
     'method:src/main/java/com/example/BasicService.java:format',
     'method:src/main/java/com/example/BasicService.java:privateStaticDead',
     'method:src/main/java/com/example/BasicService.java:recursiveMethod',
+    'method:src/main/java/com/example/BasicService.java:suppressedLocal',
     'method:src/main/java/com/example/Modern.java:joinDead',
     'unreachable:src/main/java/com/example/BasicService.java',
     'variable:src/main/java/com/example/BasicService.java:deadCounter',
     'variable:src/main/java/com/example/BasicService.java:mixedDead',
     'variable:src/main/java/com/example/BasicService.java:multiA',
     'variable:src/main/java/com/example/BasicService.java:multiB',
+    'variable:src/main/java/com/example/BasicService.java:suppressed',
     'variable:src/main/java/com/example/BasicService.java:unusedLabel',
     'variable:src/main/java/com/example/BasicService.java:unusedLocal',
   ]) },
