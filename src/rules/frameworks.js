@@ -28,7 +28,7 @@ function compilePatterns(list) {
   return out;
 }
 
-function loadFrameworks(dir, configEntryDirs, root) {
+function loadFrameworks(dir, configEntryDirs, root, configEntryFiles) {
   const packs = [];
   if (!fs.existsSync(dir)) return packs;
   for (const f of fs.readdirSync(dir).sort()) {
@@ -42,8 +42,9 @@ function loadFrameworks(dir, configEntryDirs, root) {
     }
   }
   // Config-directory entry patterns are appended before compiling,
-  // so the compiled regexes include them (batch 79).
-  applyConfigEntryPatterns(packs, configEntryDirs, root);
+  // so the compiled regexes include them (batch 79). Config-file
+  // entry patterns (batch 80) are appended the same way.
+  applyConfigEntryPatterns(packs, configEntryDirs, root, configEntryFiles);
   for (let i = packs.length - 1; i >= 0; i--) {
     const pack = packs[i];
     try {
@@ -90,6 +91,15 @@ function configEntryPattern(relDir, recursive) {
   return recursive ? `^${esc}/` : `^${esc}/[^/]+$`;
 }
 
+// Config-file entry pattern (batch 80): a regex over the
+// repo-relative path matching exactly the one file a config names —
+// an Astro image-service entrypoint, for example. Anchored at both
+// ends on purpose: the pattern must not also match a sibling file
+// (`service.ts.bak`) or the same path under another package.
+function configEntryFilePattern(relFile) {
+  return `^${escapeRegExp(toPosix(relFile))}$`;
+}
+
 // Config-directory entry patterns (batch 79): the netlify / wrangler /
 // drizzle packs keep their files' symbols via entryPatterns, but the
 // directory is a config value, not a fixed path — so the patterns are
@@ -99,19 +109,33 @@ function configEntryPattern(relDir, recursive) {
 // wrangler's root functions/). A directory at or above the scan root
 // is never injected: it would match nothing (outside) or everything
 // (the root itself). Duplicate patterns are not appended twice.
-function applyConfigEntryPatterns(packs, configEntryDirs, root) {
-  if (!Array.isArray(configEntryDirs) || !configEntryDirs.length || !root) return;
-  const byFile = { 'netlify.json': 'netlify', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle' };
+// Config-file entries (batch 80) work the same way for the astro
+// pack: the entrypoint is always a config value, so the pack has no
+// static pattern at all and keeps only what the discovery names.
+function applyConfigEntryPatterns(packs, configEntryDirs, root, configEntryFiles) {
+  if (!root) return;
+  const byFile = { 'netlify.json': 'netlify', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro' };
   for (const pack of packs || []) {
     const kind = byFile[pack && pack._file];
     if (!kind) continue;
     pack.entryPatterns = pack.entryPatterns || [];
-    for (const e of configEntryDirs) {
-      if (e.kind !== kind) continue;
-      const rel = path.relative(root, e.dir);
-      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
-      const pat = configEntryPattern(rel, Boolean(e.recursive));
-      if (!pack.entryPatterns.includes(pat)) pack.entryPatterns.push(pat);
+    if (Array.isArray(configEntryDirs) && configEntryDirs.length) {
+      for (const e of configEntryDirs) {
+        if (e.kind !== kind) continue;
+        const rel = path.relative(root, e.dir);
+        if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        const pat = configEntryPattern(rel, Boolean(e.recursive));
+        if (!pack.entryPatterns.includes(pat)) pack.entryPatterns.push(pat);
+      }
+    }
+    if (Array.isArray(configEntryFiles) && configEntryFiles.length) {
+      for (const e of configEntryFiles) {
+        if (e.kind !== kind) continue;
+        const rel = path.relative(root, e.file);
+        if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        const pat = configEntryFilePattern(rel);
+        if (!pack.entryPatterns.includes(pat)) pack.entryPatterns.push(pat);
+      }
     }
   }
 }
@@ -458,6 +482,7 @@ function frameworkAppObjectReason(definitions, receiverAssignments, packs) {
 module.exports = {
   loadFrameworks,
   configEntryPattern,
+  configEntryFilePattern,
   applyConfigEntryPatterns,
   packApplies,
   detectFrameworkSignals,

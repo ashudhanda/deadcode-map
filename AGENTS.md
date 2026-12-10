@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (998 findings,
-48 SAFE / 718 REVIEW / 232 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1015 findings,
+48 SAFE / 728 REVIEW / 239 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -195,6 +195,26 @@ importer edge). The web analyzer already recovered the same files
 (regex-based, never choked), so web/CLI agree on 20 of 21 — the one
 diff is the web missing the `annotated` variable (pinned in
 test/web-batch15.test.js, not ported).
+
+Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
+a production-shaped repo: root astro.config.mjs with
+image.service.entrypoint + the 3-function live service, an app2
+package with a TS config naming entrypoint + build + runtime
+services, a plain package with the same service filename but no
+config, a broken package whose config names a missing file, and an
+mts package with an astro.config.mts) reports 17 findings
+standalone, 10 SAFE / 0 REVIEW / 7 KEEP. In the whole-repo scan it
+adds +10 REVIEW / +7 KEEP with SAFE unchanged: the 10 standalone
+SAFEs read REVIEW for the documented string-mention reason
+(test/astro-entrypoint.test.js names them). The sharp proofs are the
+live services (no file finding, symbols KEEP via the config-computed
+pack patterns), the planted dead in every package (file + symbol
+SAFE — an entrypoint file is an entry, not a gate, so dead files
+next to it still surface), the plain-package control (file + symbol
+SAFE — the same filename with no config), and the missing-file
+control (registers nothing). The web analyzer has no Astro
+entrypoint handling, so it false-SAFEs all 7 live service symbols
+(pinned in test/web-batch15.test.js, not ported).
 
 Batch 79: the config-dir-entries fixture (`fixtures/config-dir-entries/`,
 a production-shaped repo: netlify.toml `[build] functions` + live and

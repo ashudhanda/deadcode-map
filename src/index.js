@@ -159,7 +159,7 @@ function prepareScan(root, opts) {
   discovery.textFiles = (discovery.textFiles || []).filter((f) => !isOwnOutput(f));
   discovery.allFiles = (discovery.allFiles || []).filter((f) => !isOwnOutput(f));
 
-  const packs = loadFrameworks(path.join(__dirname, '..', 'frameworks'), discovery.configEntryDirs, discovery.root);
+  const packs = loadFrameworks(path.join(__dirname, '..', 'frameworks'), discovery.configEntryDirs, discovery.root, discovery.configEntryFiles);
   const customPack = configToFrameworkPack(cfg, loadedCfg.path);
   if (customPack) packs.push(customPack);
   const cacheCtx = buildCacheContext(root, discovery, packs, mergedOpts);

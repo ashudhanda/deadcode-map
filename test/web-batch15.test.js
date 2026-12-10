@@ -1362,3 +1362,74 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
       `CLI: ${file} has no file finding (entry)`);
   }
 });
+
+// --- Batch 80: Astro image-service entrypoint is CLI-only ---
+
+test('batch80: known web gap — the CLI keeps Astro image-service entrypoints, the web false-SAFEs them', () => {
+  // Batch 80 (CLI-only): astro.config names the image-service file
+  // (image.service.entrypoint, plus build / runtime), so the CLI
+  // marks it an entry (file rule in src/discover.js,
+  // configEntryFiles) and keeps its symbols (frameworks/astro.json,
+  // patterns computed from the config). The web analyzer reads no
+  // astro config, so on fixtures/astro-entrypoint/ it false-SAFEs
+  // all 7 live service symbols. Web work is deprioritized (1 Dec
+  // 2026); port when web focus resumes (teach docs/analyzer.js the
+  // astro entrypoint values + the entryPatterns).
+  //
+  // Exact file matching here on purpose: the shared helpers match
+  // by endsWith, and 'src/my-image-service.ts' is a suffix of
+  // 'packages/plain/src/my-image-service.ts'.
+  const exactSymbol = (findings, file, symbol, grade) =>
+    findings.find((f) => f.file === file && f.symbol === symbol && (!grade || f.grade === grade));
+  const exactFile = (findings, file, grade) =>
+    findings.find((f) => f.file === file && f.category === 'file' && !f.symbol && (!grade || f.grade === grade));
+  const web = webFindings('astro-entrypoint');
+  const cli = cliFindings('astro-entrypoint');
+  assert.equal(web.length, 22, 'web: 22 findings on the fixture');
+  assert.equal(cli.length, 17, 'CLI: 17 findings on the fixture');
+  // (1) Agreement on the planted dead files: 9 findings, same grade.
+  for (const [file, symbol, grade] of [
+    ['src/dead-service.ts', null, 'SAFE'],
+    ['src/dead-service.ts', 'deadService', 'SAFE'],
+    ['packages/app2/src/dead-app2.ts', null, 'SAFE'],
+    ['packages/app2/src/dead-app2.ts', 'deadApp2', 'SAFE'],
+    ['packages/plain/src/my-image-service.ts', 'getHTMLAttributes', 'SAFE'],
+    ['packages/broken/src/dead-broken.ts', null, 'SAFE'],
+    ['packages/broken/src/dead-broken.ts', 'deadBroken', 'SAFE'],
+    ['packages/mts/src/dead-mts.ts', null, 'SAFE'],
+    ['packages/mts/src/dead-mts.ts', 'deadMts', 'SAFE'],
+  ]) {
+    const wf = symbol === null ? exactFile(web, file, grade) : exactSymbol(web, file, symbol, grade);
+    const cf = symbol === null ? exactFile(cli, file, grade) : exactSymbol(cli, file, symbol, grade);
+    assert.ok(wf, `web: ${file} ${symbol || '(file)'} ${grade}`);
+    assert.ok(cf, `CLI: ${file} ${symbol || '(file)'} ${grade}`);
+  }
+  // (2) The web false-SAFEs every live service symbol; the CLI has
+  // no file finding there and keeps the symbols. The root and app2
+  // service files read REVIEW on the web (the config string-mentions
+  // their path); the .mts service file reads file SAFE on the web —
+  // the web never reads the .mts config, so it has no string mention
+  // at all.
+  for (const [file, symbol, fileGrade] of [
+    ['src/my-image-service.ts', 'getHTMLAttributes', 'REVIEW'],
+    ['src/my-image-service.ts', 'validateOptions', 'REVIEW'],
+    ['src/my-image-service.ts', 'getURL', 'REVIEW'],
+    ['packages/app2/src/image-service.ts', 'getHTMLAttributes', 'REVIEW'],
+    ['packages/app2/src/build-service.ts', 'getSrcSet', 'REVIEW'],
+    ['packages/app2/src/runtime-service.ts', 'getURL', 'REVIEW'],
+    ['packages/mts/src/mts-service.ts', 'getHTMLAttributes', 'SAFE'],
+  ]) {
+    assert.ok(exactSymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE (false positive)`);
+    assert.ok(exactFile(web, file, fileGrade), `web: ${file} file ${fileGrade}`);
+    assert.ok(exactSymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP`);
+    assert.equal(exactFile(cli, file), undefined, `CLI: ${file} has no file finding (entry)`);
+  }
+  // (3) One web-side over-match, not a CLI gap: the plain control's
+  // file reads REVIEW on the web (its path suffix matches the root
+  // config's './src/my-image-service.ts' string) but SAFE on the
+  // CLI, whose file mentions are path-based (batch 31).
+  assert.ok(exactFile(web, 'packages/plain/src/my-image-service.ts', 'REVIEW'),
+    'web: plain control file REVIEW (suffix path match)');
+  assert.ok(exactFile(cli, 'packages/plain/src/my-image-service.ts', 'SAFE'),
+    'CLI: plain control file SAFE');
+});

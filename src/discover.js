@@ -821,6 +821,151 @@ function drizzleSchemaValues(file, text) {
   return out;
 }
 
+// Astro image-service entrypoints (Knip packages/knip/src/plugins/
+// astro/resolveFromAST.ts, getStaticConfig image.service.*): the
+// `entrypoint` of `image.service`, plus the build-time
+// (`service.build.entrypoint`) and runtime
+// (`service.runtime.entrypoint`) variants, out of astro.config.*.
+// Returns the raw string values that name a repo file: only relative
+// paths (`./` / `../`) — a bare package name (e.g.
+// `astro/assets/services/sharp`) is an external service, not a repo
+// file (Knip's isInternal check). A variable, import, template
+// literal or glob is not a literal and yields nothing — the file
+// then grades normally, never as an entry. The values are read out
+// of the config text with a brace scanner, not the tree-sitter
+// parser: discover.js never parses code, and the config's object
+// nesting is exactly what the scanner resolves (image -> service ->
+// entrypoint / build / runtime). Comments are blanked first (offsets
+// kept), so a commented-out entrypoint never registers.
+function blankComments(text) {
+  const out = text.split('');
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') { out[i] = ' '; i++; }
+    } else if (c === '/' && text[i + 1] === '*') {
+      out[i] = ' '; out[i + 1] = ' ';
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) { out[i] = ' '; i++; }
+      if (i < text.length) { out[i] = ' '; out[i + 1] = ' '; i++; }
+    }
+  }
+  return out.join('');
+}
+
+// Index of the '}' matching the '{' at `open`, skipping string
+// literals (with backslash escapes) so braces inside them never
+// count. Returns -1 when the braces never balance (unparseable
+// config — the caller then yields nothing, never an entry).
+function matchingBrace(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === '{') {
+      depth++;
+    } else if (c === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// Span of the object literal following `key:` in `text`, starting
+// the search at `from`. Returns { start, end } (indexes of the
+// braces) or null when the key has no object value there.
+function objectSpanForKey(text, key, from) {
+  const re = new RegExp(`\\b${key}\\s*:\\s*\\{`, 'g');
+  re.lastIndex = from || 0;
+  const m = re.exec(text);
+  if (!m) return null;
+  const open = m.index + m[0].length - 1;
+  const close = matchingBrace(text, open);
+  if (close < 0) return null;
+  return { start: open, end: close };
+}
+
+function astroEntrypointValues(file, text) {
+  const out = [];
+  if (!text) return out;
+  if (file && file.endsWith('.json')) {
+    try {
+      const parsed = JSON.parse(text);
+      const service = parsed && parsed.image && parsed.image.service;
+      if (service && typeof service === 'object') {
+        if (typeof service.entrypoint === 'string') out.push(service.entrypoint);
+        if (service.build && typeof service.build.entrypoint === 'string') out.push(service.build.entrypoint);
+        if (service.runtime && typeof service.runtime.entrypoint === 'string') out.push(service.runtime.entrypoint);
+      }
+    } catch (_) { /* unreadable config — no values */ }
+    return out.filter((v) => v.startsWith('.'));
+  }
+  const clean = blankComments(text);
+  const image = objectSpanForKey(clean, 'image', 0);
+  if (!image) return out;
+  const service = objectSpanForKey(clean, 'service', image.start);
+  if (!service) return out;
+  const svcText = clean.slice(service.start, service.end + 1);
+  // The build / runtime sub-objects first: a bare `entrypoint`
+  // regex over the whole service text would take the build one when
+  // the direct entrypoint comes after it in source order.
+  const subSpans = [];
+  for (const sub of ['build', 'runtime']) {
+    const span = objectSpanForKey(svcText, sub, 0);
+    if (span) subSpans.push(span);
+  }
+  const entrypointRe = /\bentrypoint\s*:\s*("[^"]*"|'[^']*')/g;
+  let m;
+  while ((m = entrypointRe.exec(svcText)) !== null) {
+    const insideSub = subSpans.some((s) => m.index >= s.start && m.index <= s.end);
+    if (insideSub) continue;
+    const v = quotedStrings(m[1])[0];
+    if (v) out.push(v);
+  }
+  for (const span of subSpans) {
+    const subText = svcText.slice(span.start, span.end + 1);
+    const sm = subText.match(/\bentrypoint\s*:\s*("[^"]*"|'[^']*')/);
+    if (sm) {
+      const v = quotedStrings(sm[1])[0];
+      if (v) out.push(v);
+    }
+  }
+  return out.filter((v) => v.startsWith('.'));
+}
+
+// Resolve an Astro entrypoint value to an existing code file, or
+// null. The literal path first; an extensionless value tries the
+// JS/TS extensions in the import resolver's order (graph.js
+// JS_EXTS). A .mts / .cts target resolves to nothing: those
+// extensions are not parsed code extensions today (CODE_EXTS), so
+// the file is invisible to the tool either way and registering it
+// would change nothing — that gap is pre-existing, not this batch.
+const ASTRO_ENTRYPOINT_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'];
+function resolveAstroEntrypoint(dir, value) {
+  const literal = path.resolve(dir, value);
+  if (fs.existsSync(literal) && fs.statSync(literal).isFile() && isCodeFile(literal)) return literal;
+  if (path.extname(value)) return null;
+  for (const ext of ASTRO_ENTRYPOINT_EXTS) {
+    const cand = literal + ext;
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile() && isCodeFile(cand)) return cand;
+  }
+  return null;
+}
+
 /**
  * Cross-package Python imports (batch 68): the workspace-package
  * index — top-level package name -> absolute package directory — for
@@ -928,6 +1073,13 @@ function discover(root, opts) {
   // below and the framework packs (loadFrameworks configEntryDirs)
   // read the same list, so a file and its symbols never split.
   const configEntryDirs = [];
+  // Config-file entries (batch 80): { kind, file (absolute),
+  // reason } — a config file names a single file the framework
+  // loads by path (Astro image-service entrypoint). Same shape as
+  // configEntryDirs, but file-valued: the file-entry rule below and
+  // the framework packs (loadFrameworks configEntryFiles) read the
+  // same list, so a file and its symbols never split.
+  const configEntryFiles = [];
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -1025,6 +1177,27 @@ function discover(root, opts) {
           });
         }
       }
+    } else if (/^astro\.config\.(mjs|js|cjs|ts|mts)$/.test(base)) {
+      // Astro image-service entrypoints (batch 80): the entrypoint
+      // values in astro.config are files Astro loads by path, never
+      // imported — every existing code file they name is an entry.
+      // The extension set is Knip's astro config glob (no .cts:
+      // neither Knip nor Astro lists it). A value that resolves to
+      // nothing (typo, missing file) or to a non-code file registers
+      // nothing; an extensionless value tries the JS/TS extensions,
+      // the same order the import resolver tries them. A bare
+      // package name never reaches here — astroEntrypointValues
+      // keeps relative paths only.
+      for (const value of astroEntrypointValues(f, readText(f))) {
+        const resolved = resolveAstroEntrypoint(dir, value);
+        if (resolved) {
+          configEntryFiles.push({
+            kind: 'astro',
+            file: resolved,
+            reason: `Astro image service entrypoint (astro.config: entrypoint = "${value}")`,
+          });
+        }
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) pkgEntries.add(p);
     }
@@ -1104,7 +1277,13 @@ function discover(root, opts) {
   // sits in a registered config directory — directly in it, or at
   // any depth for the recursive (Wrangler) shape. Absolute-path
   // based, so a config in one package never keeps files in another.
+  // Config-file entries (batch 80): a file is an entry when a config
+  // names that exact file (Astro image-service entrypoint) — checked
+  // first, so a file named by a config wins over any directory rule.
   const configEntryReasonForFile = (abs) => {
+    for (const e of configEntryFiles) {
+      if (abs === e.file) return e.reason;
+    }
     const parent = path.dirname(abs);
     for (const e of configEntryDirs) {
       if (e.recursive) {
@@ -1138,7 +1317,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -1168,4 +1347,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, drizzleSchemaValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, drizzleSchemaValues, astroEntrypointValues };
