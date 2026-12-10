@@ -485,7 +485,7 @@ const EMBER_ADDON_KEYWORD = 'ember-addon';
 const EMBER_ADDON_DIR_PATTERN = /(^|\/)addon\//;
 const EMBER_ADDON_TEST_SUPPORT_PATTERN = /(^|\/)addon-test-support\//;
 
-function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon) {
+function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon, configEntryReason) {
   if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
@@ -538,6 +538,13 @@ function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemi
     const re = EMBER_ADDON_DIR_PATTERN.test(posixRel) ? EMBER_ADDON_DIR_PATTERN : EMBER_ADDON_TEST_SUPPORT_PATTERN;
     return { entry: true, reason: `matches entry pattern ${re}` };
   }
+  // Config-directory entries (batch 79): a file in a directory a
+  // config names (Netlify functions, Pages functions, Drizzle schema)
+  // is loaded by the framework by path, never imported — only when a
+  // config file actually names that directory (configEntryReason).
+  // The reason names the config, so the finding reads as an entry
+  // point with its evidence instead of a bare pattern match.
+  if (configEntryReason) return { entry: true, reason: configEntryReason };
   for (const re of ENTRY_PATTERNS) {
     if (re.test(posixRel)) return { entry: true, reason: `matches entry pattern ${re}` };
   }
@@ -743,6 +750,78 @@ function setupHasName(file, text) {
 }
 
 /**
+ * Config-directory entries (batch 79): files loaded by convention
+ * from a directory named in a config — Netlify functions, Cloudflare
+ * Pages functions, Drizzle schema files. Knip 6.52.0–6.54.0 added
+ * entry patterns for the same shapes; deadcode-map had none, so the
+ * live files false-SAFEd (research 2026-12-10, 9 false SAFEs on the
+ * probe: 3 live files + 6 live symbols). The trigger is config
+ * presence, not a dependency — a repo can carry netlify.toml /
+ * wrangler.toml / drizzle.config.* without the package installed,
+ * and Knip's own Netlify behaviour proves config presence is the
+ * working model. A bare `functions/` directory with no wrangler.toml
+ * is deliberately NOT an entry: too generic a name.
+ */
+
+// Netlify functions directory (Knip packages/knip/src/plugins/
+// netlify/index.ts): `[functions] directory` wins, else `[build]
+// functions`, else the default `netlify/functions`. A dotted
+// `functions.directory = "..."` key at the top level is the same
+// table in TOML and counts too. A commented-out key never matches:
+// the regexes require the key at the start of a line.
+function netlifyFunctionsDir(text) {
+  if (!text) return 'netlify/functions';
+  const dotted = text.match(/^\s*functions\.directory\s*=\s*(.+)$/m);
+  if (dotted) {
+    const v = quotedStrings(dotted[1])[0];
+    if (v) return v;
+  }
+  const fns = tomlSectionLines(text, 'functions');
+  if (fns) {
+    const m = fns.join('\n').match(/^\s*directory\s*=\s*(.+)$/m);
+    if (m) {
+      const v = quotedStrings(m[1])[0];
+      if (v) return v;
+    }
+  }
+  const build = tomlSectionLines(text, 'build');
+  if (build) {
+    const m = build.join('\n').match(/^\s*functions\s*=\s*(.+)$/m);
+    if (m) {
+      const v = quotedStrings(m[1])[0];
+      if (v) return v;
+    }
+  }
+  return 'netlify/functions';
+}
+
+// Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
+// index.ts): the `schema` key of drizzle.config.ts / .js / .json —
+// one path or a list of paths. Returns the raw values; the caller
+// keeps only the ones that resolve to an existing directory (a
+// file-valued schema is already a file path and is kept by the
+// string mention, so it registers nothing). A variable, import or
+// glob is not a literal and yields nothing — the file then grades
+// normally, never as an entry.
+function drizzleSchemaValues(file, text) {
+  const out = [];
+  if (!text) return out;
+  if (file && file.endsWith('.json')) {
+    try {
+      const parsed = JSON.parse(text);
+      const v = parsed && parsed.schema;
+      if (typeof v === 'string') out.push(v);
+      else if (Array.isArray(v)) for (const s of v) if (typeof s === 'string') out.push(s);
+    } catch (_) { /* unreadable config — no values */ }
+    return out;
+  }
+  const m = text.match(/\bschema\s*:\s*(\[[^\]]*\]|"[^"]*"|'[^']*')/);
+  if (!m) return out;
+  for (const v of quotedStrings(m[1])) out.push(v);
+  return out;
+}
+
+/**
  * Cross-package Python imports (batch 68): the workspace-package
  * index — top-level package name -> absolute package directory — for
  * packages a manifest provides that the importing file cannot reach
@@ -842,6 +921,13 @@ function discover(root, opts) {
   const sveltekitDirs = new Set(); // dirs that are SvelteKit apps (batch 60)
   const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
   const emberAddonDirs = new Set(); // dirs that declare the ember-addon keyword (batch 65)
+  // Config-directory entries (batch 79): { kind, dir (absolute),
+  // recursive, reason } — a config file names a directory whose code
+  // files the framework loads by path (Netlify functions, Cloudflare
+  // Pages functions, Drizzle schema files). The file-entry rule
+  // below and the framework packs (loadFrameworks configEntryDirs)
+  // read the same list, so a file and its symbols never split.
+  const configEntryDirs = [];
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -894,6 +980,51 @@ function discover(root, opts) {
       }
     } else if (base === 'manage.py') {
       manageDirs.add(dir);
+    } else if (base === 'netlify.toml') {
+      // Netlify functions (batch 79): [build] functions /
+      // [functions] directory, default netlify/functions — every
+      // code file directly in it is an entry (Netlify loads it by
+      // path, never imported). The directory is registered even when
+      // it does not exist yet in the checkout: no file can match it
+      // then, so the registration is inert.
+      const value = netlifyFunctionsDir(readText(f));
+      configEntryDirs.push({
+        kind: 'netlify',
+        dir: path.resolve(dir, value),
+        recursive: false,
+        reason: `Netlify functions directory (netlify.toml: functions = "${value}")`,
+      });
+    } else if (base === 'wrangler.toml') {
+      // Cloudflare Pages functions (batch 79): the functions/ dir
+      // under the wrangler.toml directory is an entry at any depth
+      // (Pages routing maps the file path to a route). No config
+      // value names it — the convention + config presence is the
+      // signal, and a bare functions/ dir with no wrangler.toml
+      // registers nothing.
+      configEntryDirs.push({
+        kind: 'wrangler',
+        dir: path.join(dir, 'functions'),
+        recursive: true,
+        reason: 'Cloudflare Pages functions/ directory (wrangler.toml present)',
+      });
+    } else if (/^drizzle\.config\.(ts|js|json)$/.test(base)) {
+      // Drizzle schema files (batch 79): a directory-valued schema
+      // is an entry dir (drizzle-kit reads the files directly inside
+      // it); a file-valued schema registers nothing — it is a file
+      // path and is kept by the string mention instead. A schema
+      // that resolves to nothing (typo, generated dir) registers
+      // nothing either.
+      for (const value of drizzleSchemaValues(f, readText(f))) {
+        const dirAbs = path.resolve(dir, value);
+        if (fs.existsSync(dirAbs) && fs.statSync(dirAbs).isDirectory()) {
+          configEntryDirs.push({
+            kind: 'drizzle',
+            dir: dirAbs,
+            recursive: false,
+            reason: `Drizzle schema directory (drizzle.config: schema = "${value}")`,
+          });
+        }
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) pkgEntries.add(p);
     }
@@ -969,9 +1100,24 @@ function discover(root, opts) {
   const isSvelteKitForFile = (abs) => isFrameworkDirForFile(abs, sveltekitDirs);
   const isEmberForFile = (abs) => isFrameworkDirForFile(abs, emberDirs);
   const isEmberAddonForFile = (abs) => isFrameworkDirForFile(abs, emberAddonDirs);
+  // Config-directory entries (batch 79): a file is an entry when it
+  // sits in a registered config directory — directly in it, or at
+  // any depth for the recursive (Wrangler) shape. Absolute-path
+  // based, so a config in one package never keeps files in another.
+  const configEntryReasonForFile = (abs) => {
+    const parent = path.dirname(abs);
+    for (const e of configEntryDirs) {
+      if (e.recursive) {
+        if (abs.startsWith(e.dir + path.sep)) return e.reason;
+      } else if (parent === e.dir) {
+        return e.reason;
+      }
+    }
+    return '';
+  };
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
-    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f));
+    const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f), configEntryReasonForFile(f));
     if (r.entry) entries.set(f, r.reason);
   }
   // Config-supplied extra entry points (exact paths or regexes over code files).
@@ -992,7 +1138,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -1022,4 +1168,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, drizzleSchemaValues };

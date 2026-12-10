@@ -1,0 +1,219 @@
+'use strict';
+
+/**
+ * Batch 79: config-directory entries — files loaded by convention
+ * from a directory named in a config false-SAFE today.
+ *
+ * Measured before this batch (research 2026-12-10, probe at
+ * hidden_files/config-dir-entries-measure-2026-12-10/): deadcode-map
+ * at batch-78 HEAD reports 22 findings on the probe, 18 SAFE, 9 of
+ * them false — a live Netlify function (`netlify/functions/hello.js`,
+ * file + `handler`), a live Pages function (`functions/api-hello.js`,
+ * file + `onRequest`), a live Drizzle schema file
+ * (`src/db/schema/users.ts`, file + `users` variable) and the Astro
+ * image service's 3 exported functions. Knip 6.55.0 on the same
+ * probe reports 1 unused file: the planted dead control only. The
+ * file-path channel that already works (Nuxt serverHandlers, SVGR
+ * templates, pm2 script) saves the file-path shapes — only the
+ * directory-valued config values fail.
+ *
+ * The fix is one mechanism, three shapes (ranked step 1 of the
+ * research entry): a config-presence-triggered file-entry rule in
+ * src/discover.js (configEntryDirs, read off netlify.toml /
+ * wrangler.toml / drizzle.config.* during the walk) + matching
+ * entryPatterns in new framework packs (frameworks/netlify.json,
+ * wrangler.json, drizzle.json), so the symbols are KEEP too — the
+ * batch-56 lesson: the file rule alone never keeps symbols. The
+ * directory is a config value, not a fixed path, so the patterns for
+ * configured dirs are computed from the discovery and appended to
+ * the matching pack at load time (loadFrameworks configEntryDirs);
+ * the packs' static patterns cover only the conventional defaults
+ * (netlify/functions/, root functions/). The trigger is config
+ * presence, not a dependency — a repo can carry the config without
+ * the package installed. A bare `functions/` directory with no
+ * wrangler.toml is deliberately NOT an entry.
+ *
+ * The fixture mirrors the probe plus controls:
+ * - root netlify.toml `[build] functions` + live hello.js + planted
+ *   dead dead-netlify.js (hidden by the gate — the accepted
+ *   trade-off, same as Ember components / routes);
+ * - root wrangler.toml + live api-hello.js + planted dead
+ *   dead-pages.js + a nested live deep-hello.js (recursive rule);
+ * - drizzle.config.ts `schema: './src/db/schema'` + live users.ts +
+ *   planted dead dead-table.ts;
+ * - custom-netlify/ netlify.toml `[functions] directory =
+ *   "custom-fns"` + live live-fn.js (dynamic pattern) + planted dead
+ *   dead-fn.js;
+ * - drizzle-file/ drizzle.config.ts with a FILE-valued schema
+ *   ('./single.ts'): registers nothing — the file is kept by the
+ *   string mention instead (file + symbol REVIEW, verified here,
+ *   not assumed);
+ * - plain/ package with the same directory names but NO config
+ *   files: orphan.js + orphan2.js surface SAFE (the bare-directory
+ *   ruling, and the per-package pack gate: the static netlify
+ *   pattern would match orphan2.js's path, but the pack does not
+ *   apply without netlify.toml in plain/).
+ * Exact set: 17 findings, 6 SAFE / 2 REVIEW / 9 KEEP. Pre-fix the
+ * same fixture reported the live files + symbols SAFE (the 6
+ * non-Astro false SAFEs on the probe shape) and the planted dead as
+ * file + symbol SAFE; post-fix the planted dead keep their symbols
+ * as KEEP with no file finding (the gate hides the file, not the
+ * symbol finding).
+ *
+ * Step 2 of the research entry (Astro image-service entrypoint) is
+ * NOT built here: it needs the config value read out of a TS/JS
+ * config, and the entry says to measure the channel first. The
+ * probe's 3 Astro SAFE symbols remain after this batch.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { scan } = require('../src/index');
+const { netlifyFunctionsDir, drizzleSchemaValues } = require('../src/discover');
+const { loadFrameworks, configEntryPattern } = require('../src/rules/frameworks');
+
+const ROOT = path.join(__dirname, '..');
+const FIXTURE = path.join(ROOT, 'fixtures', 'config-dir-entries');
+const FRAMEWORKS_DIR = path.join(ROOT, 'frameworks');
+
+function bySymbol(findings, file, symbol, grade) {
+  return findings.find((f) => f.file.endsWith(file) && f.symbol === symbol && (!grade || f.grade === grade));
+}
+
+function byFile(findings, file, grade) {
+  return findings.find((f) => f.file.endsWith(file) && f.category === 'file' && !f.symbol && (!grade || f.grade === grade));
+}
+
+// --- netlifyFunctionsDir: the three spellings + default -------------
+
+test('config-dir-entries: netlifyFunctionsDir reads [build] functions, [functions] directory, dotted key, default (batch 79)', () => {
+  assert.equal(netlifyFunctionsDir('[build]\n  functions = "api/fns"\n'), 'api/fns', '[build] functions wins');
+  assert.equal(netlifyFunctionsDir('[functions]\n  directory = "custom-fns"\n'), 'custom-fns', '[functions] directory wins');
+  assert.equal(netlifyFunctionsDir('functions.directory = "dotted/fns"\n'), 'dotted/fns', 'dotted key counts');
+  assert.equal(
+    netlifyFunctionsDir('[functions]\n  directory = "fns-dir"\n[build]\n  functions = "build-fns"\n'),
+    'fns-dir', '[functions] directory beats [build] functions (Knip precedence)');
+  assert.equal(netlifyFunctionsDir('[build]\n  command = "npm run build"\n'), 'netlify/functions', 'no value -> default');
+  assert.equal(netlifyFunctionsDir(''), 'netlify/functions', 'empty file -> default');
+  assert.equal(netlifyFunctionsDir(null), 'netlify/functions', 'unreadable file -> default');
+  assert.equal(
+    netlifyFunctionsDir('# functions = "commented"\n[build]\n  # functions = "also-commented"\n  command = "x"\n'),
+    'netlify/functions', 'commented-out keys never match');
+  assert.equal(netlifyFunctionsDir("[build]\n  functions = 'single/quoted'\n"), 'single/quoted', 'single quotes work');
+});
+
+// --- drizzleSchemaValues: string / list / JSON / file --------------
+
+test('config-dir-entries: drizzleSchemaValues reads string, list, JSON, and nothing else (batch 79)', () => {
+  assert.deepEqual(
+    drizzleSchemaValues('drizzle.config.ts', "export default defineConfig({ schema: './src/db/schema', out: './drizzle' });\n"),
+    ['./src/db/schema'], 'TS string value');
+  assert.deepEqual(
+    drizzleSchemaValues('drizzle.config.ts', "export default defineConfig({ schema: ['./src/db/schema', './src/db/other'], });\n"),
+    ['./src/db/schema', './src/db/other'], 'TS list value');
+  assert.deepEqual(
+    drizzleSchemaValues('drizzle.config.json', JSON.stringify({ schema: './src/db/schema', out: './drizzle' })),
+    ['./src/db/schema'], 'JSON string value');
+  assert.deepEqual(
+    drizzleSchemaValues('drizzle.config.json', JSON.stringify({ schema: ['./a', './b'] })),
+    ['./a', './b'], 'JSON list value');
+  assert.deepEqual(drizzleSchemaValues('drizzle.config.json', '{not json'), [], 'unreadable JSON -> no values');
+  assert.deepEqual(drizzleSchemaValues('drizzle.config.ts', "export default defineConfig({ out: './drizzle' });\n"), [], 'no schema key -> no values');
+  assert.deepEqual(
+    drizzleSchemaValues('drizzle.config.ts', "import { schema } from './somewhere';\nexport default defineConfig({ out: './drizzle' });\n"),
+    [], 'a schema import is not a schema value');
+});
+
+// --- configEntryPattern: the two shapes -----------------------------
+
+test('config-dir-entries: configEntryPattern matches direct children, or any depth when recursive (batch 79)', () => {
+  const direct = new RegExp(configEntryPattern('netlify/functions', false));
+  assert.ok(direct.test('netlify/functions/hello.js'), 'direct child matches');
+  assert.ok(!direct.test('netlify/functions/nested/hello.js'), 'nested child does not match a direct-only pattern');
+  assert.ok(!direct.test('other/functions/hello.js'), 'another functions dir does not match');
+  assert.ok(!direct.test('deep/netlify/functions/hello.js'), 'root-anchored: a deeper netlify/functions does not match');
+  const recursive = new RegExp(configEntryPattern('functions', true));
+  assert.ok(recursive.test('functions/api-hello.js'), 'top-level functions file matches');
+  assert.ok(recursive.test('functions/nested/deep-hello.js'), 'nested functions file matches');
+  assert.ok(!recursive.test('src/functions/helper.js'), 'a src/functions file does not match the root pattern');
+  assert.ok(!new RegExp(configEntryPattern('a+b/c.d', false)).test('aXb/cXd/x.js'), 'regex metacharacters in the dir are escaped');
+});
+
+// --- loadFrameworks: dynamic injection ------------------------------
+
+test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupes, skips outside dirs (batch 79)', () => {
+  const root = path.join('/tmp', 'config-dir-test');
+  const dirs = [
+    { kind: 'netlify', dir: path.join(root, 'custom-fns'), recursive: false },
+    { kind: 'drizzle', dir: path.join(root, 'src', 'db', 'schema'), recursive: false },
+    { kind: 'wrangler', dir: path.join(root, 'functions'), recursive: true },
+    { kind: 'netlify', dir: path.join(root, '..', 'outside'), recursive: false },
+  ];
+  const packs = loadFrameworks(FRAMEWORKS_DIR, dirs, root);
+  const byFile = (name) => packs.find((p) => p._file === name);
+  const netlify = byFile('netlify.json');
+  assert.ok(netlify.entryPatterns.includes('^custom-fns/[^/]+$'), 'netlify: custom dir pattern appended');
+  assert.ok(netlify.entryPatterns.includes('^netlify/functions/[^/]+$'), 'netlify: static default pattern kept');
+  assert.equal(netlify.entryPatterns.filter((p) => p === '^netlify/functions/[^/]+$').length, 1, 'netlify: no duplicate default pattern');
+  assert.ok(!netlify.entryPatterns.some((p) => p.includes('outside')), 'netlify: outside-root dir never injected');
+  const drizzle = byFile('drizzle.json');
+  assert.deepEqual(drizzle.entryPatterns, ['^src/db/schema/[^/]+$'], 'drizzle: only the configured dir (no static pattern)');
+  const wrangler = byFile('wrangler.json');
+  assert.ok(wrangler.entryPatterns.includes('^functions/'), 'wrangler: static root pattern kept');
+  assert.equal(wrangler.entryPatterns.filter((p) => p === '^functions/').length, 1, 'wrangler: dynamic pattern dedupes against the static one');
+  // A pack loaded without discovery keeps its static patterns only.
+  const plain = loadFrameworks(FRAMEWORKS_DIR);
+  assert.deepEqual(plain.find((p) => p._file === 'drizzle.json').entryPatterns, [],
+    'drizzle: no patterns without discovery (directory is fully configured)');
+  assert.ok(plain.find((p) => p._file === 'netlify.json').entryPatterns.includes('^netlify/functions/[^/]+$'),
+    'netlify: static default pattern without discovery');
+});
+
+// --- fixture scan: exact set -----------------------------------------
+
+test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79)', () => {
+  const { findings } = scan(FIXTURE);
+  assert.equal(findings.length, 17, 'fixture: 17 findings');
+  const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
+  for (const f of findings) counts[f.grade] += 1;
+  assert.deepEqual(counts, { SAFE: 6, REVIEW: 2, KEEP: 9 }, 'fixture: 6 SAFE / 2 REVIEW / 9 KEEP');
+  // Live files: no file finding, symbols KEEP via the packs.
+  for (const [file, symbol] of [
+    ['netlify/functions/hello.js', 'handler'],
+    ['functions/api-hello.js', 'onRequest'],
+    ['functions/nested/deep-hello.js', 'onRequestGet'],
+    ['src/db/schema/users.ts', 'users'],
+    ['custom-netlify/custom-fns/live-fn.js', 'handler'],
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
+    assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
+  }
+  // Planted dead in the gated dirs: no file finding (the gate hides
+  // the file), and their symbols grade KEEP — visible but never
+  // auto-deletable. That is the accepted gate trade-off, the same as
+  // the Ember component gate: the gate cannot tell a live function
+  // from a dead one in the same directory.
+  for (const [file, symbol] of [
+    ['netlify/functions/dead-netlify.js', 'handler'],
+    ['functions/dead-pages.js', 'onRequest'],
+    ['src/db/schema/dead-table.ts', 'deadTable'],
+    ['custom-netlify/custom-fns/dead-fn.js', 'handler'],
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (gated)`);
+    assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol}: KEEP (gated, never auto-deleted)`);
+  }
+  // File-valued drizzle schema: kept by the string mention, not the
+  // gate — file + symbol REVIEW, never SAFE.
+  assert.ok(byFile(findings, 'drizzle-file/single.ts', 'REVIEW'), 'file-valued schema: file REVIEW via string mention');
+  assert.ok(bySymbol(findings, 'drizzle-file/single.ts', 'single', 'REVIEW'), 'file-valued schema: symbol REVIEW');
+  // Plain-package controls: the same directory names with NO config
+  // files surface SAFE — the bare-directory ruling.
+  assert.ok(byFile(findings, 'plain/functions/orphan.js', 'SAFE'), 'plain functions/: file SAFE');
+  assert.ok(bySymbol(findings, 'plain/functions/orphan.js', 'onRequest', 'SAFE'), 'plain functions/: symbol SAFE');
+  assert.ok(byFile(findings, 'plain/netlify/functions/orphan2.js', 'SAFE'), 'plain netlify/functions/: file SAFE');
+  assert.ok(bySymbol(findings, 'plain/netlify/functions/orphan2.js', 'handler', 'SAFE'), 'plain netlify/functions/: symbol SAFE');
+  // Plain-dead control at the root.
+  assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
+  assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
+});

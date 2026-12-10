@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (981 findings,
-48 SAFE / 710 REVIEW / 223 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (998 findings,
+48 SAFE / 718 REVIEW / 232 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -195,6 +195,26 @@ importer edge). The web analyzer already recovered the same files
 (regex-based, never choked), so web/CLI agree on 20 of 21 — the one
 diff is the web missing the `annotated` variable (pinned in
 test/web-batch15.test.js, not ported).
+
+Batch 79: the config-dir-entries fixture (`fixtures/config-dir-entries/`,
+a production-shaped repo: netlify.toml `[build] functions` + live and
+planted-dead functions, wrangler.toml + live and planted-dead Pages
+functions incl. a nested one, drizzle.config.ts `schema: './src/db/schema'`
++ live and planted-dead tables, a custom `[functions] directory`
+netlify.toml in a sub-package, a file-valued drizzle schema control, and
+a plain package with the same directory names but no config files)
+reports 17 findings standalone, 6 SAFE / 2 REVIEW / 9 KEEP. In the
+whole-repo scan it adds +8 REVIEW / +9 KEEP with SAFE unchanged: the 6
+standalone SAFEs read REVIEW for the documented string-mention reason
+(test/config-dir-entries.test.js names them). The sharp proofs are the
+live functions and schema files (no file finding, symbols KEEP via the
+config-computed pack patterns), the planted dead in the gated dirs
+(no file finding, symbols KEEP — the gate hides the file, not the
+symbol finding), the file-valued schema (file + symbol REVIEW via the
+string mention, not the gate), and the plain-package controls (file +
+symbol SAFE — the same directory names with no config file). The web
+analyzer has no config-directory handling, so it false-SAFEs all 9
+gated files (pinned in test/web-batch15.test.js, not ported).
 
 ## Rules for changes
 

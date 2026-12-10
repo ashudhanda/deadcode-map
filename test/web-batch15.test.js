@@ -1299,3 +1299,66 @@ test('batch77: web/CLI agreement on import-type generic calls — the CLI recove
     assert.ok(cf, `CLI: ${file} ${symbol || '(file)'} ${grade}`);
   }
 });
+
+// --- Batch 79: config-directory entries are CLI-only ---
+
+test('batch79: known web gap — the CLI keeps config-directory entries, the web false-SAFEs them', () => {
+  // Batch 79 (CLI-only): netlify.toml / wrangler.toml /
+  // drizzle.config.* name a directory whose files the framework
+  // loads by path, so the CLI marks them entries (file rule in
+  // src/discover.js) and keeps their symbols (frameworks/netlify.json,
+  // wrangler.json, drizzle.json, patterns computed from the config).
+  // The web analyzer reads no config directory, so on
+  // fixtures/config-dir-entries/ it false-SAFEs every gated file
+  // (file + symbol SAFE, 18 web-only findings) — including the live
+  // functions and schema files the CLI keeps. The two analyzers agree
+  // on the 8 findings outside the gated dirs (the file-valued
+  // drizzle schema, kept by the string mention on both sides, and the
+  // plain-package controls + dead-plain, SAFE on both). Web work is
+  // deprioritized (1 Dec 2026); port when web focus resumes (teach
+  // docs/analyzer.js the three config shapes + the entryPatterns).
+  const web = webFindings('config-dir-entries');
+  const cli = cliFindings('config-dir-entries');
+  assert.equal(web.length, 26, 'web: 26 findings on the fixture');
+  assert.equal(cli.length, 17, 'CLI: 17 findings on the fixture');
+  // (1) Agreement outside the gated dirs: 8 findings, same grade.
+  for (const [file, symbol, grade] of [
+    ['drizzle-file/single.ts', null, 'REVIEW'],
+    ['drizzle-file/single.ts', 'single', 'REVIEW'],
+    ['plain/functions/orphan.js', null, 'SAFE'],
+    ['plain/functions/orphan.js', 'onRequest', 'SAFE'],
+    ['plain/netlify/functions/orphan2.js', null, 'SAFE'],
+    ['plain/netlify/functions/orphan2.js', 'handler', 'SAFE'],
+    ['src/dead-plain.js', null, 'SAFE'],
+    ['src/dead-plain.js', 'deadPlain', 'SAFE'],
+  ]) {
+    const wf = symbol === null
+      ? web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === grade)
+      : bySymbol(web, file, symbol, grade);
+    const cf = symbol === null
+      ? cli.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === grade)
+      : bySymbol(cli, file, symbol, grade);
+    assert.ok(wf, `web: ${file} ${symbol || '(file)'} ${grade}`);
+    assert.ok(cf, `CLI: ${file} ${symbol || '(file)'} ${grade}`);
+  }
+  // (2) The web false-SAFEs every gated file (live and planted-dead
+  // alike); the CLI has no file finding there and keeps the symbols.
+  for (const [file, symbol] of [
+    ['netlify/functions/hello.js', 'handler'],
+    ['netlify/functions/dead-netlify.js', 'handler'],
+    ['functions/api-hello.js', 'onRequest'],
+    ['functions/dead-pages.js', 'onRequest'],
+    ['functions/nested/deep-hello.js', 'onRequestGet'],
+    ['src/db/schema/users.ts', 'users'],
+    ['src/db/schema/dead-table.ts', 'deadTable'],
+    ['custom-netlify/custom-fns/live-fn.js', 'handler'],
+    ['custom-netlify/custom-fns/dead-fn.js', 'handler'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE (false positive)`);
+    assert.ok(web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (false positive)`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP`);
+    assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `CLI: ${file} has no file finding (entry)`);
+  }
+});

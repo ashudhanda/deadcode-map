@@ -185,7 +185,7 @@ function prove(root, graph, findings, opts) {
       graph: wtGraph,
       git: { isRepo: true, info: new Map() },
       coverage: wtCoverage,
-      packs: loadFrameworks(path.join(__dirname, '..', 'frameworks')),
+      packs: loadFrameworks(path.join(__dirname, '..', 'frameworks'), wtDiscovery.configEntryDirs, worktree),
       isLibrary: wtDiscovery.isLibrary,
       javaSafe: Boolean(options.javaSafe),
     });

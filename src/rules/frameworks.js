@@ -28,7 +28,7 @@ function compilePatterns(list) {
   return out;
 }
 
-function loadFrameworks(dir) {
+function loadFrameworks(dir, configEntryDirs, root) {
   const packs = [];
   if (!fs.existsSync(dir)) return packs;
   for (const f of fs.readdirSync(dir).sort()) {
@@ -36,6 +36,17 @@ function loadFrameworks(dir) {
     try {
       const pack = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
       pack._file = f;
+      packs.push(pack);
+    } catch (_) {
+      /* bad pack — skip, do not crash */
+    }
+  }
+  // Config-directory entry patterns are appended before compiling,
+  // so the compiled regexes include them (batch 79).
+  applyConfigEntryPatterns(packs, configEntryDirs, root);
+  for (let i = packs.length - 1; i >= 0; i--) {
+    const pack = packs[i];
+    try {
       // Non-enumerable compiled indexes so JSON.stringify(packs) for the
       // cache config hash stays deterministic and identical to raw JSON.
       Object.defineProperty(pack, '_compiled', {
@@ -54,12 +65,55 @@ function loadFrameworks(dir) {
           receiverConstructors: pack.receiverConstructors || {},
         },
       });
-      packs.push(pack);
     } catch (_) {
       /* bad pack — skip, do not crash */
+      packs.splice(i, 1);
     }
   }
   return packs;
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Config-directory entry pattern (batch 79): a regex over the
+// repo-relative path matching the files a config directory makes
+// entries — directly in it, or at any depth for the recursive
+// (Wrangler) shape. The same set the discover.js file rule marks,
+// so a file and its symbols never split. Root-anchored on purpose:
+// the relative dir is the full path from the scan root, so a
+// `functions/` pattern must not also match `src/functions/` —
+// Cloudflare Pages only loads the root functions/ directory.
+function configEntryPattern(relDir, recursive) {
+  const esc = escapeRegExp(toPosix(relDir));
+  return recursive ? `^${esc}/` : `^${esc}/[^/]+$`;
+}
+
+// Config-directory entry patterns (batch 79): the netlify / wrangler /
+// drizzle packs keep their files' symbols via entryPatterns, but the
+// directory is a config value, not a fixed path — so the patterns are
+// computed from the discovery's configEntryDirs and appended to the
+// matching pack before its regexes compile. A pack loaded without
+// them keeps only its static default patterns (netlify's default dir,
+// wrangler's root functions/). A directory at or above the scan root
+// is never injected: it would match nothing (outside) or everything
+// (the root itself). Duplicate patterns are not appended twice.
+function applyConfigEntryPatterns(packs, configEntryDirs, root) {
+  if (!Array.isArray(configEntryDirs) || !configEntryDirs.length || !root) return;
+  const byFile = { 'netlify.json': 'netlify', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle' };
+  for (const pack of packs || []) {
+    const kind = byFile[pack && pack._file];
+    if (!kind) continue;
+    pack.entryPatterns = pack.entryPatterns || [];
+    for (const e of configEntryDirs) {
+      if (e.kind !== kind) continue;
+      const rel = path.relative(root, e.dir);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+      const pat = configEntryPattern(rel, Boolean(e.recursive));
+      if (!pack.entryPatterns.includes(pat)) pack.entryPatterns.push(pat);
+    }
+  }
 }
 
 // A pack may declare `requires`: detection signals that must hold for
@@ -403,6 +457,8 @@ function frameworkAppObjectReason(definitions, receiverAssignments, packs) {
 
 module.exports = {
   loadFrameworks,
+  configEntryPattern,
+  applyConfigEntryPatterns,
   packApplies,
   detectFrameworkSignals,
   activePacks,
