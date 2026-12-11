@@ -135,7 +135,7 @@ function configEntryFilePattern(relFile) {
 // static pattern at all and keeps only what the discovery names.
 function applyConfigEntryPatterns(packs, configEntryDirs, root, configEntryFiles) {
   if (!root) return;
-  const byFile = { 'netlify.json': 'netlify', 'netlify-server.json': 'netlify-server', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro' };
+  const byFile = { 'netlify.json': 'netlify', 'netlify-server.json': 'netlify-server', 'netlify-included.json': 'netlify-included', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro' };
   for (const pack of packs || []) {
     const kind = byFile[pack && pack._file];
     if (!kind) continue;

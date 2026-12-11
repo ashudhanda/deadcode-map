@@ -834,6 +834,125 @@ function netlifyServerEntryFile(dir) {
   return null;
 }
 
+// Netlify included files (batch 87): `[functions] included_files`
+// (also per-function `[functions."name"]` tables) and `[server]
+// includedFiles` name glob patterns for extra files Netlify bundles
+// with the function/server because the code reads them at runtime
+// (docs.netlify.com/build/server/configuration/ "Included files";
+// the functions key is the same mechanism). A code file matched by
+// such a glob is shipped even though nothing imports it, so it is an
+// entry. Knip's netlify plugin registers both keys as production
+// entries (extractFunctionsConfigProperty covers the per-function
+// tables); it drops `!` negations outright, but Netlify's `!` means
+// "exclude", so here a negation cancels matches from its own table
+// only — a file another table includes is still shipped. Returns one
+// group per table occurrence: { source, include, exclude } with the
+// patterns normalized (leading `/` and `./` stripped, `!` split off).
+function stripTomlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === '#') return line.slice(0, i);
+  }
+  return line;
+}
+
+function netlifyIncludedGroups(text) {
+  const groups = [];
+  if (!text) return groups;
+  const lines = text.split('\n');
+  let section = null; // { source, key } for the current table
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripTomlComment(lines[i]);
+    const header = line.match(/^\s*\[\[?([^\]]+)\]\]?\s*$/);
+    if (header) {
+      const name = header[1].trim();
+      if (name === 'functions' || /^functions\..+/.test(name)) {
+        section = { source: `[${name}] included_files`, key: 'included_files' };
+      } else if (name === 'server') {
+        section = { source: '[server] includedFiles', key: 'includedFiles' };
+      } else section = null;
+      continue;
+    }
+    // Dotted keys at the top level name the same tables:
+    // `functions.included_files = [...]`, `server.includedFiles = [...]`,
+    // `functions."api".included_files = [...]`.
+    let source = null;
+    let value = null;
+    const dotted = line.match(/^\s*(functions(?:\.(?:"[^"]+"|'[^']+'|[\w-]+))?\.included_files|server\.includedFiles)\s*=\s*(.*)$/);
+    if (dotted && !section) {
+      source = dotted[1];
+      value = dotted[2];
+    } else if (section) {
+      const m = line.match(new RegExp(`^\\s*${section.key}\\s*=\\s*(.*)$`));
+      if (m) {
+        source = section.source;
+        value = m[1];
+      }
+    }
+    if (source === null) continue;
+    // Arrays may span lines; accumulate until the brackets balance.
+    while (value.trimStart().startsWith('[') && (value.match(/\[/g) || []).length > (value.match(/\]/g) || []).length && i + 1 < lines.length) {
+      i++;
+      value += `\n${stripTomlComment(lines[i])}`;
+    }
+    const group = { source, include: [], exclude: [] };
+    for (const raw of quotedStrings(value)) {
+      let pat = raw.trim();
+      const negated = pat.startsWith('!');
+      if (negated) pat = pat.slice(1).trim();
+      pat = pat.replace(/^\//, '').replace(/^\.\//, '');
+      if (!pat) continue;
+      (negated ? group.exclude : group.include).push(pat);
+    }
+    if (group.include.length || group.exclude.length) groups.push(group);
+  }
+  return groups;
+}
+
+// Glob match for an included_files pattern against a posix path
+// relative to the netlify.toml directory. Supports the shapes
+// Netlify documents: `*` (within one segment), `**` (across
+// segments; `a/**` is everything under a/, `**/x` is x at any
+// depth including the top), `?`, and `{a,b}` alternatives. Anything
+// else is literal. A pattern with no wildcard matches only itself.
+const netlifyGlobCache = new Map();
+function netlifyGlobMatch(pattern, relPosix) {
+  const cached = netlifyGlobCache.get(pattern);
+  if (cached) return cached.test(relPosix);
+  let re = '^';
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else if (c === '{') {
+      const close = pattern.indexOf('}', i);
+      if (close === -1) re += '\\{';
+      else {
+        const alts = pattern.slice(i + 1, close).split(',').map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        re += `(?:${alts.join('|')})`;
+        i = close;
+      }
+    } else re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  re += '$';
+  const compiled = new RegExp(re);
+  netlifyGlobCache.set(pattern, compiled);
+  return compiled.test(relPosix);
+}
+
 // Netlify directory-per-function entry test (batch 85): `abs` is an
 // entry when it sits directly under a first-level subdirectory of
 // `dir` and is that subdirectory's entry file — named `index`, or
@@ -1239,6 +1358,31 @@ function discover(root, opts) {
       // Netlify Server entry (batch 86): netlify/server/index.*
       // beside the netlify.toml — see registerNetlifyServer above.
       registerNetlifyServer(dir, 'netlify.toml present');
+      // Netlify included files (batch 87): [functions]
+      // included_files / [server] includedFiles globs name files
+      // Netlify bundles for runtime reads — a matched code file is
+      // shipped unimported, so it registers as an exact-file entry
+      // (the frameworks/netlify-included.json pack keeps its symbols
+      // the same way; the file rule alone would leave them SAFE).
+      // Patterns are relative to the netlify.toml directory; a `!`
+      // negation cancels only its own table's matches. Non-code
+      // matches (the usual content files) register nothing — only
+      // code files are ever graded.
+      for (const group of netlifyIncludedGroups(readText(f))) {
+        for (const codeFile of codeFiles) {
+          const rel = toPosix(path.relative(dir, codeFile));
+          if (!rel || rel.startsWith('../')) continue;
+          const matched = group.include.find((pat) => netlifyGlobMatch(pat, rel));
+          if (!matched) continue;
+          if (group.exclude.some((pat) => netlifyGlobMatch(pat, rel))) continue;
+          if (configEntryFiles.some((e) => e.file === codeFile)) continue;
+          configEntryFiles.push({
+            kind: 'netlify-included',
+            file: codeFile,
+            reason: `Netlify included file (netlify.toml: ${group.source} = "${matched}")`,
+          });
+        }
+      }
     } else if (base === 'wrangler.toml') {
       // Cloudflare Pages functions (batch 79): the functions/ dir
       // under the wrangler.toml directory is an entry at any depth
@@ -1450,4 +1594,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, drizzleSchemaValues, astroEntrypointValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, drizzleSchemaValues, astroEntrypointValues };

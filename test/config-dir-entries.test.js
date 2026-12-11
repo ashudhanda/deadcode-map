@@ -100,13 +100,28 @@
  * 3 REVIEW / 19 KEEP (the plain control's config reads REVIEW
  * via a string mention in this fixture, not SAFE as on the probe
  * — the discrimination pinned here is KEEP vs not-KEEP).
+ *
+ * Batch 87: Netlify included files. Measured first
+ * (hidden_files/netlify-included-measure-2026-12-11/): at batch-86
+ * HEAD the glob-matched live files false-SAFE — `[functions]
+ * included_files = ["data/**"]`, a per-function `[functions."api"]`
+ * glob, and `[server] includedFiles` each left a live file + symbol
+ * SAFE (6 false SAFEs), while an exact-path value read REVIEW via
+ * the string mention and a `!`-negated file correctly stayed SAFE.
+ * The fix registers each glob-matched code file as an exact-file
+ * entry (netlifyIncludedGroups + netlifyGlobMatch in discover.js,
+ * frameworks/netlify-included.json keeps the symbols; a negation
+ * cancels only its own table's matches, where Knip drops negations
+ * outright). The fixture gains the four included shapes, the
+ * negated control, and a plain-package included control; exact set
+ * 44 findings, 18 SAFE / 3 REVIEW / 23 KEEP.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, drizzleSchemaValues } = require('../src/discover');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, drizzleSchemaValues } = require('../src/discover');
 const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -254,10 +269,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 36, 'fixture: 36 findings');
+  assert.equal(findings.length, 44, 'fixture: 44 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 14, REVIEW: 3, KEEP: 19 }, 'fixture: 14 SAFE / 3 REVIEW / 19 KEEP');
+  assert.deepEqual(counts, { SAFE: 18, REVIEW: 3, KEEP: 23 }, 'fixture: 18 SAFE / 3 REVIEW / 23 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -272,6 +287,10 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['netlify/edge-functions/auth.js', 'config'],
     ['netlify/server/index.js', 'config'],
     ['server-dep/netlify/server/index.ts', 'config'],
+    ['included/live-included.js', 'liveIncluded'],
+    ['exact/exact-included.js', 'exactIncluded'],
+    ['workers/included-worker.js', 'includedWorker'],
+    ['server-data/server-included.js', 'serverIncluded'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
@@ -321,6 +340,14 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(byFile(findings, 'netlify/server/dead-helper.js', 'SAFE'), 'dead server sibling helper: file SAFE');
   assert.ok(bySymbol(findings, 'netlify/server/dead-helper.js', 'deadServerHelper', 'SAFE'), 'dead server sibling helper: symbol SAFE');
   assert.ok(bySymbol(findings, 'plain/netlify/server/index.js', 'config', 'REVIEW'), 'plain server: config not KEEP (REVIEW via string mention in this fixture)');
+  // Netlify included-files precision controls (batch 87): the
+  // `!`-negated file is excluded from the bundle, so it surfaces
+  // SAFE even though the table's glob covers it; the same layout in
+  // the plain package (no netlify.toml) surfaces SAFE too.
+  assert.ok(byFile(findings, 'included/excluded-included.js', 'SAFE'), 'negated included file: file SAFE');
+  assert.ok(bySymbol(findings, 'included/excluded-included.js', 'excludedIncluded', 'SAFE'), 'negated included file: symbol SAFE');
+  assert.ok(byFile(findings, 'plain/included/plain-included.js', 'SAFE'), 'plain included layout: file SAFE');
+  assert.ok(bySymbol(findings, 'plain/included/plain-included.js', 'plainIncluded', 'SAFE'), 'plain included layout: symbol SAFE');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
@@ -344,4 +371,52 @@ test('config-dir-entries: netlifyServerEntryFile finds index.ts/js/mjs only (bat
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('config-dir-entries: netlifyIncludedGroups reads functions, per-function, and server tables (batch 87)', () => {
+  const groups = netlifyIncludedGroups([
+    '[functions]',
+    '  included_files = [',
+    '    "data/**", # content files',
+    '    "!data/excluded.js",',
+    '  ]',
+    '',
+    '[functions."api"]',
+    '  included_files = ["workers/*.js"]',
+    '',
+    '[server]',
+    '  includedFiles = ["/server-data/**", "./exact/loader.js"]',
+    '',
+    '[build]',
+    '  command = "npm run build"',
+    '  # included_files = ["commented/**"]',
+  ].join('\n'));
+  assert.equal(groups.length, 3, 'three tables carry included patterns');
+  assert.deepEqual(groups[0].include, ['data/**'], 'functions glob, multiline array, comment stripped');
+  assert.deepEqual(groups[0].exclude, ['data/excluded.js'], 'negation split into exclude');
+  assert.deepEqual(groups[1].include, ['workers/*.js'], 'per-function table');
+  assert.deepEqual(groups[2].include, ['server-data/**', 'exact/loader.js'], 'server includedFiles, leading / and ./ stripped');
+  assert.deepEqual(
+    netlifyIncludedGroups('functions.included_files = ["a/**"]\nserver.includedFiles = ["b/**"]\n').map((g) => g.include),
+    [['a/**'], ['b/**']], 'dotted top-level keys count');
+  assert.deepEqual(netlifyIncludedGroups('[build]\n  command = "x"\n'), [], 'no included keys -> no groups');
+  assert.deepEqual(netlifyIncludedGroups(''), [], 'empty file -> no groups');
+  assert.deepEqual(netlifyIncludedGroups(null), [], 'unreadable file -> no groups');
+});
+
+test('config-dir-entries: netlifyGlobMatch covers the documented glob shapes only (batch 87)', () => {
+  assert.ok(netlifyGlobMatch('data/**', 'data/live.js'), '** under a dir: direct child');
+  assert.ok(netlifyGlobMatch('data/**', 'data/deep/nested.js'), '** under a dir: nested');
+  assert.ok(!netlifyGlobMatch('data/**', 'other/live.js'), '** under a dir: sibling dir does not match');
+  assert.ok(!netlifyGlobMatch('data/**', 'data'), '** under a dir: the dir itself does not match');
+  assert.ok(netlifyGlobMatch('workers/*.js', 'workers/job.js'), '* within a segment');
+  assert.ok(!netlifyGlobMatch('workers/*.js', 'workers/deep/job.js'), '* does not cross segments');
+  assert.ok(netlifyGlobMatch('**/*.js', 'top.js'), '**/ matches zero directories');
+  assert.ok(netlifyGlobMatch('**/*.js', 'a/b/top.js'), '**/ matches many directories');
+  assert.ok(netlifyGlobMatch('exact/loader.js', 'exact/loader.js'), 'literal path matches itself');
+  assert.ok(!netlifyGlobMatch('exact/loader.js', 'exact/loader.js.bak'), 'literal path does not match a suffix');
+  assert.ok(netlifyGlobMatch('data/*.{js,ts}', 'data/x.ts'), 'brace alternatives');
+  assert.ok(!netlifyGlobMatch('data/*.{js,ts}', 'data/x.py'), 'brace alternatives reject others');
+  assert.ok(netlifyGlobMatch('node_modules/.geo/**', 'node_modules/.geo/data.js'), 'umami shape: dot-dir glob');
+  assert.ok(!netlifyGlobMatch('a+b/*.js', 'aXb/x.js'), 'regex metacharacters are literal');
 });

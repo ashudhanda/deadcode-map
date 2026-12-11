@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1070 findings,
-54 SAFE / 754 REVIEW / 262 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1078 findings,
+54 SAFE / 758 REVIEW / 266 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -253,15 +253,19 @@ functions incl. a nested one, drizzle.config.ts `schema: './src/db/schema'`
 + live and planted-dead tables, a custom `[functions] directory`
 netlify.toml in a sub-package, a file-valued drizzle schema control, and
 a plain package with the same directory names but no config files)
-reports 36 findings standalone, 14 SAFE / 3 REVIEW / 19 KEEP (17 / 6 / 2 / 9
-at batch 79; batch 86 adds the Netlify Server shapes — root
+reports 44 findings standalone, 18 SAFE / 3 REVIEW / 23 KEEP (17 / 6 / 2 / 9
+at batch 79; batch 87 adds the Netlify included-files shapes —
+included/live-included.js, exact/exact-included.js,
+workers/included-worker.js, server-data/server-included.js, the
+negated included/excluded-included.js and a plain included control;
+batch 86 adds the Netlify Server shapes — root
 netlify/server/index.js + dead sibling helper, a dep-only
 (@netlify/server) package, and a plain server control; batch 85 adds the Netlify nested shapes — greet/greet.js,
 users/index.js + util.js + dead-util.js, deep/a/b.js, dead-nested/ — the
 edge-functions dir — auth.js + dead-edge.js — a nested live function in
 the custom dir, and a plain nested control). In the
-whole-repo scan it contributes those 36 findings as 17 REVIEW / 19 KEEP
-with SAFE unchanged: the 14 standalone
+whole-repo scan it contributes those 44 findings as 21 REVIEW / 23 KEEP
+with SAFE unchanged: the 18 standalone
 SAFEs read REVIEW for the documented string-mention reason
 (test/config-dir-entries.test.js names them). The sharp proofs are the
 live functions and schema files (no file finding, symbols KEEP via the
@@ -282,7 +286,12 @@ alone — both KEEP via frameworks/netlify-server.json, whose requires
 is the OR of the two signals so the dependency does not widen the
 functions gate), the dead sibling helper (file + symbol SAFE — only
 the index file is loaded by path), and the plain server control
-(config REVIEW via a string mention, not KEEP). The web
+(config REVIEW via a string mention, not KEEP). The batch-87
+sharp proofs are the included files (glob, exact, per-function and
+server shapes — all KEEP via frameworks/netlify-included.json),
+the negated file (file + symbol SAFE — a `!` exclusion cancels its
+own table's glob) and the plain included control (file + symbol
+SAFE). The web
 analyzer has no config-directory handling, so it false-SAFEs all 9
 gated files and reads the live server configs REVIEW (pinned in
 test/web-batch15.test.js, not ported).

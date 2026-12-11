@@ -1,2 +1,15 @@
 [build]
   functions = "netlify/functions"
+
+[functions]
+  included_files = [
+    "included/**",
+    "exact/exact-included.js",
+    "!included/excluded-included.js",
+  ]
+
+[functions."api"]
+  included_files = ["workers/*.js"]
+
+[server]
+  includedFiles = ["server-data/**"]
