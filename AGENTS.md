@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1087 findings,
-54 SAFE / 764 REVIEW / 269 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1102 findings,
+54 SAFE / 773 REVIEW / 275 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -300,7 +300,15 @@ patterns relative to the entry file), the dep-only seed file
 (KEEP), the negated entry file and the replaced toml-only file
 (file + symbol SAFE — a complete entry list replaces the toml
 [server] list), and the plain entry-data control (file + symbol
-SAFE — no signal, no registration). The web
+SAFE — no signal, no registration). The batch-89 sharp proofs are
+the fn-config live files (exported-config + Fetchable shapes, KEEP
+via each function file's config.includedFiles, patterns relative
+to the function file), the negated draft and the overridden
+per-function toml file (file + symbol SAFE — a complete inline
+list overrides that function's [functions."name"] table, while the
+global [functions] list still ships with a config-less function),
+and the plain with-config control (handler SAFE — no netlify.toml,
+no registration). The web
 analyzer has no config-directory handling, so it false-SAFEs all 9
 gated files and reads the live server configs REVIEW (pinned in
 test/web-batch15.test.js, not ported).

@@ -1339,10 +1339,15 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // live entry-included files false-SAFE there and the replaced
   // toml-only file reads as kept; the negated and plain controls
   // agree SAFE on both sides.
+  // Batch 89 adds the function inline-config shapes (fn-config
+  // package + plain with-config control): web 93, CLI 68. The web
+  // reads no function config either, so the live fn-included files
+  // false-SAFE there and the overridden per-function toml file
+  // reads as kept; the negated and plain controls agree SAFE.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 72, 'web: 72 findings on the fixture');
-  assert.equal(cli.length, 53, 'CLI: 53 findings on the fixture');
+  assert.equal(web.length, 93, 'web: 93 findings on the fixture');
+  assert.equal(cli.length, 68, 'CLI: 68 findings on the fixture');
   // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],

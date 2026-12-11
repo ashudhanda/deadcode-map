@@ -133,6 +133,25 @@
  * replaced toml-only control), a dep-only seed file, and a plain
  * entry-data control; exact set 53 findings, 24 SAFE / 3 REVIEW /
  * 26 KEEP.
+ *
+ * Batch 89: Netlify Function inline config.includedFiles. Measured
+ * first (hidden_files/netlify-function-config-measure-2026-12-12/):
+ * at batch-88 HEAD the function-file list was unread — 6 false
+ * SAFEs (live content, Fetchable data, nested-function data; file
+ * + symbol each) and a per-function toml file over-kept even
+ * though the inline list overrides it (@netlify/functions Config
+ * type: patterns are relative to the declaring file, `!` excludes,
+ * and the list "overrides any included_files set for the function
+ * in netlify.toml"). The fix reuses the batch-88 reader for every
+ * function entry file, registers matched code files as exact-file
+ * entries, and drops a function's [functions."name"] toml table
+ * when its inline list is complete; the global [functions] list
+ * drops only when every function overrides it. The fixture gains
+ * an fn-config package (exported-config + Fetchable shapes,
+ * negation, overridden per-function toml control, global list
+ * still shipping with a config-less function) and a plain
+ * with-config control; exact set 68 findings, 31 SAFE / 5 REVIEW
+ * / 32 KEEP.
  */
 
 const test = require('node:test');
@@ -287,10 +306,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 53, 'fixture: 53 findings');
+  assert.equal(findings.length, 68, 'fixture: 68 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 24, REVIEW: 3, KEEP: 26 }, 'fixture: 24 SAFE / 3 REVIEW / 26 KEEP');
+  assert.deepEqual(counts, { SAFE: 31, REVIEW: 5, KEEP: 32 }, 'fixture: 31 SAFE / 5 REVIEW / 32 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -312,6 +331,12 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['entry-config/netlify/server/data/live-entry.js', 'liveEntryData'],
     ['entry-config/netlify/shared/shared-entry.js', 'sharedEntryData'],
     ['server-dep/netlify/server/seed/seed-entry.ts', 'seedEntryData'],
+    ['fn-config/netlify/functions/api.js', 'handler'],
+    ['fn-config/netlify/functions/api.js', 'config'],
+    ['fn-config/netlify/functions/plain.js', 'handler'],
+    ['fn-config/fn-content/live.js', 'fnLiveData'],
+    ['fn-config/fetch-data/fetch.js', 'fnFetchData'],
+    ['fn-config/toml-global/global.js', 'fnGlobalData'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
@@ -380,6 +405,20 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'entry-config/toml-data/toml-only.js', 'tomlOnlyData', 'SAFE'), 'replaced toml-only file: symbol SAFE');
   assert.ok(byFile(findings, 'plain/netlify/server/data/plain-entry.js', 'SAFE'), 'plain entry-config layout: file SAFE');
   assert.ok(bySymbol(findings, 'plain/netlify/server/data/plain-entry.js', 'plainEntryData', 'SAFE'), 'plain entry-config layout: symbol SAFE');
+  // Function inline-config precision controls (batch 89): the
+  // negated draft surfaces SAFE; the per-function toml file
+  // surfaces SAFE because api's complete inline list overrides
+  // its [functions."api"] table; the global toml file above stays
+  // KEEP because plain.js declares no inline list; the same
+  // with-config shape in the plain package (no netlify.toml)
+  // keeps nothing.
+  assert.ok(byFile(findings, 'fn-config/fn-content/drafts/draft.js', 'SAFE'), 'negated fn-config file: file SAFE');
+  assert.ok(bySymbol(findings, 'fn-config/fn-content/drafts/draft.js', 'fnDraftData', 'SAFE'), 'negated fn-config file: symbol SAFE');
+  assert.ok(byFile(findings, 'fn-config/toml-api/api-only.js', 'SAFE'), 'overridden per-function toml file: file SAFE');
+  assert.ok(bySymbol(findings, 'fn-config/toml-api/api-only.js', 'fnApiOnlyData', 'SAFE'), 'overridden per-function toml file: symbol SAFE');
+  assert.ok(byFile(findings, 'plain/fn-content/plain-content.js', 'SAFE'), 'plain fn-config layout: file SAFE');
+  assert.ok(bySymbol(findings, 'plain/fn-content/plain-content.js', 'plainFnData', 'SAFE'), 'plain fn-config layout: symbol SAFE');
+  assert.ok(bySymbol(findings, 'plain/netlify/functions/with-config.js', 'handler', 'SAFE'), 'plain with-config function: handler SAFE (no netlify.toml)');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
@@ -427,6 +466,12 @@ test('config-dir-entries: netlifyIncludedGroups reads functions, per-function, a
   assert.deepEqual(groups[0].include, ['data/**'], 'functions glob, multiline array, comment stripped');
   assert.deepEqual(groups[0].exclude, ['data/excluded.js'], 'negation split into exclude');
   assert.deepEqual(groups[1].include, ['workers/*.js'], 'per-function table');
+  assert.equal(groups[0].fn, null, 'global [functions] table: no function name (batch 89)');
+  assert.equal(groups[1].fn, 'api', 'per-function table: function name kept, quotes stripped (batch 89)');
+  assert.equal(groups[2].fn, null, '[server] table: no function name');
+  assert.deepEqual(
+    netlifyIncludedGroups('functions."api".included_files = ["a/**"]\n').map((g) => g.fn),
+    ['api'], 'dotted per-function key: function name kept (batch 89)');
   assert.deepEqual(groups[2].include, ['server-data/**', 'exact/loader.js'], 'server includedFiles, leading / and ./ stripped');
   assert.deepEqual(
     netlifyIncludedGroups('functions.included_files = ["a/**"]\nserver.includedFiles = ["b/**"]\n').map((g) => g.include),

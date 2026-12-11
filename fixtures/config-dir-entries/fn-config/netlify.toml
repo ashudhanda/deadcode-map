@@ -1,0 +1,4 @@
+[functions]
+  included_files = ["toml-global/**"]
+[functions."api"]
+  included_files = ["toml-api/**"]

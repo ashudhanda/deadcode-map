@@ -871,7 +871,13 @@ function netlifyIncludedGroups(text) {
     if (header) {
       const name = header[1].trim();
       if (name === 'functions' || /^functions\..+/.test(name)) {
-        section = { source: `[${name}] included_files`, key: 'included_files', server: false };
+        // Per-function table ([functions."api"]): keep the function
+        // name (quotes stripped) — an inline config.includedFiles
+        // in that function overrides this table's list (batch 89).
+        // A glob name ("api-*") never equals a function name, so it
+        // is never overridden: the conservative side.
+        const fn = name === 'functions' ? null : name.slice('functions.'.length).replace(/^["']|["']$/g, '');
+        section = { source: `[${name}] included_files`, key: 'included_files', server: false, fn };
       } else if (name === 'server') {
         section = { source: '[server] includedFiles', key: 'includedFiles', server: true };
       } else section = null;
@@ -883,17 +889,21 @@ function netlifyIncludedGroups(text) {
     let source = null;
     let value = null;
     let server = false;
+    let fn = null;
     const dotted = line.match(/^\s*(functions(?:\.(?:"[^"]+"|'[^']+'|[\w-]+))?\.included_files|server\.includedFiles)\s*=\s*(.*)$/);
     if (dotted && !section) {
       source = dotted[1];
       value = dotted[2];
       server = source.startsWith('server.');
+      const fnMatch = source.match(/^functions\.("[^"]+"|'[^']+'|[\w-]+)\.included_files$/);
+      if (fnMatch) fn = fnMatch[1].replace(/^["']|["']$/g, '');
     } else if (section) {
       const m = line.match(new RegExp(`^\\s*${section.key}\\s*=\\s*(.*)$`));
       if (m) {
         source = section.source;
         value = m[1];
         server = section.server;
+        fn = section.fn || null;
       }
     }
     if (source === null) continue;
@@ -902,7 +912,7 @@ function netlifyIncludedGroups(text) {
       i++;
       value += `\n${stripTomlComment(lines[i])}`;
     }
-    const group = { source, server, include: [], exclude: [] };
+    const group = { source, server, fn, include: [], exclude: [] };
     for (const raw of quotedStrings(value)) {
       let pat = raw.trim();
       const negated = pat.startsWith('!');
@@ -1074,18 +1084,22 @@ function objectSpanForKey(text, key, from) {
   return { start: open, end: close };
 }
 
-// Netlify Server entry-file included files (batch 88): the server
-// can also be configured in its entry file — an exported `config`
-// object, or the `config` property of a default-exported Fetchable
-// (docs.netlify.com/build/server/configuration/, "Configuration
-// sources" + "Included files"). Its `includedFiles` patterns are
-// relative to the entry file (the toml ones are relative to the
-// base directory), and when both places set them the entry-file
-// patterns REPLACE the toml `[server]` ones. Measured at batch-87
-// HEAD: glob-matched live files false-SAFEd (file + symbol) under
-// both the exported-config and Fetchable shapes, while a toml-only
-// file stayed KEEP even though the entry list had replaced it.
-// Knip's netlify plugin reads only the toml list.
+// Netlify inline-config included files (batches 88-89): a Netlify
+// Server entry file and a Netlify Function file can both be
+// configured in code — an exported `config` object, or the `config`
+// property of a default-exported Fetchable (docs.netlify.com/build/
+// server/configuration/, "Configuration sources" + "Included files";
+// @netlify/functions Config type: `includedFiles` is "glob patterns
+// of files to ship alongside the function, relative to the file
+// that declares this config", `!` excludes, and it "overrides any
+// included_files set for the function in netlify.toml"). Patterns
+// are relative to the declaring file (the toml ones are relative
+// to the base directory), and a complete inline list replaces the
+// toml list it overrides. Measured at batch-87 HEAD (server) and
+// batch-88 HEAD (functions): glob-matched live files false-SAFEd
+// (file + symbol) under both shapes, while a toml-only file stayed
+// KEEP even though the inline list had replaced it. Knip's netlify
+// plugin reads only the toml lists.
 //
 // Returns null when the entry file sets no literal `includedFiles`.
 // Otherwise { include, exclude, complete }: the literal patterns
@@ -1100,7 +1114,7 @@ function objectSpanForKey(text, key, from) {
 // side. Comments are blanked first, so a commented-out config never
 // registers; only a top-level `includedFiles` key of the config
 // object counts, never one nested in a sub-object or a string.
-function netlifyServerConfigIncludedFiles(text) {
+function netlifyInlineConfigIncludedFiles(text) {
   if (!text) return null;
   const clean = blankComments(text);
   // The config object literal, in either documented shape:
@@ -1393,6 +1407,7 @@ function discover(root, opts) {
     if (!netlifyServerTriggers.has(dir)) netlifyServerTriggers.set(dir, trigger);
   };
   const netlifyTomlIncluded = []; // { dir, groups } per netlify.toml
+  const netlifyFunctionDirs = []; // { dir, fnsDir } per netlify.toml (batch 89)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -1465,6 +1480,7 @@ function discover(root, opts) {
         nested: true,
         reason: `Netlify functions directory (netlify.toml: functions = "${value}")`,
       });
+      netlifyFunctionDirs.push({ dir, fnsDir: path.resolve(dir, value) });
       const edgeValue = netlifyEdgeFunctionsDir(readText(f));
       configEntryDirs.push({
         kind: 'netlify',
@@ -1581,13 +1597,53 @@ function discover(root, opts) {
         reason: `Netlify Server entry file (${trigger})`,
       });
     }
-    serverConfigByDir.set(dir, netlifyServerConfigIncludedFiles(readText(file)));
+    serverConfigByDir.set(dir, netlifyInlineConfigIncludedFiles(readText(file)));
+  }
+  // Netlify Function inline config.includedFiles (batch 89): every
+  // function entry file in the configured functions directory (the
+  // three batch-85 shapes) may declare its own list, relative to
+  // the function file. A complete inline list overrides the toml
+  // included_files set for that function: its [functions."name"]
+  // table never registers, and the global [functions] list only
+  // registers while at least one function has no complete inline
+  // list of its own (it still ships with that function). With no
+  // function files at all the global list keeps registering, as
+  // before — generated functions may live outside the checkout.
+  const fnInlineByDir = new Map(); // toml dir -> { overridden, allOverridden, lists }
+  for (const { dir, fnsDir } of netlifyFunctionDirs) {
+    const entryFiles = codeFiles.filter((f) => path.dirname(f) === fnsDir || isNetlifyNestedEntry(f, fnsDir));
+    const overridden = new Set();
+    const lists = [];
+    let allOverridden = entryFiles.length > 0;
+    for (const file of entryFiles) {
+      const parent = path.dirname(file);
+      const name = parent === fnsDir
+        ? path.basename(file).replace(/\.[^.]+$/, '')
+        : path.basename(parent);
+      const included = netlifyInlineConfigIncludedFiles(readText(file));
+      if (!included || !included.complete) allOverridden = false;
+      else overridden.add(name);
+      if (included && (included.include.length || included.exclude.length)) {
+        lists.push({ baseDir: parent, included });
+      }
+    }
+    fnInlineByDir.set(dir, { overridden, allOverridden, lists });
   }
   for (const { dir, groups } of netlifyTomlIncluded) {
     const entryIncluded = serverConfigByDir.get(dir);
+    const fnInline = fnInlineByDir.get(dir);
     for (const group of groups) {
       if (group.server && entryIncluded && entryIncluded.complete) continue;
+      if (!group.server && fnInline) {
+        if (group.fn && fnInline.overridden.has(group.fn)) continue;
+        if (!group.fn && fnInline.allOverridden) continue;
+      }
       registerIncluded(dir, group, (pat) => `Netlify included file (netlify.toml: ${group.source} = "${pat}")`);
+    }
+  }
+  for (const { lists } of fnInlineByDir.values()) {
+    for (const { baseDir, included } of lists) {
+      registerIncluded(baseDir, included, (pat) => `Netlify included file (function config: includedFiles = "${pat}")`);
     }
   }
   for (const [dir, included] of serverConfigByDir) {
@@ -1750,4 +1806,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, astroEntrypointValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, astroEntrypointValues };
