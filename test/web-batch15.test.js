@@ -1333,10 +1333,16 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // plain controls): web 61, CLI 44. The web reads no included_files
   // globs, so the live included files false-SAFE there; the negated
   // and plain controls agree SAFE on both sides.
+  // Batch 88 adds the entry-file config.includedFiles shapes
+  // (entry-config package, dep-only seed, plain entry-data control):
+  // web 72, CLI 53. The web reads no entry config either, so the
+  // live entry-included files false-SAFE there and the replaced
+  // toml-only file reads as kept; the negated and plain controls
+  // agree SAFE on both sides.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 61, 'web: 61 findings on the fixture');
-  assert.equal(cli.length, 44, 'CLI: 44 findings on the fixture');
+  assert.equal(web.length, 72, 'web: 72 findings on the fixture');
+  assert.equal(cli.length, 53, 'CLI: 53 findings on the fixture');
   // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],

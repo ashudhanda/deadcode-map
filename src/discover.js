@@ -871,9 +871,9 @@ function netlifyIncludedGroups(text) {
     if (header) {
       const name = header[1].trim();
       if (name === 'functions' || /^functions\..+/.test(name)) {
-        section = { source: `[${name}] included_files`, key: 'included_files' };
+        section = { source: `[${name}] included_files`, key: 'included_files', server: false };
       } else if (name === 'server') {
-        section = { source: '[server] includedFiles', key: 'includedFiles' };
+        section = { source: '[server] includedFiles', key: 'includedFiles', server: true };
       } else section = null;
       continue;
     }
@@ -882,15 +882,18 @@ function netlifyIncludedGroups(text) {
     // `functions."api".included_files = [...]`.
     let source = null;
     let value = null;
+    let server = false;
     const dotted = line.match(/^\s*(functions(?:\.(?:"[^"]+"|'[^']+'|[\w-]+))?\.included_files|server\.includedFiles)\s*=\s*(.*)$/);
     if (dotted && !section) {
       source = dotted[1];
       value = dotted[2];
+      server = source.startsWith('server.');
     } else if (section) {
       const m = line.match(new RegExp(`^\\s*${section.key}\\s*=\\s*(.*)$`));
       if (m) {
         source = section.source;
         value = m[1];
+        server = section.server;
       }
     }
     if (source === null) continue;
@@ -899,7 +902,7 @@ function netlifyIncludedGroups(text) {
       i++;
       value += `\n${stripTomlComment(lines[i])}`;
     }
-    const group = { source, include: [], exclude: [] };
+    const group = { source, server, include: [], exclude: [] };
     for (const raw of quotedStrings(value)) {
       let pat = raw.trim();
       const negated = pat.startsWith('!');
@@ -1069,6 +1072,121 @@ function objectSpanForKey(text, key, from) {
   const close = matchingBrace(text, open);
   if (close < 0) return null;
   return { start: open, end: close };
+}
+
+// Netlify Server entry-file included files (batch 88): the server
+// can also be configured in its entry file — an exported `config`
+// object, or the `config` property of a default-exported Fetchable
+// (docs.netlify.com/build/server/configuration/, "Configuration
+// sources" + "Included files"). Its `includedFiles` patterns are
+// relative to the entry file (the toml ones are relative to the
+// base directory), and when both places set them the entry-file
+// patterns REPLACE the toml `[server]` ones. Measured at batch-87
+// HEAD: glob-matched live files false-SAFEd (file + symbol) under
+// both the exported-config and Fetchable shapes, while a toml-only
+// file stayed KEEP even though the entry list had replaced it.
+// Knip's netlify plugin reads only the toml list.
+//
+// Returns null when the entry file sets no literal `includedFiles`.
+// Otherwise { include, exclude, complete }: the literal patterns
+// (normalized like the toml ones, `!` split into exclude; a leading
+// `../` is kept — patterns are entry-relative, so reaching a sibling
+// directory is a documented shape), and `complete` false when the
+// array also holds a variable / spread / template literal, or the
+// value is not an array literal at all. Literal patterns register
+// either way (they are certainly bundled); the toml list is only
+// replaced when the entry list is complete — an unreadable element
+// could name the toml files, and keeping them is the conservative
+// side. Comments are blanked first, so a commented-out config never
+// registers; only a top-level `includedFiles` key of the config
+// object counts, never one nested in a sub-object or a string.
+function netlifyServerConfigIncludedFiles(text) {
+  if (!text) return null;
+  const clean = blankComments(text);
+  // The config object literal, in either documented shape:
+  // `export const config (: Type)? = { ... }` (also a plain
+  // declaration later re-exported with `export { config }`), or
+  // `export default { config: { ... }, fetch... }`.
+  let span = null;
+  const decl = clean.match(/\b(?:export\s+)?(?:const|let|var)\s+config\s*(?::[^=]+)?=\s*\{/);
+  if (decl && (/\bexport\s+(?:const|let|var)\s+config\b/.test(clean)
+    || /\bexport\s*\{[^}]*\bconfig\b[^}]*\}/.test(clean))) {
+    const open = decl.index + decl[0].length - 1;
+    const close = matchingBrace(clean, open);
+    if (close >= 0) span = { start: open, end: close };
+  }
+  if (!span) {
+    const def = clean.match(/\bexport\s+default\s*\{/);
+    if (def) {
+      const open = def.index + def[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) {
+        const inner = objectSpanForKey(clean.slice(open, close + 1), 'config', 0);
+        if (inner) span = { start: open + inner.start, end: open + inner.end };
+      }
+    }
+  }
+  if (!span) return null;
+  const body = clean.slice(span.start, span.end + 1);
+  // Top-level `includedFiles:` key only: scan with brace depth and
+  // string skipping, so a nested key or a string mentioning the
+  // name never counts.
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i++;
+      while (i < body.length && body[i] !== q) {
+        if (body[i] === '\\') i++;
+        i++;
+      }
+      continue;
+    }
+    if (c === '{' || c === '[' || c === '(') { depth++; continue; }
+    if (c === '}' || c === ']' || c === ')') { depth--; continue; }
+    if (depth !== 1) continue;
+    const m = body.slice(i).match(/^(?:includedFiles|"includedFiles"|'includedFiles')\s*:\s*/);
+    if (!m || (i > 0 && /[\w$]/.test(body[i - 1]))) continue;
+    const valueStart = i + m[0].length;
+    if (body[valueStart] !== '[') return { include: [], exclude: [], complete: false };
+    // Matching ']', skipping string literals.
+    let bracketDepth = 0;
+    let valueEnd = -1;
+    for (let j = valueStart; j < body.length; j++) {
+      const d = body[j];
+      if (d === "'" || d === '"' || d === '`') {
+        const q = d;
+        j++;
+        while (j < body.length && body[j] !== q) {
+          if (body[j] === '\\') j++;
+          j++;
+        }
+      } else if (d === '[') bracketDepth++;
+      else if (d === ']') {
+        bracketDepth--;
+        if (bracketDepth === 0) { valueEnd = j; break; }
+      }
+    }
+    if (valueEnd < 0) return { include: [], exclude: [], complete: false };
+    const arrayText = body.slice(valueStart + 1, valueEnd);
+    const result = { include: [], exclude: [], complete: true };
+    for (const raw of quotedStrings(arrayText)) {
+      let pat = raw.trim();
+      const negated = pat.startsWith('!');
+      if (negated) pat = pat.slice(1).trim();
+      pat = pat.replace(/^\//, '').replace(/^\.\//, '');
+      if (!pat) continue;
+      (negated ? result.exclude : result.include).push(pat);
+    }
+    // Anything left after the string literals and commas (a
+    // variable, a spread, a template literal) makes the list
+    // unreadable in full.
+    const rest = arrayText.replace(/"[^"]*"|'[^']*'/g, '').replace(/[\s,]/g, '');
+    if (rest) result.complete = false;
+    return result;
+  }
+  return null;
 }
 
 function astroEntrypointValues(file, text) {
@@ -1265,16 +1383,16 @@ function discover(root, opts) {
   // a package with both signals registers the file once. The
   // frameworks/netlify-server.json pack carries the same two
   // signals in its requires, so file and symbols never split.
+  // Registration is deferred until after the walk (batch 88): the
+  // entry file's own config.includedFiles replaces the toml
+  // [server] list, and either signal (netlify.toml, @netlify/server
+  // dependency) may be seen first, so neither list can be settled
+  // while the walk is still running.
+  const netlifyServerTriggers = new Map(); // dir -> trigger
   const registerNetlifyServer = (dir, trigger) => {
-    const file = netlifyServerEntryFile(dir);
-    if (!file) return;
-    if (configEntryFiles.some((e) => e.file === file)) return;
-    configEntryFiles.push({
-      kind: 'netlify-server',
-      file,
-      reason: `Netlify Server entry file (${trigger})`,
-    });
+    if (!netlifyServerTriggers.has(dir)) netlifyServerTriggers.set(dir, trigger);
   };
+  const netlifyTomlIncluded = []; // { dir, groups } per netlify.toml
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -1367,22 +1485,12 @@ function discover(root, opts) {
       // Patterns are relative to the netlify.toml directory; a `!`
       // negation cancels only its own table's matches. Non-code
       // matches (the usual content files) register nothing — only
-      // code files are ever graded.
-      for (const group of netlifyIncludedGroups(readText(f))) {
-        for (const codeFile of codeFiles) {
-          const rel = toPosix(path.relative(dir, codeFile));
-          if (!rel || rel.startsWith('../')) continue;
-          const matched = group.include.find((pat) => netlifyGlobMatch(pat, rel));
-          if (!matched) continue;
-          if (group.exclude.some((pat) => netlifyGlobMatch(pat, rel))) continue;
-          if (configEntryFiles.some((e) => e.file === codeFile)) continue;
-          configEntryFiles.push({
-            kind: 'netlify-included',
-            file: codeFile,
-            reason: `Netlify included file (netlify.toml: ${group.source} = "${matched}")`,
-          });
-        }
-      }
+      // code files are ever graded. Collected here, registered
+      // after the walk (batch 88): the server entry file's own
+      // config.includedFiles replaces the [server] list, and the
+      // entry file is only known once both signals are seen.
+      const groups = netlifyIncludedGroups(readText(f));
+      if (groups.length) netlifyTomlIncluded.push({ dir, groups });
     } else if (base === 'wrangler.toml') {
       // Cloudflare Pages functions (batch 79): the functions/ dir
       // under the wrangler.toml directory is an entry at any depth
@@ -1438,6 +1546,54 @@ function discover(root, opts) {
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) pkgEntries.add(p);
     }
+  }
+  // Netlify Server + included files, settled after the walk
+  // (batches 86-88). First the server entry files themselves and
+  // their exported config.includedFiles (entry-relative patterns);
+  // then the toml lists, with the [server] list dropped for a
+  // directory whose entry file sets a complete includedFiles of
+  // its own — the docs' replace rule. A functions list is never
+  // replaced. The plain-package shape (no toml, no dependency)
+  // never reaches here: no trigger, no registration.
+  const registerIncluded = (baseDir, group, reasonFor) => {
+    for (const codeFile of codeFiles) {
+      const rel = toPosix(path.relative(baseDir, codeFile));
+      if (!rel) continue;
+      // A pattern that does not reach up with ../ only matches
+      // files under its base directory — `**` in the entry config
+      // is everything under netlify/server/, not the whole repo.
+      const matched = group.include.find((pat) => (rel.startsWith('../') === pat.startsWith('../'))
+        && netlifyGlobMatch(pat, rel));
+      if (!matched) continue;
+      if (group.exclude.some((pat) => netlifyGlobMatch(pat, rel))) continue;
+      if (configEntryFiles.some((e) => e.file === codeFile)) continue;
+      configEntryFiles.push({ kind: 'netlify-included', file: codeFile, reason: reasonFor(matched) });
+    }
+  };
+  const serverConfigByDir = new Map(); // dir -> included | null
+  for (const [dir, trigger] of netlifyServerTriggers) {
+    const file = netlifyServerEntryFile(dir);
+    if (!file) continue;
+    if (!configEntryFiles.some((e) => e.file === file)) {
+      configEntryFiles.push({
+        kind: 'netlify-server',
+        file,
+        reason: `Netlify Server entry file (${trigger})`,
+      });
+    }
+    serverConfigByDir.set(dir, netlifyServerConfigIncludedFiles(readText(file)));
+  }
+  for (const { dir, groups } of netlifyTomlIncluded) {
+    const entryIncluded = serverConfigByDir.get(dir);
+    for (const group of groups) {
+      if (group.server && entryIncluded && entryIncluded.complete) continue;
+      registerIncluded(dir, group, (pat) => `Netlify included file (netlify.toml: ${group.source} = "${pat}")`);
+    }
+  }
+  for (const [dir, included] of serverConfigByDir) {
+    if (!included || (!included.include.length && !included.exclude.length)) continue;
+    const entryDir = path.join(dir, 'netlify', 'server');
+    registerIncluded(entryDir, included, (pat) => `Netlify included file (server entry config: includedFiles = "${pat}")`);
   }
   const isLibrary = Boolean(pkg && pkg.exports);
 
@@ -1594,4 +1750,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, drizzleSchemaValues, astroEntrypointValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, astroEntrypointValues };

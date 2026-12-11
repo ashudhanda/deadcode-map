@@ -115,13 +115,31 @@
  * outright). The fixture gains the four included shapes, the
  * negated control, and a plain-package included control; exact set
  * 44 findings, 18 SAFE / 3 REVIEW / 23 KEEP.
+ *
+ * Batch 88: Netlify Server entry-file config.includedFiles.
+ * Measured first (hidden_files/netlify-server-config-measure-
+ * 2026-12-11/): at batch-87 HEAD the entry-file list was unread —
+ * 5 false SAFEs (live data file + symbol, a ../shared file +
+ * symbol, a dep-only Fetchable seed symbol) and a toml-only file
+ * over-kept even though the entry list replaces the toml [server]
+ * list (docs.netlify.com/build/server/configuration/: entry-file
+ * patterns are relative to the entry file and replace the toml
+ * ones; Knip reads only the toml). The fix reads the exported
+ * config object (or the Fetchable default export's config
+ * property) in discover.js, registers matched code files as
+ * exact-file entries, and drops the toml [server] list only when
+ * the entry list is a complete literal array. The fixture gains
+ * an entry-config package (Fetchable shape, negation, ../shared,
+ * replaced toml-only control), a dep-only seed file, and a plain
+ * entry-data control; exact set 53 findings, 24 SAFE / 3 REVIEW /
+ * 26 KEEP.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, drizzleSchemaValues } = require('../src/discover');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues } = require('../src/discover');
 const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -269,10 +287,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 44, 'fixture: 44 findings');
+  assert.equal(findings.length, 53, 'fixture: 53 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 18, REVIEW: 3, KEEP: 23 }, 'fixture: 18 SAFE / 3 REVIEW / 23 KEEP');
+  assert.deepEqual(counts, { SAFE: 24, REVIEW: 3, KEEP: 26 }, 'fixture: 24 SAFE / 3 REVIEW / 26 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -291,6 +309,9 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['exact/exact-included.js', 'exactIncluded'],
     ['workers/included-worker.js', 'includedWorker'],
     ['server-data/server-included.js', 'serverIncluded'],
+    ['entry-config/netlify/server/data/live-entry.js', 'liveEntryData'],
+    ['entry-config/netlify/shared/shared-entry.js', 'sharedEntryData'],
+    ['server-dep/netlify/server/seed/seed-entry.ts', 'seedEntryData'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
@@ -348,6 +369,17 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'included/excluded-included.js', 'excludedIncluded', 'SAFE'), 'negated included file: symbol SAFE');
   assert.ok(byFile(findings, 'plain/included/plain-included.js', 'SAFE'), 'plain included layout: file SAFE');
   assert.ok(bySymbol(findings, 'plain/included/plain-included.js', 'plainIncluded', 'SAFE'), 'plain included layout: symbol SAFE');
+  // Entry-file config precision controls (batch 88): the negated
+  // entry file surfaces SAFE; the toml-only file surfaces SAFE
+  // because the complete entry list replaces the toml [server]
+  // list; the same entry-config shape in the plain package (no
+  // netlify.toml, no @netlify/server) surfaces SAFE.
+  assert.ok(byFile(findings, 'entry-config/netlify/server/data/excluded-entry.js', 'SAFE'), 'negated entry-config file: file SAFE');
+  assert.ok(bySymbol(findings, 'entry-config/netlify/server/data/excluded-entry.js', 'excludedEntryData', 'SAFE'), 'negated entry-config file: symbol SAFE');
+  assert.ok(byFile(findings, 'entry-config/toml-data/toml-only.js', 'SAFE'), 'replaced toml-only file: file SAFE');
+  assert.ok(bySymbol(findings, 'entry-config/toml-data/toml-only.js', 'tomlOnlyData', 'SAFE'), 'replaced toml-only file: symbol SAFE');
+  assert.ok(byFile(findings, 'plain/netlify/server/data/plain-entry.js', 'SAFE'), 'plain entry-config layout: file SAFE');
+  assert.ok(bySymbol(findings, 'plain/netlify/server/data/plain-entry.js', 'plainEntryData', 'SAFE'), 'plain entry-config layout: symbol SAFE');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
@@ -419,4 +451,50 @@ test('config-dir-entries: netlifyGlobMatch covers the documented glob shapes onl
   assert.ok(!netlifyGlobMatch('data/*.{js,ts}', 'data/x.py'), 'brace alternatives reject others');
   assert.ok(netlifyGlobMatch('node_modules/.geo/**', 'node_modules/.geo/data.js'), 'umami shape: dot-dir glob');
   assert.ok(!netlifyGlobMatch('a+b/*.js', 'aXb/x.js'), 'regex metacharacters are literal');
+});
+
+test('config-dir-entries: netlifyServerConfigIncludedFiles reads the exported config shapes only (batch 88)', () => {
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('export const config = { includedFiles: ["data/**", "!data/x.js", "../shared/**"] };\n'),
+    { include: ['data/**', '../shared/**'], exclude: ['data/x.js'], complete: true },
+    'exported config, negation split, ../ kept');
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('import type { Config } from "@netlify/server";\nexport const config: Config = {\n  path: "/api/*",\n  includedFiles: ["seed/**"],\n};\n'),
+    { include: ['seed/**'], exclude: [], complete: true },
+    'typed exported config (the docs shape)');
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('export default {\n  config: { includedFiles: ["seed/**"] },\n  fetch: async (req) => new Response("ok"),\n};\n'),
+    { include: ['seed/**'], exclude: [], complete: true },
+    'Fetchable default export config property');
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('const config = { includedFiles: ["a/**"] };\nexport { config };\n'),
+    { include: ['a/**'], exclude: [], complete: true },
+    'declaration re-exported by name');
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('export const config = { includedFiles: [] };\n'),
+    { include: [], exclude: [], complete: true },
+    'empty list is complete (it still replaces the toml list)');
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('export const config = { includedFiles: ["a/**", ...extra] };\n'),
+    { include: ['a/**'], exclude: [], complete: false },
+    'spread element: literals kept, list incomplete (toml not replaced)');
+  assert.deepEqual(
+    netlifyServerConfigIncludedFiles('export const config = { includedFiles: patterns };\n'),
+    { include: [], exclude: [], complete: false },
+    'variable value: nothing literal, incomplete');
+  assert.equal(
+    netlifyServerConfigIncludedFiles('const config = { includedFiles: ["a/**"] };\nexport default async (req) => new Response("ok");\n'),
+    null, 'a config that is never exported registers nothing');
+  assert.equal(
+    netlifyServerConfigIncludedFiles('// export const config = { includedFiles: ["a/**"] };\nexport default async (req) => new Response("ok");\n'),
+    null, 'commented-out config registers nothing');
+  assert.equal(
+    netlifyServerConfigIncludedFiles('export const config = { path: "/api/*", nested: { includedFiles: ["a/**"] } };\n'),
+    null, 'a nested includedFiles key is not the config key');
+  assert.equal(
+    netlifyServerConfigIncludedFiles('export const config = { path: "includedFiles: [\\"a/**\\"]" };\n'),
+    null, 'the key name inside a string registers nothing');
+  assert.equal(netlifyServerConfigIncludedFiles('export const config = { path: "/api/*" };\n'), null, 'no includedFiles -> null');
+  assert.equal(netlifyServerConfigIncludedFiles(''), null, 'empty file -> null');
+  assert.equal(netlifyServerConfigIncludedFiles(null), null, 'unreadable file -> null');
 });
