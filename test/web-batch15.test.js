@@ -1317,11 +1317,17 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // plain-package controls + dead-plain, SAFE on both). Web work is
   // deprioritized (1 Dec 2026); port when web focus resumes (teach
   // docs/analyzer.js the three config shapes + the entryPatterns).
+  // Batch 85 extends the fixture with the Netlify nested shapes
+  // (greet/greet.js, users/index.js, custom-fns/nested2) and the
+  // edge-functions dir (auth.js, dead-edge.js), plus the two precision
+  // controls (users/dead-util.js, deep/a/b.js) and the plain nested
+  // control: web 45, CLI 31. The web false-SAFEs the nested live
+  // functions too; the precision controls agree SAFE on both sides.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 26, 'web: 26 findings on the fixture');
-  assert.equal(cli.length, 17, 'CLI: 17 findings on the fixture');
-  // (1) Agreement outside the gated dirs: 8 findings, same grade.
+  assert.equal(web.length, 45, 'web: 45 findings on the fixture');
+  assert.equal(cli.length, 31, 'CLI: 31 findings on the fixture');
+  // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],
     ['drizzle-file/single.ts', 'single', 'REVIEW'],
@@ -1329,6 +1335,12 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
     ['plain/functions/orphan.js', 'onRequest', 'SAFE'],
     ['plain/netlify/functions/orphan2.js', null, 'SAFE'],
     ['plain/netlify/functions/orphan2.js', 'handler', 'SAFE'],
+    ['plain/netlify/functions/nested/nested.js', null, 'SAFE'],
+    ['plain/netlify/functions/nested/nested.js', 'handler', 'SAFE'],
+    ['netlify/functions/users/dead-util.js', null, 'SAFE'],
+    ['netlify/functions/users/dead-util.js', 'deadFormat', 'SAFE'],
+    ['netlify/functions/deep/a/b.js', null, 'SAFE'],
+    ['netlify/functions/deep/a/b.js', 'handler', 'SAFE'],
     ['src/dead-plain.js', null, 'SAFE'],
     ['src/dead-plain.js', 'deadPlain', 'SAFE'],
   ]) {
@@ -1353,11 +1365,37 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
     ['src/db/schema/dead-table.ts', 'deadTable'],
     ['custom-netlify/custom-fns/live-fn.js', 'handler'],
     ['custom-netlify/custom-fns/dead-fn.js', 'handler'],
+    ['netlify/functions/greet/greet.js', 'handler'],
+    ['netlify/functions/dead-nested/dead-nested.js', 'handler'],
+    ['custom-netlify/custom-fns/nested2/nested2.js', 'handler'],
   ]) {
     assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE (false positive)`);
     assert.ok(web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'SAFE'),
       `web: ${file} file SAFE (false positive)`);
     assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP`);
+    assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
+      `CLI: ${file} has no file finding (entry)`);
+  }
+  // (3) users/index.js: neither analyzer gives the file a finding
+  // (`index` is an entry basename on both sides); the web false-SAFEs
+  // the handler, the CLI keeps it via the nested index pattern.
+  assert.ok(bySymbol(web, 'netlify/functions/users/index.js', 'handler', 'SAFE'), 'web: users/index.js handler SAFE (false positive)');
+  assert.equal(web.find((f) => f.file.endsWith('netlify/functions/users/index.js') && f.category === 'file'), undefined, 'web: users/index.js has no file finding');
+  assert.ok(bySymbol(cli, 'netlify/functions/users/index.js', 'handler', 'KEEP'), 'CLI: users/index.js handler KEEP');
+  assert.equal(cli.find((f) => f.file.endsWith('netlify/functions/users/index.js') && f.category === 'file'), undefined, 'CLI: users/index.js has no file finding (entry)');
+  // (4) Edge functions: the web grades the file REVIEW and the
+  // `config` export REVIEW (a named export in a package with no
+  // manifest signal — the web's library floor, same rule as the CLI's)
+  // and the file REVIEW with it, while the default-exported `handler`
+  // false-SAFEs (the web parser does not count a default export as
+  // exported here); the CLI keeps both symbols and has no file finding.
+  for (const [file] of [['netlify/edge-functions/auth.js'], ['netlify/edge-functions/dead-edge.js']]) {
+    assert.ok(web.find((f) => f.file.endsWith(file) && f.category === 'file' && f.grade === 'REVIEW'),
+      `web: ${file} file REVIEW`);
+    assert.ok(bySymbol(web, file, 'handler', 'SAFE'), `web: ${file} handler SAFE (false positive)`);
+    assert.ok(bySymbol(web, file, 'config', 'REVIEW'), `web: ${file} config REVIEW`);
+    assert.ok(bySymbol(cli, file, 'handler', 'KEEP'), `CLI: ${file} handler KEEP`);
+    assert.ok(bySymbol(cli, file, 'config', 'KEEP'), `CLI: ${file} config KEEP`);
     assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
       `CLI: ${file} has no file finding (entry)`);
   }

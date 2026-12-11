@@ -91,6 +91,27 @@ function configEntryPattern(relDir, recursive) {
   return recursive ? `^${esc}/` : `^${esc}/[^/]+$`;
 }
 
+// Config-directory nested entry patterns (batch 85): the three
+// Netlify directory-per-function shapes over the repo-relative path
+// — a direct child, a first-level subdirectory's `index` file, and a
+// first-level subdirectory's same-named file (the `([^/]+)/\1`
+// backreference matches `<subdir>/<subdir>.js` without matching a
+// sibling helper like `<subdir>/util.js`). The same set the
+// discover.js file rule marks (isNetlifyNestedEntry), so a file and
+// its symbols never split. The extension part is `[^/.]+`, not
+// `[^/]+`: the file rule strips one extension, so `index.d.ts` is
+// not the `index` entry (its base is `index.d`) and the pattern must
+// not match it either. A helper inside a subdirectory or a file
+// two levels down matches none of the three.
+function configEntryNestedPatterns(relDir) {
+  const esc = escapeRegExp(toPosix(relDir));
+  return [
+    `^${esc}/[^/]+$`,
+    `^${esc}/[^/]+/index\\.[^/.]+$`,
+    `^${esc}/([^/]+)/\\1\\.[^/.]+$`,
+  ];
+}
+
 // Config-file entry pattern (batch 80): a regex over the
 // repo-relative path matching exactly the one file a config names —
 // an Astro image-service entrypoint, for example. Anchored at both
@@ -124,8 +145,10 @@ function applyConfigEntryPatterns(packs, configEntryDirs, root, configEntryFiles
         if (e.kind !== kind) continue;
         const rel = path.relative(root, e.dir);
         if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
-        const pat = configEntryPattern(rel, Boolean(e.recursive));
-        if (!pack.entryPatterns.includes(pat)) pack.entryPatterns.push(pat);
+        const pats = e.nested ? configEntryNestedPatterns(rel) : [configEntryPattern(rel, Boolean(e.recursive))];
+        for (const pat of pats) {
+          if (!pack.entryPatterns.includes(pat)) pack.entryPatterns.push(pat);
+        }
       }
     }
     if (Array.isArray(configEntryFiles) && configEntryFiles.length) {
@@ -482,6 +505,7 @@ function frameworkAppObjectReason(definitions, receiverAssignments, packs) {
 module.exports = {
   loadFrameworks,
   configEntryPattern,
+  configEntryNestedPatterns,
   configEntryFilePattern,
   applyConfigEntryPatterns,
   packApplies,

@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1051 findings,
-54 SAFE / 745 REVIEW / 252 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1065 findings,
+54 SAFE / 751 REVIEW / 260 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -253,16 +253,27 @@ functions incl. a nested one, drizzle.config.ts `schema: './src/db/schema'`
 + live and planted-dead tables, a custom `[functions] directory`
 netlify.toml in a sub-package, a file-valued drizzle schema control, and
 a plain package with the same directory names but no config files)
-reports 17 findings standalone, 6 SAFE / 2 REVIEW / 9 KEEP. In the
-whole-repo scan it adds +8 REVIEW / +9 KEEP with SAFE unchanged: the 6
-standalone SAFEs read REVIEW for the documented string-mention reason
+reports 31 findings standalone, 12 SAFE / 2 REVIEW / 17 KEEP (17 / 6 / 2 / 9
+at batch 79; batch 85 adds the Netlify nested shapes — greet/greet.js,
+users/index.js + util.js + dead-util.js, deep/a/b.js, dead-nested/ — the
+edge-functions dir — auth.js + dead-edge.js — a nested live function in
+the custom dir, and a plain nested control). In the
+whole-repo scan it contributes those 31 findings as 14 REVIEW / 17 KEEP
+with SAFE unchanged: the 12 standalone
+SAFEs read REVIEW for the documented string-mention reason
 (test/config-dir-entries.test.js names them). The sharp proofs are the
 live functions and schema files (no file finding, symbols KEEP via the
 config-computed pack patterns), the planted dead in the gated dirs
 (no file finding, symbols KEEP — the gate hides the file, not the
 symbol finding), the file-valued schema (file + symbol REVIEW via the
 string mention, not the gate), and the plain-package controls (file +
-symbol SAFE — the same directory names with no config file). The web
+symbol SAFE — the same directory names with no config file). The batch-85
+precision proofs are the dead helper inside a function folder
+(users/dead-util.js, file + symbol SAFE — a helper is not a function)
+and the two-levels-deep file (deep/a/b.js, file + symbol SAFE), plus
+the live nested entries (greet.js same-named, index.js index-form,
+custom-fns/nested2.js in a custom dir, auth.js edge function — all
+KEEP). The web
 analyzer has no config-directory handling, so it false-SAFEs all 9
 gated files (pinned in test/web-batch15.test.js, not ported).
 

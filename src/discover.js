@@ -795,6 +795,39 @@ function netlifyFunctionsDir(text) {
   return 'netlify/functions';
 }
 
+// Netlify edge-functions directory (batch 85): [build]
+// edge_functions, default netlify/edge-functions (Knip's netlify
+// plugin reads localConfig.build?.edge_functions with the same
+// default). Only the [build] section names it — there is no
+// [functions]-style spelling. Comment-blanked by tomlSectionLines,
+// same as netlifyFunctionsDir.
+function netlifyEdgeFunctionsDir(text) {
+  if (!text) return 'netlify/edge-functions';
+  const build = tomlSectionLines(text, 'build');
+  if (build) {
+    const m = build.join('\n').match(/^\s*edge_functions\s*=\s*(.+)$/m);
+    if (m) {
+      const v = quotedStrings(m[1])[0];
+      if (v) return v;
+    }
+  }
+  return 'netlify/edge-functions';
+}
+
+// Netlify directory-per-function entry test (batch 85): `abs` is an
+// entry when it sits directly under a first-level subdirectory of
+// `dir` and is that subdirectory's entry file — named `index`, or
+// named after the subdirectory (docs.netlify.com/build/functions/
+// get-started/). A helper inside the subdirectory (`util.js`) or a
+// file two levels down (`deep/a/b.js`) returns false.
+function isNetlifyNestedEntry(abs, dir) {
+  const parent = path.dirname(abs);
+  if (path.dirname(parent) !== dir) return false;
+  const base = path.basename(abs).replace(/\.[^.]+$/, '');
+  const sub = path.basename(parent);
+  return base === 'index' || base === sub;
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of drizzle.config.ts / .js / .json —
 // one path or a list of paths. Returns the raw values; the caller
@@ -1067,11 +1100,16 @@ function discover(root, opts) {
   const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
   const emberAddonDirs = new Set(); // dirs that declare the ember-addon keyword (batch 65)
   // Config-directory entries (batch 79): { kind, dir (absolute),
-  // recursive, reason } — a config file names a directory whose code
-  // files the framework loads by path (Netlify functions, Cloudflare
-  // Pages functions, Drizzle schema files). The file-entry rule
-  // below and the framework packs (loadFrameworks configEntryDirs)
-  // read the same list, so a file and its symbols never split.
+  // recursive, nested, reason } — a config file names a directory
+  // whose code files the framework loads by path (Netlify functions,
+  // Cloudflare Pages functions, Drizzle schema files). `nested`
+  // (batch 85, Netlify only) marks the directory-per-function shape:
+  // a file directly under a first-level subdirectory is an entry
+  // only when it is named `index` or after the subdirectory — a
+  // helper inside the subdirectory, or a file two levels down, is
+  // not a function. The file-entry rule below and the framework packs
+  // (loadFrameworks configEntryDirs) read the same list, so a file
+  // and its symbols never split.
   const configEntryDirs = [];
   // Config-file entries (batch 80): { kind, file (absolute),
   // reason } — a config file names a single file the framework
@@ -1139,12 +1177,25 @@ function discover(root, opts) {
       // path, never imported). The directory is registered even when
       // it does not exist yet in the checkout: no file can match it
       // then, so the registration is inert.
+      // Netlify edge functions (batch 85): [build] edge_functions,
+      // default netlify/edge-functions — same loading model, same
+      // entry treatment (Knip's netlify plugin applies its
+      // toFunctionPatterns to both dirs).
       const value = netlifyFunctionsDir(readText(f));
       configEntryDirs.push({
         kind: 'netlify',
         dir: path.resolve(dir, value),
         recursive: false,
+        nested: true,
         reason: `Netlify functions directory (netlify.toml: functions = "${value}")`,
+      });
+      const edgeValue = netlifyEdgeFunctionsDir(readText(f));
+      configEntryDirs.push({
+        kind: 'netlify',
+        dir: path.resolve(dir, edgeValue),
+        recursive: false,
+        nested: true,
+        reason: `Netlify edge functions directory (netlify.toml: edge_functions = "${edgeValue}")`,
       });
     } else if (base === 'wrangler.toml') {
       // Cloudflare Pages functions (batch 79): the functions/ dir
@@ -1275,8 +1326,16 @@ function discover(root, opts) {
   const isEmberAddonForFile = (abs) => isFrameworkDirForFile(abs, emberAddonDirs);
   // Config-directory entries (batch 79): a file is an entry when it
   // sits in a registered config directory — directly in it, or at
-  // any depth for the recursive (Wrangler) shape. Absolute-path
-  // based, so a config in one package never keeps files in another.
+  // any depth for the recursive (Wrangler) shape. Netlify nested
+  // entries (batch 85): a file directly under a first-level
+  // subdirectory of a nested-marked dir is an entry only when it is
+  // the subdirectory's entry file — named `index`, or named after
+  // the subdirectory (docs.netlify.com/build/functions/get-started/;
+  // Knip's toFunctionPatterns uses the same three shapes). A helper
+  // inside the subdirectory, or a file two levels down, is NOT a
+  // function and must still surface — that is why this is a third
+  // mode and not the recursive one. Absolute-path based, so a config
+  // in one package never keeps files in another.
   // Config-file entries (batch 80): a file is an entry when a config
   // names that exact file (Astro image-service entrypoint) — checked
   // first, so a file named by a config wins over any directory rule.
@@ -1289,6 +1348,8 @@ function discover(root, opts) {
       if (e.recursive) {
         if (abs.startsWith(e.dir + path.sep)) return e.reason;
       } else if (parent === e.dir) {
+        return e.reason;
+      } else if (e.nested && isNetlifyNestedEntry(abs, e.dir)) {
         return e.reason;
       }
     }
@@ -1347,4 +1408,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, drizzleSchemaValues, astroEntrypointValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, drizzleSchemaValues, astroEntrypointValues };

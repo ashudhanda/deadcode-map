@@ -64,14 +64,32 @@
  * NOT built here: it needs the config value read out of a TS/JS
  * config, and the entry says to measure the channel first. The
  * probe's 3 Astro SAFE symbols remain after this batch.
+ *
+ * Batch 85: Netlify directory-per-function entries + edge functions.
+ * Measured first (hidden_files/netlify-nested-measure-2026-12-11/):
+ * at batch-81 HEAD the nested shapes false-SAFE — greet/greet.js
+ * file + handler, users/index.js handler (no file finding: `index`
+ * is an ENTRY_BASENAME, the batch-56 file-vs-symbol split), and
+ * edge-functions/auth.js file + handler + config — while a helper
+ * inside a function folder (users/dead-util.js) and a file two
+ * levels down (deep/a/b.js) correctly grade SAFE. The fix is a third
+ * configEntryDirs mode (`nested: true`): direct child, or a
+ * first-level subdirectory's `index` file, or its same-named file
+ * (docs.netlify.com/build/functions/get-started/; Knip's
+ * toFunctionPatterns is the same three shapes for both dirs). A
+ * blanket recursive rule would be wrong — it would hide the two
+ * precision controls. Edge functions ride the same mechanism
+ * ([build] edge_functions reader, default netlify/edge-functions).
+ * The fixture gains the nested + edge shapes and the two precision
+ * controls; exact set 31 findings, 12 SAFE / 2 REVIEW / 17 KEEP.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, drizzleSchemaValues } = require('../src/discover');
-const { loadFrameworks, configEntryPattern } = require('../src/rules/frameworks');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, drizzleSchemaValues } = require('../src/discover');
+const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
 const FIXTURE = path.join(ROOT, 'fixtures', 'config-dir-entries');
@@ -101,6 +119,25 @@ test('config-dir-entries: netlifyFunctionsDir reads [build] functions, [function
     netlifyFunctionsDir('# functions = "commented"\n[build]\n  # functions = "also-commented"\n  command = "x"\n'),
     'netlify/functions', 'commented-out keys never match');
   assert.equal(netlifyFunctionsDir("[build]\n  functions = 'single/quoted'\n"), 'single/quoted', 'single quotes work');
+});
+
+// --- netlifyEdgeFunctionsDir: [build] edge_functions + default ------
+
+test('config-dir-entries: netlifyEdgeFunctionsDir reads [build] edge_functions, default otherwise (batch 85)', () => {
+  assert.equal(
+    netlifyEdgeFunctionsDir('[build]\n  edge_functions = "api/edge"\n'),
+    'api/edge', '[build] edge_functions wins');
+  assert.equal(
+    netlifyEdgeFunctionsDir('[build]\n  functions = "netlify/functions"\n'),
+    'netlify/edge-functions', 'no edge_functions key -> default');
+  assert.equal(netlifyEdgeFunctionsDir(''), 'netlify/edge-functions', 'empty file -> default');
+  assert.equal(netlifyEdgeFunctionsDir(null), 'netlify/edge-functions', 'unreadable file -> default');
+  assert.equal(
+    netlifyEdgeFunctionsDir('# edge_functions = "commented"\n[build]\n  # edge_functions = "also-commented"\n  command = "x"\n'),
+    'netlify/edge-functions', 'commented-out keys never match');
+  assert.equal(
+    netlifyEdgeFunctionsDir("[build]\n  edge_functions = 'single/quoted-edge'\n"),
+    'single/quoted-edge', 'single quotes work');
 });
 
 // --- drizzleSchemaValues: string / list / JSON / file --------------
@@ -140,12 +177,34 @@ test('config-dir-entries: configEntryPattern matches direct children, or any dep
   assert.ok(!new RegExp(configEntryPattern('a+b/c.d', false)).test('aXb/cXd/x.js'), 'regex metacharacters in the dir are escaped');
 });
 
+// --- configEntryNestedPatterns: the three Netlify shapes -------------
+
+test('config-dir-entries: configEntryNestedPatterns matches direct, index, and same-named files only (batch 85)', () => {
+  const pats = configEntryNestedPatterns('netlify/functions').map((p) => new RegExp(p));
+  assert.equal(pats.length, 3, 'three patterns: direct + index + same-named');
+  const matches = (rel) => pats.some((re) => re.test(rel));
+  assert.ok(matches('netlify/functions/hello.js'), 'direct child matches');
+  assert.ok(matches('netlify/functions/greet/greet.js'), 'subdir same-named file matches');
+  assert.ok(matches('netlify/functions/users/index.js'), 'subdir index file matches');
+  assert.ok(matches('netlify/functions/users/index.ts'), 'index form is extension-agnostic');
+  assert.ok(!matches('netlify/functions/users/util.js'), 'helper inside a subdirectory does not match');
+  assert.ok(!matches('netlify/functions/deep/a/b.js'), 'two levels down does not match');
+  assert.ok(!matches('netlify/functions/greet/other.js'), 'other file in a subdirectory does not match');
+  assert.ok(!matches('other/functions/hello.js'), 'another functions dir does not match');
+  assert.ok(!matches('deep/netlify/functions/hello.js'), 'root-anchored: a deeper netlify/functions does not match');
+  assert.ok(!matches('netlify/functions/greet/index.js.bak'), 'index with a trailing suffix does not match');
+  assert.ok(!matches('netlify/functions/greet/index.d.ts'), 'index.d.ts is not the index entry (base is index.d, same as the file rule)');
+  assert.ok(!matches('netlify/functions/greet/greet.d.ts'), 'same-named .d.ts is not the entry either');
+  assert.ok(!new RegExp(configEntryNestedPatterns('a+b/c.d')[2]).test('aXb/cXd/cXd/x.js'), 'regex metacharacters in the dir are escaped');
+});
+
 // --- loadFrameworks: dynamic injection ------------------------------
 
 test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupes, skips outside dirs (batch 79)', () => {
   const root = path.join('/tmp', 'config-dir-test');
   const dirs = [
     { kind: 'netlify', dir: path.join(root, 'custom-fns'), recursive: false },
+    { kind: 'netlify', dir: path.join(root, 'custom-fns'), recursive: false, nested: true },
     { kind: 'drizzle', dir: path.join(root, 'src', 'db', 'schema'), recursive: false },
     { kind: 'wrangler', dir: path.join(root, 'functions'), recursive: true },
     { kind: 'netlify', dir: path.join(root, '..', 'outside'), recursive: false },
@@ -154,6 +213,9 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
   const byFile = (name) => packs.find((p) => p._file === name);
   const netlify = byFile('netlify.json');
   assert.ok(netlify.entryPatterns.includes('^custom-fns/[^/]+$'), 'netlify: custom dir pattern appended');
+  assert.ok(netlify.entryPatterns.includes('^custom-fns/[^/]+/index\\.[^/.]+$'), 'netlify: nested custom dir index pattern appended');
+  assert.ok(netlify.entryPatterns.includes('^custom-fns/([^/]+)/\\1\\.[^/.]+$'), 'netlify: nested custom dir same-named pattern appended');
+  assert.equal(netlify.entryPatterns.filter((p) => p === '^custom-fns/[^/]+$').length, 1, 'netlify: nested direct pattern dedupes against the plain one');
   assert.ok(netlify.entryPatterns.includes('^netlify/functions/[^/]+$'), 'netlify: static default pattern kept');
   assert.equal(netlify.entryPatterns.filter((p) => p === '^netlify/functions/[^/]+$').length, 1, 'netlify: no duplicate default pattern');
   assert.ok(!netlify.entryPatterns.some((p) => p.includes('outside')), 'netlify: outside-root dir never injected');
@@ -172,12 +234,12 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 // --- fixture scan: exact set -----------------------------------------
 
-test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79)', () => {
+test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 17, 'fixture: 17 findings');
+  assert.equal(findings.length, 31, 'fixture: 31 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 6, REVIEW: 2, KEEP: 9 }, 'fixture: 6 SAFE / 2 REVIEW / 9 KEEP');
+  assert.deepEqual(counts, { SAFE: 12, REVIEW: 2, KEEP: 17 }, 'fixture: 12 SAFE / 2 REVIEW / 17 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -185,10 +247,24 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['functions/nested/deep-hello.js', 'onRequestGet'],
     ['src/db/schema/users.ts', 'users'],
     ['custom-netlify/custom-fns/live-fn.js', 'handler'],
+    ['netlify/functions/greet/greet.js', 'handler'],
+    ['netlify/functions/users/index.js', 'handler'],
+    ['custom-netlify/custom-fns/nested2/nested2.js', 'handler'],
+    ['netlify/edge-functions/auth.js', 'handler'],
+    ['netlify/edge-functions/auth.js', 'config'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
   }
+  // The live helper inside a function folder is live via the import
+  // from the entry file, not via the entry rule.
+  assert.equal(findings.find((f) => f.file.endsWith('netlify/functions/users/util.js')), undefined, 'users/util.js: no finding (imported by index.js)');
+  // Precision controls (batch 85): a helper inside a function folder
+  // and a file two levels down are NOT functions — they stay SAFE.
+  assert.ok(byFile(findings, 'netlify/functions/users/dead-util.js', 'SAFE'), 'dead helper in a function folder: file SAFE');
+  assert.ok(bySymbol(findings, 'netlify/functions/users/dead-util.js', 'deadFormat', 'SAFE'), 'dead helper in a function folder: symbol SAFE');
+  assert.ok(byFile(findings, 'netlify/functions/deep/a/b.js', 'SAFE'), 'two levels down: file SAFE');
+  assert.ok(bySymbol(findings, 'netlify/functions/deep/a/b.js', 'handler', 'SAFE'), 'two levels down: symbol SAFE');
   // Planted dead in the gated dirs: no file finding (the gate hides
   // the file), and their symbols grade KEEP — visible but never
   // auto-deletable. That is the accepted gate trade-off, the same as
@@ -197,6 +273,9 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   for (const [file, symbol] of [
     ['netlify/functions/dead-netlify.js', 'handler'],
     ['functions/dead-pages.js', 'onRequest'],
+    ['netlify/functions/dead-nested/dead-nested.js', 'handler'],
+    ['netlify/edge-functions/dead-edge.js', 'handler'],
+    ['netlify/edge-functions/dead-edge.js', 'config'],
     ['src/db/schema/dead-table.ts', 'deadTable'],
     ['custom-netlify/custom-fns/dead-fn.js', 'handler'],
   ]) {
@@ -213,6 +292,8 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'plain/functions/orphan.js', 'onRequest', 'SAFE'), 'plain functions/: symbol SAFE');
   assert.ok(byFile(findings, 'plain/netlify/functions/orphan2.js', 'SAFE'), 'plain netlify/functions/: file SAFE');
   assert.ok(bySymbol(findings, 'plain/netlify/functions/orphan2.js', 'handler', 'SAFE'), 'plain netlify/functions/: symbol SAFE');
+  assert.ok(byFile(findings, 'plain/netlify/functions/nested/nested.js', 'SAFE'), 'plain nested netlify/functions/: file SAFE (no config, pack does not apply)');
+  assert.ok(bySymbol(findings, 'plain/netlify/functions/nested/nested.js', 'handler', 'SAFE'), 'plain nested netlify/functions/: symbol SAFE');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
