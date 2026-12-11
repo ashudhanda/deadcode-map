@@ -814,6 +814,26 @@ function netlifyEdgeFunctionsDir(text) {
   return 'netlify/edge-functions';
 }
 
+// Netlify Server entry file (batch 86): a project has one server,
+// defined in a single file at netlify/server/index.ts (or .mts,
+// .js, .mjs) — Netlify imports it once per instance and reads its
+// default export plus the exported `config` object
+// (docs.netlify.com/build/server/get-started/; Knip's netlify
+// plugin carries the same SERVER_ENTRY). Returns the existing
+// entry file under `dir`, or null. Only the extensions CODE_EXTS
+// parses are tried: an index.mts server is invisible today, the
+// same pre-existing .mts gap batches 80/85 recorded. A sibling
+// helper (netlify/server/helper.js) is NOT an entry — only the
+// index file is loaded by path; helpers live via its imports.
+const NETLIFY_SERVER_ENTRY_EXTS = ['.ts', '.js', '.mjs'];
+function netlifyServerEntryFile(dir) {
+  for (const ext of NETLIFY_SERVER_ENTRY_EXTS) {
+    const candidate = path.join(dir, 'netlify', 'server', `index${ext}`);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+  }
+  return null;
+}
+
 // Netlify directory-per-function entry test (batch 85): `abs` is an
 // entry when it sits directly under a first-level subdirectory of
 // `dir` and is that subdirectory's entry file — named `index`, or
@@ -1118,6 +1138,24 @@ function discover(root, opts) {
   // the framework packs (loadFrameworks configEntryFiles) read the
   // same list, so a file and its symbols never split.
   const configEntryFiles = [];
+  // Netlify Server entry (batch 86): registered when a package
+  // shows either Netlify signal — a netlify.toml, or the
+  // @netlify/server dependency the docs tell you to install for
+  // its types (a server project need not carry a netlify.toml;
+  // Knip's plugin enablers are the same two signals). Deduped:
+  // a package with both signals registers the file once. The
+  // frameworks/netlify-server.json pack carries the same two
+  // signals in its requires, so file and symbols never split.
+  const registerNetlifyServer = (dir, trigger) => {
+    const file = netlifyServerEntryFile(dir);
+    if (!file) return;
+    if (configEntryFiles.some((e) => e.file === file)) return;
+    configEntryFiles.push({
+      kind: 'netlify-server',
+      file,
+      reason: `Netlify Server entry file (${trigger})`,
+    });
+  };
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
   // Entry status is decided in graph.js, once the parsed imports are known.
   const subpathEntries = new Map();
@@ -1148,6 +1186,7 @@ function discover(root, opts) {
       if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
       if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
       if ([...EMBER_DEPS].some((d) => d in deps)) emberDirs.add(dir);
+      if ('@netlify/server' in deps) registerNetlifyServer(dir, '@netlify/server dependency');
       if (Array.isArray(manifest.keywords) && manifest.keywords.includes(EMBER_ADDON_KEYWORD)) emberAddonDirs.add(dir);
       jsManifests.set(dir, {
         hasExports: Boolean(manifest.exports),
@@ -1197,6 +1236,9 @@ function discover(root, opts) {
         nested: true,
         reason: `Netlify edge functions directory (netlify.toml: edge_functions = "${edgeValue}")`,
       });
+      // Netlify Server entry (batch 86): netlify/server/index.*
+      // beside the netlify.toml — see registerNetlifyServer above.
+      registerNetlifyServer(dir, 'netlify.toml present');
     } else if (base === 'wrangler.toml') {
       // Cloudflare Pages functions (batch 79): the functions/ dir
       // under the wrangler.toml directory is an entry at any depth
@@ -1408,4 +1450,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, drizzleSchemaValues, astroEntrypointValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, drizzleSchemaValues, astroEntrypointValues };

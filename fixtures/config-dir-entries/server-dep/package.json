@@ -1,0 +1,1 @@
+{"name":"server-dep-control","private":true,"version":"1.0.0","dependencies":{"@netlify/server":"^1.0.0"}}

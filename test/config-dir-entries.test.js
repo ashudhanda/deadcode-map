@@ -82,13 +82,31 @@
  * ([build] edge_functions reader, default netlify/edge-functions).
  * The fixture gains the nested + edge shapes and the two precision
  * controls; exact set 31 findings, 12 SAFE / 2 REVIEW / 17 KEEP.
+ *
+ * Batch 86: Netlify Server entry file. Measured first
+ * (hidden_files/netlify-server-measure-2026-12-11/): at batch-85
+ * HEAD the live `config` export of netlify/server/index.* graded
+ * SAFE in a netlify.toml package AND in an @netlify/server-only
+ * package (the docs' install-for-types shape, no toml), while a
+ * plain package and a sibling helper correctly stayed SAFE; no
+ * file finding either way (`index` is an ENTRY_BASENAME — the
+ * batch-56 split again). The fix is a separate pack
+ * (frameworks/netlify-server.json, requires = netlify.toml OR
+ * @netlify/server, so the dependency signal does not widen the
+ * functions gate) + exact-file registration in discover.js
+ * (registerNetlifyServer on either signal). The fixture gains the
+ * root server + dead sibling helper, a dep-only package, and a
+ * plain server control; exact set 36 findings, 14 SAFE /
+ * 3 REVIEW / 19 KEEP (the plain control's config reads REVIEW
+ * via a string mention in this fixture, not SAFE as on the probe
+ * — the discrimination pinned here is KEEP vs not-KEEP).
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, drizzleSchemaValues } = require('../src/discover');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, drizzleSchemaValues } = require('../src/discover');
 const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -236,10 +254,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 31, 'fixture: 31 findings');
+  assert.equal(findings.length, 36, 'fixture: 36 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 12, REVIEW: 2, KEEP: 17 }, 'fixture: 12 SAFE / 2 REVIEW / 17 KEEP');
+  assert.deepEqual(counts, { SAFE: 14, REVIEW: 3, KEEP: 19 }, 'fixture: 14 SAFE / 3 REVIEW / 19 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -252,6 +270,8 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['custom-netlify/custom-fns/nested2/nested2.js', 'handler'],
     ['netlify/edge-functions/auth.js', 'handler'],
     ['netlify/edge-functions/auth.js', 'config'],
+    ['netlify/server/index.js', 'config'],
+    ['server-dep/netlify/server/index.ts', 'config'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
@@ -294,7 +314,34 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'plain/netlify/functions/orphan2.js', 'handler', 'SAFE'), 'plain netlify/functions/: symbol SAFE');
   assert.ok(byFile(findings, 'plain/netlify/functions/nested/nested.js', 'SAFE'), 'plain nested netlify/functions/: file SAFE (no config, pack does not apply)');
   assert.ok(bySymbol(findings, 'plain/netlify/functions/nested/nested.js', 'handler', 'SAFE'), 'plain nested netlify/functions/: symbol SAFE');
+  // Netlify Server precision controls (batch 86): only the index
+  // file is loaded by path — a dead sibling helper surfaces SAFE,
+  // and the same server shape in the plain package (no netlify.toml,
+  // no @netlify/server) is not kept.
+  assert.ok(byFile(findings, 'netlify/server/dead-helper.js', 'SAFE'), 'dead server sibling helper: file SAFE');
+  assert.ok(bySymbol(findings, 'netlify/server/dead-helper.js', 'deadServerHelper', 'SAFE'), 'dead server sibling helper: symbol SAFE');
+  assert.ok(bySymbol(findings, 'plain/netlify/server/index.js', 'config', 'REVIEW'), 'plain server: config not KEEP (REVIEW via string mention in this fixture)');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
+});
+
+test('config-dir-entries: netlifyServerEntryFile finds index.ts/js/mjs only (batch 86)', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-server-'));
+  try {
+    assert.equal(netlifyServerEntryFile(dir), null, 'no server dir: null');
+    fs.mkdirSync(path.join(dir, 'netlify', 'server'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'netlify', 'server', 'helper.js'), 'export const x = 1;\n');
+    assert.equal(netlifyServerEntryFile(dir), null, 'sibling helper only: null');
+    fs.writeFileSync(path.join(dir, 'netlify', 'server', 'index.mts'), 'export const config = {};\n');
+    assert.equal(netlifyServerEntryFile(dir), null, 'index.mts: null (not a parsed extension, pre-existing gap)');
+    fs.writeFileSync(path.join(dir, 'netlify', 'server', 'index.js'), 'export const config = {};\n');
+    assert.equal(netlifyServerEntryFile(dir), path.join(dir, 'netlify', 'server', 'index.js'), 'index.js found');
+    fs.writeFileSync(path.join(dir, 'netlify', 'server', 'index.ts'), 'export const config = {};\n');
+    assert.equal(netlifyServerEntryFile(dir), path.join(dir, 'netlify', 'server', 'index.ts'), 'index.ts wins over index.js (docs order)');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

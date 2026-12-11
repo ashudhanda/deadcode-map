@@ -1323,10 +1323,15 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // controls (users/dead-util.js, deep/a/b.js) and the plain nested
   // control: web 45, CLI 31. The web false-SAFEs the nested live
   // functions too; the precision controls agree SAFE on both sides.
+  // Batch 86 adds the Netlify Server shapes (root server + dead
+  // sibling helper, dep-only package, plain server control):
+  // web 50, CLI 36. The web has no server-entry handling, so the
+  // live config exports read REVIEW there (its library floor)
+  // while the CLI keeps them; the dead helper agrees SAFE.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 45, 'web: 45 findings on the fixture');
-  assert.equal(cli.length, 31, 'CLI: 31 findings on the fixture');
+  assert.equal(web.length, 50, 'web: 50 findings on the fixture');
+  assert.equal(cli.length, 36, 'CLI: 36 findings on the fixture');
   // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],
@@ -1399,6 +1404,19 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
     assert.equal(cli.find((f) => f.file.endsWith(file) && f.category === 'file'), undefined,
       `CLI: ${file} has no file finding (entry)`);
   }
+  // (5) Netlify Server entry (batch 86): the web reads no netlify
+  // signal, so the live config exports grade REVIEW there (library
+  // floor) while the CLI keeps them KEEP; the dead sibling helper
+  // and the plain-package server agree on both sides.
+  for (const file of ['netlify/server/index.js', 'server-dep/netlify/server/index.ts']) {
+    assert.ok(bySymbol(web, file, 'config', 'REVIEW'), `web: ${file} config REVIEW (no server-entry handling)`);
+    assert.ok(bySymbol(cli, file, 'config', 'KEEP'), `CLI: ${file} config KEEP`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined, `CLI: ${file} has no file finding (entry)`);
+  }
+  assert.ok(web.find((f) => f.file.endsWith('netlify/server/dead-helper.js') && f.category === 'file' && f.grade === 'SAFE'), 'web: dead server helper file SAFE');
+  assert.ok(cli.find((f) => f.file.endsWith('netlify/server/dead-helper.js') && f.category === 'file' && f.grade === 'SAFE'), 'CLI: dead server helper file SAFE');
+  assert.ok(bySymbol(web, 'plain/netlify/server/index.js', 'config', 'REVIEW'), 'web: plain server config REVIEW');
+  assert.ok(bySymbol(cli, 'plain/netlify/server/index.js', 'config', 'REVIEW'), 'CLI: plain server config REVIEW (not kept)');
 });
 
 // --- Batch 80: Astro image-service entrypoint is CLI-only ---

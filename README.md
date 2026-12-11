@@ -124,7 +124,7 @@ False-positive defences, in order: a real import/call graph built from entry poi
 
 ## Measured results
 
-Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, and every planted dead item is found at SAFE or REVIEW — except dead items inside framework-gated files, which the gate keeps by design (a live and a dead module in the same gated file cannot be told apart) — **0% SAFE false positives on the fixtures**, enforced by `npm test` (787 tests, 786 pass, 1 skipped).
+Fixtures in `fixtures/` plant dead items next to known live items. Every live symbol is never flagged SAFE, and every planted dead item is found at SAFE or REVIEW — except dead items inside framework-gated files, which the gate keeps by design (a live and a dead module in the same gated file cannot be told apart) — **0% SAFE false positives on the fixtures**, enforced by `npm test` (788 tests, 787 pass, 1 skipped).
 
 On real repos the SAFE count fell as the defences landed: umami went from 1,044 SAFE findings to 53, date-fns from 100 to 2, fastapi from 71 to 0. SAFE precision is hand-sampled per repo, not asserted from the count — the 38 umami SAFEs found in batch 3 were all verified true by hand.
 
