@@ -424,7 +424,7 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');
 });
 
-test('config-dir-entries: netlifyServerEntryFile finds index.ts/js/mjs only (batch 86)', () => {
+test('config-dir-entries: netlifyServerEntryFile finds index.ts/mts/js/mjs (batch 86, .mts batch 90)', () => {
   const fs = require('fs');
   const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-server-'));
@@ -434,9 +434,9 @@ test('config-dir-entries: netlifyServerEntryFile finds index.ts/js/mjs only (bat
     fs.writeFileSync(path.join(dir, 'netlify', 'server', 'helper.js'), 'export const x = 1;\n');
     assert.equal(netlifyServerEntryFile(dir), null, 'sibling helper only: null');
     fs.writeFileSync(path.join(dir, 'netlify', 'server', 'index.mts'), 'export const config = {};\n');
-    assert.equal(netlifyServerEntryFile(dir), null, 'index.mts: null (not a parsed extension, pre-existing gap)');
+    assert.equal(netlifyServerEntryFile(dir), path.join(dir, 'netlify', 'server', 'index.mts'), 'index.mts found (batch 90)');
     fs.writeFileSync(path.join(dir, 'netlify', 'server', 'index.js'), 'export const config = {};\n');
-    assert.equal(netlifyServerEntryFile(dir), path.join(dir, 'netlify', 'server', 'index.js'), 'index.js found');
+    assert.equal(netlifyServerEntryFile(dir), path.join(dir, 'netlify', 'server', 'index.mts'), 'index.mts wins over index.js (docs order)');
     fs.writeFileSync(path.join(dir, 'netlify', 'server', 'index.ts'), 'export const config = {};\n');
     assert.equal(netlifyServerEntryFile(dir), path.join(dir, 'netlify', 'server', 'index.ts'), 'index.ts wins over index.js (docs order)');
   } finally {

@@ -73,7 +73,7 @@ const CORROBORATED_FILE_SUFFIX = ' — coverage corroborates: 0% of its lines ra
 // `.e2e-spec.` is the NestJS / vitest end-to-end marker (each sample
 // runs `e2e/**/*.e2e-spec.ts` via its own vitest.config.e2e.mts): a
 // test entry point like `.spec.` / `.test.`, never a dead file.
-const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^/]+\.py$|conftest\.py$|(^|\/)test\.[jt]sx?$|Test\.java$)/;
+const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^/]+\.py$|conftest\.py$|(^|\/)test\.(?:[jt]sx?|mts|cts)$|Test\.java$)/;
 // A file literally named test.ts / test.tsx (date-fns) holds type-test
 // functions whose bodies ARE the assertions — the declarations are the
 // test, so the file is test code: KEEP at most, never SAFE.
@@ -82,7 +82,7 @@ const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^
 // type-test helpers, umami `src/test/test-utils.tsx`): KEEP at most,
 // never SAFE. Their declarations ARE the test.
 const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
-const CONFIG_FILE = /(\.config\.[jt]s|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
+const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
 
 // A function's own local that the file-level keep does NOT cover
 // (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,

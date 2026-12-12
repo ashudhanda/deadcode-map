@@ -62,7 +62,7 @@ function isWithinRoot(root, abs) {
 function resultParses(abs, origSrc, newSrc) {
   let check = null;
   const ext = path.extname(abs);
-  if (ext === '.ts' || ext === '.tsx') check = (s) => !hasJsSyntaxErrors(s, ext);
+  if (ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') check = (s) => !hasJsSyntaxErrors(s, ext);
   else if (ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.jsx') check = (s) => !hasJsSyntaxErrors(s, '.js');
   else if (ext === '.py') check = (s) => !hasPySyntaxErrors(s);
   else if (ext === '.java') check = (s) => !hasJavaSyntaxErrors(s);

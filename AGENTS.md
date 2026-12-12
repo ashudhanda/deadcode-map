@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1102 findings,
-54 SAFE / 773 REVIEW / 275 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1107 findings,
+54 SAFE / 777 REVIEW / 276 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -226,6 +226,21 @@ so it false-KEEPS the 6 flipped findings and the 4 guard controls
 the suppressed Java local (pinned in test/web-analyzer.test.js, not
 ported).
 
+Batch 90: the mts-cts fixture (`fixtures/mts-cts/`, a plain package:
+live `main.mts` entry, `vite.config.mts` config entry,
+`widget.test.mts` test entry, `helper.mts` via an extensionless
+import, `tool.cts` via `./tool.cjs`, the modules only they import,
+and a planted dead `dead.mts` / `dead.cts` pair) reports 5 findings
+standalone, 2 SAFE / 2 REVIEW / 1 KEEP. In the whole-repo scan it
+contributes exactly those 5 with identical grades (SAFE unchanged at
+54): the test file's string mentions change nothing, since the dead
+pair's symbols already grade REVIEW and its files stay SAFE. The
+sharp proofs are the live modules imported only from `.mts`/`.cts`
+files (`live-util.ts`, `only-from-cts.ts` — no finding; both file
+SAFE before this batch) and the `./tool.cjs` -> `tool.cts` resolver
+rewrite the fixture caught. The web analyzer does not parse
+`.mts`/`.cts`, so it false-SAFEs both live modules (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

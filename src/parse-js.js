@@ -24,7 +24,7 @@ const parsers = new Map();
 function parserFor(ext) {
   if (!parsers.has(ext)) {
     const p = new Parser();
-    if (ext === '.ts') p.setLanguage(TypeScript.typescript);
+    if (ext === '.ts' || ext === '.mts' || ext === '.cts') p.setLanguage(TypeScript.typescript);
     else if (ext === '.tsx') p.setLanguage(TypeScript.tsx);
     else p.setLanguage(JavaScript);
     parsers.set(ext, p);
@@ -414,7 +414,7 @@ function parseJsTs(filePath, src, ext) {
   // real syntax error: retry with the rewrite, and keep it only when
   // the re-parse is error-free. Files that parse clean the first time
   // never reach the rewrite, so their results are byte-identical.
-  if ((ext === '.ts' || ext === '.tsx') && hasErrorNodes(tree.rootNode)) {
+  if ((ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') && hasErrorNodes(tree.rootNode)) {
     const rewritten = rewriteImportTypeArgs(src);
     if (rewritten) {
       const retry = parseSource(parser, rewritten);

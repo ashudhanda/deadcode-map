@@ -1578,3 +1578,24 @@ test('batch81: known web gap — the CLI grades dead test imports and locals SAF
   assert.ok(bySymbol(web, 'src/mylib/fixtures.py', 'db', 'KEEP'), 'web: db KEEP (decorator)');
   assert.equal(bySymbol(cli, 'src/mylib/fixtures.py', 'db'), undefined, 'CLI: db no finding');
 });
+
+test('batch90 gap (web): .mts/.cts invisible on the web, live modules false-SAFE there', () => {
+  // Batch 90 is CLI-only: the web analyzer does not parse .mts/.cts,
+  // so on fixtures/mts-cts/ it false-SAFEs the two live modules only
+  // they import (live-util.ts, only-from-cts.ts) and sees neither
+  // planted dead file. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('mts-cts');
+  const cli = cliFindings('mts-cts');
+  assert.equal(web.length, 4, 'web: exactly the 4 false findings');
+  assert.equal(cli.length, 5, 'CLI: 5 findings');
+  assert.equal(web.filter((f) => /\.(mts|cts)$/.test(f.file)).length, 0, 'web: no finding names a .mts/.cts file');
+  for (const [file, symbol] of [['src/live-util.ts', null], ['src/only-from-cts.ts', null]]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} file false-SAFE`);
+    assert.equal(cli.find((f) => f.file === file), undefined, `CLI: ${file} live, no finding`);
+  }
+  for (const [file, symbol] of [['src/dead.mts', 'deadMts'], ['src/dead.cts', 'deadCts']]) {
+    assert.ok(bySymbol(cli, file, symbol, 'REVIEW'), `CLI: ${file} ${symbol} REVIEW`);
+    assert.equal(bySymbol(web, file, symbol), undefined, `web: ${file} ${symbol} invisible`);
+  }
+});

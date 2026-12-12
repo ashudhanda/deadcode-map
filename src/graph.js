@@ -18,7 +18,7 @@ const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
 const { toPosix } = require('./discover');
 
-const JS_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'];
+const JS_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs'];
 // `.pyi` is a Python source file too (batch 75): a type stub is
 // syntactically valid Python (PEP 561) and the only source a compiled
 // extension module ships, so it is parsed, string-indexed and resolved
@@ -90,6 +90,10 @@ function resolveFromBase(base, existingFiles) {
   if (base.endsWith('.js')) {
     for (const ext of ['.ts', '.tsx', '.d.ts', '.mts', '.cts']) candidates.push(base.slice(0, -3) + ext);
   }
+  // Same rewrite for the explicit-module extensions (batch 90):
+  // `./x.mjs` is x.mts on disk, `./x.cjs` is x.cts.
+  if (base.endsWith('.mjs')) candidates.push(base.slice(0, -4) + '.mts');
+  if (base.endsWith('.cjs')) candidates.push(base.slice(0, -4) + '.cts');
   for (const ext of [...JS_EXTS, ...GJS_EXTS, ...PY_EXTS]) candidates.push(base + ext);
   for (const ext of [...JS_EXTS, ...GJS_EXTS, ...PY_EXTS]) candidates.push(path.join(base, 'index' + ext));
   candidates.push(path.join(base, '__init__.py'));

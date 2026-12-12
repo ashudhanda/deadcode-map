@@ -27,7 +27,11 @@ const FIXTURE_DIRS = new Set(['fixtures', '__fixtures__']);
 
 const SKIP_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']);
 
-const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts']);
+// .mts / .cts are TypeScript's explicit ESM / CJS extensions (batch 90):
+// parsed with the TypeScript grammar like .ts. Before this they were
+// invisible — a live module imported only from a .mts file false-SAFEd
+// and a dead .mts file produced no finding at all.
+const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts']);
 const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.vue', '.xml', '.properties']);
 
 /** Normalize OS-specific path separators to POSIX forward slashes. */
@@ -273,7 +277,7 @@ function scriptEntries(manifestDir, pkg) {
         if (eq === -1) continue;
         token = token.slice(eq + 1);
       }
-      if (!token || !/\.(js|jsx|ts|tsx|mjs|cjs|py)$/.test(token)) continue;
+      if (!token || !/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py)$/.test(token)) continue;
       if (/^https?:\/\//.test(token)) continue;
       const p = path.resolve(manifestDir, token);
       if (fs.existsSync(p)) out.add(p);
@@ -287,13 +291,13 @@ function configFileEntries(configPath) {
   let text;
   try { text = fs.readFileSync(configPath, 'utf8'); } catch (_) { return out; }
   const dir = path.dirname(configPath);
-  for (const m of text.matchAll(/[\w./-]+\.(js|jsx|ts|tsx|mjs|cjs|py)\b/g)) {
+  for (const m of text.matchAll(/[\w./-]+\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py)\b/g)) {
     const p = path.resolve(dir, m[0]);
     if (fs.existsSync(p)) out.add(p);
   }
   for (const m of text.matchAll(/[A-Za-z_][\w]*(?:\.[\w]+)+/g)) {
     const dotted = m[0];
-    if (/\.(js|jsx|ts|tsx|mjs|cjs|py)$/.test(dotted)) continue;
+    if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py)$/.test(dotted)) continue;
     for (const ext of ['.py', '.js', '.ts']) {
       const p = path.resolve(dir, dotted.replace(/\./g, '/') + ext);
       if (fs.existsSync(p)) { out.add(p); break; }
@@ -310,15 +314,15 @@ const ENTRY_BASENAMES = new Set([
 const ENTRY_PATTERNS = [
   /(^|\/)examples\//,
   /(^|\/)(scripts|tools)\//,
-  /\.test\.[jt]sx?$/, /\.spec\.[jt]sx?$/, /\.test-d\.[jt]sx?$/, /\.e2e-spec\.[jt]sx?$/, /_test\.py$/, /test_[^/]+\.py$/,
+  /\.test\.(?:[jt]sx?|mts|cts)$/, /\.spec\.(?:[jt]sx?|mts|cts)$/, /\.test-d\.(?:[jt]sx?|mts|cts)$/, /\.e2e-spec\.(?:[jt]sx?|mts|cts)$/, /_test\.py$/, /test_[^/]+\.py$/,
   /Test\.java$/,
-  /\.stories\.[jt]sx?$/,
-  /\.config\.[jt]s$/, /\.config\.mjs$/, /\.config\.cjs$/,
+  /\.stories\.(?:[jt]sx?|mts|cts)$/,
+  /\.config\.[jt]s$/, /\.config\.mjs$/, /\.config\.cjs$/, /\.config\.mts$/, /\.config\.cts$/,
   /\/migrations\//, /\/seeds?\//,
   // Worker entry scripts (Node worker_threads / Web Workers): loaded by
   // the runtime via a string path (new Worker('...')), never imported,
   // so without this they read as dead files with only a string mention.
-  /-worker\.[jt]sx?$/, /\.worker\.[jt]sx?$/,
+  /-worker\.(?:[jt]sx?|mts|cts)$/, /\.worker\.(?:[jt]sx?|mts|cts)$/,
   /setup\.py$/, /conftest\.py$/, /\/__init__\.py$/,
   /webpack\.config\./, /vite\.config\./, /rollup\.config\./,
   /tailwind\.config\./, /jest\.config\./, /babel\.config\./,
@@ -820,12 +824,11 @@ function netlifyEdgeFunctionsDir(text) {
 // default export plus the exported `config` object
 // (docs.netlify.com/build/server/get-started/; Knip's netlify
 // plugin carries the same SERVER_ENTRY). Returns the existing
-// entry file under `dir`, or null. Only the extensions CODE_EXTS
-// parses are tried: an index.mts server is invisible today, the
-// same pre-existing .mts gap batches 80/85 recorded. A sibling
+// entry file under `dir`, or null. .mts joined CODE_EXTS in
+// batch 90, so the documented index.mts server is covered too. A sibling
 // helper (netlify/server/helper.js) is NOT an entry — only the
 // index file is loaded by path; helpers live via its imports.
-const NETLIFY_SERVER_ENTRY_EXTS = ['.ts', '.js', '.mjs'];
+const NETLIFY_SERVER_ENTRY_EXTS = ['.ts', '.mts', '.js', '.mjs'];
 function netlifyServerEntryFile(dir) {
   for (const ext of NETLIFY_SERVER_ENTRY_EXTS) {
     const candidate = path.join(dir, 'netlify', 'server', `index${ext}`);
@@ -1254,11 +1257,8 @@ function astroEntrypointValues(file, text) {
 // Resolve an Astro entrypoint value to an existing code file, or
 // null. The literal path first; an extensionless value tries the
 // JS/TS extensions in the import resolver's order (graph.js
-// JS_EXTS). A .mts / .cts target resolves to nothing: those
-// extensions are not parsed code extensions today (CODE_EXTS), so
-// the file is invisible to the tool either way and registering it
-// would change nothing — that gap is pre-existing, not this batch.
-const ASTRO_ENTRYPOINT_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'];
+// JS_EXTS, including .mts / .cts since batch 90).
+const ASTRO_ENTRYPOINT_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs'];
 function resolveAstroEntrypoint(dir, value) {
   const literal = path.resolve(dir, value);
   if (fs.existsSync(literal) && fs.statSync(literal).isFile() && isCodeFile(literal)) return literal;

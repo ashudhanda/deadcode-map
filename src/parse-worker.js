@@ -15,7 +15,7 @@ const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
 const { serializeParsed, computeContentHash } = require('./cache');
 
-const JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
+const JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs']);
 const GJS_EXTS = new Set(['.gjs', '.gts']);
 
 function parseOne(file) {
