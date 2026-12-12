@@ -1,0 +1,26 @@
+name: CI
+# comment-only.ts is mentioned in this YAML comment only
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      ONLY_FILE: env-only.ts
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run name-only.ts checks
+        run: npx tsx plain-live.ts
+      - run: python ci/check.py
+      - name: App tool
+        run: node tool.ts
+        working-directory: packages/app
+      - name: Block scalar
+        run: |
+          # comment-only.ts in a shell comment
+          echo "echo-only.ts is only echoed"
+          cd sub && node inner.js
+          node $GITHUB_WORKSPACE/ci/ws.js
+      - name: With input only
+        uses: some/action@v1
+        with:
+          script: with-only.ts

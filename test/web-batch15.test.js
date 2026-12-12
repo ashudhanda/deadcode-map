@@ -1639,3 +1639,34 @@ test('batch92 gap (web): variant-after config names false-SAFE on the web', () =
     assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
   }
 });
+
+test('batch93 gap (web): workflow run-step entries are CLI-only', () => {
+  // Batch 93 is CLI-only: the web analyzer does not parse GitHub
+  // Actions workflows, so on fixtures/workflow-entries/ every live
+  // CI-executed file still reads file REVIEW there (the workflow
+  // names it as a string) while the CLI registers it as an entry
+  // and reports nothing. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('workflow-entries');
+  const cli = cliFindings('workflow-entries');
+  assert.equal(web.length, 35, 'web: exactly 35 findings');
+  assert.equal(cli.length, 21, 'CLI: 21 findings');
+  for (const file of [
+    'plain-live.ts', 'ci/check.py',
+    'defaults-app/wf-tool.ts', 'job-app/job-tool.ts', 'sub/inner.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'), `web: ${file} file REVIEW (no workflow reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
+      `CLI: ${file} live entry, no file finding`);
+  }
+  // The precision controls agree in both analyzers (symbol grade;
+  // the web's string net reads their files REVIEW).
+  for (const [file, symbol] of [
+    ['comment-only.ts', 'commentonly'],
+    ['other/tool.ts', 'otherTool'],
+    ['dead.ts', 'dead'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+});

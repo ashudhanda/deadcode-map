@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1138 findings,
-54 SAFE / 785 REVIEW / 299 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1174 findings,
+54 SAFE / 821 REVIEW / 299 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -269,6 +269,25 @@ cascades SAFE) and the near-miss controls staying SAFE standalone.
 The web analyzer has no variant-after pattern, so it false-SAFEs the
 variant configs' symbols (pinned in test/web-batch15.test.js, not
 ported).
+Batch 93: the workflow-entries fixture (`fixtures/workflow-entries/`,
+a repo whose `.github/workflows/ci.yml` + `extra.yaml` run plain
+scripts by path — inline, dash-line, quoted, folded and block-scalar
+`run:` values, step/job/workflow `working-directory` defaults, a
+`cd` inside the script, `$GITHUB_WORKSPACE`, `python -m`, an
+extensionless Node path and a `--loader=` flag value — plus controls
+named only in a comment, echo, env value, `with:` input or step
+name, same-named files outside the working directory, an expression
+working directory, and a nested `.github/workflows` copy) reports
+21 findings standalone, 20 SAFE / 1 REVIEW / 0 KEEP. In the
+whole-repo scan it contributes 36 REVIEW with SAFE unchanged at 54:
+the fixture's workflows are not at the repo root, so no entry
+registers there and every live file reads REVIEW through the test
+file's string mentions. The sharp proofs are the CI-only scripts and
+the utils only they import (no finding standalone; the plain script
+and its util graded file+symbol SAFE before this batch) and the
+dead export inside a live entry file still surfacing SAFE. The web
+analyzer does not parse workflows, so its live files read file
+REVIEW (pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

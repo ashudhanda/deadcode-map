@@ -1,0 +1,43 @@
+name: Extra
+on: [push]
+defaults:
+  run:
+    working-directory: defaults-app
+jobs:
+  wf-default:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node wf-tool.ts
+  job-default:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: job-app
+    steps:
+      - run: node job-tool.ts
+      - run: python -m ci.mod
+        working-directory: .
+      - run: node ci/extless
+        working-directory: .
+      - run: node --loader=ci/flag-loader.js plain-live.ts
+        working-directory: .
+      - name: Folded
+        working-directory: .
+        run: >
+          node ci/folded.js
+          --flag
+      - run: "node ci/quoted.js"
+        working-directory: .
+      - run: node ci/dash.js
+        working-directory: .
+      - name: Echo then run
+        working-directory: .
+        run: |
+          echo "starting"
+          printf 'ci/echo-only.js\n'
+          node ci/after-echo.js
+          cd sub && node inner.js
+          cd .. && node ci/back.js
+      - name: Expression working directory
+        working-directory: ${{ matrix.dir }}
+        run: node expr-tool.ts

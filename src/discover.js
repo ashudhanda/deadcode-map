@@ -286,6 +286,285 @@ function scriptEntries(manifestDir, pkg) {
   return out;
 }
 
+/**
+ * GitHub Actions workflow entries (batch 93): a file a workflow `run:`
+ * step executes is an entry point, exactly like a package.json script
+ * target — CI invokes it by path, nothing imports it. Measured before
+ * this batch: a plain script run only from CI (`npx tsx plain-live.ts`)
+ * graded file SAFE and its imported util cascaded file+symbol SAFE,
+ * while path-shaped references (`python ci/check.py`) only reached
+ * REVIEW through the string-mention net. Knip's GitHub Actions plugin
+ * parses workflow run scripts the same way.
+ *
+ * Only `run:` values count — a filename in a step `name:`, an `env:`
+ * value, a `with:` input or a YAML comment registers nothing, and
+ * inside a run script an `echo`/`printf` segment or a shell comment
+ * registers nothing either. Tokens resolve as paths from the step's
+ * effective working directory (step `working-directory:`, else the
+ * job's `defaults.run.working-directory`, else the workflow's, else
+ * the repo root; a `cd` inside the script moves it for the segments
+ * after it) — never by basename search, so a same-named file in
+ * another directory is not kept by a bare token (the batch-31
+ * hazard). `$GITHUB_WORKSPACE/...` and `${{ github.workspace }}/...`
+ * resolve from the repo root. A working directory or token carrying
+ * any other expression/variable is skipped, not guessed.
+ *
+ * The YAML reading is a line/indentation scan for the three shapes
+ * that matter (defaults, jobs, steps) — no YAML dependency, the same
+ * approach as the TOML readers below. Block scalars (`run: |` / `>`)
+ * and step keys in any order are handled; anchors, flow mappings and
+ * composite-action files are not (recorded limits).
+ */
+function stripYamlScalar(value) {
+  let v = String(value || '').trim();
+  if (!v) return '';
+  if ((v.startsWith('"') && v.endsWith('"') && v.length >= 2)
+    || (v.startsWith("'") && v.endsWith("'") && v.length >= 2)) {
+    const quote = v[0];
+    v = v.slice(1, -1);
+    if (quote === "'") v = v.replace(/''/g, "'");
+    else v = v.replace(/\\(.)/g, '$1');
+    return v;
+  }
+  const comment = v.indexOf(' #');
+  if (comment !== -1) v = v.slice(0, comment).trim();
+  return v;
+}
+
+function parseWorkflowSteps(text) {
+  const lines = String(text || '').split('\n');
+  const steps = [];
+  let workflowWd = '';
+  let inJobs = false;
+  let jobIndent = -1;
+  let jobChildIndent = -1;
+  let currentJob = null;
+  let stepsIndent = -1;
+  let stepDashIndent = -1;
+  let stepKeyIndent = -1;
+  let currentStep = null;
+  // defaults.run.working-directory, workflow-level or job-level:
+  // { level, indent, runIndent } while inside a defaults block.
+  let defaults = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(/\r$/, '');
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+    let content = raw.trim();
+    let effectiveIndent = indent;
+    let isDash = false;
+    if (content === '-' || content.startsWith('- ')) {
+      isDash = true;
+      const afterDash = content.slice(1);
+      effectiveIndent = indent + 1 + (afterDash.length - afterDash.trimStart().length);
+      content = afterDash.trim();
+      if (!content) {
+        // A bare dash starts a step only inside a steps list.
+        if (stepsIndent !== -1 && (stepDashIndent === -1 || indent === stepDashIndent)) {
+          stepDashIndent = indent;
+          stepKeyIndent = indent + 2;
+          currentStep = { run: '', wd: '', job: currentJob };
+          steps.push(currentStep);
+        }
+        continue;
+      }
+    }
+    const keyMatch = content.match(/^([A-Za-z0-9_-]+|"[^"]+"|'[^']+')\s*:(?:\s+(.*))?$/);
+    if (!keyMatch) continue;
+    const key = stripYamlScalar(keyMatch[1]);
+    const value = keyMatch[2] === undefined ? '' : keyMatch[2].trim();
+
+    // A block scalar value: consume the indented lines that follow.
+    // Only `run:` needs the text; other block scalars are skipped the
+    // same way so their lines are never read as YAML keys.
+    let scalar = value;
+    if (/^[|>][+-]?\d?\s*(#.*)?$/.test(value)) {
+      const folded = value.startsWith('>');
+      const block = [];
+      let blockIndent = -1;
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const blockRaw = lines[j].replace(/\r$/, '');
+        if (!blockRaw.trim()) { block.push(''); continue; }
+        const blockLineIndent = blockRaw.length - blockRaw.trimStart().length;
+        if (blockLineIndent <= effectiveIndent) break;
+        if (blockIndent === -1) blockIndent = blockLineIndent;
+        block.push(blockRaw.slice(Math.min(blockIndent, blockLineIndent)));
+      }
+      while (block.length && block[block.length - 1] === '') block.pop();
+      scalar = folded ? block.join(' ') : block.join('\n');
+      i = j - 1;
+    }
+
+    if (indent === 0 && !isDash) {
+      inJobs = key === 'jobs';
+      jobIndent = -1;
+      jobChildIndent = -1;
+      currentJob = null;
+      stepsIndent = -1;
+      currentStep = null;
+      defaults = key === 'defaults' ? { level: 'workflow', indent: 0, runIndent: -1 } : null;
+      continue;
+    }
+
+    if (defaults && indent <= defaults.indent) defaults = null;
+    if (defaults) {
+      if (key === 'run' && !value) defaults.runIndent = indent;
+      else if (key === 'working-directory' && defaults.runIndent !== -1 && indent > defaults.runIndent) {
+        if (defaults.level === 'workflow') workflowWd = stripYamlScalar(scalar);
+        else if (currentJob) currentJob.wd = stripYamlScalar(scalar);
+      }
+      continue;
+    }
+
+    if (!inJobs) continue;
+    if (jobIndent === -1) jobIndent = indent;
+    if (indent === jobIndent && !isDash) {
+      currentJob = { wd: '' };
+      jobChildIndent = -1;
+      stepsIndent = -1;
+      currentStep = null;
+      continue;
+    }
+    if (!currentJob || indent < jobIndent) continue;
+    if (jobChildIndent === -1 && indent > jobIndent) jobChildIndent = indent;
+
+    if (stepsIndent !== -1) {
+      if (isDash && (stepDashIndent === -1 || indent === stepDashIndent)) {
+        stepDashIndent = indent;
+        stepKeyIndent = effectiveIndent;
+        currentStep = { run: '', wd: '', job: currentJob };
+        steps.push(currentStep);
+        // The dash line's own key is a step key (`- run: node x.js`).
+        if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
+        else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        continue;
+      } else if (!isDash && indent <= stepsIndent) {
+        stepsIndent = -1;
+        currentStep = null;
+        // Fall through: a job-level key after the steps list.
+      } else if (currentStep && !isDash && indent === stepKeyIndent) {
+        if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
+        else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        continue;
+      } else {
+        // Nested step content (with:, env:, ...) or a list inside a
+        // step: never a run step of its own.
+        continue;
+      }
+    }
+
+    if (indent === jobChildIndent && !isDash) {
+      if (key === 'steps' && !value) {
+        stepsIndent = indent;
+        stepDashIndent = -1;
+        stepKeyIndent = -1;
+        currentStep = null;
+      } else if (key === 'defaults' && !value) {
+        defaults = { level: 'job', indent, runIndent: -1 };
+      }
+    }
+  }
+  // Job defaults may be declared after the steps list; settle each
+  // step's job working directory from its job once parsing is done.
+  for (const step of steps) {
+    step.jobWd = step.job ? step.job.wd : '';
+    delete step.job;
+  }
+  return { steps, workflowWd };
+}
+
+function workflowEntries(root, text) {
+  const out = new Set();
+  const { steps, workflowWd } = parseWorkflowSteps(text);
+  const resolveToken = (cwd, token) => {
+    let t = token;
+    let base = cwd;
+    const workspacePrefix = t.match(/^(?:\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$\{\{\s*github\.workspace\s*\}\}|\$PWD)\/(.*)$/);
+    if (workspacePrefix) {
+      base = t.startsWith('$PWD') ? cwd : root;
+      t = workspacePrefix[1];
+    }
+    if (!t || t.includes('$') || t.includes('${{')) return null;
+    if (/^https?:\/\//.test(t)) return null;
+    return path.resolve(base, t);
+  };
+  for (const step of steps) {
+    if (!step.run) continue;
+    const wdRaw = step.wd || step.jobWd || workflowWd;
+    let cwd = root;
+    if (wdRaw) {
+      // An expression or absolute runner path names a directory this
+      // checkout cannot see; guessing the root instead would keep
+      // same-named files the step never touches.
+      if (wdRaw.includes('$') || path.isAbsolute(wdRaw)) continue;
+      cwd = path.resolve(root, wdRaw);
+    }
+    for (const line of step.run.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      // Strip a trailing shell comment (a ` #` outside the command).
+      const code = line.replace(/\s#.*$/, '');
+      for (const segment of code.split(/&&|\|\||[;|&]/)) {
+        // Output redirections name files the command writes, not
+        // files it runs.
+        const cleaned = segment.replace(/(^|\s)\d*>>?\s*\S+/g, ' ');
+        const words = cleaned.split(/[\s'"]+/).filter(Boolean);
+        if (!words.length) continue;
+        let firstIdx = 0;
+        while (firstIdx < words.length
+          && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[firstIdx])
+            || ['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '('].includes(words[firstIdx]))) {
+          firstIdx++;
+        }
+        const first = firstIdx < words.length ? path.basename(words[firstIdx].replace(/^\(+/, '')) : '';
+        if (first === 'echo' || first === 'printf') continue;
+        if (first === 'cd' || first === 'pushd') {
+          const target = words[firstIdx + 1];
+          if (target && target !== '-') {
+            const resolved = resolveToken(cwd, target.replace(/[()]+$/, ''));
+            if (resolved) cwd = resolved;
+          }
+          continue;
+        }
+        // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
+        // via pkg/__init__.py's package) without naming the file.
+        for (let w = 0; w + 1 < words.length; w++) {
+          if (words[w] === '-m' && /^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$/.test(words[w + 1])) {
+            const modPath = words[w + 1].replace(/\./g, '/');
+            for (const candidate of [`${modPath}.py`, `${modPath}/__main__.py`, `${modPath}/__init__.py`]) {
+              const p = path.resolve(cwd, candidate);
+              if (fs.existsSync(p) && fs.statSync(p).isFile()) { out.add(p); break; }
+            }
+          }
+        }
+        for (let token of words) {
+          token = token.replace(/^\$\(/, '').replace(/^`+/, '').replace(/^[({]+/, '').replace(/[)}`,:]+$/, '');
+          if (token.startsWith('--')) {
+            const eq = token.indexOf('=');
+            if (eq === -1) continue;
+            token = token.slice(eq + 1).replace(/^[({]+/, '').replace(/[)}`,:]+$/, '');
+          }
+          if (!token) continue;
+          if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java)$/.test(token)) {
+            const p = resolveToken(cwd, token);
+            if (p && fs.existsSync(p) && fs.statSync(p).isFile()) out.add(p);
+          } else if (token.includes('/') && !token.includes('$') && !path.extname(token)) {
+            // Extensionless script path (`node ci/check`): Node
+            // resolves the extension itself.
+            for (const ext of ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts']) {
+              const p = resolveToken(cwd, token + ext);
+              if (p && fs.existsSync(p) && fs.statSync(p).isFile()) { out.add(p); break; }
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function configFileEntries(configPath) {
   const out = new Set();
   let text;
@@ -503,7 +782,7 @@ const EMBER_ADDON_DIR_PATTERN = /(^|\/)addon\//;
 const EMBER_ADDON_TEST_SUPPORT_PATTERN = /(^|\/)addon-test-support\//;
 
 function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon, configEntryReason) {
-  if (pkgEntries.has(abs)) return { entry: true, reason: 'package.json entry point' };
+  if (pkgEntries.has(abs)) return { entry: true, reason: pkgEntries.get(abs) };
   const posixRel = toPosix(rel);
   const base = path.basename(abs, path.extname(abs)).toLowerCase();
   if (ENTRY_BASENAMES.has(base)) return { entry: true, reason: `entry basename "${base}"` };
@@ -1368,7 +1647,10 @@ function discover(root, opts) {
   // poetry packages ... from, setup.cfg package_dir). graph.js tries
   // each as an import root for that package only.
   const pyPackageDirs = new Map();
-  const pkgEntries = new Set();
+  // Entry files named by a manifest or a workflow, path -> reason.
+  // The reason is carried so a workflow entry does not read as a
+  // package.json entry in the finding evidence.
+  const pkgEntries = new Map();
   // Next.js detection for the route-directory entry rule and the
   // next.json pack gate (batch 54 — same rule in both places: a
   // `next` entry in a package.json dependency block, or a
@@ -1438,8 +1720,10 @@ function discover(root, opts) {
     if (base === 'package.json') {
       const manifest = readJson(f);
       if (!manifest) continue;
-      for (const p of packageJsonEntries(dir, manifest)) pkgEntries.add(p);
-      for (const p of scriptEntries(dir, manifest)) pkgEntries.add(p);
+      for (const p of packageJsonEntries(dir, manifest)) pkgEntries.set(p, 'package.json entry point');
+      for (const p of scriptEntries(dir, manifest)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -1596,8 +1880,21 @@ function discover(root, opts) {
           });
         }
       }
+    } else if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // GitHub Actions workflow entries (batch 93): files a `run:`
+      // step executes are entry points — CI invokes them by path and
+      // nothing imports them, so without this a CI-only script grades
+      // file SAFE and its imported util cascades. Only the repo-root
+      // .github/workflows directory counts: that is the only place
+      // GitHub reads workflows from, so a nested copy (a fixture, a
+      // vendored example) registers nothing. See workflowEntries.
+      for (const p of workflowEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitHub Actions workflow run step');
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
-      for (const p of configFileEntries(f)) pkgEntries.add(p);
+      for (const p of configFileEntries(f)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
+      }
     }
   }
   // Netlify Server + included files, settled after the walk
@@ -1843,4 +2140,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, astroEntrypointValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps };
