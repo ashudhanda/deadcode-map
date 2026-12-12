@@ -152,6 +152,22 @@
  * still shipping with a config-less function) and a plain
  * with-config control; exact set 68 findings, 31 SAFE / 5 REVIEW
  * / 32 KEEP.
+ *
+ * Batch 91: Drizzle config variants + glob schema. Measured first
+ * (hidden_files/drizzle-config-measure-2026-12-12/): at batch-90
+ * HEAD, 16 findings, 8 SAFE, 6 of them false — the live schema
+ * file graded SAFE under drizzle.config.mjs / .mts / .cjs, under
+ * the docs' multiple-config shape drizzle-dev.config.ts, and
+ * under glob-valued schemas (a schema-dir star glob and a
+ * recursive star-star schema glob); the plain package and the non-matching
+ * helper correctly stayed SAFE. The fix widens the config name
+ * set in discover.js and the drizzle.json gate to the same set,
+ * and registers every code file a glob schema matches as an
+ * exact-file entry (the docs call `schema` a glob based path).
+ * The fixture gains drizzle-mjs/, drizzle-dev/ and drizzle-glob/
+ * packages (the glob package's plain-helper.ts is the precision
+ * control: it matches neither glob and stays SAFE); exact set
+ * 74 findings, 33 SAFE / 5 REVIEW / 36 KEEP.
  */
 
 const test = require('node:test');
@@ -306,10 +322,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 68, 'fixture: 68 findings');
+  assert.equal(findings.length, 74, 'fixture: 74 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 31, REVIEW: 5, KEEP: 32 }, 'fixture: 31 SAFE / 5 REVIEW / 32 KEEP');
+  assert.deepEqual(counts, { SAFE: 33, REVIEW: 5, KEEP: 36 }, 'fixture: 33 SAFE / 5 REVIEW / 36 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -337,6 +353,10 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['fn-config/fn-content/live.js', 'fnLiveData'],
     ['fn-config/fetch-data/fetch.js', 'fnFetchData'],
     ['fn-config/toml-global/global.js', 'fnGlobalData'],
+    ['drizzle-mjs/src/schema/mjs-users.ts', 'mjsUsers'],
+    ['drizzle-dev/src/schema/dev-users.ts', 'devUsers'],
+    ['drizzle-glob/src/schema/glob-users.ts', 'globUsers'],
+    ['drizzle-glob/src/db/orders.schema.ts', 'globOrders'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
@@ -418,6 +438,10 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'fn-config/toml-api/api-only.js', 'fnApiOnlyData', 'SAFE'), 'overridden per-function toml file: symbol SAFE');
   assert.ok(byFile(findings, 'plain/fn-content/plain-content.js', 'SAFE'), 'plain fn-config layout: file SAFE');
   assert.ok(bySymbol(findings, 'plain/fn-content/plain-content.js', 'plainFnData', 'SAFE'), 'plain fn-config layout: symbol SAFE');
+  // Drizzle glob precision control (batch 91): a file matching
+  // neither schema glob is ordinary code and surfaces SAFE.
+  assert.ok(byFile(findings, 'drizzle-glob/src/db/plain-helper.ts', 'SAFE'), 'non-matching drizzle-glob helper: file SAFE');
+  assert.ok(bySymbol(findings, 'drizzle-glob/src/db/plain-helper.ts', 'globHelper', 'SAFE'), 'non-matching drizzle-glob helper: symbol SAFE');
   assert.ok(bySymbol(findings, 'plain/netlify/functions/with-config.js', 'handler', 'SAFE'), 'plain with-config function: handler SAFE (no netlify.toml)');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');

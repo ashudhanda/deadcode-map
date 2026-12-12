@@ -984,13 +984,15 @@ function isNetlifyNestedEntry(abs, dir) {
 }
 
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
-// index.ts): the `schema` key of drizzle.config.ts / .js / .json —
-// one path or a list of paths. Returns the raw values; the caller
-// keeps only the ones that resolve to an existing directory (a
-// file-valued schema is already a file path and is kept by the
-// string mention, so it registers nothing). A variable, import or
-// glob is not a literal and yields nothing — the file then grades
-// normally, never as an entry.
+// index.ts): the `schema` key of a drizzle config — one path or a
+// list of paths. Returns the raw values; the caller keeps the ones
+// that resolve to an existing directory, and registers the code
+// files a glob value matches (batch 91: the docs call `schema` a
+// "glob based path to drizzle schema file(s) or folder(s)"). A
+// plain file-valued schema is already a file path and is kept by
+// the string mention, so it registers nothing. A variable or
+// import is not a literal and yields nothing — the file then
+// grades normally, never as an entry.
 function drizzleSchemaValues(file, text) {
   const out = [];
   if (!text) return out;
@@ -1520,21 +1522,43 @@ function discover(root, opts) {
         recursive: true,
         reason: 'Cloudflare Pages functions/ directory (wrangler.toml present)',
       });
-    } else if (/^drizzle\.config\.(ts|js|json)$/.test(base)) {
+    } else if (/^drizzle(?:-[^./]+)?\.config\.(?:ts|js|mjs|cjs|mts|cts|json)$/.test(base)) {
       // Drizzle schema files (batch 79): a directory-valued schema
       // is an entry dir (drizzle-kit reads the files directly inside
       // it); a file-valued schema registers nothing — it is a file
       // path and is kept by the string mention instead. A schema
       // that resolves to nothing (typo, generated dir) registers
-      // nothing either.
+      // nothing either. Batch 91: the config name set is wider
+      // than drizzle.config.ts/.js/.json — a real project carries
+      // drizzle.config.mjs (MakerKit) and the docs' multiple-config
+      // shape is drizzle-dev.config.ts / drizzle-prod.config.ts
+      // passed via --config — and a glob-valued schema
+      // ('./src/schema/*.ts', './src/**/*.schema.ts') registers
+      // every code file it matches as an exact-file entry, since
+      // the glob string mentions no single file path. Measured
+      // first: all six shapes left the live schema file SAFE.
       for (const value of drizzleSchemaValues(f, readText(f))) {
+        if (/[*?{]/.test(value)) {
+          const pattern = value.replace(/^\.\//, '');
+          for (const codeFile of codeFiles) {
+            const rel = toPosix(path.relative(dir, codeFile));
+            if (!rel || !netlifyGlobMatch(pattern, rel)) continue;
+            if (configEntryFiles.some((e) => e.file === codeFile)) continue;
+            configEntryFiles.push({
+              kind: 'drizzle',
+              file: codeFile,
+              reason: `Drizzle schema file (${base}: schema = "${value}")`,
+            });
+          }
+          continue;
+        }
         const dirAbs = path.resolve(dir, value);
         if (fs.existsSync(dirAbs) && fs.statSync(dirAbs).isDirectory()) {
           configEntryDirs.push({
             kind: 'drizzle',
             dir: dirAbs,
             recursive: false,
-            reason: `Drizzle schema directory (drizzle.config: schema = "${value}")`,
+            reason: `Drizzle schema directory (${base}: schema = "${value}")`,
           });
         }
       }

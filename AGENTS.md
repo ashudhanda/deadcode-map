@@ -241,6 +241,19 @@ SAFE before this batch) and the `./tool.cjs` -> `tool.cts` resolver
 rewrite the fixture caught. The web analyzer does not parse
 `.mts`/`.cts`, so it false-SAFEs both live modules (pinned in
 test/web-batch15.test.js, not ported).
+Batch 91: the config-dir-entries fixture gains drizzle-mjs/,
+drizzle-dev/ and drizzle-glob/ packages (a drizzle.config.mjs and
+a drizzle-dev.config.ts naming a schema directory, and a
+drizzle.config.ts with glob-valued schemas plus a non-matching
+helper control). The fixture reports 74 findings standalone,
+33 SAFE / 5 REVIEW / 36 KEEP; in the whole-repo scan it contributes
++2 REVIEW / +4 KEEP with SAFE unchanged at 54 (the helper's 2
+standalone SAFEs read REVIEW for the documented string-mention
+reason). The sharp proofs are the live schema symbols KEEP under
+config names and glob schemas that graded file SAFE before this
+batch, and the non-matching helper staying SAFE standalone. The
+web analyzer reads no drizzle config, so it false-SAFEs the live
+schema files (pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -1344,10 +1344,14 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // reads no function config either, so the live fn-included files
   // false-SAFE there and the overridden per-function toml file
   // reads as kept; the negated and plain controls agree SAFE.
+  // Batch 91 adds the Drizzle config-variant + glob-schema shapes
+  // (drizzle-mjs/, drizzle-dev/, drizzle-glob/): web 103, CLI 74.
+  // The web reads no drizzle config at all, so the live schema
+  // files false-SAFE there; the non-matching helper agrees SAFE.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 93, 'web: 93 findings on the fixture');
-  assert.equal(cli.length, 68, 'CLI: 68 findings on the fixture');
+  assert.equal(web.length, 103, 'web: 103 findings on the fixture');
+  assert.equal(cli.length, 74, 'CLI: 74 findings on the fixture');
   // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],
