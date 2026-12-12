@@ -1,0 +1,1 @@
+{"name": "script-variant", "private": true, "scripts": {"test:cov": "vitest run --config vitest.config.coverage.ts", "e2e": "playwright test --config=playwright.config.ci.ts"}}

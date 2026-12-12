@@ -318,6 +318,19 @@ const ENTRY_PATTERNS = [
   /Test\.java$/,
   /\.stories\.(?:[jt]sx?|mts|cts)$/,
   /\.config\.[jt]s$/, /\.config\.mjs$/, /\.config\.cjs$/, /\.config\.mts$/, /\.config\.cts$/,
+  // Variant-after config names (batch 92): `vitest.config.coverage.ts`,
+  // `playwright.config.ci.ts`, `mytool.config.prod.ts` — the variant
+  // segment sits between `.config` and the extension. Vitest documents
+  // both this shape and the variant-before one (`vitest.unit.config.ts`,
+  // already covered above); before this pattern the same file graded
+  // KEEP or file SAFE purely by rename, and a CI-only variant config
+  // (no package.json script naming it) false-SAFEd with its imported
+  // util cascading. Generic on purpose, like `*.config.ts` itself: a
+  // known-tool prefix list would leave every other tool's variant
+  // config false-SAFE. Accepted trade-off, same as canonical configs:
+  // `src/foo.config.helper.ts` also matches, and a dead local/export
+  // inside a variant config is hidden.
+  /\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$/,
   /\/migrations\//, /\/seeds?\//,
   // Worker entry scripts (Node worker_threads / Web Workers): loaded by
   // the runtime via a string path (new Worker('...')), never imported,

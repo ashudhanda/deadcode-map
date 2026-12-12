@@ -1603,3 +1603,39 @@ test('batch90 gap (web): .mts/.cts invisible on the web, live modules false-SAFE
     assert.equal(bySymbol(web, file, symbol), undefined, `web: ${file} ${symbol} invisible`);
   }
 });
+
+test('batch92 gap (web): variant-after config names false-SAFE on the web', () => {
+  // Batch 92 is CLI-only: the web analyzer's CONFIG_FILE and entry
+  // patterns still require the extension right after `.config`, so on
+  // fixtures/config-variant/ the variant-after configs' symbols grade
+  // SAFE there (and the `.mts` variant is invisible, cascading its
+  // util SAFE) while the CLI keeps them all. Pinned, not ported —
+  // web work is deprioritized (1 Dec 2026).
+  const web = webFindings('config-variant');
+  const cli = cliFindings('config-variant');
+  assert.equal(web.length, 23, 'web: exactly 23 findings');
+  assert.equal(cli.length, 25, 'CLI: 25 findings');
+  for (const file of [
+    'script-variant/vitest.config.coverage.ts',
+    'script-variant/playwright.config.ci.ts',
+    'generic/mytool.config.prod.ts',
+  ]) {
+    for (const symbol of ['localHelper', 'exportedHelper']) {
+      assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} false-SAFE`);
+      assert.ok(bySymbol(cli, file, symbol, 'KEEP'), `CLI: ${file} ${symbol} KEEP`);
+    }
+  }
+  assert.ok(bySymbol(web, 'noscript/orphanUtil.ts', 'orphanUtil', 'SAFE'),
+    'web: orphanUtil false-SAFE (.mts config invisible)');
+  assert.equal(cli.find((f) => f.file === 'noscript/orphanUtil.ts'), undefined,
+    'CLI: orphanUtil live, no finding');
+  // The precision controls agree in both analyzers.
+  for (const [file, symbol] of [
+    ['generic/src/plain-dead.ts', 'plainDead'],
+    ['generic/src/config-helper.ts', 'configHelperNearMiss'],
+    ['generic/src/myconfig.prod.ts', 'myconfigProd'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+});

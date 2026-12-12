@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1107 findings,
-54 SAFE / 777 REVIEW / 276 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1138 findings,
+54 SAFE / 785 REVIEW / 299 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -254,6 +254,21 @@ config names and glob schemas that graded file SAFE before this
 batch, and the non-matching helper staying SAFE standalone. The
 web analyzer reads no drizzle config, so it false-SAFEs the live
 schema files (pinned in test/web-batch15.test.js, not ported).
+Batch 92: the config-variant fixture (`fixtures/config-variant/`,
+script-referenced variant-after configs, canonical + variant-before
+controls, a CI-only `.mts` variant, a generic-tool variant, the
+`foo.config.helper.ts` generic-pattern trade-off pin, and near-miss
+controls with no `.config.` segment) reports 25 findings standalone,
+6 SAFE / 0 REVIEW / 19 KEEP. In the whole-repo scan it contributes
+exactly those 25 as 6 REVIEW / 19 KEEP with SAFE unchanged at 54: the
+6 standalone SAFEs read REVIEW for the documented string-mention
+reason (test/config-variant.test.js names them). The sharp proofs are
+the variant-after configs grading identically to canonical ones (no
+file finding, symbols KEEP — the CI-only config's util no longer
+cascades SAFE) and the near-miss controls staying SAFE standalone.
+The web analyzer has no variant-after pattern, so it false-SAFEs the
+variant configs' symbols (pinned in test/web-batch15.test.js, not
+ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

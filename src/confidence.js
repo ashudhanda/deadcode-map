@@ -82,7 +82,11 @@ const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^
 // type-test helpers, umami `src/test/test-utils.tsx`): KEEP at most,
 // never SAFE. Their declarations ARE the test.
 const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
-const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
+// Batch 92: the variant-after alternative (`vitest.config.coverage.ts`)
+// must stay in step with ENTRY_PATTERNS in discover.js — the entry
+// pattern keeps the file, this keeps its symbols; either alone splits
+// file vs symbol grading (the batch-56 lesson).
+const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
 
 // A function's own local that the file-level keep does NOT cover
 // (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,
