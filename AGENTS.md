@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1174 findings,
-54 SAFE / 821 REVIEW / 299 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1191 findings,
+54 SAFE / 825 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -288,6 +288,20 @@ and its util graded file+symbol SAFE before this batch) and the
 dead export inside a live entry file still surfacing SAFE. The web
 analyzer does not parse workflows, so its live files read file
 REVIEW (pinned in test/web-batch15.test.js, not ported).
+Batch 94: the config-dir-entries fixture gains wrangler-json/
+(Pages functions under wrangler.json), wrangler-jsonc/ (Pages
+function + Worker main entrypoint, commented-out main control),
+wrangler-main/ (toml main + [env.staging] main live, [vars] main
+control) and drizzle-variant/ (drizzle.config.dev.ts schema)
+packages; standalone it reports 91 findings, 36 SAFE / 6 REVIEW /
+49 KEEP. In the whole-repo scan the new packages add +4 REVIEW /
++13 KEEP with SAFE unchanged at 54 (the 3 new standalone SAFEs read
+REVIEW through the test file's string mentions). The sharp proofs
+are the live Pages functions and Worker named exports (Durable
+Object / queue classes) grading KEEP in all three wrangler formats
+— file + symbol SAFE before this batch — and the commented-out /
+[vars] main controls staying SAFE. The web analyzer reads no
+wrangler config, so it false-SAFEs them (pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

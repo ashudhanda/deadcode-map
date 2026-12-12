@@ -1,0 +1,9 @@
+name = "wrangler-main"
+main = "src/toml-worker.ts"
+compatibility_date = "2026-01-01"
+
+[env.staging]
+main = "src/staging-worker.ts"
+
+[vars]
+main = "src/vars-main.ts"

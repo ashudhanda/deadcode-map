@@ -1348,10 +1348,15 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // (drizzle-mjs/, drizzle-dev/, drizzle-glob/): web 103, CLI 74.
   // The web reads no drizzle config at all, so the live schema
   // files false-SAFE there; the non-matching helper agrees SAFE.
+  // Batch 94 adds the wrangler.json / wrangler.jsonc / Worker main /
+  // drizzle variant-after shapes: web 119, CLI 91. The web reads no
+  // wrangler config in any format, so the live Pages functions,
+  // Worker entrypoint exports and variant schema false-SAFE there;
+  // the commented-main and [vars]-main controls agree SAFE.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 103, 'web: 103 findings on the fixture');
-  assert.equal(cli.length, 74, 'CLI: 74 findings on the fixture');
+  assert.equal(web.length, 119, 'web: 119 findings on the fixture');
+  assert.equal(cli.length, 91, 'CLI: 91 findings on the fixture');
   // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],

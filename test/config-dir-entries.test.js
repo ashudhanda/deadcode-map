@@ -168,13 +168,31 @@
  * packages (the glob package's plain-helper.ts is the precision
  * control: it matches neither glob and stays SAFE); exact set
  * 74 findings, 33 SAFE / 5 REVIEW / 36 KEEP.
+ *
+ * Batch 94: wrangler.json / wrangler.jsonc + Worker main +
+ * drizzle variant-after schema. Measured first
+ * (hidden_files/wrangler-drizzle-measure-2026-12-12/): at batch-93
+ * HEAD, 24 findings, 19 SAFE — live Pages functions under
+ * wrangler.json and wrangler.jsonc graded file + symbol SAFE (the
+ * functions/ gate only knew wrangler.toml), the Worker main
+ * entrypoints' named exports (Durable Object / queue classes)
+ * graded SAFE in both toml and json configs, and the live schema
+ * under drizzle.config.dev.ts graded file + symbol SAFE (batch 92
+ * kept the config file itself, its schema value was unread). The
+ * fix widens the wrangler trigger to all three config formats,
+ * registers main (top-level + per-environment) as an exact-file
+ * entry, and reads the schema of drizzle.config.<variant>.*. The
+ * fixture gains wrangler-json/, wrangler-jsonc/ (commented-out main
+ * control), wrangler-main/ ([env.staging] main live, [vars] main
+ * control) and drizzle-variant/ packages; exact set 91 findings,
+ * 36 SAFE / 6 REVIEW / 49 KEEP.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues } = require('../src/discover');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues } = require('../src/discover');
 const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -246,6 +264,29 @@ test('config-dir-entries: drizzleSchemaValues reads string, list, JSON, and noth
   assert.deepEqual(
     drizzleSchemaValues('drizzle.config.ts', "import { schema } from './somewhere';\nexport default defineConfig({ out: './drizzle' });\n"),
     [], 'a schema import is not a schema value');
+});
+
+// --- wranglerMainValues: toml / json / jsonc / env / controls -------
+
+test('config-dir-entries: wranglerMainValues reads main in all three formats, env overrides only (batch 94)', () => {
+  assert.deepEqual(
+    wranglerMainValues('wrangler.toml', 'name = "w"\nmain = "src/worker.ts"\n[env.staging]\nmain = "src/staging.ts"\n[vars]\nmain = "src/vars.ts"\n'),
+    ['src/worker.ts', 'src/staging.ts'], 'toml: top-level + env main, [vars] main is a variable');
+  assert.deepEqual(
+    wranglerMainValues('wrangler.toml', '# main = "src/commented.ts"\nname = "w"\n'),
+    [], 'toml: commented-out main never counts');
+  assert.deepEqual(
+    wranglerMainValues('wrangler.toml', 'env.prod.main = "src/prod.ts"\n'),
+    ['src/prod.ts'], 'toml: dotted env main counts');
+  assert.deepEqual(
+    wranglerMainValues('wrangler.json', JSON.stringify({ main: 'src/index.js', env: { staging: { main: 'src/staging.js' } }, vars: { main: 'src/vars.js' } })),
+    ['src/index.js', 'src/staging.js'], 'json: top-level + env main, vars main ignored');
+  assert.deepEqual(
+    wranglerMainValues('wrangler.jsonc', '{\n  // "main": "src/commented.ts",\n  "main": "src/worker.ts",\n  "vars": { "docs": "https://example.com//x" },\n}\n'),
+    ['src/worker.ts'], 'jsonc: comments + trailing commas stripped, // inside a string survives');
+  assert.deepEqual(wranglerMainValues('wrangler.jsonc', '{not json'), [], 'unreadable jsonc -> no values');
+  assert.deepEqual(wranglerMainValues('wrangler.toml', ''), [], 'empty file -> no values');
+  assert.deepEqual(wranglerMainValues('wrangler.toml', null), [], 'unreadable file -> no values');
 });
 
 // --- configEntryPattern: the two shapes -----------------------------
@@ -322,10 +363,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 74, 'fixture: 74 findings');
+  assert.equal(findings.length, 91, 'fixture: 91 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 33, REVIEW: 5, KEEP: 36 }, 'fixture: 33 SAFE / 5 REVIEW / 36 KEEP');
+  assert.deepEqual(counts, { SAFE: 36, REVIEW: 6, KEEP: 49 }, 'fixture: 36 SAFE / 6 REVIEW / 49 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -357,6 +398,12 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['drizzle-dev/src/schema/dev-users.ts', 'devUsers'],
     ['drizzle-glob/src/schema/glob-users.ts', 'globUsers'],
     ['drizzle-glob/src/db/orders.schema.ts', 'globOrders'],
+    ['wrangler-json/functions/api/json-hello.js', 'onRequest'],
+    ['wrangler-jsonc/functions/jsonc-hello.ts', 'onRequestGet'],
+    ['wrangler-jsonc/src/jsonc-worker.ts', 'JsoncCounter'],
+    ['wrangler-main/src/toml-worker.ts', 'TomlCounter'],
+    ['wrangler-main/src/staging-worker.ts', 'StagingQueue'],
+    ['drizzle-variant/src/schema/variant-users.ts', 'variantUsers'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (entry)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
@@ -383,6 +430,7 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['netlify/edge-functions/dead-edge.js', 'config'],
     ['src/db/schema/dead-table.ts', 'deadTable'],
     ['custom-netlify/custom-fns/dead-fn.js', 'handler'],
+    ['drizzle-variant/src/schema/variant-dead-table.ts', 'variantDeadTable'],
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (gated)`);
     assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol}: KEEP (gated, never auto-deleted)`);
@@ -443,6 +491,13 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(byFile(findings, 'drizzle-glob/src/db/plain-helper.ts', 'SAFE'), 'non-matching drizzle-glob helper: file SAFE');
   assert.ok(bySymbol(findings, 'drizzle-glob/src/db/plain-helper.ts', 'globHelper', 'SAFE'), 'non-matching drizzle-glob helper: symbol SAFE');
   assert.ok(bySymbol(findings, 'plain/netlify/functions/with-config.js', 'handler', 'SAFE'), 'plain with-config function: handler SAFE (no netlify.toml)');
+  // Wrangler precision controls (batch 94): a commented-out main
+  // registers nothing, and a [vars] main is a variable — its file
+  // reads REVIEW via the string mention, its symbol stays SAFE.
+  assert.ok(byFile(findings, 'wrangler-jsonc/src/commented-main.ts', 'SAFE'), 'commented-out main: file SAFE');
+  assert.ok(bySymbol(findings, 'wrangler-jsonc/src/commented-main.ts', 'commentedMain', 'SAFE'), 'commented-out main: symbol SAFE');
+  assert.ok(byFile(findings, 'wrangler-main/src/vars-main.ts', 'REVIEW'), '[vars] main: file REVIEW via string mention');
+  assert.ok(bySymbol(findings, 'wrangler-main/src/vars-main.ts', 'varsMain', 'SAFE'), '[vars] main: symbol SAFE');
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');

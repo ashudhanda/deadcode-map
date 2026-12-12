@@ -1,0 +1,1 @@
+{"name": "drizzle-variant", "private": true, "version": "1.0.0", "scripts": {"db:push": "drizzle-kit push --config=drizzle.config.dev.ts"}}

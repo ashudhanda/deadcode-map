@@ -1,0 +1,8 @@
+{
+  // Pages + Worker project
+  // "main": "src/commented-main.ts",
+  "name": "wrangler-jsonc",
+  "main": "src/jsonc-worker.ts",
+  "compatibility_date": "2026-01-01",
+  "vars": { "docs": "https://example.com//not-a-comment" },
+}

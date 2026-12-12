@@ -1303,6 +1303,110 @@ function drizzleSchemaValues(file, text) {
   return out;
 }
 
+// Wrangler Worker entrypoints (batch 94): the `main` key of a
+// wrangler.toml / wrangler.json / wrangler.jsonc — "the path to the
+// entrypoint of your Worker" (Cloudflare Workers docs, Wrangler
+// configuration). The top-level value and each named environment's
+// override (`[env.staging] main = ...` / `"env": {"staging":
+// {"main": ...}}`) are entry files: nothing imports them, and their
+// named exports (Durable Object / queue / workflow classes) are
+// loaded by the runtime by name, so without this they grade SAFE.
+// A `main` in any other table ([vars] main = ...) is a variable,
+// not an entrypoint, and a commented-out main never counts. The
+// jsonc form is JSON with comments and trailing commas; both are
+// stripped string-aware before parsing, so a "//" inside a string
+// value survives. A main naming a package (e.g.
+// "@tanstack/react-start/server-entry") resolves to no repo file
+// and registers nothing — the caller only keeps existing code files.
+function stripJsonc(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      out += c;
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === '\\') { out += text[i]; i++; }
+        if (i < text.length) { out += text[i]; i++; }
+      }
+      if (i < text.length) out += text[i];
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      if (i < text.length) out += '\n';
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    out += c;
+  }
+  // Trailing commas: a comma whose next non-space char closes an
+  // object or array. String-aware, same walk as above.
+  let cleaned = '';
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i];
+    if (c === '"') {
+      cleaned += c;
+      i++;
+      while (i < out.length && out[i] !== '"') {
+        if (out[i] === '\\') { cleaned += out[i]; i++; }
+        if (i < out.length) { cleaned += out[i]; i++; }
+      }
+      if (i < out.length) cleaned += out[i];
+      continue;
+    }
+    if (c === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    cleaned += c;
+  }
+  return cleaned;
+}
+
+function wranglerMainValues(file, text) {
+  const out = [];
+  if (!text) return out;
+  const add = (v) => { if (typeof v === 'string' && v && !out.includes(v)) out.push(v); };
+  if (file && /\.jsonc?$/.test(file)) {
+    try {
+      const parsed = JSON.parse(stripJsonc(text));
+      if (parsed && typeof parsed === 'object') {
+        add(parsed.main);
+        if (parsed.env && typeof parsed.env === 'object') {
+          for (const env of Object.values(parsed.env)) {
+            if (env && typeof env === 'object') add(env.main);
+          }
+        }
+      }
+    } catch (_) { /* unreadable config — no values */ }
+    return out;
+  }
+  // TOML: top-level main (before the first table header), dotted
+  // env.<name>.main, and main inside an [env.<name>] table only.
+  let section = '';
+  for (const line of text.split('\n')) {
+    const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) { section = header[1].trim(); continue; }
+    if (!section) {
+      const dotted = line.match(/^\s*env\.[A-Za-z0-9_-]+\.main\s*=\s*(.+)$/);
+      if (dotted) { add(quotedStrings(dotted[1])[0]); continue; }
+      const m = line.match(/^\s*main\s*=\s*(.+)$/);
+      if (m) add(quotedStrings(m[1])[0]);
+    } else if (/^env\.[A-Za-z0-9_-]+$/.test(section)) {
+      const m = line.match(/^\s*main\s*=\s*(.+)$/);
+      if (m) add(quotedStrings(m[1])[0]);
+    }
+  }
+  return out;
+}
+
 // Astro image-service entrypoints (Knip packages/knip/src/plugins/
 // astro/resolveFromAST.ts, getStaticConfig image.service.*): the
 // `entrypoint` of `image.service`, plus the build-time
@@ -1806,20 +1910,37 @@ function discover(root, opts) {
       // entry file is only known once both signals are seen.
       const groups = netlifyIncludedGroups(readText(f));
       if (groups.length) netlifyTomlIncluded.push({ dir, groups });
-    } else if (base === 'wrangler.toml') {
+    } else if (/^wrangler\.(?:toml|json|jsonc)$/.test(base)) {
       // Cloudflare Pages functions (batch 79): the functions/ dir
-      // under the wrangler.toml directory is an entry at any depth
+      // under the wrangler config directory is an entry at any depth
       // (Pages routing maps the file path to a route). No config
       // value names it — the convention + config presence is the
-      // signal, and a bare functions/ dir with no wrangler.toml
-      // registers nothing.
+      // signal, and a bare functions/ dir with no wrangler config
+      // registers nothing. Batch 94: wrangler.json / wrangler.jsonc
+      // are the same config in the newer formats (Cloudflare's Vite
+      // plugin looks for wrangler.jsonc, wrangler.json, or
+      // wrangler.toml) — measured first: a live Pages function under
+      // either graded file + symbol SAFE. The Worker `main`
+      // entrypoint (top-level and per-environment) registers as an
+      // exact-file entry for the same reason: the runtime loads it
+      // by path and its named exports by name.
       configEntryDirs.push({
         kind: 'wrangler',
         dir: path.join(dir, 'functions'),
         recursive: true,
-        reason: 'Cloudflare Pages functions/ directory (wrangler.toml present)',
+        reason: `Cloudflare Pages functions/ directory (${base} present)`,
       });
-    } else if (/^drizzle(?:-[^./]+)?\.config\.(?:ts|js|mjs|cjs|mts|cts|json)$/.test(base)) {
+      for (const value of wranglerMainValues(f, readText(f))) {
+        const resolved = resolveAstroEntrypoint(dir, value);
+        if (resolved && !configEntryFiles.some((e) => e.file === resolved)) {
+          configEntryFiles.push({
+            kind: 'wrangler',
+            file: resolved,
+            reason: `Cloudflare Worker entrypoint (${base}: main = "${value}")`,
+          });
+        }
+      }
+    } else if (/^drizzle(?:-[^./]+)?\.config(?:\.[A-Za-z0-9_-]+)?\.(?:ts|js|mjs|cjs|mts|cts|json)$/.test(base)) {
       // Drizzle schema files (batch 79): a directory-valued schema
       // is an entry dir (drizzle-kit reads the files directly inside
       // it); a file-valued schema registers nothing — it is a file
@@ -1834,6 +1955,10 @@ function discover(root, opts) {
       // every code file it matches as an exact-file entry, since
       // the glob string mentions no single file path. Measured
       // first: all six shapes left the live schema file SAFE.
+      // Batch 94: the variant-after shape (drizzle.config.dev.ts,
+      // passed via --config like drizzle-dev.config.ts) grades KEEP
+      // as a config file since batch 92, but its schema value was
+      // unread — measured: the live schema file + symbol SAFE.
       for (const value of drizzleSchemaValues(f, readText(f))) {
         if (/[*?{]/.test(value)) {
           const pattern = value.replace(/^\.\//, '');
@@ -2140,4 +2265,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps };
