@@ -1675,3 +1675,32 @@ test('batch93 gap (web): workflow run-step entries are CLI-only', () => {
     assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
   }
 });
+
+test('batch95 gap (web): Makefile recipe entries are CLI-only', () => {
+  // Batch 95 is CLI-only: the web analyzer does not parse
+  // Makefiles, so on fixtures/makefile-entries/ every live
+  // recipe-executed file still reads file SAFE there (a Makefile
+  // is not even in its string index) while the CLI registers it
+  // as an entry and reports no file finding. Pinned, not ported —
+  // web work is deprioritized (1 Dec 2026).
+  const web = webFindings('makefile-entries');
+  const cli = cliFindings('makefile-entries');
+  assert.equal(web.length, 67, 'web: exactly 67 findings');
+  assert.equal(cli.length, 44, 'CLI: 44 findings');
+  for (const file of [
+    'plain-live.js', 'ci/check.py', 'semi.js', 'sub2/tool.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'), `web: ${file} file SAFE (no Makefile reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
+      `CLI: ${file} live entry, no file finding`);
+  }
+  // The precision controls agree in both analyzers.
+  for (const [file, symbol] of [
+    ['comment-only.js', 'commentonly'],
+    ['other/tool.js', 'otherTool'],
+    ['dead.js', 'dead'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+});

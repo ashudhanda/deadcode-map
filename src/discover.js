@@ -475,33 +475,26 @@ function parseWorkflowSteps(text) {
   return { steps, workflowWd };
 }
 
-function workflowEntries(root, text) {
-  const out = new Set();
-  const { steps, workflowWd } = parseWorkflowSteps(text);
-  const resolveToken = (cwd, token) => {
+// Scan one shell script (a workflow `run:` value, a Makefile recipe)
+// for code files it executes, registering them in `out`. Tokens
+// resolve as paths from `cwd`; a `cd` segment moves it for the
+// segments after it. Returns the final cwd so a caller whose lines
+// share one shell (.ONESHELL recipes) can carry it across lines.
+function shellScriptEntries(root, cwd, script, out) {
+  const resolveToken = (cwdArg, token) => {
     let t = token;
-    let base = cwd;
+    let base = cwdArg;
     const workspacePrefix = t.match(/^(?:\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$\{\{\s*github\.workspace\s*\}\}|\$PWD)\/(.*)$/);
     if (workspacePrefix) {
-      base = t.startsWith('$PWD') ? cwd : root;
+      base = t.startsWith('$PWD') ? cwdArg : root;
       t = workspacePrefix[1];
     }
     if (!t || t.includes('$') || t.includes('${{')) return null;
     if (/^https?:\/\//.test(t)) return null;
     return path.resolve(base, t);
   };
-  for (const step of steps) {
-    if (!step.run) continue;
-    const wdRaw = step.wd || step.jobWd || workflowWd;
-    let cwd = root;
-    if (wdRaw) {
-      // An expression or absolute runner path names a directory this
-      // checkout cannot see; guessing the root instead would keep
-      // same-named files the step never touches.
-      if (wdRaw.includes('$') || path.isAbsolute(wdRaw)) continue;
-      cwd = path.resolve(root, wdRaw);
-    }
-    for (const line of step.run.split('\n')) {
+  {
+    for (const line of String(script || '').split('\n')) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
       // Strip a trailing shell comment (a ` #` outside the command).
@@ -519,7 +512,9 @@ function workflowEntries(root, text) {
           firstIdx++;
         }
         const first = firstIdx < words.length ? path.basename(words[firstIdx].replace(/^\(+/, '')) : '';
-        if (first === 'echo' || first === 'printf') continue;
+        // echo/printf only print the name; rm deletes the file.
+        // Neither executes it, so neither registers an entry.
+        if (first === 'echo' || first === 'printf' || first === 'rm') continue;
         if (first === 'cd' || first === 'pushd') {
           const target = words[firstIdx + 1];
           if (target && target !== '-') {
@@ -561,6 +556,145 @@ function workflowEntries(root, text) {
         }
       }
     }
+  }
+  return cwd;
+}
+
+function workflowEntries(root, text) {
+  const out = new Set();
+  const { steps, workflowWd } = parseWorkflowSteps(text);
+  for (const step of steps) {
+    if (!step.run) continue;
+    const wdRaw = step.wd || step.jobWd || workflowWd;
+    let cwd = root;
+    if (wdRaw) {
+      // An expression or absolute runner path names a directory this
+      // checkout cannot see; guessing the root instead would keep
+      // same-named files the step never touches.
+      if (wdRaw.includes('$') || path.isAbsolute(wdRaw)) continue;
+      cwd = path.resolve(root, wdRaw);
+    }
+    shellScriptEntries(root, cwd, step.run, out);
+  }
+  return out;
+}
+
+/**
+ * Makefile recipe entries (batch 95): a file a recipe executes is an
+ * entry point, exactly like a workflow `run:` target — make invokes
+ * it by path and nothing imports it. Measured before this batch
+ * (probe at hidden_files/makefile-measure-2026-12-13/): 35 findings,
+ * 33 SAFE, 16 of them false — a plain recipe script and the util only
+ * it imports, a path-shaped `python ci/check.py`, a `python -m`
+ * module, a `--config=` value, a script named only through a make
+ * variable, a `cd sub && node inner.js` script, a semicolon recipe,
+ * and a subdirectory Makefile's script all graded file SAFE. A
+ * Makefile carries no code extension, so it is not even in the
+ * string-mention index: path-shaped references got no REVIEW net
+ * either. A `--fix` would delete live build scripts.
+ *
+ * Only recipe lines count: tab-indented lines (or the
+ * .RECIPEPREFIX character), plus the part after `;` on a target
+ * line. A filename in a comment, a prerequisite list, or a variable
+ * that no recipe expands registers nothing; inside a recipe the
+ * shared shell scan applies (echo/printf/rm segments and shell
+ * comments register nothing). Simple variable assignments
+ * (`=`, `:=`, `?=`, `+=`) are collected and expanded in recipes —
+ * `node $(CHECK)` registers the file CHECK names, while an unused
+ * variable keeps nothing. An unknown variable (from the environment
+ * or the command line) is left in place, so its token is skipped,
+ * not guessed; `$(CURDIR)` expands to the Makefile's directory.
+ * Each recipe line is its own shell, so `cd` does not carry to the
+ * next line — unless the Makefile declares .ONESHELL, when it does.
+ * Recipes resolve from the Makefile's own directory: make runs them
+ * there when invoked in that directory or with `-C`, the shapes a
+ * subdirectory Makefile exists for. Recorded limits: `define` /
+ * `endef` bodies (recipe templates run through $(call)), `!=` shell
+ * assignments, function calls like $(shell ...) / $(wildcard ...),
+ * and target-specific variables are not read; a Makefile included
+ * from another directory still resolves from its own directory.
+ */
+function makefileEntries(makefileDir, text) {
+  const out = new Set();
+  const rawLines = String(text || '').split('\n');
+  // Join backslash continuations first: a recipe or assignment
+  // wrapped over lines is one logical line. A trailing backslash in
+  // a recipe is shell line-continuation too, so joining with a
+  // space reads the same command.
+  const lines = [];
+  for (const raw of rawLines) {
+    const line = raw.replace(/\r$/, '');
+    if (lines.length && /\\$/.test(lines[lines.length - 1]) && !/^\t/.test(line)) {
+      lines[lines.length - 1] = lines[lines.length - 1].slice(0, -1) + ' ' + line.trim();
+    } else if (lines.length && /\\$/.test(lines[lines.length - 1])) {
+      lines[lines.length - 1] = lines[lines.length - 1].slice(0, -1) + ' ' + line.replace(/^\t/, '');
+    } else {
+      lines.push(line);
+    }
+  }
+  const vars = new Map();
+  const recipes = [];
+  let recipePrefix = '\t';
+  let oneShell = false;
+  let inDefine = false;
+  for (const line of lines) {
+    if (inDefine) {
+      if (/^endef\b/.test(line)) inDefine = false;
+      continue;
+    }
+    if (/^define\s/.test(line)) { inDefine = true; continue; }
+    if (line.startsWith(recipePrefix)) {
+      recipes.push(line.slice(recipePrefix.length));
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^\.ONESHELL\s*:/.test(trimmed)) { oneShell = true; continue; }
+    const prefixMatch = trimmed.match(/^\.RECIPEPREFIX\s*[:?+]?=\s*(\S)/);
+    if (prefixMatch) { recipePrefix = prefixMatch[1]; continue; }
+    // Variable assignment. `export X = v` / `override X := v` count;
+    // a target-specific `target: X = v` does not (the colon comes
+    // first, so the name pattern below never matches it).
+    const assign = trimmed.match(/^(?:export\s+|override\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*(:=|\?=|\+=|=)\s*(.*)$/);
+    if (assign) {
+      const [, name, op, rawValue] = assign;
+      // A ` #` starts a make comment in an assignment value.
+      const value = rawValue.replace(/\s#.*$/, '').trim();
+      if (op === '?=' && vars.has(name)) continue;
+      if (op === '+=') vars.set(name, vars.has(name) ? `${vars.get(name)} ${value}` : value);
+      else vars.set(name, value);
+      continue;
+    }
+    // Semicolon recipe: `target: prerequisites ; command`.
+    const semi = line.indexOf(';');
+    if (semi !== -1 && line.slice(0, semi).includes(':')) {
+      recipes.push(line.slice(semi + 1).trim());
+    }
+  }
+  if (!vars.has('CURDIR')) vars.set('CURDIR', '.');
+  const expand = (recipe) => {
+    let out2 = recipe;
+    // Expand known variables, innermost values first by repetition;
+    // unknown ones stay, so their tokens are skipped downstream.
+    for (let depth = 0; depth < 8; depth++) {
+      let changed = false;
+      out2 = out2.replace(/\$[({]([A-Za-z_][A-Za-z0-9_-]*)[)}]/g, (whole, name) => {
+        if (!vars.has(name)) return whole;
+        changed = true;
+        return vars.get(name);
+      });
+      if (!changed) break;
+    }
+    // `$$` is an escaped dollar for the shell, not a variable.
+    return out2.replace(/\$\$/g, '\u0001');
+  };
+  let cwd = makefileDir;
+  for (const recipe of recipes) {
+    // Recipe prefix characters: @ (silent), - (ignore errors),
+    // + (run even under -n), in any combination.
+    const command = expand(recipe.replace(/^[@+-]+\s*/, ''));
+    const endCwd = shellScriptEntries(makefileDir, oneShell ? cwd : makefileDir, command, out);
+    if (oneShell) cwd = endCwd;
   }
   return out;
 }
@@ -2016,6 +2150,16 @@ function discover(root, opts) {
       for (const p of workflowEntries(absRoot, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitHub Actions workflow run step');
       }
+    } else if (/^(GNUmakefile|makefile|Makefile)$/.test(base) || /\.mk$/.test(base)) {
+      // Makefile recipe entries (batch 95): files a recipe executes
+      // are entry points. Every Makefile in the tree counts, each
+      // resolving from its own directory (the `-C subdir` shape);
+      // fixture directories are already excluded from the walk
+      // unless --include-fixtures, same as every other reader.
+      // See makefileEntries.
+      for (const p of makefileEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Makefile recipe');
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -2265,4 +2409,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, makefileEntries };

@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1191 findings,
-54 SAFE / 825 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1235 findings,
+54 SAFE / 869 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -302,6 +302,21 @@ Object / queue classes) grading KEEP in all three wrangler formats
 — file + symbol SAFE before this batch — and the commented-out /
 [vars] main controls staying SAFE. The web analyzer reads no
 wrangler config, so it false-SAFEs them (pinned, not ported).
+Batch 95: the makefile-entries fixture (`fixtures/makefile-entries/`,
+a repo whose root Makefile runs plain scripts by path, through
+variables, `cd`, `--config=`, `python -m` and a semicolon recipe,
+plus an included `extra.mk`, a `gnu/GNUmakefile`, a subdirectory
+Makefile and an .ONESHELL Makefile — with controls named only in a
+comment, echo, rm, prerequisite list, `define` body or unexpanded
+variable, and same-named files outside the recipe directory) reports
+44 findings standalone, 42 SAFE / 2 REVIEW / 0 KEEP. In the
+whole-repo scan it contributes 44 REVIEW with SAFE unchanged at 54
+(the test file names them as strings). The sharp proofs are the
+recipe-executed scripts and the util only one imports (no file
+finding standalone; file+symbol SAFE before this batch) and the
+dead export inside a live entry file still surfacing SAFE. The web
+analyzer does not parse Makefiles, so its live files read file SAFE
+(pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

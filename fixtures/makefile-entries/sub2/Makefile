@@ -1,0 +1,2 @@
+tool:
+	node tool.js
