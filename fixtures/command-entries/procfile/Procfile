@@ -1,0 +1,4 @@
+# web: node commentctl.js
+web: node server.js
+worker: python worker.py
+release: node ci/release.js

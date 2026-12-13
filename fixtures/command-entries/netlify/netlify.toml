@@ -1,0 +1,13 @@
+[dev]
+  command = "node dev-server.js"
+
+[[plugins]]
+  package = "./plugins/local-plugin"
+
+[[plugins]]
+  package = "./plugins/main-plugin"
+
+[[plugins]]
+  package = "netlify-plugin-registry"
+  [plugins.inputs]
+    package = "./plugins/inputsctl"

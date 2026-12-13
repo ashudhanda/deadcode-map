@@ -1,0 +1,20 @@
+{
+  "buildCommand": "node build-root.mjs && node ci/gen.js",
+  "devCommand": "node dev-server.js --port $PORT",
+  "installCommand": "node install-check.js && npm install",
+  "ignoreCommand": "node ignore-check.js",
+  "functions": {
+    "api/task.js": {
+      "installCommand": "node fn-install.js"
+    }
+  },
+  "env": {
+    "SCRIPT_NAME": "node envctl.js"
+  },
+  "rewrites": [
+    {
+      "source": "/x",
+      "destination": "/node rewritectl.js"
+    }
+  ]
+}

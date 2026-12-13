@@ -1,0 +1,4 @@
+set working-directory := 'sub'
+
+run:
+    node tool.js

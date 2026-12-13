@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1380 findings,
-54 SAFE / 1008 REVIEW / 318 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1459 findings,
+54 SAFE / 1082 REVIEW / 323 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -400,6 +400,29 @@ build entry still surfacing SAFE, and the same-named file
 outside the base staying SAFE. The web analyzer reads no
 netlify.toml command, so its live build scripts false-SAFE /
 read REVIEW (pinned in test/web-batch15.test.js, not ported).
+Batch 100: the command-entries fixture (`fixtures/command-entries/`,
+one package per command file — vercel.json build/dev/install/
+ignore commands + a functions installCommand with env/rewrite/
+null/echo controls, a Procfile + Procfile.dev with a comment
+control, a justfile with variable interpolation, @ prefix,
+backtick assignment and an extra.just, a set working-directory
+justfile with a same-named root control, and a netlify.toml
+[dev] command + local plugins (index.js and package.json-main
+shapes) with registry/inputs controls); standalone it reports
+79 findings, 67 SAFE / 7 REVIEW / 5 KEEP. In the whole-repo
+scan it adds +74 REVIEW / +5 KEEP with SAFE unchanged at 54
+(the 67 standalone SAFEs read REVIEW through the test file's
+string mentions; the command files register as entries there
+too). The sharp proofs are the command-executed scripts (no
+file finding standalone; the root vercel/Procfile/justfile/
+dev scripts graded file + symbol SAFE before this batch), the
+local plugin lifecycle exports grading KEEP via the ungated
+frameworks/netlify-plugin.json pack (a plugin with its own
+package.json sits outside the netlify.toml gate), and the
+env/rewrite/comment/unexpanded-variable/inputs controls
+staying SAFE. The web analyzer reads none of these command
+files, so its live scripts false-SAFE / read REVIEW (pinned
+in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

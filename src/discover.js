@@ -1397,6 +1397,112 @@ function gitlabCiEntries(root, text) {
   return out;
 }
 
+// Command-file entries (batch 100): vercel.json, Procfile and
+// justfile name shell commands the platform / runner executes by
+// path — the same loading model as a package.json script, a
+// workflow run step (batch 93) or a Makefile recipe (batch 95),
+// but none of the three files was read. Measured first (probe at
+// hidden_files/command-files-measure-2026-12-13/): the root
+// build/dev/install/ignore scripts in vercel.json, the Procfile
+// worker/release scripts, the justfile recipe scripts and the
+// Netlify [dev] command script all graded file + symbol SAFE; a
+// --fix would delete live entry scripts. Each reader below runs
+// only the command values through the shared shell scan
+// (echo/printf/rm segments and shell comments register nothing);
+// a filename in a comment, an env value, a rewrite destination or
+// an unexpanded variable registers nothing.
+
+// vercel.json command keys (vercel.com/docs/project-configuration):
+// buildCommand / devCommand / installCommand / ignoreCommand are
+// shell commands Vercel runs (ignoreCommand decides whether the
+// build is skipped, the Netlify ignore shape), and a functions
+// entry may carry its own installCommand for its Node.js
+// functions. Only those keys are read — env values, rewrites and
+// headers name no executed file. A null / empty value (the
+// documented "skip" shape) registers nothing.
+function vercelCommands(text) {
+  const out = [];
+  let config = null;
+  try { config = JSON.parse(text); } catch (_) { return out; }
+  if (!config || typeof config !== 'object') return out;
+  for (const key of ['buildCommand', 'devCommand', 'installCommand', 'ignoreCommand']) {
+    if (typeof config[key] === 'string' && config[key]) {
+      out.push({ command: config[key], source: `vercel.json ${key}` });
+    }
+  }
+  const functions = config.functions;
+  if (functions && typeof functions === 'object') {
+    for (const [pattern, value] of Object.entries(functions)) {
+      if (value && typeof value === 'object'
+        && typeof value.installCommand === 'string' && value.installCommand) {
+        out.push({ command: value.installCommand, source: `vercel.json functions["${pattern}"].installCommand` });
+      }
+    }
+  }
+  return out;
+}
+
+// Procfile process entries (Heroku / Railway / Render / foreman):
+// each `name: command` line is a process the platform starts by
+// path. `#` lines are comments and register nothing. Procfile.dev
+// is the foreman/hivemind local variant — same format, same
+// loading model. Commands resolve from the Procfile directory
+// (the app root the platform runs them in).
+function procfileEntries(dir, text) {
+  const out = new Set();
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^[A-Za-z0-9_-]+:\s*(.+)$/);
+    if (!m) continue;
+    shellScriptEntries(dir, dir, m[1], out);
+  }
+  return out;
+}
+
+// justfile recipe entries (just.systems): a recipe body is the
+// indented lines under a `name:` line, each run in its own shell
+// from the justfile directory (or the `set working-directory`
+// directory). Simple variable assignments (`name := "value"`)
+// expand where a recipe interpolates them (`{{name}}`), the
+// Makefile-variable shape; a variable no recipe interpolates
+// registers nothing. A backtick assignment runs when just parses
+// the file, so its command registers too. Recipe-line prefixes
+// (`@` quiet, `-` ignore-errors) are stripped. Comments and the
+// recipe header line itself (dependencies, parameters) name no
+// executed file. Imported / module files (`import`, `mod`) are
+// covered by the walk trigger matching *.just, the same way
+// *.mk covers included Makefiles.
+function justfileEntries(dir, text) {
+  const out = new Set();
+  const variables = new Map();
+  let workingDirectory = null;
+  const lines = String(text || '').split('\n');
+  for (const rawLine of lines) {
+    const setWd = rawLine.match(/^set\s+working-directory\s*:=\s*(['"])(.+?)\1\s*$/);
+    if (setWd) { workingDirectory = setWd[2]; continue; }
+    const assign = rawLine.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:=\s*(.+?)\s*$/);
+    if (!assign) continue;
+    const value = assign[2];
+    const quoted = value.match(/^(['"])(.*)\1$/);
+    if (quoted) variables.set(assign[1], quoted[2]);
+    else if (value.startsWith('`') && value.endsWith('`') && value.length > 1) {
+      shellScriptEntries(dir, dir, value.slice(1, -1), out);
+    }
+  }
+  const cwd = workingDirectory && !workingDirectory.includes('$') && !path.isAbsolute(workingDirectory)
+    ? path.resolve(dir, workingDirectory) : dir;
+  const expand = (line) => line.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}/g,
+    (whole, name) => (variables.has(name) ? variables.get(name) : whole));
+  for (const rawLine of lines) {
+    if (!/^[ \t]/.test(rawLine)) continue; // recipe bodies are indented
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    shellScriptEntries(dir, cwd, expand(line.replace(/^[@-]+/, '')), out);
+  }
+  return out;
+}
+
 function configFileEntries(configPath) {
   const out = new Set();
   let text;
@@ -1997,6 +2103,78 @@ function netlifyBuildCommands(text) {
     for (const c of scope.commands) out.push({ command: c.command, base, source: c.source });
   }
   return out;
+}
+
+// Netlify dev command + local plugins (batch 100): batch 99 read
+// the [build] / [context.*] commands; the [dev] command (run by
+// `netlify dev`) and a local [[plugins]] package were still
+// unread — measured: the dev script graded file + symbol SAFE
+// and the local plugin's lifecycle exports (onPreBuild /
+// onSuccess, called by Netlify by name) graded SAFE. A local
+// plugin is `package = "./plugins/my-plugin"` (docs.netlify.com/
+// build/plugins/create-plugins/): Netlify loads the directory's
+// entry file (its package.json main, else index.js) and calls
+// its exported event handlers. A registry plugin name
+// (`package = "netlify-plugin-..."`) names no local file and
+// registers nothing; [plugins.inputs] values are inputs, not a
+// package.
+function netlifyDevCommands(text) {
+  const out = [];
+  if (!text) return out;
+  let section = '';
+  for (const rawLine of text.split('\n')) {
+    const line = stripTomlComment(rawLine);
+    const header = line.match(/^\s*\[\[?([^\]]+)\]\]?\s*$/);
+    if (header) { section = header[1].trim(); continue; }
+    if (section === 'dev') {
+      const key = line.match(/^\s*command\s*=\s*(.+)$/);
+      const value = key && quotedStrings(key[1])[0];
+      if (value) out.push({ command: value, source: '[dev] command' });
+    } else if (!section) {
+      const dotted = line.match(/^\s*dev\.command\s*=\s*(.+)$/);
+      const value = dotted && quotedStrings(dotted[1])[0];
+      if (value) out.push({ command: value, source: 'dev.command' });
+    }
+  }
+  return out;
+}
+
+function netlifyLocalPlugins(text) {
+  const out = [];
+  if (!text) return out;
+  let section = '';
+  for (const rawLine of text.split('\n')) {
+    const line = stripTomlComment(rawLine);
+    const header = line.match(/^\s*\[\[?([^\]]+)\]\]?\s*$/);
+    if (header) { section = header[1].trim(); continue; }
+    if (section !== 'plugins') continue;
+    const key = line.match(/^\s*package\s*=\s*(.+)$/);
+    const value = key && quotedStrings(key[1])[0];
+    if (value && /^\.{1,2}\//.test(value)) out.push(value);
+  }
+  return out;
+}
+
+// The entry file of a local Netlify plugin directory: its
+// package.json main when declared, else index.js (the documented
+// shape). A package value naming a file directly registers that
+// file. Returns null when nothing existing is named.
+function netlifyLocalPluginEntry(dir, value) {
+  const target = path.resolve(dir, value);
+  if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+    return isCodeFile(target) ? target : null;
+  }
+  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) return null;
+  const manifest = readJson(path.join(target, 'package.json'));
+  if (manifest && typeof manifest.main === 'string' && manifest.main) {
+    const main = path.resolve(target, manifest.main);
+    if (fs.existsSync(main) && fs.statSync(main).isFile() && isCodeFile(main)) return main;
+  }
+  for (const name of ['index.js', 'index.mjs', 'index.cjs', 'index.ts']) {
+    const candidate = path.join(target, name);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+  }
+  return null;
 }
 
 // Netlify Server entry file (batch 86): a project has one server,
@@ -2926,6 +3104,34 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, `Netlify build command (${build.source})`);
         }
       }
+      // Netlify dev command + local plugins (batch 100): the
+      // [dev] command executes by path like a build command, and
+      // a local [[plugins]] package's entry file is loaded by
+      // path with its lifecycle exports called by name — it
+      // registers as an exact-file entry under the
+      // netlify-plugin kind (its own ungated pack: a local
+      // plugin commonly carries its own package.json, so the
+      // netlify.toml gate would not reach it), so the pack
+      // pattern keeps its symbols the same way netlify.json
+      // keeps a function's handler. See netlifyDevCommands /
+      // netlifyLocalPlugins.
+      for (const dev of netlifyDevCommands(readText(f))) {
+        const out = new Set();
+        shellScriptEntries(dir, dir, dev.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, `Netlify dev command (${dev.source})`);
+        }
+      }
+      for (const value of netlifyLocalPlugins(readText(f))) {
+        const entry = netlifyLocalPluginEntry(dir, value);
+        if (entry && !configEntryFiles.some((e) => e.file === entry)) {
+          configEntryFiles.push({
+            kind: 'netlify-plugin',
+            file: entry,
+            reason: `Netlify local plugin entry (netlify.toml: [[plugins]] package = "${value}")`,
+          });
+        }
+      }
     } else if (/^wrangler\.(?:toml|json|jsonc)$/.test(base)) {
       // Cloudflare Pages functions (batch 79): the functions/ dir
       // under the wrangler config directory is an entry at any depth
@@ -3089,6 +3295,35 @@ function discover(root, opts) {
       // anything. See actionEntries.
       for (const p of actionEntries(absRoot, dir, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitHub Actions action entry point');
+      }
+    } else if (base === 'vercel.json') {
+      // Vercel command entries (batch 100): files a vercel.json
+      // build/dev/install/ignore command executes are entry
+      // points — Vercel runs them by path and nothing imports
+      // them. Commands resolve from the vercel.json directory
+      // (the project root). See vercelCommands.
+      for (const cmd of vercelCommands(readText(f))) {
+        const out = new Set();
+        shellScriptEntries(dir, dir, cmd.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, `Vercel command (${cmd.source})`);
+        }
+      }
+    } else if (base === 'Procfile' || base === 'Procfile.dev') {
+      // Procfile entries (batch 100): files a Procfile process
+      // command executes are entry points. See procfileEntries.
+      for (const p of procfileEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Procfile process command');
+      }
+    } else if (/^(\.?justfile|Justfile)$/.test(base) || /\.just$/.test(base)) {
+      // justfile recipe entries (batch 100): files a recipe
+      // executes are entry points. Every justfile / *.just in
+      // the tree counts (import / mod files included, the *.mk
+      // shape), each resolving from its own directory — just
+      // runs recipes from the justfile directory unless
+      // working-directory says otherwise. See justfileEntries.
+      for (const p of justfileEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'justfile recipe');
       }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
@@ -3339,4 +3574,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, procfileEntries, justfileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry };

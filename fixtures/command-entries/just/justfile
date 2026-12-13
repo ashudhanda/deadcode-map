@@ -1,0 +1,17 @@
+# build: node commentctl.js
+script := "var-tool.js"
+unused := "node varctl.js"
+stamp := `node stamp-tool.js`
+
+build:
+    node build-root.js
+    node ci/gen.js
+
+var:
+    node {{script}}
+
+quiet:
+    @node quiet-tool.js
+
+serve:
+    python serve.py

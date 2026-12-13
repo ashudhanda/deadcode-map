@@ -1775,3 +1775,44 @@ test('batch97 gap (web): action.yml entries are CLI-only', () => {
     assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
   }
 });
+
+test('batch100 gap (web): command-file entries are CLI-only', () => {
+  // Batch 100 is CLI-only: the web analyzer reads no vercel.json
+  // command, Procfile, justfile or netlify [dev] command / local
+  // plugin, so on fixtures/command-entries/ the live command
+  // scripts false-SAFE or read file REVIEW there (the string net)
+  // while the CLI registers them as entries and reports no file
+  // finding; the local plugin lifecycle exports grade SAFE there
+  // and KEEP in the CLI. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('command-entries');
+  const cli = cliFindings('command-entries');
+  assert.equal(web.length, 97, 'web: exactly 97 findings');
+  assert.equal(cli.length, 79, 'CLI: 79 findings');
+  for (const file of [
+    'vercel/build-root.mjs', 'vercel/dev-server.js',
+    'procfile/worker.py', 'procfile/ci/release.js',
+    'just/build-root.js', 'just/var-tool.js', 'just-wd/sub/tool.js',
+    'netlify/dev-server.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol), `web: ${file} file finding (no command reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
+      `CLI: ${file} live entry, no file finding`);
+  }
+  assert.ok(bySymbol(web, 'netlify/plugins/local-plugin/index.js', 'onPreBuild', 'SAFE'),
+    'web: plugin onPreBuild SAFE (no plugin reader)');
+  assert.ok(bySymbol(cli, 'netlify/plugins/local-plugin/index.js', 'onPreBuild', 'KEEP'),
+    'CLI: plugin onPreBuild KEEP');
+  // The precision controls agree in both analyzers (symbol grade;
+  // the web's string net reads some of their files REVIEW).
+  for (const [file, symbol] of [
+    ['vercel/plain-dead.js', 'plainDead'],
+    ['procfile/commentctl.js', 'commentCtl'],
+    ['just/varctl.js', 'varCtl'],
+    ['just-wd/tool.js', 'rootTool'],
+    ['netlify/plain-dead.js', 'plainDead'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+});
