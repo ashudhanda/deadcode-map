@@ -1,0 +1,6 @@
+{
+  // node commentctl.js
+  "tasks": {
+    "dev": "deno run dev-server.js",
+  }
+}

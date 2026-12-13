@@ -40,6 +40,16 @@
  * main-declaring local plugin with registry + inputs controls.
  * Exact set: 79 findings, 67 SAFE / 7 REVIEW / 5 KEEP. Probe
  * after: 69 -> 57 findings, SAFE 60 -> 47.
+ *
+ * Batch 101 adds Taskfile.yml (go-task) and Deno tasks
+ * (deno.json / deno.jsonc) to the same fixture — measured first
+ * (probe at hidden_files/task-deno-measure-2026-12-14/): 57
+ * findings, 16 SAFE, 11 of them live task scripts (cmds/cmd/
+ * string/array forms, {{.VAR}} interpolation, task dir:, defer,
+ * include dir:, deno string + object forms, deno.jsonc). After:
+ * 42 findings, SAFE 16 -> 5 (the controls). Fixture exact set
+ * with the batch-101 shapes: 132 findings, 72 SAFE / 55 REVIEW /
+ * 5 KEEP.
  */
 
 const test = require('node:test');
@@ -50,6 +60,7 @@ const { scan } = require('../src/index');
 const {
   vercelCommands, procfileEntries, justfileEntries,
   netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry,
+  taskfileEntries, denoTaskCommands,
 } = require('../src/discover');
 
 const ROOT = path.join(__dirname, '..');
@@ -65,10 +76,10 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 79, `exactly 79 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  assert.equal(findings.length, 132, `exactly 132 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 67, REVIEW: 7, KEEP: 5 }, '67 SAFE / 7 REVIEW / 5 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 72, REVIEW: 55, KEEP: 5 }, '72 SAFE / 55 REVIEW / 5 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no
@@ -174,4 +185,72 @@ test('command-entries: readers read command values only (batch 100)', () => {
     path.relative(FIXTURE, netlifyLocalPluginEntry(netlifyDir, './plugins/main-plugin')).split(path.sep).join('/'),
     'netlify/plugins/main-plugin/lib/entry.js',
     'netlify: plugin entry resolves through package.json main');
+});
+
+test('command-entries: Taskfile and Deno task commands are entries (batch 101)', () => {
+  const { findings } = scan(FIXTURE);
+  // Every live task-executed file produces no file finding: the
+  // cmds/cmd/string/array forms, vars interpolation, task dir:,
+  // defer, status, preconditions sh:, env $VAR, a referenced
+  // dynamic var's sh:, {{.ROOT_DIR}}, a block-scalar cmd, both
+  // include shapes (caller dir by default, include dir: forces),
+  // Taskfile.dist.yml, lowercase taskfile.yaml, and the Deno
+  // string/object/jsonc task forms.
+  for (const file of [
+    'task/build-root.js', 'task/ci/gen.js', 'task/var-tool.js',
+    'task/serve.py', 'task/shorthand-tool.js', 'task/mapped-tool.js',
+    'task/sub/tool.js', 'task/cleanup-tool.js', 'task/main-tool.js',
+    'task/included/extra-tool.js', 'task/sub2/tool2.js',
+    'task/env-tool.js', 'task/stamp-tool.js', 'task/status-tool.js',
+    'task/precond-tool.js', 'task/checked-tool.js',
+    'task/rooted-tool.js', 'task/block-tool.js',
+    'task-dist/dist-tool.js', 'task-lower/lower-tool.js',
+    'deno/dev-server.js', 'deno/ci/gen.js', 'deno/obj-tool.js',
+    'deno-jsonc/dev-server.js',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live task entry)`);
+  }
+  assert.equal(findings.find((f) => f.file === 'task/ci/util.js' && f.symbol === 'util'), undefined,
+    'task/ci/util.js util: no finding (imported by a live entry)');
+  assert.equal(findings.find((f) => f.file === 'deno/ci/util.js' && f.symbol === 'util'), undefined,
+    'deno/ci/util.js util: no finding (imported by a live entry)');
+
+  // Precision controls surface: comment / desc / sources / echo /
+  // unused var / unreferenced sh: var / imports map / task
+  // description names, and the same-named root files outside the
+  // task dir: and the include dir:.
+  for (const file of ['task/tool.js', 'task/tool2.js', 'task/plain-dead.js',
+    'deno/plain-dead.js', 'deno-jsonc/commentctl.js']) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE`);
+  }
+  for (const file of ['task/commentctl.js', 'task/descctl.js',
+    'task/sourcesctl.js', 'task/echoctl.js', 'task/varctl.js',
+    'task/shctl.js', 'deno/echoctl.js', 'deno/mappedctl.js',
+    'deno/objctl.js']) {
+    assert.ok(byFile(findings, file), `${file}: file finding (control, not an entry)`);
+  }
+});
+
+test('command-entries: Taskfile/Deno readers read command values only (batch 101)', () => {
+  const taskDir = path.join(FIXTURE, 'task');
+  const entries = [...taskfileEntries(taskDir,
+    fs.readFileSync(path.join(taskDir, 'Taskfile.yml'), 'utf8'))]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(entries.sort(), [
+    'task/block-tool.js', 'task/build-root.js', 'task/checked-tool.js',
+    'task/ci/gen.js', 'task/cleanup-tool.js', 'task/env-tool.js',
+    'task/included/extra-tool.js', 'task/main-tool.js',
+    'task/mapped-tool.js', 'task/precond-tool.js',
+    'task/rooted-tool.js', 'task/serve.py', 'task/shorthand-tool.js',
+    'task/stamp-tool.js', 'task/status-tool.js', 'task/sub/tool.js',
+    'task/sub2/tool2.js', 'task/var-tool.js',
+  ], 'taskfile: command forms + vars + dir + includes, controls out');
+
+  const deno = denoTaskCommands(fs.readFileSync(path.join(FIXTURE, 'deno', 'deno.json'), 'utf8'));
+  assert.deepEqual(deno.map((c) => c.source),
+    ['deno task "dev"', 'deno task "gen"', 'deno task "obj"', 'deno task "echo"'],
+    'deno: string + object task commands, imports out');
+  assert.deepEqual(denoTaskCommands('not json'), [], 'deno: invalid JSON registers nothing');
+  assert.deepEqual(denoTaskCommands('{"tasks": {"x": {"description": "node x.js"}}}'), [],
+    'deno: a description-only task registers nothing');
 });

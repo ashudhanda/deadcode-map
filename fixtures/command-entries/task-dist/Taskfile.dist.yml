@@ -1,0 +1,5 @@
+version: '3'
+tasks:
+  dist:
+    cmds:
+      - node dist-tool.js

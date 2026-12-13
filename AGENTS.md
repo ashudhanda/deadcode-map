@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1459 findings,
-54 SAFE / 1082 REVIEW / 323 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1512 findings,
+54 SAFE / 1135 REVIEW / 323 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -423,6 +423,23 @@ env/rewrite/comment/unexpanded-variable/inputs controls
 staying SAFE. The web analyzer reads none of these command
 files, so its live scripts false-SAFE / read REVIEW (pinned
 in test/web-batch15.test.js, not ported).
+Batch 101: the command-entries fixture gains Taskfile
+(task/ with cmds/cmd/string/array forms, {{.VAR}} + env $VAR
+interpolation, a referenced sh: var, task dir:, defer, status,
+preconditions, {{.ROOT_DIR}}, a block-scalar cmd, includes with
+and without dir:, plus Taskfile.dist.yml and lowercase
+taskfile.yaml packages) and Deno (deno/ string + object task
+forms with imports/description/echo controls, deno-jsonc/);
+standalone the fixture reports 132 findings, 72 SAFE / 55
+REVIEW / 5 KEEP. In the whole-repo scan it adds +53 REVIEW
+with SAFE unchanged at 54. The sharp proofs are the
+task-executed scripts (11 live files graded SAFE before this
+batch) and the comment/desc/sources/echo/unused-var/
+unreferenced-sh/imports controls plus the same-named root
+files outside the task/include dir staying SAFE. Included
+Taskfiles resolve from the caller's directory by default
+(go-task's documented model), include dir: forces another.
+The web analyzer reads neither file (pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

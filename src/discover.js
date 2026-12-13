@@ -1503,6 +1503,418 @@ function justfileEntries(dir, text) {
   return out;
 }
 
+// Taskfile entries (go-task, taskfile.dev): files a task command
+// executes are entry points. A task is a string command, an array
+// of commands, or an object with cmd/cmds (items are strings,
+// {cmd:}, {defer:} or {task:} calls — only the first three run a
+// shell command here; a task call's own cmds are read from that
+// task). status commands and preconditions sh: also execute.
+// desc/summary/sources/generates/deps name no executed file and
+// register nothing. Simple vars/env values expand where a command
+// interpolates them ({{.NAME}} templates, $NAME for env); a
+// dynamic var (sh:) registers its command only when a command
+// actually references it. Tasks run from the Taskfile directory
+// unless the task sets dir:; an included Taskfile's tasks run
+// from the caller's directory unless the include sets dir:
+// (the documented go-task model — relative include paths resolve
+// from the including file). {{.ROOT_DIR}} / {{.TASKFILE_DIR}}
+// expand to the root / declaring file's directory; unknown
+// templates (USER_WORKING_DIR, ITEM, CLI_ARGS, function calls)
+// are left unexpanded so their tokens resolve to nothing.
+function yamlScalarValue(value) {
+  let v = String(value == null ? '' : value).trim();
+  if (!v) return null;
+  if ((v.startsWith('"') && v.endsWith('"') && v.length > 1)
+    || (v.startsWith("'") && v.endsWith("'") && v.length > 1)) {
+    return v.slice(1, -1);
+  }
+  // An unquoted trailing comment is not part of the value.
+  v = v.replace(/\s+#.*$/, '').trim();
+  return v || null;
+}
+
+function parseTaskfile(text) {
+  const lines = String(text || '').split('\n').map((raw) => {
+    const line = raw.replace(/\r$/, '').replace(/\t/g, '  ');
+    const indent = line.match(/^ */)[0].length;
+    return { indent, content: line.slice(indent) };
+  });
+  const parsed = {
+    vars: new Map(), env: new Map(), shVars: new Map(),
+    includes: [], tasks: [],
+  };
+  // Split `key: value` / `key:` — the colon must end the key, so a
+  // command value containing colons stays whole.
+  const splitKey = (content) => {
+    const quoted = content.match(/^(['"])(.+?)\1:(?:\s+(.*))?$/);
+    if (quoted) return { key: quoted[2], value: quoted[3] == null ? '' : quoted[3] };
+    const m = content.match(/^([^:\s][^:]*?):(?:\s+(.*))?$/);
+    if (!m) return null;
+    return { key: yamlScalarValue(m[1]) || m[1].trim(), value: m[2] == null ? '' : m[2] };
+  };
+  const isBlank = (l) => !l.content.trim() || l.content.trim().startsWith('#');
+  // Consume a block scalar (| or >) starting after line i: the
+  // following lines indented past keyIndent, blank lines included.
+  const blockScalar = (i, keyIndent) => {
+    const collected = [];
+    let j = i + 1;
+    while (j < lines.length) {
+      const l = lines[j];
+      if (!l.content.trim()) { collected.push(''); j++; continue; }
+      if (l.indent <= keyIndent) break;
+      collected.push(l.content);
+      j++;
+    }
+    while (collected.length && !collected[collected.length - 1]) collected.pop();
+    return { text: collected.join('\n'), next: j };
+  };
+  const isBlockScalar = (value) => /^[|>][+-]?\d*\s*(#.*)?$/.test(String(value).trim());
+  // A vars/env map block: entries at the first indent seen, each a
+  // scalar, a flow {sh:}/{value:} map, or a nested sh:/value: map.
+  const parseVarMap = (i, parentIndent, into, shInto) => {
+    let entryIndent = null;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (isBlank(l)) { i++; continue; }
+      if (l.indent <= parentIndent) break;
+      if (entryIndent === null) entryIndent = l.indent;
+      if (l.indent !== entryIndent) { i++; continue; }
+      const kv = splitKey(l.content);
+      if (!kv) { i++; continue; }
+      const value = kv.value.trim();
+      if (!value) {
+        // Nested map: sh: runs a command, value: is the scalar.
+        i++;
+        while (i < lines.length) {
+          const n = lines[i];
+          if (isBlank(n)) { i++; continue; }
+          if (n.indent <= entryIndent) break;
+          const nkv = splitKey(n.content);
+          if (nkv && nkv.key === 'sh' && shInto) {
+            const cmd = yamlScalarValue(nkv.value);
+            if (cmd) shInto.set(kv.key, cmd);
+          } else if (nkv && nkv.key === 'value') {
+            const scalar = yamlScalarValue(nkv.value);
+            if (scalar != null) into.set(kv.key, scalar);
+          }
+          i++;
+        }
+        continue;
+      }
+      const flowSh = value.match(/^\{\s*sh:\s*(.+?)\s*\}$/);
+      const flowValue = value.match(/^\{\s*value:\s*(.+?)(?:,\s*secret:\s*\w+)?\s*\}$/);
+      if (flowSh && shInto) {
+        const cmd = yamlScalarValue(flowSh[1]);
+        if (cmd) shInto.set(kv.key, cmd);
+      } else if (flowValue) {
+        const scalar = yamlScalarValue(flowValue[1]);
+        if (scalar != null) into.set(kv.key, scalar);
+      } else if (!value.startsWith('{') && !value.startsWith('[')) {
+        const scalar = yamlScalarValue(value);
+        if (scalar != null) into.set(kv.key, scalar);
+      }
+      i++;
+    }
+    return i;
+  };
+  const parseIncludes = (i, parentIndent) => {
+    let entryIndent = null;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (isBlank(l)) { i++; continue; }
+      if (l.indent <= parentIndent) break;
+      if (entryIndent === null) entryIndent = l.indent;
+      if (l.indent !== entryIndent) { i++; continue; }
+      const kv = splitKey(l.content);
+      if (!kv) { i++; continue; }
+      const include = { taskfile: null, dir: null, vars: new Map(), excludes: [] };
+      const value = kv.value.trim();
+      i++;
+      if (value && !value.startsWith('{')) {
+        include.taskfile = yamlScalarValue(value);
+      } else if (value.startsWith('{')) {
+        const tf = value.match(/taskfile:\s*([^,}]+)/);
+        const dr = value.match(/dir:\s*([^,}]+)/);
+        if (tf) include.taskfile = yamlScalarValue(tf[1]);
+        if (dr) include.dir = yamlScalarValue(dr[1]);
+      } else {
+        let keyIndent = null;
+        while (i < lines.length) {
+          const n = lines[i];
+          if (isBlank(n)) { i++; continue; }
+          if (n.indent <= entryIndent) break;
+          if (keyIndent === null) keyIndent = n.indent;
+          if (n.indent !== keyIndent) { i++; continue; }
+          const nkv = splitKey(n.content);
+          if (!nkv) { i++; continue; }
+          if (nkv.key === 'taskfile') include.taskfile = yamlScalarValue(nkv.value);
+          else if (nkv.key === 'dir') include.dir = yamlScalarValue(nkv.value);
+          else if (nkv.key === 'excludes') {
+            const flow = nkv.value.trim().match(/^\[(.*)\]$/);
+            if (flow) {
+              include.excludes = flow[1].split(',').map((s) => yamlScalarValue(s)).filter(Boolean);
+            } else {
+              i++;
+              while (i < lines.length) {
+                const item = lines[i];
+                if (isBlank(item)) { i++; continue; }
+                if (item.indent <= keyIndent || !item.content.startsWith('-')) break;
+                const name = yamlScalarValue(item.content.slice(1));
+                if (name) include.excludes.push(name);
+                i++;
+              }
+              continue;
+            }
+          } else if (nkv.key === 'vars' && !nkv.value.trim()) {
+            i = parseVarMap(i + 1, keyIndent, include.vars, null);
+            continue;
+          }
+          i++;
+        }
+      }
+      if (include.taskfile) parsed.includes.push(include);
+    }
+    return i;
+  };
+  const parseTasks = (i, parentIndent) => {
+    let entryIndent = null;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (isBlank(l)) { i++; continue; }
+      if (l.indent <= parentIndent) break;
+      if (entryIndent === null) entryIndent = l.indent;
+      if (l.indent !== entryIndent) { i++; continue; }
+      const kv = splitKey(l.content);
+      if (!kv) { i++; continue; }
+      const task = {
+        name: kv.key, dir: null, cmds: [],
+        vars: new Map(), env: new Map(), shVars: new Map(),
+      };
+      const value = kv.value.trim();
+      i++;
+      if (value) {
+        // String shorthand: the value is the single command.
+        const cmd = yamlScalarValue(value);
+        if (cmd) task.cmds.push(cmd);
+        parsed.tasks.push(task);
+        continue;
+      }
+      // Block form: an array of commands, or an object of keys.
+      let keyIndent = null;
+      while (i < lines.length) {
+        const n = lines[i];
+        if (isBlank(n)) { i++; continue; }
+        if (n.indent <= entryIndent) break;
+        if (keyIndent === null) keyIndent = n.indent;
+        if (n.indent < keyIndent) break;
+        if (n.indent > keyIndent) { i++; continue; }
+        if (n.content.startsWith('- ') || n.content === '-') {
+          // Array-of-commands shorthand.
+          const item = n.content.slice(1).trim();
+          if (isBlockScalar(item)) {
+            const block = blockScalar(i, n.indent);
+            if (block.text) task.cmds.push(block.text);
+            i = block.next;
+          } else {
+            const cmd = yamlScalarValue(item);
+            if (cmd) task.cmds.push(cmd);
+            i++;
+          }
+          continue;
+        }
+        const nkv = splitKey(n.content);
+        if (!nkv) { i++; continue; }
+        const nvalue = nkv.value.trim();
+        if (nkv.key === 'cmd') {
+          if (isBlockScalar(nvalue)) {
+            const block = blockScalar(i, n.indent);
+            if (block.text) task.cmds.push(block.text);
+            i = block.next;
+          } else {
+            const cmd = yamlScalarValue(nvalue);
+            if (cmd) task.cmds.push(cmd);
+            i++;
+          }
+        } else if (nkv.key === 'dir') {
+          task.dir = yamlScalarValue(nvalue);
+          i++;
+        } else if ((nkv.key === 'vars' || nkv.key === 'env') && !nvalue) {
+          i = parseVarMap(i + 1, keyIndent,
+            nkv.key === 'vars' ? task.vars : task.env, task.shVars);
+        } else if (nkv.key === 'cmds' || nkv.key === 'status' || nkv.key === 'preconditions') {
+          i++;
+          let itemIndent = null;
+          while (i < lines.length) {
+            const item = lines[i];
+            if (isBlank(item)) { i++; continue; }
+            if (item.indent <= keyIndent) break;
+            if (itemIndent === null) itemIndent = item.indent;
+            if (item.indent !== itemIndent
+              || !(item.content.startsWith('- ') || item.content === '-')) { i++; continue; }
+            const body = item.content.slice(1).trim();
+            if (isBlockScalar(body)) {
+              const block = blockScalar(i, item.indent);
+              if (block.text && nkv.key !== 'preconditions') task.cmds.push(block.text);
+              i = block.next;
+              continue;
+            }
+            const ikv = splitKey(body);
+            if (ikv && (ikv.key === 'cmd' || ikv.key === 'defer' || ikv.key === 'sh')) {
+              // cmds {cmd:}/{defer:} and preconditions {sh:} run a
+              // shell command; a {task:} call runs another task,
+              // whose own cmds are read from that task.
+              if (nkv.key === 'cmds' || ikv.key === 'sh') {
+                const cmd = yamlScalarValue(ikv.value);
+                if (cmd) task.cmds.push(cmd);
+              }
+            } else if (!(ikv && (ikv.key === 'task' || ikv.key === 'for'))) {
+              // A plain command item (it may itself contain a
+              // colon, e.g. an echo of a label).
+              const cmd = yamlScalarValue(body);
+              if (cmd && nkv.key !== 'preconditions') task.cmds.push(cmd);
+            }
+            i++;
+          }
+        } else if (isBlockScalar(nvalue)) {
+          // desc/summary block: prose, never a command.
+          i = blockScalar(i, n.indent).next;
+        } else {
+          i++;
+        }
+      }
+      parsed.tasks.push(task);
+    }
+    return i;
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (isBlank(l) || l.indent > 0) { i++; continue; }
+    const kv = splitKey(l.content);
+    if (!kv) { i++; continue; }
+    if ((kv.key === 'vars' || kv.key === 'env') && !kv.value.trim()) {
+      i = parseVarMap(i + 1, 0, kv.key === 'vars' ? parsed.vars : parsed.env, parsed.shVars);
+    } else if (kv.key === 'includes' && !kv.value.trim()) {
+      i = parseIncludes(i + 1, 0);
+    } else if (kv.key === 'tasks' && !kv.value.trim()) {
+      i = parseTasks(i + 1, 0);
+    } else {
+      i++;
+    }
+  }
+  return parsed;
+}
+
+function taskfileEntries(dir, text, opts) {
+  const options = opts || {};
+  const rootDir = options.rootDir || dir;
+  const baseDir = options.baseDir || dir;
+  const seen = options.seen || new Set();
+  const out = new Set();
+  const parsed = parseTaskfile(text);
+  const expand = (command, vars, env) => {
+    let result = String(command);
+    for (let pass = 0; pass < 4; pass++) {
+      const before = result;
+      result = result.replace(/\{\{-?\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|\s*default\s+(?:"([^"]*)"|'([^']*)'))?\s*-?\}\}/g,
+        (whole, name, dq, sq) => {
+          if (name === 'ROOT_DIR') return rootDir;
+          if (name === 'TASKFILE_DIR') return dir;
+          if (vars.has(name)) return vars.get(name);
+          if (env.has(name)) return env.get(name);
+          if (dq != null) return dq;
+          if (sq != null) return sq;
+          return whole;
+        });
+      result = result.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g,
+        (whole, braced, bare) => {
+          const name = braced || bare;
+          return env.has(name) ? env.get(name) : whole;
+        });
+      if (result === before) break;
+    }
+    return result;
+  };
+  for (const task of parsed.tasks) {
+    if (options.excludes && options.excludes.includes(task.name)) continue;
+    const vars = new Map([...(options.inheritedVars || []), ...parsed.vars, ...task.vars]);
+    const env = new Map([...parsed.env, ...task.env]);
+    const shVars = new Map([...parsed.shVars, ...task.shVars]);
+    let cwd = baseDir;
+    if (task.dir) {
+      const expandedDir = expand(task.dir, vars, env);
+      if (expandedDir.includes('{{') || expandedDir.includes('$')) continue;
+      cwd = path.isAbsolute(expandedDir) ? expandedDir : path.resolve(baseDir, expandedDir);
+    }
+    const scannedSh = new Set();
+    for (const rawCmd of task.cmds) {
+      // A dynamic var's sh: command runs when a command references
+      // the var; an unreferenced one registers nothing.
+      for (const [name, shCmd] of shVars) {
+        if (scannedSh.has(name)) continue;
+        if (rawCmd.includes(`{{.${name}}}`) || rawCmd.includes(`{{ .${name}`)
+          || rawCmd.includes(`$${name}`) || rawCmd.includes(`\${${name}}`)) {
+          scannedSh.add(name);
+          shellScriptEntries(rootDir, cwd, expand(shCmd, vars, env), out);
+        }
+      }
+      shellScriptEntries(rootDir, cwd, expand(rawCmd, vars, env), out);
+    }
+  }
+  for (const include of parsed.includes) {
+    if (/^https?:\/\//.test(include.taskfile) || include.taskfile.includes('{{')) continue;
+    let file = path.resolve(dir, include.taskfile);
+    try {
+      if (fs.statSync(file).isDirectory()) {
+        const found = ['Taskfile.yml', 'taskfile.yml', 'Taskfile.yaml', 'taskfile.yaml',
+          'Taskfile.dist.yml', 'Taskfile.dist.yaml']
+          .map((name) => path.join(file, name))
+          .find((candidate) => fs.existsSync(candidate));
+        if (!found) continue;
+        file = found;
+      }
+    } catch (_) { continue; }
+    const includeBase = include.dir && !include.dir.includes('{{') && !include.dir.includes('$')
+      ? path.resolve(dir, include.dir) : baseDir;
+    const seenKey = `${file}|${includeBase}|${JSON.stringify([...include.vars])}|${include.excludes.join(',')}`;
+    if (seen.has(seenKey)) continue;
+    seen.add(seenKey);
+    let includedText;
+    try { includedText = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+    for (const p of taskfileEntries(path.dirname(file), includedText, {
+      rootDir,
+      baseDir: includeBase,
+      seen,
+      inheritedVars: include.vars,
+      excludes: include.excludes,
+    })) out.add(p);
+  }
+  return out;
+}
+
+// Deno task entries (docs.deno.com): deno.json / deno.jsonc
+// "tasks" values are command strings or {description, command,
+// dependencies} objects. Only the command executes a file — a
+// description, the imports map and dependency names register
+// nothing. Commands run with the config directory as cwd.
+function denoTaskCommands(text) {
+  const out = [];
+  let config = null;
+  try { config = JSON.parse(stripJsonc(String(text || ''))); } catch (_) { return out; }
+  if (!config || typeof config !== 'object') return out;
+  const tasks = config.tasks;
+  if (!tasks || typeof tasks !== 'object') return out;
+  for (const [name, value] of Object.entries(tasks)) {
+    if (typeof value === 'string' && value) {
+      out.push({ command: value, source: `deno task "${name}"` });
+    } else if (value && typeof value === 'object'
+      && typeof value.command === 'string' && value.command) {
+      out.push({ command: value.command, source: `deno task "${name}"` });
+    }
+  }
+  return out;
+}
+
 function configFileEntries(configPath) {
   const out = new Set();
   let text;
@@ -3325,6 +3737,27 @@ function discover(root, opts) {
       for (const p of justfileEntries(dir, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'justfile recipe');
       }
+    } else if (/^(?:[Tt]askfile(?:\.dist)?\.ya?ml)$/.test(base)) {
+      // Taskfile entries (batch 101): files a go-task task command
+      // executes are entry points. Every Taskfile in the tree
+      // counts (a member Taskfile can be run directly), each
+      // resolving from its own directory; includes are followed
+      // from there with the caller's directory as their default
+      // cwd. See taskfileEntries.
+      for (const p of taskfileEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Taskfile task command');
+      }
+    } else if (base === 'deno.json' || base === 'deno.jsonc') {
+      // Deno task entries (batch 101): files a deno.json task
+      // command executes are entry points, resolving from the
+      // config directory. See denoTaskCommands.
+      for (const cmd of denoTaskCommands(readText(f))) {
+        const out = new Set();
+        shellScriptEntries(dir, dir, cmd.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, `Deno task command (${cmd.source})`);
+        }
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -3574,4 +4007,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, procfileEntries, justfileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, procfileEntries, justfileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands };

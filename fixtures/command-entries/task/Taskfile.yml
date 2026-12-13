@@ -1,0 +1,60 @@
+version: '3'
+# node commentctl.js
+vars:
+  TOOL: var-tool.js
+  UNUSED: varctl.js
+includes:
+  extra: ./included/Extra.yml
+  sub2:
+    taskfile: ./sub2/Extra2.yml
+    dir: ./sub2
+tasks:
+  build:
+    desc: Build with descctl.js
+    sources:
+      - sourcesctl.js
+    cmds:
+      - node build-root.js
+      - node ci/gen.js
+      - node {{.TOOL}}
+      - echo node echoctl.js
+  serve: python serve.py
+  shorthand:
+    - node shorthand-tool.js
+  mapped:
+    cmd: node mapped-tool.js
+  subdir:
+    dir: sub
+    cmds:
+      - node tool.js
+  cleanup:
+    cmds:
+      - defer: node cleanup-tool.js
+      - node main-tool.js
+  envtool:
+    env:
+      TOOL: env-tool.js
+    cmds:
+      - node $TOOL
+  stamped:
+    vars:
+      STAMP:
+        sh: node stamp-tool.js
+      UNUSED_SH:
+        sh: node shctl.js
+    cmds:
+      - echo {{.STAMP}}
+  checked:
+    status:
+      - node status-tool.js
+    preconditions:
+      - sh: node precond-tool.js
+        msg: precond failed
+    cmds:
+      - node checked-tool.js
+  rooted:
+    cmds:
+      - node {{.ROOT_DIR}}/rooted-tool.js
+  blocked:
+    cmd: |
+      node block-tool.js

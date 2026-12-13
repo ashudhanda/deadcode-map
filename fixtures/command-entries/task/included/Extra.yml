@@ -1,0 +1,5 @@
+version: '3'
+tasks:
+  extra:
+    cmds:
+      - node included/extra-tool.js

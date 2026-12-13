@@ -1,0 +1,9 @@
+{
+  "tasks": {
+    "dev": "deno run dev-server.js",
+    "gen": "node ci/gen.js",
+    "obj": { "description": "Run objctl.js", "command": "node obj-tool.js", "dependencies": ["dev"] },
+    "echo": "echo node echoctl.js"
+  },
+  "imports": { "mapped": "./mappedctl.js" }
+}

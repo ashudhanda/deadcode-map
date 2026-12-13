@@ -1776,10 +1776,11 @@ test('batch97 gap (web): action.yml entries are CLI-only', () => {
   }
 });
 
-test('batch100 gap (web): command-file entries are CLI-only', () => {
-  // Batch 100 is CLI-only: the web analyzer reads no vercel.json
-  // command, Procfile, justfile or netlify [dev] command / local
-  // plugin, so on fixtures/command-entries/ the live command
+test('batch100/101 gap (web): command-file entries are CLI-only', () => {
+  // Batches 100/101 are CLI-only: the web analyzer reads no
+  // vercel.json command, Procfile, justfile, netlify [dev]
+  // command / local plugin, Taskfile or Deno task, so on
+  // fixtures/command-entries/ the live command
   // scripts false-SAFE or read file REVIEW there (the string net)
   // while the CLI registers them as entries and reports no file
   // finding; the local plugin lifecycle exports grade SAFE there
@@ -1787,13 +1788,15 @@ test('batch100 gap (web): command-file entries are CLI-only', () => {
   // deprioritized (1 Dec 2026).
   const web = webFindings('command-entries');
   const cli = cliFindings('command-entries');
-  assert.equal(web.length, 97, 'web: exactly 97 findings');
-  assert.equal(cli.length, 79, 'CLI: 79 findings');
+  assert.equal(web.length, 174, 'web: exactly 174 findings');
+  assert.equal(cli.length, 132, 'CLI: 132 findings');
   for (const file of [
     'vercel/build-root.mjs', 'vercel/dev-server.js',
     'procfile/worker.py', 'procfile/ci/release.js',
     'just/build-root.js', 'just/var-tool.js', 'just-wd/sub/tool.js',
     'netlify/dev-server.js',
+    'task/build-root.js', 'task/var-tool.js', 'task/sub/tool.js',
+    'deno/dev-server.js', 'deno/obj-tool.js',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol), `web: ${file} file finding (no command reader)`);
     assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
