@@ -2239,6 +2239,117 @@ function wranglerMainValues(file, text) {
   return out;
 }
 
+// Wrangler build command + static assets (batch 98): two more
+// wrangler config values name code nothing imports.
+// `build.command` is a shell command Wrangler runs before deploy
+// (developers.cloudflare.com/workers/wrangler/configuration/:
+// executed in sh/cmd, `&&` / `||` allowed), with `build.cwd` as
+// its working directory — a script only that command executes is
+// an entry point, the same shape as a workflow `run:` step.
+// `assets.directory` is the "folder of static assets to be
+// served": every code file under it is served by path, so it is
+// an entry directory at any depth, like Pages `functions/`.
+// Both keys are inheritable, so a per-environment override
+// (`[env.staging.build]`, `"env": {"staging": {"assets": ...}}`)
+// counts too. Measured before this batch (probe at
+// hidden_files/wrangler-build-assets-measure-2026-12-13/): 22
+// findings, 13 SAFE, 6 of them live files — root / cwd / env
+// build scripts and served asset files no HTML names graded file
+// SAFE, so a `--fix` would delete a live build script and live
+// served JS. Knip's wrangler plugin parses the top-level
+// `build.command` with `build.cwd` but reads neither the
+// per-environment build nor `assets.directory`. A `command` /
+// `directory` in any other table ([vars] command = ...) is a
+// variable, not a build step or a served folder, and a
+// commented-out key never counts — the same ruling as `main`.
+// Returns one { build: { command, cwd }, assets: { directory } }
+// scope per environment (top level first); missing keys are ''.
+function wranglerScopes(file, text) {
+  const scopes = [];
+  if (!text) return scopes;
+  const scope = () => {
+    const s = { build: { command: '', cwd: '' }, assets: { directory: '' } };
+    scopes.push(s);
+    return s;
+  };
+  if (file && /\.jsonc?$/.test(file)) {
+    try {
+      const parsed = JSON.parse(stripJsonc(text));
+      if (parsed && typeof parsed === 'object') {
+        const read = (obj) => {
+          const s = scope();
+          if (obj.build && typeof obj.build === 'object') {
+            if (typeof obj.build.command === 'string') s.build.command = obj.build.command;
+            if (typeof obj.build.cwd === 'string') s.build.cwd = obj.build.cwd;
+          }
+          if (obj.assets && typeof obj.assets === 'object'
+            && typeof obj.assets.directory === 'string') {
+            s.assets.directory = obj.assets.directory;
+          }
+        };
+        read(parsed);
+        if (parsed.env && typeof parsed.env === 'object') {
+          for (const env of Object.values(parsed.env)) {
+            if (env && typeof env === 'object') read(env);
+          }
+        }
+      }
+    } catch (_) { /* unreadable config — no scopes */ }
+    return scopes;
+  }
+  // TOML: [build] / [assets] tables, their [env.<name>.*] forms,
+  // and dotted keys at the top level or inside an [env.<name>]
+  // table (build.command = ..., env.staging.assets.directory).
+  const byEnv = new Map();
+  const scopeFor = (env) => {
+    if (!byEnv.has(env)) byEnv.set(env, scope());
+    return byEnv.get(env);
+  };
+  let section = '';
+  for (const line of text.split('\n')) {
+    const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) { section = header[1].trim(); continue; }
+    const set = (env, table, key, raw) => {
+      const value = quotedStrings(raw)[0];
+      if (typeof value === 'string') scopeFor(env)[table][key] = value;
+    };
+    let m = section.match(/^(?:env\.([A-Za-z0-9_-]+)\.)?(build|assets)$/);
+    if (m) {
+      const key = line.match(/^\s*(command|cwd|directory)\s*=\s*(.+)$/);
+      if (key && ((m[2] === 'build' && key[1] !== 'directory')
+        || (m[2] === 'assets' && key[1] === 'directory'))) {
+        set(m[1] || '', m[2], key[1], key[2]);
+      }
+      continue;
+    }
+    m = section.match(/^env\.([A-Za-z0-9_-]+)$/);
+    if (m || !section) {
+      const dotted = line.match(/^\s*(?:env\.([A-Za-z0-9_-]+)\.)?(build|assets)\.(command|cwd|directory)\s*=\s*(.+)$/);
+      if (dotted && ((dotted[2] === 'build' && dotted[3] !== 'directory')
+        || (dotted[2] === 'assets' && dotted[3] === 'directory'))) {
+        // Inside [env.<name>] a bare build./assets. key belongs to
+        // that environment; a full env.<other>. key names its own.
+        set(dotted[1] || (m ? m[1] : ''), dotted[2], dotted[3], dotted[4]);
+      }
+    }
+  }
+  return scopes;
+}
+
+function wranglerBuildValues(file, text) {
+  return wranglerScopes(file, text)
+    .filter((s) => s.build.command)
+    .map((s) => ({ command: s.build.command, cwd: s.build.cwd }));
+}
+
+function wranglerAssetsValues(file, text) {
+  const out = [];
+  for (const s of wranglerScopes(file, text)) {
+    if (s.assets.directory && !out.includes(s.assets.directory)) out.push(s.assets.directory);
+  }
+  return out;
+}
+
 // Astro image-service entrypoints (Knip packages/knip/src/plugins/
 // astro/resolveFromAST.ts, getStaticConfig image.service.*): the
 // `entrypoint` of `image.service`, plus the build-time
@@ -2772,6 +2883,32 @@ function discover(root, opts) {
           });
         }
       }
+      // Wrangler build command + static assets (batch 98): the
+      // files a `build.command` executes are entry points (the
+      // shared shell scan, rooted at the config directory plus
+      // `build.cwd` — resolved config-relative, the same ruling
+      // as `main`; echo/printf/rm segments register nothing, and a
+      // same-named file outside the cwd is never kept), and the
+      // `assets.directory` folder is served by path, so its code
+      // files are entries at any depth. A bare `public/` with no
+      // wrangler config registers nothing. See wranglerScopes.
+      for (const build of wranglerBuildValues(f, readText(f))) {
+        if (build.cwd && (build.cwd.includes('$') || path.isAbsolute(build.cwd))) continue;
+        const cwd = build.cwd ? path.resolve(dir, build.cwd) : dir;
+        const out = new Set();
+        shellScriptEntries(dir, cwd, build.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'Wrangler build command');
+        }
+      }
+      for (const value of wranglerAssetsValues(f, readText(f))) {
+        configEntryDirs.push({
+          kind: 'wrangler',
+          dir: path.resolve(dir, value),
+          recursive: true,
+          reason: `Cloudflare static assets directory (${base}: assets.directory = "${value}")`,
+        });
+      }
     } else if (/^drizzle(?:-[^./]+)?\.config(?:\.[A-Za-z0-9_-]+)?\.(?:ts|js|mjs|cjs|mts|cts|json)$/.test(base)) {
       // Drizzle schema files (batch 79): a directory-valued schema
       // is an entry dir (drizzle-kit reads the files directly inside
@@ -3129,4 +3266,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi };

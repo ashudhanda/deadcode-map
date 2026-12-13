@@ -1,0 +1,8 @@
+name = "wrangler-env"
+main = "src/index.js"
+
+[env.staging.build]
+command = "node staging-build.mjs"
+
+[env.staging.assets]
+directory = "./staging-public"

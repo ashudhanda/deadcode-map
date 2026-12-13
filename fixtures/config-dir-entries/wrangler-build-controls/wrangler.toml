@@ -1,0 +1,10 @@
+name = "wrangler-build-controls"
+main = "src/index.js"
+
+[build]
+command = "echo node echoed.js"
+# command = "node commented.js"
+
+[vars]
+command = "node not-run.js"
+directory = "./vars-assets"

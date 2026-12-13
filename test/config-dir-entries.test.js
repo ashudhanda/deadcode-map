@@ -186,13 +186,30 @@
  * control), wrangler-main/ ([env.staging] main live, [vars] main
  * control) and drizzle-variant/ packages; exact set 91 findings,
  * 36 SAFE / 6 REVIEW / 49 KEEP.
+ *
+ * Batch 98: wrangler build.command + assets.directory. Measured
+ * first (hidden_files/wrangler-build-assets-measure-2026-12-13/):
+ * at batch-96 HEAD, 22 findings, 13 SAFE, 6 of them live files —
+ * build scripts at the package root, under a build cwd, and in a
+ * per-environment build, plus served asset files no HTML names,
+ * graded file SAFE. The fix runs build.command (top-level +
+ * per-environment, all three formats) through the shared shell
+ * scan rooted at the config directory plus build.cwd, and
+ * registers assets.directory as a recursive entry directory.
+ * The fixture gains wrangler-build/ (toml build + assets),
+ * wrangler-build-json/ (json build cwd + assets, same-named root
+ * control), wrangler-build-controls/ (echo / commented / [vars]
+ * controls outside scripts/, so their SAFE grade proves the
+ * reader, not the manual-script path), wrangler-env/
+ * (per-environment build + assets) and a plain/public control;
+ * exact set 110 findings, 49 SAFE / 6 REVIEW / 55 KEEP.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues } = require('../src/discover');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues } = require('../src/discover');
 const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -289,6 +306,58 @@ test('config-dir-entries: wranglerMainValues reads main in all three formats, en
   assert.deepEqual(wranglerMainValues('wrangler.toml', null), [], 'unreadable file -> no values');
 });
 
+// --- wranglerBuildValues / wranglerAssetsValues (batch 98) ----------
+
+test('config-dir-entries: wrangler build/assets values read all three formats, env overrides only (batch 98)', () => {
+  const toml = [
+    '[build]',
+    '  command = "node build-root.mjs"',
+    '  cwd = "sub"',
+    '[assets]',
+    '  directory = "./public"',
+    '[env.staging.build]',
+    '  command = "node staging.mjs"',
+    '[env.staging.assets]',
+    '  directory = "./staging-public"',
+    '[vars]',
+    '  command = "node not-run.js"',
+    '  directory = "./vars-assets"',
+    '# [build]',
+    '# command = "node commented.js"',
+  ].join('\n');
+  assert.deepEqual(wranglerBuildValues('wrangler.toml', toml), [
+    { command: 'node build-root.mjs', cwd: 'sub' },
+    { command: 'node staging.mjs', cwd: '' },
+  ], 'toml: top-level + env build, [vars] command is a variable');
+  assert.deepEqual(wranglerAssetsValues('wrangler.toml', toml),
+    ['./public', './staging-public'], 'toml: top-level + env assets, [vars] directory ignored');
+  assert.deepEqual(
+    wranglerBuildValues('wrangler.toml', 'build.command = "node dotted.js"\nenv.prod.build.cwd = "app"\nenv.prod.build.command = "node prod.js"\n'),
+    [{ command: 'node dotted.js', cwd: '' }, { command: 'node prod.js', cwd: 'app' }],
+    'toml: dotted keys count, cwd pairs with its own scope');
+  assert.deepEqual(
+    wranglerAssetsValues('wrangler.toml', '[env.staging]\nassets.directory = "./dotted-public"\n'),
+    ['./dotted-public'], 'toml: dotted key inside an env table belongs to that env');
+  const json = JSON.stringify({
+    build: { command: 'node run.js', cwd: 'sub' },
+    assets: { directory: './static' },
+    env: { staging: { build: { command: 'node stage.js' }, assets: { directory: './stage-static' } } },
+    vars: { command: 'node not-run.js', directory: './vars-assets' },
+  });
+  assert.deepEqual(wranglerBuildValues('wrangler.json', json), [
+    { command: 'node run.js', cwd: 'sub' },
+    { command: 'node stage.js', cwd: '' },
+  ], 'json: top-level + env build, vars ignored');
+  assert.deepEqual(wranglerAssetsValues('wrangler.json', json),
+    ['./static', './stage-static'], 'json: top-level + env assets');
+  assert.deepEqual(
+    wranglerBuildValues('wrangler.jsonc', '{\n  // "build": {"command": "node commented.js"},\n  "build": {"command": "node live.js"},\n}\n'),
+    [{ command: 'node live.js', cwd: '' }], 'jsonc: commented-out build never counts');
+  assert.deepEqual(wranglerBuildValues('wrangler.jsonc', '{not json'), [], 'unreadable jsonc -> no values');
+  assert.deepEqual(wranglerAssetsValues('wrangler.toml', ''), [], 'empty file -> no values');
+  assert.deepEqual(wranglerBuildValues('wrangler.toml', null), [], 'unreadable file -> no values');
+});
+
 // --- configEntryPattern: the two shapes -----------------------------
 
 test('config-dir-entries: configEntryPattern matches direct children, or any depth when recursive (batch 79)', () => {
@@ -363,10 +432,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 91, 'fixture: 91 findings');
+  assert.equal(findings.length, 110, 'fixture: 110 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 36, REVIEW: 6, KEEP: 49 }, 'fixture: 36 SAFE / 6 REVIEW / 49 KEEP');
+  assert.deepEqual(counts, { SAFE: 49, REVIEW: 6, KEEP: 55 }, 'fixture: 49 SAFE / 6 REVIEW / 55 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -498,6 +567,49 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
   assert.ok(bySymbol(findings, 'wrangler-jsonc/src/commented-main.ts', 'commentedMain', 'SAFE'), 'commented-out main: symbol SAFE');
   assert.ok(byFile(findings, 'wrangler-main/src/vars-main.ts', 'REVIEW'), '[vars] main: file REVIEW via string mention');
   assert.ok(bySymbol(findings, 'wrangler-main/src/vars-main.ts', 'varsMain', 'SAFE'), '[vars] main: symbol SAFE');
+  // Wrangler build + assets (batch 98): the build-command scripts
+  // (root, ci/, json cwd, per-environment) and the util only one
+  // imports produce no finding; a dead export inside a live build
+  // entry still surfaces SAFE (entry semantics, not a gate). The
+  // served asset files are entries at any depth — the planted dead
+  // asset and the dead widget export grade KEEP (the gate hides
+  // them, the accepted trade-off).
+  for (const file of [
+    'wrangler-build/build-root.mjs',
+    'wrangler-build/ci/gen.js',
+    'wrangler-build/ci/gen-util.js',
+    'wrangler-build/public/nested/widget.js',
+    'wrangler-build/public/dead-asset.js',
+    'wrangler-build-json/sub/run.js',
+    'wrangler-build-json/static/site.js',
+    'wrangler-env/staging-build.mjs',
+    'wrangler-env/staging-public/stage.js',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (wrangler build/assets entry)`);
+  }
+  assert.equal(findings.find((f) => f.file.endsWith('wrangler-build/ci/gen-util.js')), undefined,
+    'gen-util.js: no finding (imported by the build entry)');
+  assert.ok(bySymbol(findings, 'wrangler-build/build-root.mjs', 'deadBuildExport', 'SAFE'),
+    'dead export in a live build entry: SAFE');
+  assert.ok(bySymbol(findings, 'wrangler-build/public/dead-asset.js', 'deadAsset', 'KEEP'),
+    'planted dead asset: KEEP (served-directory gate)');
+  assert.ok(bySymbol(findings, 'wrangler-build/public/nested/widget.js', 'deadWidgetExport', 'KEEP'),
+    'dead export in a served asset: KEEP (gate, any depth)');
+  // Wrangler build/assets precision controls (batch 98): the
+  // same-named file outside the build cwd, and the echo /
+  // commented / [vars] shapes outside scripts/, all stay SAFE;
+  // a bare public/ with no wrangler config registers nothing.
+  for (const [file, symbol] of [
+    ['wrangler-build-json/run.js', 'rootRunDead'],
+    ['wrangler-build-controls/echoed.js', 'echoControlFn'],
+    ['wrangler-build-controls/commented.js', 'commentControlFn'],
+    ['wrangler-build-controls/not-run.js', 'notRun'],
+    ['wrangler-build-controls/vars-assets/thing.js', 'varsThing'],
+    ['plain/public/plain-app.js', 'plainApp'],
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control)`);
+    assert.ok(bySymbol(findings, file, symbol, 'SAFE'), `${file} ${symbol}: SAFE (control)`);
+  }
   // Plain-dead control at the root.
   assert.ok(byFile(findings, 'src/dead-plain.js', 'SAFE'), 'dead-plain: file SAFE');
   assert.ok(bySymbol(findings, 'src/dead-plain.js', 'deadPlain', 'SAFE'), 'dead-plain: symbol SAFE');

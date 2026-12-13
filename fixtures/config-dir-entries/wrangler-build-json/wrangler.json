@@ -1,0 +1,1 @@
+{"name":"wrangler-build-json","main":"src/index.js","build":{"command":"node run.js","cwd":"sub"},"assets":{"directory":"./static"}}

@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1342 findings,
-54 SAFE / 976 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1361 findings,
+54 SAFE / 989 REVIEW / 318 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -359,6 +359,27 @@ standalone; 12 false SAFEs before this batch) and the
 beside-action helper staying SAFE while the workspace copy is
 kept. The web analyzer does not parse action.yml, so its live
 files read file REVIEW (pinned in test/web-batch15.test.js, not
+ported).
+Batch 98: the config-dir-entries fixture gains wrangler-build/
+(toml `[build] command` running a root script and a `ci/` script
+that imports a util, plus `[assets] directory = "./public"` with a
+nested widget and a planted dead asset), wrangler-build-json/
+(json build with `cwd = "sub"`, a same-named root control, and
+assets `./static`), wrangler-build-controls/ (echo command,
+commented command, and `[vars]` command/directory — all outside
+`scripts/`, so their SAFE grade proves the reader), wrangler-env/
+(`[env.staging.build]` + `[env.staging.assets]`) and a plain/public
+control; standalone it reports 110 findings, 49 SAFE / 6 REVIEW /
+55 KEEP. In the whole-repo scan it adds +13 REVIEW / +6 KEEP with
+SAFE unchanged at 54 (the 13 new standalone SAFEs read REVIEW
+through the test file's string mentions). The sharp proofs are the
+build-executed scripts and the util only one imports (no finding
+standalone; 6 live files graded SAFE before this batch), the dead
+export inside a live build entry still surfacing SAFE, the served
+assets grading KEEP at any depth, and the same-named file outside
+the build cwd staying SAFE. The web analyzer reads neither
+wrangler value, so its live build scripts read file REVIEW and its
+served assets false-SAFE (pinned in test/web-batch15.test.js, not
 ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with

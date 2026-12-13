@@ -1353,10 +1353,15 @@ test('batch79: known web gap — the CLI keeps config-directory entries, the web
   // wrangler config in any format, so the live Pages functions,
   // Worker entrypoint exports and variant schema false-SAFE there;
   // the commented-main and [vars]-main controls agree SAFE.
+  // Batch 98 adds the wrangler build.command / assets.directory
+  // shapes: web 142, CLI 110. The web reads neither value, so the
+  // live build scripts read file REVIEW and the served asset files
+  // false-SAFE there; the echo / commented / [vars] / same-named /
+  // plain-public controls agree SAFE.
   const web = webFindings('config-dir-entries');
   const cli = cliFindings('config-dir-entries');
-  assert.equal(web.length, 119, 'web: 119 findings on the fixture');
-  assert.equal(cli.length, 91, 'CLI: 91 findings on the fixture');
+  assert.equal(web.length, 142, 'web: 142 findings on the fixture');
+  assert.equal(cli.length, 110, 'CLI: 110 findings on the fixture');
   // (1) Agreement outside the gated dirs: 14 findings, same grade.
   for (const [file, symbol, grade] of [
     ['drizzle-file/single.ts', null, 'REVIEW'],
