@@ -1734,3 +1734,35 @@ test('batch96 gap (web): GitLab CI script entries are CLI-only', () => {
     assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
   }
 });
+
+test('batch97 gap (web): action.yml entries are CLI-only', () => {
+  // Batch 97 is CLI-only: the web analyzer does not parse
+  // action.yml, so on fixtures/action-entries/ every live
+  // action-executed file still reads file REVIEW there (the
+  // action file names it as a string) while the CLI registers
+  // it as an entry and reports no file finding. Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('action-entries');
+  const cli = cliFindings('action-entries');
+  assert.equal(web.length, 35, 'web: exactly 35 findings');
+  assert.equal(cli.length, 22, 'CLI: 22 findings');
+  for (const file of [
+    'plain-live.js', 'bundled/composite-live.js', 'bundled/check.py',
+    '.github/actions/local/bundled/local-live.js',
+    '.github/actions/js-action/lib/run.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'), `web: ${file} file REVIEW (no action reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
+      `CLI: ${file} live entry, no file finding`);
+  }
+  // The precision controls agree in both analyzers (symbol grade;
+  // the web's string net reads their files REVIEW).
+  for (const [file, symbol] of [
+    ['.github/actions/local/helper.js', 'helperBesideAction'],
+    ['docker/entrypoint.js', 'dockerEntry'],
+    ['dead.js', 'dead'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+});

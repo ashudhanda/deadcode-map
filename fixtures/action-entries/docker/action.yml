@@ -1,0 +1,6 @@
+name: docker
+description: d
+runs:
+  using: docker
+  image: Dockerfile
+  entrypoint: entrypoint.js

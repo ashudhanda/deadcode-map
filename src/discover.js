@@ -480,14 +480,29 @@ function parseWorkflowSteps(text) {
 // resolve as paths from `cwd`; a `cd` segment moves it for the
 // segments after it. Returns the final cwd so a caller whose lines
 // share one shell (.ONESHELL recipes) can carry it across lines.
-function shellScriptEntries(root, cwd, script, out) {
+function shellScriptEntries(root, cwd, script, out, actionDir) {
   const resolveToken = (cwdArg, token) => {
     let t = token;
     let base = cwdArg;
+    // A bare directory variable (`cd $GITHUB_ACTION_PATH`): the
+    // directory itself, no trailing path.
+    if (t === '$GITHUB_WORKSPACE' || t === '${GITHUB_WORKSPACE}') return root;
+    if (t === '$PWD') return cwdArg;
+    if (actionDir && (t === '$GITHUB_ACTION_PATH' || t === '${GITHUB_ACTION_PATH}')) return actionDir;
     const workspacePrefix = t.match(/^(?:\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$\{\{\s*github\.workspace\s*\}\}|\$PWD)\/(.*)$/);
     if (workspacePrefix) {
       base = t.startsWith('$PWD') ? cwdArg : root;
       t = workspacePrefix[1];
+    } else if (actionDir) {
+      // Files a composite action ships beside its action.yml are
+      // addressed through github.action_path / $GITHUB_ACTION_PATH
+      // (batch 97); a bare relative path resolves against the
+      // caller workspace instead, never the action directory.
+      const actionPrefix = t.match(/^(?:\$GITHUB_ACTION_PATH|\$\{GITHUB_ACTION_PATH\}|\$\{\{\s*github\.action_path\s*\}\})\/(.*)$/);
+      if (actionPrefix) {
+        base = actionDir;
+        t = actionPrefix[1];
+      }
     }
     if (!t || t.includes('$') || t.includes('${{')) return null;
     if (/^https?:\/\//.test(t)) return null;
@@ -575,6 +590,194 @@ function workflowEntries(root, text) {
       cwd = path.resolve(root, wdRaw);
     }
     shellScriptEntries(root, cwd, step.run, out);
+  }
+  return out;
+}
+
+/**
+ * GitHub Actions action entries (batch 97): the files an
+ * `action.yml` / `action.yaml` executes are entry points — the
+ * runner invokes them by path and nothing imports them. Measured
+ * before this batch (probe at
+ * hidden_files/composite-action-measure-2026-12-13/): 35 findings,
+ * 31 SAFE / 4 REVIEW, 12 SAFEs false — a composite action's plain
+ * script and the util only it imports, its bundled
+ * `${{ github.action_path }}` script and util, a local action's
+ * bundled script, working-directory scripts, and the workspace
+ * `helper.js` a local action runs all graded file SAFE, while
+ * path-shaped references (`$GITHUB_ACTION_PATH/bundled/check.py`,
+ * a JavaScript action's `pre` / `main` / `post`) only reached
+ * REVIEW through the string-mention net. A `--fix` would delete
+ * live action scripts. This closes the batch-93 follow-up list:
+ * workflow, Makefile, GitLab CI and action files now all register
+ * the files they execute.
+ *
+ * Only a real action metadata file counts: a top-level `runs:`
+ * block whose `using:` is `composite` or a Node runtime
+ * (`node20`, `node24`, ...). An `action.yml` with no `runs:` (or
+ * an unknown `using:`) registers nothing, and a Docker action
+ * registers nothing either — its `entrypoint:` names a path
+ * inside the container image, not a file in this checkout.
+ * The file may sit anywhere: a published action carries it at the
+ * repo root, a local action under `.github/actions/<name>/` or
+ * any other directory a workflow references as `./path`.
+ *
+ * Composite steps run in the caller workspace, not beside the
+ * action.yml: a step with no `working-directory:` starts at the
+ * scan root, a relative `working-directory:` resolves from the
+ * scan root, and only a `working-directory:` built from
+ * `${{ github.action_path }}` / `$GITHUB_ACTION_PATH` reaches
+ * the action directory — so a `helper.js` beside a local
+ * action.yml is NOT kept by a bare `node helper.js` (that runs
+ * the workspace copy), the sharp precision case. Inside a run
+ * script the shared shell scan applies (echo/printf/rm segments
+ * and shell comments register nothing), with
+ * `github.action_path` / `$GITHUB_ACTION_PATH` tokens resolving
+ * from the action directory. A JavaScript action's `main:` /
+ * `pre:` / `post:` files resolve relative to the action
+ * directory, where the runner executes them. Recorded limits:
+ * flow mappings, YAML anchors, an input default or step `env:`
+ * value naming a script (`node ${{ inputs.script }}`), and
+ * Docker entrypoints are not read; a working directory carrying
+ * any other expression is skipped, not guessed.
+ */
+function parseAction(text) {
+  const lines = String(text || '').split('\n');
+  const action = { using: '', main: '', pre: '', post: '', steps: [] };
+  let inRuns = false;
+  let runsChildIndent = -1;
+  let stepsIndent = -1;
+  let stepDashIndent = -1;
+  let stepKeyIndent = -1;
+  let currentStep = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(/\r$/, '');
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+    let content = raw.trim();
+    let effectiveIndent = indent;
+    let isDash = false;
+    if (content === '-' || content.startsWith('- ')) {
+      isDash = true;
+      const afterDash = content.slice(1);
+      effectiveIndent = indent + 1 + (afterDash.length - afterDash.trimStart().length);
+      content = afterDash.trim();
+      if (!content) {
+        if (stepsIndent !== -1 && (stepDashIndent === -1 || indent === stepDashIndent)) {
+          stepDashIndent = indent;
+          stepKeyIndent = indent + 2;
+          currentStep = { run: '', wd: '' };
+          action.steps.push(currentStep);
+        }
+        continue;
+      }
+    }
+    const keyMatch = content.match(/^([A-Za-z0-9_-]+|"[^"]+"|'[^']+')\s*:(?:\s+(.*))?$/);
+    if (!keyMatch) continue;
+    const key = stripYamlScalar(keyMatch[1]);
+    const value = keyMatch[2] === undefined ? '' : keyMatch[2].trim();
+
+    let scalar = value;
+    if (/^[|>][+-]?\d?\s*(#.*)?$/.test(value)) {
+      const folded = value.startsWith('>');
+      const block = [];
+      let blockIndent = -1;
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const blockRaw = lines[j].replace(/\r$/, '');
+        if (!blockRaw.trim()) { block.push(''); continue; }
+        const blockLineIndent = blockRaw.length - blockRaw.trimStart().length;
+        if (blockLineIndent <= effectiveIndent) break;
+        if (blockIndent === -1) blockIndent = blockLineIndent;
+        block.push(blockRaw.slice(Math.min(blockIndent, blockLineIndent)));
+      }
+      while (block.length && block[block.length - 1] === '') block.pop();
+      scalar = folded ? block.join(' ') : block.join('\n');
+      i = j - 1;
+    }
+
+    if (indent === 0 && !isDash) {
+      inRuns = key === 'runs' && !value;
+      runsChildIndent = -1;
+      stepsIndent = -1;
+      currentStep = null;
+      continue;
+    }
+    if (!inRuns) continue;
+    if (runsChildIndent === -1 && indent > 0) runsChildIndent = indent;
+
+    if (stepsIndent !== -1) {
+      if (isDash && (stepDashIndent === -1 || indent === stepDashIndent)) {
+        stepDashIndent = indent;
+        stepKeyIndent = effectiveIndent;
+        currentStep = { run: '', wd: '' };
+        action.steps.push(currentStep);
+        if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
+        else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        continue;
+      } else if (!isDash && indent <= stepsIndent) {
+        stepsIndent = -1;
+        currentStep = null;
+        // Fall through: a runs-level key after the steps list.
+      } else if (currentStep && !isDash && indent === stepKeyIndent) {
+        if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
+        else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        continue;
+      } else {
+        // Nested step content (with:, env:, ...) or a list inside a
+        // step: never a run step of its own.
+        continue;
+      }
+    }
+
+    if (indent === runsChildIndent && !isDash) {
+      if (key === 'steps' && !value) {
+        stepsIndent = indent;
+        stepDashIndent = -1;
+        stepKeyIndent = -1;
+        currentStep = null;
+      } else if (key === 'using' || key === 'main' || key === 'pre' || key === 'post') {
+        action[key] = stripYamlScalar(scalar);
+      }
+    }
+  }
+  return action;
+}
+
+function actionEntries(root, actionDir, text) {
+  const out = new Set();
+  const action = parseAction(text);
+  if (/^node\d+$/.test(action.using)) {
+    for (const value of [action.main, action.pre, action.post]) {
+      if (!value || value.includes('$') || path.isAbsolute(value)) continue;
+      const p = path.resolve(actionDir, value);
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) out.add(p);
+    }
+    return out;
+  }
+  if (action.using !== 'composite') return out;
+  for (const step of action.steps) {
+    if (!step.run) continue;
+    let cwd = root;
+    if (step.wd) {
+      const wd = step.wd
+        .replace(/\$\{\{\s*github\.action_path\s*\}\}/g, '$GITHUB_ACTION_PATH')
+        .replace(/\$\{\{\s*github\.workspace\s*\}\}/g, '$GITHUB_WORKSPACE');
+      const actionWd = wd.match(/^(?:\$GITHUB_ACTION_PATH|\$\{GITHUB_ACTION_PATH\})(?:\/(.*))?$/);
+      const workspaceWd = wd.match(/^(?:\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\})(?:\/(.*))?$/);
+      if (actionWd) cwd = actionWd[1] ? path.resolve(actionDir, actionWd[1]) : actionDir;
+      else if (workspaceWd) cwd = workspaceWd[1] ? path.resolve(root, workspaceWd[1]) : root;
+      else if (wd.includes('$') || path.isAbsolute(wd)) continue;
+      else cwd = path.resolve(root, wd);
+    }
+    // The spaced expression form would split into shell words;
+    // normalize it to the environment-variable form the shell
+    // scan resolves.
+    const script = step.run
+      .replace(/\$\{\{\s*github\.action_path\s*\}\}/g, '$GITHUB_ACTION_PATH')
+      .replace(/\$\{\{\s*github\.workspace\s*\}\}/g, '$GITHUB_WORKSPACE');
+    shellScriptEntries(root, cwd, script, out, actionDir);
   }
   return out;
 }
@@ -2666,6 +2869,17 @@ function discover(root, opts) {
       for (const p of gitlabCiEntries(absRoot, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitLab CI script');
       }
+    } else if (/^action\.ya?ml$/.test(base)) {
+      // GitHub Actions action entries (batch 97): files an
+      // action.yml executes — composite run steps, a JavaScript
+      // action's main/pre/post — are entry points. The file may
+      // sit anywhere (repo root for a published action,
+      // .github/actions/<name>/ for a local one); only a real
+      // runs: block with a composite or Node using: registers
+      // anything. See actionEntries.
+      for (const p of actionEntries(absRoot, dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitHub Actions action entry point');
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -2915,4 +3129,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, makefileEntries, gitlabCiEntries, parseGitlabCi };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi };

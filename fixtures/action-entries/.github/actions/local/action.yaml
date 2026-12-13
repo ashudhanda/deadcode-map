@@ -1,0 +1,9 @@
+name: Local
+description: local
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: node ${{ github.action_path }}/bundled/local-live.js
+    - shell: bash
+      run: node helper.js

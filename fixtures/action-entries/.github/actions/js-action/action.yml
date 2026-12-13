@@ -1,0 +1,7 @@
+name: JS action
+description: js
+runs:
+  using: 'node20'
+  pre: lib/pre.js
+  main: lib/run.js
+  post: lib/post.js

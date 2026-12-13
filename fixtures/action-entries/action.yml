@@ -1,0 +1,38 @@
+name: Probe composite
+description: probe
+inputs:
+  script:
+    description: control
+    default: input-only.js
+runs:
+  using: composite
+  steps:
+    - name: name-only.js
+      shell: bash
+      env:
+        SCRIPT: env-only.js
+      run: node plain-live.js
+    - shell: bash
+      run: node ${{ github.action_path }}/bundled/composite-live.js
+    - shell: bash
+      run: python3 $GITHUB_ACTION_PATH/bundled/check.py
+    - shell: bash
+      working-directory: ${{ github.action_path }}/libexec
+      run: node inner.js
+    - shell: bash
+      working-directory: libexec
+      run: node ws-inner.js
+    - shell: bash
+      run: |
+        echo echo-only.js
+        node after-echo.js
+    - run: node dash.js
+      shell: bash
+    - shell: bash
+      run: cd $GITHUB_ACTION_PATH/bundled && node cd-live.js
+    - shell: bash
+      working-directory: ${{ matrix.dir }}
+      run: node expr-tool.js
+    - uses: actions/checkout@v4
+      with:
+        script: with-only.js

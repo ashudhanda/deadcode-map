@@ -1,0 +1,3 @@
+name: not an action
+steps:
+  - run: node not-live.js

@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1315 findings,
-54 SAFE / 949 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1342 findings,
+54 SAFE / 976 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -336,6 +336,28 @@ scripts and the util only one imports (no file finding standalone;
 the plain script and its util graded file+symbol SAFE before this
 batch) and the dead export inside a live entry file still surfacing
 SAFE. The web analyzer does not parse GitLab CI configs, so its live
+files read file REVIEW (pinned in test/web-batch15.test.js, not
+ported).
+Batch 97: the action-entries fixture (`fixtures/action-entries/`,
+a repo whose root composite `action.yml` runs plain and bundled
+scripts by path — workspace-relative, `${{ github.action_path }}`
+and `$GITHUB_ACTION_PATH` forms, action-path and workspace
+working directories, a dash-line run, a `cd $GITHUB_ACTION_PATH`
+step and a block-scalar echo control — plus a local composite
+action under `.github/actions/`, a JavaScript action with
+pre/main/post, and controls named only in an input default, step
+name, env, `with:` or echo, the helper beside the local
+action.yml, an expression working directory, a Docker
+entrypoint and an action.yml with no `runs:`) reports 22
+findings standalone, 22 SAFE. In the whole-repo scan it
+contributes 27 REVIEW with SAFE unchanged at 54 (the bundled and
+JavaScript-action files register as entries there too, so they
+produce no finding; the rest read REVIEW through the test file's
+string mentions). The sharp proofs are the action-executed
+scripts and the utils only they import (no file finding
+standalone; 12 false SAFEs before this batch) and the
+beside-action helper staying SAFE while the workspace copy is
+kept. The web analyzer does not parse action.yml, so its live
 files read file REVIEW (pinned in test/web-batch15.test.js, not
 ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
