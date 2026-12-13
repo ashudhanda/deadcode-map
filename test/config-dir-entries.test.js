@@ -203,13 +203,26 @@
  * reader, not the manual-script path), wrangler-env/
  * (per-environment build + assets) and a plain/public control;
  * exact set 110 findings, 49 SAFE / 6 REVIEW / 55 KEEP.
+ *
+ * Batch 99: Netlify build commands. Measured first (probe at
+ * hidden_files/netlify-build-measure-2026-12-13/): 23 findings,
+ * 11 SAFE — the [build] command root script, the ignore script
+ * and the base-directory script graded file + symbol SAFE, while
+ * path-shaped and [context.*] references reached only REVIEW
+ * through the string-mention net. The fix reads [build] /
+ * [context.<name>] command + ignore (plus base as the working
+ * directory, dotted keys included) through the shared shell scan.
+ * The fixture gains netlify-build/, netlify-base/,
+ * netlify-context/, netlify-dotted/ and netlify-build-controls/
+ * (echo / commented / [build.environment] controls); exact set
+ * 129 findings, 68 SAFE / 6 REVIEW / 55 KEEP.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const { scan } = require('../src/index');
-const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues } = require('../src/discover');
+const { netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyServerConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues } = require('../src/discover');
 const { loadFrameworks, configEntryPattern, configEntryNestedPatterns } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -358,6 +371,41 @@ test('config-dir-entries: wrangler build/assets values read all three formats, e
   assert.deepEqual(wranglerBuildValues('wrangler.toml', null), [], 'unreadable file -> no values');
 });
 
+
+// --- netlifyBuildCommands (batch 99) --------------------------------
+
+test('config-dir-entries: netlify build/context/ignore commands, base pairing, controls (batch 99)', () => {
+  const toml = [
+    '[build]',
+    '  base = "sub"',
+    '  command = "node build.js"',
+    '  ignore = "node ignore.js"',
+    '[context.production]',
+    '  command = "node prod.js"',
+    '[context.staging]',
+    '  base = "stage"',
+    '  command = "node staging.js"',
+    '[build.environment]',
+    '  command = "node envctl.js"',
+    '# [context.dev]',
+    '# command = "node commented.js"',
+  ].join('\n');
+  assert.deepEqual(netlifyBuildCommands(toml), [
+    { command: 'node build.js', base: 'sub', source: '[build] command' },
+    { command: 'node ignore.js', base: 'sub', source: '[build] ignore' },
+    { command: 'node prod.js', base: 'sub', source: '[context.production] command' },
+    { command: 'node staging.js', base: 'stage', source: '[context.staging] command' },
+  ], 'build + context commands inherit the build base; a context base wins; environment/commented register nothing');
+  assert.deepEqual(
+    netlifyBuildCommands('build.command = "node dotted.js"\ncontext.production.command = "node prod.js"\n'),
+    [
+      { command: 'node dotted.js', base: '', source: 'build.command' },
+      { command: 'node prod.js', base: '', source: 'context.production.command' },
+    ], 'dotted keys count');
+  assert.deepEqual(netlifyBuildCommands(''), [], 'empty file -> no commands');
+  assert.deepEqual(netlifyBuildCommands(null), [], 'unreadable file -> no commands');
+});
+
 // --- configEntryPattern: the two shapes -----------------------------
 
 test('config-dir-entries: configEntryPattern matches direct children, or any depth when recursive (batch 79)', () => {
@@ -432,10 +480,10 @@ test('config-dir-entries: loadFrameworks appends configured-dir patterns, dedupe
 
 test('config-dir-entries: fixture grades live files KEEP, hides planted dead in gated dirs, surfaces plain controls SAFE (batch 79; nested + edge shapes batch 85)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 110, 'fixture: 110 findings');
+  assert.equal(findings.length, 129, 'fixture: 129 findings');
   const counts = { SAFE: 0, REVIEW: 0, KEEP: 0 };
   for (const f of findings) counts[f.grade] += 1;
-  assert.deepEqual(counts, { SAFE: 49, REVIEW: 6, KEEP: 55 }, 'fixture: 49 SAFE / 6 REVIEW / 55 KEEP');
+  assert.deepEqual(counts, { SAFE: 68, REVIEW: 6, KEEP: 55 }, 'fixture: 68 SAFE / 6 REVIEW / 55 KEEP');
   // Live files: no file finding, symbols KEEP via the packs.
   for (const [file, symbol] of [
     ['netlify/functions/hello.js', 'handler'],
@@ -606,6 +654,41 @@ test('config-dir-entries: fixture grades live files KEEP, hides planted dead in 
     ['wrangler-build-controls/not-run.js', 'notRun'],
     ['wrangler-build-controls/vars-assets/thing.js', 'varsThing'],
     ['plain/public/plain-app.js', 'plainApp'],
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control)`);
+    assert.ok(bySymbol(findings, file, symbol, 'SAFE'), `${file} ${symbol}: SAFE (control)`);
+  }
+  // Netlify build commands (batch 99): the build / ignore /
+  // context / dotted scripts and the util only one imports produce
+  // no file finding; dead exports inside live entries still
+  // surface SAFE (entry semantics, not a gate).
+  for (const file of [
+    'netlify-build/nb-build-root.mjs',
+    'netlify-build/ci/nb-gen.js',
+    'netlify-build/ci/nb-gen-util.js',
+    'netlify-build/nb-ignore-check.js',
+    'netlify-base/sub/nb-run.js',
+    'netlify-context/nb-prod.js',
+    'netlify-context/nb-staging.js',
+    'netlify-dotted/nb-dotted.js',
+    'netlify-dotted/nb-dotted-prod.js',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (netlify build entry)`);
+  }
+  assert.equal(findings.find((f) => f.file.endsWith('netlify-build/ci/nb-gen-util.js')), undefined,
+    'nb-gen-util.js: no finding (imported by the build entry)');
+  assert.ok(bySymbol(findings, 'netlify-build/nb-build-root.mjs', 'nbDeadBuildExport', 'SAFE'),
+    'dead export in a live netlify build entry: SAFE');
+  // Netlify build precision controls (batch 99): the same-named
+  // file outside the base, the echo / commented /
+  // [build.environment] shapes, and the plain dead file all stay
+  // SAFE.
+  for (const [file, symbol] of [
+    ['netlify-base/nb-run.js', 'nbRootRunDead'],
+    ['netlify-build-controls/nb-echoed.js', 'nbEchoControlFn'],
+    ['netlify-build-controls/nb-commented.js', 'nbCommentControlFn'],
+    ['netlify-build-controls/nb-envctl.js', 'nbEnvControlFn'],
+    ['netlify-build/nb-plain-dead.js', 'nbPlainDead'],
   ]) {
     assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control)`);
     assert.ok(bySymbol(findings, file, symbol, 'SAFE'), `${file} ${symbol}: SAFE (control)`);

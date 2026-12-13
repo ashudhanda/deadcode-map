@@ -1,0 +1,3 @@
+[build]
+  base = "sub"
+  command = "node nb-run.js"

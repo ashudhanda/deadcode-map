@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1361 findings,
-54 SAFE / 989 REVIEW / 318 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1380 findings,
+54 SAFE / 1008 REVIEW / 318 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -381,6 +381,25 @@ the build cwd staying SAFE. The web analyzer reads neither
 wrangler value, so its live build scripts read file REVIEW and its
 served assets false-SAFE (pinned in test/web-batch15.test.js, not
 ported).
+Batch 99: the config-dir-entries fixture gains netlify-build/
+(`[build] command` running a root script and a `ci/` script that
+imports a util, plus `[build] ignore`), netlify-base/ (`base =
+"sub"`, same-named root control), netlify-context/
+(`[context.production]` / `[context.staging]` commands),
+netlify-dotted/ (dotted build/context keys) and
+netlify-build-controls/ (echo command, commented command, and a
+`[build.environment]` command variable); standalone it reports
+129 findings, 68 SAFE / 6 REVIEW / 55 KEEP. In the whole-repo
+scan it adds +19 REVIEW with SAFE unchanged at 54 (the 19 new
+standalone SAFEs read REVIEW through the test file's string
+mentions). The sharp proofs are the build/ignore/context/dotted
+scripts and the util only one imports (no file finding
+standalone; the root, ignore and base scripts graded file +
+symbol SAFE before this batch), the dead export inside a live
+build entry still surfacing SAFE, and the same-named file
+outside the base staying SAFE. The web analyzer reads no
+netlify.toml command, so its live build scripts false-SAFE /
+read REVIEW (pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

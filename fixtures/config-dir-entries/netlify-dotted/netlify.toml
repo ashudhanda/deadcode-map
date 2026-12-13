@@ -1,0 +1,2 @@
+build.command = "node nb-dotted.js"
+context.production.command = "node nb-dotted-prod.js"

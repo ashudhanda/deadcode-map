@@ -1942,6 +1942,63 @@ function netlifyEdgeFunctionsDir(text) {
   return 'netlify/edge-functions';
 }
 
+// Netlify build commands (batch 99): `[build] command` is a shell
+// command Netlify runs in Bash to build the site, `[build] ignore`
+// is a shell command that decides whether to rebuild at all, and a
+// `[context.<name>]` table overrides both per deploy context
+// (production, deploy-preview, a branch name, ...). `[build] base`
+// is the directory the commands run in; a context may override it
+// too. A script only one of these commands executes is an entry
+// point — the same shape as wrangler `build.command` (batch 98),
+// which Netlify's older config never got. Measured before this
+// batch (probe at hidden_files/netlify-build-measure-2026-12-13/):
+// 23 findings, 11 SAFE — the root build script, the ignore script
+// and the base-directory script graded file + symbol SAFE, so a
+// `--fix` would delete live build code; path-shaped and context
+// references reached only REVIEW through the string-mention net. A
+// `command` in any other table ([build.environment] command = ...
+// is an environment variable, not a build step) and a
+// commented-out key register nothing. Returns one
+// { command, base, source } per command; base is '' when unset.
+function netlifyBuildCommands(text) {
+  const out = [];
+  if (!text) return out;
+  const scopes = new Map(); // '' = [build], else the context name
+  const scopeFor = (name) => {
+    if (!scopes.has(name)) scopes.set(name, { base: null, commands: [] });
+    return scopes.get(name);
+  };
+  let section = '';
+  for (const rawLine of text.split('\n')) {
+    const line = stripTomlComment(rawLine);
+    const header = line.match(/^\s*\[\[?([^\]]+)\]\]?\s*$/);
+    if (header) { section = header[1].trim(); continue; }
+    const set = (scopeName, key, raw, source) => {
+      const value = quotedStrings(raw)[0];
+      if (typeof value !== 'string' || !value) return;
+      const scope = scopeFor(scopeName);
+      if (key === 'base') scope.base = value;
+      else scope.commands.push({ command: value, source });
+    };
+    let m = section.match(/^(build|context\.([A-Za-z0-9_-]+))$/);
+    if (m) {
+      const key = line.match(/^\s*(command|ignore|base)\s*=\s*(.+)$/);
+      if (key) set(m[2] || '', key[1], key[2], `[${section}] ${key[1]}`);
+      continue;
+    }
+    if (!section) {
+      const dotted = line.match(/^\s*(build|context\.([A-Za-z0-9_-]+))\.(command|ignore|base)\s*=\s*(.+)$/);
+      if (dotted) set(dotted[2] || '', dotted[3], dotted[4], `${dotted[1]}.${dotted[3]}`);
+    }
+  }
+  const buildBase = scopes.has('') ? scopes.get('').base : null;
+  for (const [name, scope] of scopes) {
+    const base = scope.base !== null ? scope.base : (buildBase || '');
+    for (const c of scope.commands) out.push({ command: c.command, base, source: c.source });
+  }
+  return out;
+}
+
 // Netlify Server entry file (batch 86): a project has one server,
 // defined in a single file at netlify/server/index.ts (or .mts,
 // .js, .mjs) — Netlify imports it once per instance and reads its
@@ -2853,6 +2910,22 @@ function discover(root, opts) {
       // entry file is only known once both signals are seen.
       const groups = netlifyIncludedGroups(readText(f));
       if (groups.length) netlifyTomlIncluded.push({ dir, groups });
+      // Netlify build commands (batch 99): the files a [build] /
+      // [context.*] command or ignore command executes are entry
+      // points (the shared shell scan, rooted at the config
+      // directory plus the build base — resolved config-relative;
+      // echo/printf/rm segments register nothing, and a same-named
+      // file outside the base is never kept). See
+      // netlifyBuildCommands.
+      for (const build of netlifyBuildCommands(readText(f))) {
+        if (build.base && (build.base.includes('$') || path.isAbsolute(build.base))) continue;
+        const cwd = build.base ? path.resolve(dir, build.base) : dir;
+        const out = new Set();
+        shellScriptEntries(dir, cwd, build.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, `Netlify build command (${build.source})`);
+        }
+      }
     } else if (/^wrangler\.(?:toml|json|jsonc)$/.test(base)) {
       // Cloudflare Pages functions (batch 79): the functions/ dir
       // under the wrangler config directory is an entry at any depth
@@ -3266,4 +3339,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi };

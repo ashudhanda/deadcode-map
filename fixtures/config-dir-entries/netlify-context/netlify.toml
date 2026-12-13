@@ -1,0 +1,6 @@
+[build]
+  command = "npm run build"
+[context.production]
+  command = "node nb-prod.js"
+[context.staging]
+  command = "node nb-staging.js"

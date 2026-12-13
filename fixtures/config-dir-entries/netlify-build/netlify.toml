@@ -1,0 +1,3 @@
+[build]
+  command = "node nb-build-root.mjs && node ci/nb-gen.js"
+  ignore = "node nb-ignore-check.js"
