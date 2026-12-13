@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1235 findings,
-54 SAFE / 869 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1315 findings,
+54 SAFE / 949 REVIEW / 312 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -317,6 +317,27 @@ finding standalone; file+symbol SAFE before this batch) and the
 dead export inside a live entry file still surfacing SAFE. The web
 analyzer does not parse Makefiles, so its live files read file SAFE
 (pinned in test/web-batch15.test.js, not ported).
+Batch 96: the gitlab-ci-entries fixture (`fixtures/gitlab-ci-entries/`,
+a repo whose root `.gitlab-ci.yml` runs plain scripts by path — list,
+string, block-scalar and flow-list `script:` values, before/after
+scripts, a `default:` before_script, hidden templates inherited via
+`extends:` and `!reference`, an anchored script list, hooks, global
+and job variables with a mapped value and a `${VAR:-default}`
+fallback, a cd carried from before_script into script, and
+local-list / glob / child-pipeline `include:` files — plus controls
+named only in a comment, echo, rm, artifacts list, unexpanded
+variable or unused hidden template, same-named files outside the cd,
+and a nested config copy) reports 52 findings standalone, 31 SAFE /
+21 REVIEW / 0 KEEP. In the whole-repo scan it contributes 80 REVIEW
+with SAFE unchanged at 54 (the config is not at the repo root, so no
+entry registers there and every live file reads REVIEW through the
+test file's string mentions). The sharp proofs are the CI-only
+scripts and the util only one imports (no file finding standalone;
+the plain script and its util graded file+symbol SAFE before this
+batch) and the dead export inside a live entry file still surfacing
+SAFE. The web analyzer does not parse GitLab CI configs, so its live
+files read file REVIEW (pinned in test/web-batch15.test.js, not
+ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -1,0 +1,3 @@
+nested-job:
+  script:
+    - node nested/nested-live.js

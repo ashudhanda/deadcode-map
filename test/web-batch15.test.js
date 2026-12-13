@@ -1704,3 +1704,33 @@ test('batch95 gap (web): Makefile recipe entries are CLI-only', () => {
     assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
   }
 });
+
+test('batch96 gap (web): GitLab CI script entries are CLI-only', () => {
+  // Batch 96 is CLI-only: the web analyzer does not parse
+  // .gitlab-ci.yml, so on fixtures/gitlab-ci-entries/ every live
+  // CI-executed file still reads file REVIEW there (the config
+  // names it as a string) while the CLI registers it as an entry
+  // and reports no file finding. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('gitlab-ci-entries');
+  const cli = cliFindings('gitlab-ci-entries');
+  assert.equal(web.length, 80, 'web: exactly 80 findings');
+  assert.equal(cli.length, 52, 'CLI: 52 findings');
+  for (const file of [
+    'plain-live.js', 'ci/check.py', 'ci/included.js', 'sub/carried.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'), `web: ${file} file REVIEW (no GitLab CI reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
+      `CLI: ${file} live entry, no file finding`);
+  }
+  // The precision controls agree in both analyzers (symbol grade;
+  // the web's string net reads their files REVIEW).
+  for (const [file, symbol] of [
+    ['comment-only.js', 'commentonly'],
+    ['other/inner.js', 'otherInner'],
+    ['dead.js', 'dead'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'), `web: ${file} ${symbol} SAFE`);
+    assert.ok(bySymbol(cli, file, symbol, 'SAFE'), `CLI: ${file} ${symbol} SAFE`);
+  }
+});

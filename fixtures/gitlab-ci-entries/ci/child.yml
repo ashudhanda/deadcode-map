@@ -1,0 +1,3 @@
+child-job:
+  script:
+    - node ci/child.js

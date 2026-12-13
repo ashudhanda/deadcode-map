@@ -1,0 +1,91 @@
+# comment-only.js mentioned in a YAML comment only
+stages: [test]
+variables:
+  CHECK: ci/var-check.js
+  UNUSED_VAR: var-only.js
+  OVERRIDE: override-global.js
+  MAPPED:
+    value: ci/mapped.js
+    description: a mapped variable value
+default:
+  before_script:
+    - node ci/default-before.js
+.base:
+  script:
+    - node ci/hidden.js
+.anchored:
+  script: &anchored_script
+    - node ci/anchored.js
+test-job:
+  stage: test
+  variables:
+    JOB_CHECK: ci/job-var.js
+  before_script:
+    - node ci/before.js
+  script:
+    - node plain-live.js
+    - python ci/check.py
+    - python -m ci.mod
+    - node $CHECK
+    - node ${JOB_CHECK}
+    - node $CI_PROJECT_DIR/ci/proj.js
+    - cd sub && node inner.js
+    - echo "echo-only.js is only echoed"
+    - rm rm-only.js
+  after_script:
+    - node ci/after.js
+  artifacts:
+    paths:
+      - artifact-only.js
+string-job:
+  script: node ci/string.js
+block-job:
+  script: |
+    node ci/block.js
+extends-job:
+  extends: .base
+alias-job:
+  script: *anchored_script
+ref-job:
+  script:
+    - !reference [.base, script]
+    - node ci/ref-own.js
+unused-template-job:
+  extends: .base
+  script:
+    - node ci/extends-own.js
+.unused:
+  script:
+    - node unused-template.js
+hooks-job:
+  hooks:
+    pre_get_sources_script:
+      - node ci/hooks.js
+  script:
+    - node ci/hooks-main.js
+carry-job:
+  before_script:
+    - cd sub
+  script:
+    - node carried.js
+  after_script:
+    - node after-root.js
+vars-job:
+  variables:
+    OVERRIDE: ci/override-job.js
+  script:
+    - node $OVERRIDE
+    - node $MAPPED
+    - node ${UNSET_VAR:-ci/fallback.js}
+flow-job:
+  script: [node ci/flow.js]
+child-pipeline:
+  trigger:
+    include:
+      - local: 'ci/child.yml'
+include:
+  - local: 'ci/build.yml'
+  - local:
+      - 'ci/extra.yml'
+  - local: 'ci/glob-*.yml'
+  - template: 'Jobs/SAST.gitlab-ci.yml'

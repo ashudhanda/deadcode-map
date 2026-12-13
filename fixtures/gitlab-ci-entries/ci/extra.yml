@@ -1,0 +1,3 @@
+extra-job:
+  script:
+    - node ci/extra.js

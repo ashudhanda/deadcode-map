@@ -699,6 +699,501 @@ function makefileEntries(makefileDir, text) {
   return out;
 }
 
+/**
+ * GitLab CI entries (batch 96): a file a job script executes is an
+ * entry point, exactly like a workflow `run:` target — the runner
+ * invokes it by path and nothing imports it. Measured before this
+ * batch (probe at hidden_files/gitlab-ci-measure-2026-12-13/): 46
+ * findings, 20 SAFE / 26 REVIEW, 6 SAFEs false — a plain script run
+ * only from CI (`node plain-live.js`) graded file SAFE and the util
+ * only it imports cascaded file+symbol SAFE, and the symbols of
+ * scripts named only through a variable or a `default:` before_script
+ * graded SAFE. Path-shaped references (`python ci/check.py`) only
+ * reached REVIEW through the string-mention net. A `--fix` would
+ * delete live CI scripts.
+ *
+ * Only the repo-root `.gitlab-ci.yml` / `.gitlab-ci.yaml` counts:
+ * that is the only place GitLab reads the pipeline from by default,
+ * so a nested copy registers nothing. `include: - local:` files are
+ * followed (they are part of the same pipeline; paths are
+ * root-relative, a leading `/` is stripped, a simple `*` glob in the
+ * file name is expanded), including a child-pipeline
+ * `trigger: include: - local:` config. Remote / project / template /
+ * component includes name files outside this checkout and register
+ * nothing.
+ *
+ * A job's `before_script` is concatenated with its `script` into one
+ * shell (so a `cd` carries across the list), while `after_script`
+ * and `hooks: pre_get_sources_script` run in a separate shell from
+ * the repo root. `default:` before/after/hooks apply to a job that
+ * does not define its own. Hidden jobs (names starting with `.`)
+ * never run on their own: their scripts register only when a real
+ * job inherits them through `extends:` or pulls them in with
+ * `!reference [block, section]` — an unused template keeps nothing,
+ * the same ruling as a Makefile `define` body. YAML anchors on a
+ * script list and `*alias` uses of them are read; merge keys
+ * (`<<: *anchor`) are not. Global and job `variables:` are expanded
+ * in script lines (`$VAR`, `${VAR}`, `${VAR:-default}`; job values
+ * override global ones, `$CI_PROJECT_DIR` is the repo root), while
+ * a variable no script expands registers nothing. Inside a script
+ * the shared shell scan applies: echo/printf/rm segments and shell
+ * comments register nothing, and a filename in a YAML comment, an
+ * `artifacts: paths:` list, an image name or a rules condition is
+ * not a script and registers nothing either.
+ *
+ * Recorded limits: a custom CI config path (project setting) is not
+ * read; `inherit: default: false` is not honoured (the default
+ * scripts still register — an over-keep, never a false SAFE);
+ * `parallel: matrix:` variable overrides are not expanded; a script
+ * named only through a CI/CD component input or a variable defined
+ * outside the repo (project/group variables) is skipped, not
+ * guessed, because its token still carries the `$`.
+ */
+const GITLAB_GLOBAL_KEYS = new Set([
+  'default', 'include', 'stages', 'variables', 'workflow', 'image',
+  'services', 'cache', 'before_script', 'after_script', 'types', 'spec',
+]);
+const GITLAB_SCRIPT_KEYS = new Set(['script', 'before_script', 'after_script']);
+
+function gitlabReference(value) {
+  const m = String(value || '').trim().match(/^!reference\s*\[\s*([^,\]]+?)\s*,\s*([A-Za-z_]+)\s*\]$/);
+  if (!m) return null;
+  return { reference: [stripYamlScalar(m[1]), m[2]] };
+}
+
+function gitlabFlowList(value) {
+  const v = String(value || '').trim();
+  if (!v.startsWith('[') || !v.endsWith(']')) return null;
+  const inner = v.slice(1, -1).trim();
+  if (!inner) return [];
+  return inner.split(',').map((part) => stripYamlScalar(part)).filter(Boolean);
+}
+
+function parseGitlabCi(text) {
+  const lines = String(text || '').split('\n');
+  const blocks = new Map();
+  const includes = [];
+  const anchors = new Map(); // name -> [script lines]
+  const blockFor = (name) => {
+    if (!blocks.has(name)) {
+      blocks.set(name, {
+        name,
+        sections: { script: [], before_script: [], after_script: [], hooks: [] },
+        has: {},
+        variables: new Map(),
+        extends: [],
+      });
+    }
+    return blocks.get(name);
+  };
+  let current = null;
+  let childIndent = -1;
+  // The section list items belong to: { kind, indent, key, anchor,
+  // varName, varIndent, localList }.
+  let section = null;
+
+  const addScriptLine = (key, line) => {
+    if (!current || line === undefined || line === null) return;
+    const ref = typeof line === 'string' ? gitlabReference(line) : null;
+    const entry = ref || line;
+    current.sections[key].push(entry);
+    current.has[key] = true;
+    if (section && section.anchor && typeof entry === 'string') {
+      if (!anchors.has(section.anchor)) anchors.set(section.anchor, []);
+      anchors.get(section.anchor).push(entry);
+    }
+  };
+  const addInclude = (value) => {
+    const flow = gitlabFlowList(value);
+    if (flow) { flow.forEach((p) => includes.push(p)); return; }
+    const p = stripYamlScalar(value);
+    if (p) includes.push(p);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(/\r$/, '');
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+    let content = raw.trim();
+    let isDash = false;
+    if (content === '-' || content.startsWith('- ')) {
+      isDash = true;
+      content = content.slice(1).trim();
+    }
+
+    // A block scalar value: consume the indented lines that follow.
+    // Only script sections keep the text; other block scalars are
+    // skipped the same way so their lines are never read as keys.
+    const consumeBlockScalar = (value, keyIndent) => {
+      const folded = value.startsWith('>');
+      const block = [];
+      let blockIndent = -1;
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const blockRaw = lines[j].replace(/\r$/, '');
+        if (!blockRaw.trim()) { block.push(''); continue; }
+        const blockLineIndent = blockRaw.length - blockRaw.trimStart().length;
+        if (blockLineIndent <= keyIndent) break;
+        if (blockIndent === -1) blockIndent = blockLineIndent;
+        block.push(blockRaw.slice(Math.min(blockIndent, blockLineIndent)));
+      }
+      while (block.length && block[block.length - 1] === '') block.pop();
+      i = j - 1;
+      return folded ? [block.join(' ')] : block;
+    };
+
+    if (indent === 0 && !isDash) {
+      const m = content.match(/^([^:]+):(?:\s+(.*))?$/);
+      section = null;
+      childIndent = -1;
+      if (!m) { current = null; continue; }
+      const name = stripYamlScalar(m[1]);
+      const value = (m[2] || '').trim();
+      current = blockFor(name);
+      if (name === 'include') {
+        section = { kind: 'include', indent: 0 };
+        // include: 'ci/build.yml' or a flow list of maps.
+        for (const lm of value.matchAll(/\blocal\s*:\s*['"]?([^,'"}\]]+)/g)) includes.push(lm[1].trim());
+        if (!value.includes('local')) addInclude(value);
+      } else if (GITLAB_SCRIPT_KEYS.has(name)) {
+        // Deprecated global before_script / after_script: they behave
+        // as the default for every job.
+        current = blockFor('default');
+        section = { kind: 'script', key: name, indent: 0 };
+        if (/^[|>][+-]?\d?\s*(#.*)?$/.test(value)) {
+          for (const line of consumeBlockScalar(value, 0)) addScriptLine(name, line);
+        } else if (value) {
+          const flow = gitlabFlowList(value);
+          if (flow) flow.forEach((line) => addScriptLine(name, line));
+          else addScriptLine(name, stripYamlScalar(value));
+        }
+      } else if (/^&([A-Za-z0-9_-]+)$/.test(value)) {
+        // An anchored top-level list (a shared script list).
+        section = { kind: 'anchor-list', indent: 0, anchor: value.slice(1) };
+        anchors.set(section.anchor, []);
+      }
+      continue;
+    }
+    if (!current) continue;
+
+    if (isDash) {
+      if (!section) continue;
+      if (section.kind === 'script' || section.kind === 'hooks') {
+        if (/^[|>][+-]?\d?\s*(#.*)?$/.test(content)) {
+          for (const line of consumeBlockScalar(content, indent)) addScriptLine(section.key, line);
+        } else if (content) {
+          addScriptLine(section.key, stripYamlScalar(content));
+        }
+      } else if (section.kind === 'anchor-list') {
+        if (content) anchors.get(section.anchor).push(stripYamlScalar(content));
+      } else if (section.kind === 'extends') {
+        if (content) current.extends.push(stripYamlScalar(content));
+      } else if (section.kind === 'include') {
+        if (section.localList && !/^[A-Za-z_][A-Za-z0-9_]*\s*:/.test(content)) {
+          if (content) addInclude(content);
+        } else {
+          section.localList = false;
+          const lm = content.match(/^local\s*:\s*(.*)$/);
+          if (lm) {
+            if (lm[1].trim()) addInclude(lm[1]);
+            else section.localList = true;
+          }
+        }
+      }
+      continue;
+    }
+
+    const keyMatch = content.match(/^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:(?:\s+(.*))?$/);
+    if (!keyMatch) continue;
+    const key = stripYamlScalar(keyMatch[1]);
+    const value = (keyMatch[2] === undefined ? '' : keyMatch[2].trim());
+
+    if (childIndent === -1) childIndent = indent;
+    const isChild = indent === childIndent;
+
+    // Inside an include section, `local:` may sit on its own line
+    // (single-map form) or under a dash item.
+    if (section && section.kind === 'include' && key === 'local') {
+      if (value) addInclude(value);
+      else section.localList = true;
+      continue;
+    }
+    // A nested `value:` under a variable defined as a map.
+    if (section && section.kind === 'variables' && section.varName
+      && indent > section.varIndent && key === 'value') {
+      current.variables.set(section.varName, stripYamlScalar(value));
+      continue;
+    }
+    // hooks: pre_get_sources_script: is one level below the job keys.
+    if (section && section.kind === 'hooks-parent' && key === 'pre_get_sources_script') {
+      section = { kind: 'hooks', key: 'hooks', indent };
+      if (/^[|>][+-]?\d?\s*(#.*)?$/.test(value)) {
+        for (const line of consumeBlockScalar(value, indent)) addScriptLine('hooks', line);
+      } else if (value) {
+        const flow = gitlabFlowList(value);
+        if (flow) flow.forEach((line) => addScriptLine('hooks', line));
+        else addScriptLine('hooks', stripYamlScalar(value));
+      }
+      continue;
+    }
+    if (!isChild) {
+      // A deeper key ends a script/extends section (its list is
+      // done) but a variables section keeps reading its entries.
+      if (section && section.kind === 'variables' && indent === section.indent + (section.varStep || 0)) {
+        // handled below as a variable entry
+      } else if (section && section.kind !== 'variables' && section.kind !== 'include') {
+        // Nested content of another key: never a script of its own.
+        continue;
+      }
+    }
+
+    if (current.name === 'variables' && isChild) {
+      section = { kind: 'variables', indent: childIndent, varName: key, varIndent: indent };
+      if (value) {
+        const flowValue = value.match(/^\{\s*value\s*:\s*([^,}]+)/);
+        current.variables.set(key, stripYamlScalar(flowValue ? flowValue[1] : value));
+      }
+      continue;
+    }
+    if (current.name === 'include' && isChild) {
+      section = { kind: 'include', indent };
+      if (key === 'local') {
+        if (value) addInclude(value);
+        else section.localList = true;
+      }
+      continue;
+    }
+    if (key === 'include' && !(section && section.kind === 'variables')) {
+      // A job's `trigger: include:` (child pipeline) nests the
+      // include one level below the job keys.
+      section = { kind: 'include', indent };
+      if (value) {
+        for (const lm of value.matchAll(/\blocal\s*:\s*['"]?([^,'"}\]]+)/g)) includes.push(lm[1].trim());
+        if (!value.includes('local')) addInclude(value);
+      }
+      continue;
+    }
+    if (!isChild && !(section && section.kind === 'variables')) continue;
+
+    if (GITLAB_SCRIPT_KEYS.has(key) || key === 'hooks' || key === 'variables'
+      || key === 'extends' || key === 'include') {
+      if (key === 'variables') {
+        const flow = value.match(/^\{(.*)\}$/);
+        section = { kind: 'variables', indent, varName: null, varIndent: indent, varStep: -1 };
+        if (flow) {
+          for (const pair of flow[1].split(',')) {
+            const pm = pair.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$/);
+            if (pm) current.variables.set(pm[1], stripYamlScalar(pm[2]));
+          }
+        }
+        continue;
+      }
+      if (key === 'extends') {
+        section = { kind: 'extends', indent };
+        const flow = gitlabFlowList(value);
+        if (flow) current.extends.push(...flow);
+        else if (value) current.extends.push(stripYamlScalar(value));
+        continue;
+      }
+      if (key === 'include') {
+        section = { kind: 'include', indent };
+        if (value) {
+          for (const lm of value.matchAll(/\blocal\s*:\s*['"]?([^,'"}\]]+)/g)) includes.push(lm[1].trim());
+          if (!value.includes('local')) addInclude(value);
+        }
+        continue;
+      }
+      if (key === 'hooks') {
+        section = { kind: 'hooks-parent', indent };
+        continue;
+      }
+      // script / before_script / after_script
+      section = { kind: 'script', key, indent };
+      let rest = value;
+      const anchorMatch = rest.match(/^&([A-Za-z0-9_-]+)(?:\s+(.*))?$/);
+      if (anchorMatch) {
+        section.anchor = anchorMatch[1];
+        anchors.set(section.anchor, []);
+        rest = (anchorMatch[2] || '').trim();
+      }
+      if (/^[|>][+-]?\d?\s*(#.*)?$/.test(rest)) {
+        for (const line of consumeBlockScalar(rest, indent)) addScriptLine(key, line);
+      } else if (rest) {
+        const flow = gitlabFlowList(rest);
+        if (flow) flow.forEach((line) => addScriptLine(key, line));
+        else addScriptLine(key, stripYamlScalar(rest));
+      } else {
+        // An empty value means the list follows; mark the section
+        // present so `extends` inheritance sees it as defined.
+        current.has[key] = true;
+      }
+      continue;
+    }
+    if (section && section.kind === 'variables' && indent > section.indent) {
+      if (section.varStep === -1) section.varStep = indent - section.indent;
+      if (indent === section.indent + section.varStep) {
+        section.varName = key;
+        section.varIndent = indent;
+        if (value) {
+          const flowValue = value.match(/^\{\s*value\s*:\s*([^,}]+)/);
+          current.variables.set(key, stripYamlScalar(flowValue ? flowValue[1] : value));
+        }
+      }
+      continue;
+    }
+    // Any other job key ends the current section.
+    if (isChild) section = null;
+  }
+
+  // Anchors do not cross files, so resolve `*alias` script lines
+  // here; `!reference` can name a block from an included file, so
+  // those markers survive until the merged config is resolved.
+  for (const block of blocks.values()) {
+    for (const key of Object.keys(block.sections)) {
+      const resolved = [];
+      for (const line of block.sections[key]) {
+        const alias = typeof line === 'string' && line.match(/^\*([A-Za-z0-9_-]+)$/);
+        if (alias && anchors.has(alias[1])) resolved.push(...anchors.get(alias[1]));
+        else if (!alias) resolved.push(line);
+      }
+      block.sections[key] = resolved;
+    }
+  }
+  return { blocks, includes };
+}
+
+function gitlabCiEntries(root, text) {
+  const out = new Set();
+  const merged = new Map();
+  const mergeParsed = (parsed) => {
+    for (const block of parsed.blocks.values()) {
+      if (!merged.has(block.name)) { merged.set(block.name, block); continue; }
+      const existing = merged.get(block.name);
+      for (const key of Object.keys(block.sections)) {
+        existing.sections[key].push(...block.sections[key]);
+        if (block.has[key]) existing.has[key] = true;
+      }
+      // The root file is merged first and wins on variables: GitLab
+      // merges included config under the main file.
+      for (const [name, value] of block.variables) {
+        if (!existing.variables.has(name)) existing.variables.set(name, value);
+      }
+      existing.extends.push(...block.extends);
+    }
+    return parsed.includes;
+  };
+
+  const queue = mergeParsed(parseGitlabCi(text));
+  const visited = new Set();
+  while (queue.length) {
+    const includePath = queue.shift();
+    if (!includePath || includePath.includes('$') || /^https?:\/\//.test(includePath)) continue;
+    const rel = includePath.replace(/^\//, '');
+    let candidates = [rel];
+    if (/[*?]/.test(rel)) {
+      const dirPart = path.posix.dirname(rel);
+      const basePattern = path.posix.basename(rel)
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+      try {
+        candidates = fs.readdirSync(path.join(root, dirPart))
+          .filter((name) => new RegExp(`^${basePattern}$`).test(name))
+          .map((name) => path.posix.join(dirPart, name));
+      } catch (_) { candidates = []; }
+    }
+    for (const candidate of candidates) {
+      const abs = path.resolve(root, candidate);
+      if (!abs.startsWith(path.resolve(root) + path.sep) || visited.has(abs)) continue;
+      visited.add(abs);
+      let includedText;
+      try { includedText = fs.readFileSync(abs, 'utf8'); } catch (_) { continue; }
+      queue.push(...mergeParsed(parseGitlabCi(includedText)));
+    }
+  }
+
+  const globalVars = merged.has('variables') ? merged.get('variables').variables : new Map();
+  const defaults = merged.get('default');
+
+  const resolveBlock = (block, seen) => {
+    const sections = { script: [], before_script: [], after_script: [], hooks: [] };
+    const has = {};
+    const variables = new Map();
+    for (const parentName of block.extends) {
+      const parent = merged.get(parentName);
+      if (!parent || seen.has(parentName)) continue;
+      const inherited = resolveBlock(parent, new Set([...seen, parentName]));
+      for (const key of Object.keys(sections)) {
+        if (inherited.has[key]) { sections[key] = inherited.sections[key]; has[key] = true; }
+      }
+      for (const [name, value] of inherited.variables) variables.set(name, value);
+    }
+    for (const key of Object.keys(sections)) {
+      if (block.has[key]) { sections[key] = block.sections[key]; has[key] = true; }
+    }
+    for (const [name, value] of block.variables) variables.set(name, value);
+    return { sections, has, variables };
+  };
+
+  const expandLines = (lines, variables, seenRefs) => {
+    const expanded = [];
+    for (const line of lines) {
+      if (line && typeof line === 'object' && line.reference) {
+        const [blockName, sectionKey] = line.reference;
+        const refKey = `${blockName}:${sectionKey}`;
+        const target = merged.get(blockName);
+        if (!target || seenRefs.has(refKey)) continue;
+        const targetResolved = resolveBlock(target, new Set([blockName]));
+        const targetLines = targetResolved.sections[sectionKey] || [];
+        expanded.push(...expandLines(targetLines, variables, new Set([...seenRefs, refKey])));
+        continue;
+      }
+      let command = String(line).replace(/\$\$/g, '\u0001');
+      for (let depth = 0; depth < 8; depth++) {
+        let changed = false;
+        command = command.replace(
+          /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-?|=)?([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+          (whole, braced, fallback, bare) => {
+            const name = braced || bare;
+            if (variables.has(name) && variables.get(name) !== '') { changed = true; return variables.get(name); }
+            if (fallback) { changed = true; return fallback; }
+            if (variables.has(name)) { changed = true; return ''; }
+            return whole;
+          },
+        );
+        if (!changed) break;
+      }
+      expanded.push(command);
+    }
+    return expanded;
+  };
+
+  for (const block of merged.values()) {
+    if (GITLAB_GLOBAL_KEYS.has(block.name) || block.name.startsWith('.')) continue;
+    const resolved = resolveBlock(block, new Set([block.name]));
+    if (!resolved.has.script) continue; // a trigger job runs no script
+    if (defaults) {
+      const defaultResolved = resolveBlock(defaults, new Set(['default']));
+      for (const key of ['before_script', 'after_script', 'hooks']) {
+        if (!resolved.has[key] && defaultResolved.has[key]) {
+          resolved.sections[key] = defaultResolved.sections[key];
+          resolved.has[key] = true;
+        }
+      }
+    }
+    const variables = new Map(globalVars);
+    for (const [name, value] of resolved.variables) variables.set(name, value);
+    variables.set('CI_PROJECT_DIR', '.');
+    const main = expandLines(
+      [...resolved.sections.before_script, ...resolved.sections.script], variables, new Set(),
+    );
+    shellScriptEntries(root, root, main.join('\n'), out);
+    for (const key of ['after_script', 'hooks']) {
+      const lines = expandLines(resolved.sections[key], variables, new Set());
+      if (lines.length) shellScriptEntries(root, root, lines.join('\n'), out);
+    }
+  }
+  return out;
+}
+
 function configFileEntries(configPath) {
   const out = new Set();
   let text;
@@ -2160,6 +2655,17 @@ function discover(root, opts) {
       for (const p of makefileEntries(dir, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'Makefile recipe');
       }
+    } else if (/^\.gitlab-ci\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // GitLab CI entries (batch 96): files a job script executes
+      // are entry points — the runner invokes them by path and
+      // nothing imports them, so without this a CI-only script
+      // grades file SAFE and its imported util cascades. Only the
+      // repo-root config counts (the only place GitLab reads the
+      // pipeline from by default); `include: - local:` files are
+      // followed from there. See gitlabCiEntries.
+      for (const p of gitlabCiEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitLab CI script');
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -2409,4 +2915,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, makefileEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, makefileEntries, gitlabCiEntries, parseGitlabCi };

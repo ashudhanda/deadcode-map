@@ -1,0 +1,3 @@
+included-job:
+  script:
+    - node ci/included.js

@@ -1,0 +1,3 @@
+glob-job:
+  script:
+    - node ci/glob.js
