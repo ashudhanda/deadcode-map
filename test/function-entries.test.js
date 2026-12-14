@@ -1,0 +1,177 @@
+'use strict';
+
+/**
+ * Batch 107: function-handler configs register the files a
+ * platform loads by name — Serverless Framework
+ * `functions.<name>.handler`, AWS SAM `CodeUri` + `Handler`,
+ * Azure Functions `function.json` `scriptFile`, and the Firebase
+ * functions source entry plus its predeploy commands.
+ *
+ * Measured before this batch (probe at
+ * hidden_files/serverless-measure-2026-12-15/, each package
+ * scanned as its own root): 31 findings, 19 SAFE — the Serverless
+ * JS handlers and the util only one imports, the SAM handler and
+ * its util, the SAM Globals JS handler, the Firebase predeploy
+ * root script and serverless.ts itself graded file SAFE; Python
+ * handlers and the Azure scriptFile only reached REVIEW through
+ * the string-mention net. A --fix would delete a deployed
+ * function. After: 18 findings, SAFE 19 -> 8 (exactly the
+ * controls).
+ *
+ * The readers (src/discover.js serverlessHandlerValues,
+ * samHandlerEntries, azureFunctionEntries, firebaseConfigEntries)
+ * register exact files through configEntryFiles, and the
+ * frameworks/function-handlers.json pack keeps their symbols the
+ * same way. Handler resolution tries every dot split against the
+ * filesystem (Node slash paths, Python dotted paths), literal
+ * prefix before dotted, runtime ordering the extensions; only an
+ * existing code file registers. Serverless variables resolve
+ * through self: lookups, file() references and env:/opt:
+ * fallbacks. SAM requires the SAM Transform (a plain
+ * CloudFormation inline-ZipFile Lambda keeps nothing), Azure
+ * requires a bindings array, and a JS/TS serverless config
+ * registers itself only when it declares a handler (adapter
+ * templates named serverless.js stay ordinary code). The web
+ * analyzer reads none of these configs (pinned in
+ * test/web-batch15.test.js, not ported — web work is
+ * deprioritized, 1 Dec 2026).
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { scan } = require('../src/index');
+const {
+  serverlessHandlerValues, samHandlerEntries,
+  azureFunctionEntries, firebaseConfigEntries,
+} = require('../src/discover');
+
+const ROOT = path.join(__dirname, '..');
+const FIXTURE = path.join(ROOT, 'fixtures', 'function-entries');
+
+function byFile(findings, file, grade) {
+  return findings.find((f) => f.file === file && f.category === 'file' && !f.symbol && (!grade || f.grade === grade));
+}
+
+const PACKAGES = {
+  serverless: {
+    total: 6, grades: { SAFE: 4, KEEP: 2 },
+    live: ['src/hello.js', 'src/util.js', 'src/api/users.js', 'src/pyfunc.py',
+      'src/varhello.js', 'src/fallback.js'],
+    controls: ['src/commented.js', 'src/customonly.js', 'src/envonly.js',
+      'src/plaindead.js'],
+  },
+  'serverless-file': {
+    total: 1, grades: { SAFE: 1 },
+    live: ['src/hello.js', 'src/other.js'],
+    controls: ['src/plaindead.js'],
+  },
+  'serverless-ts': {
+    total: 7, grades: { KEEP: 3, REVIEW: 4 },
+    live: ['serverless.ts', 'src/hello.ts', 'src/other.ts'],
+    controls: [],
+  },
+  'serverless-json': {
+    total: 1, grades: { SAFE: 1 },
+    live: ['src/hello.js'],
+    controls: ['src/plaindead.js'],
+  },
+  sam: {
+    total: 6, grades: { SAFE: 1, KEEP: 3, REVIEW: 2 },
+    live: ['hello/hello.js', 'hello/util.js', 'src/main.py', 'src/other.py',
+      'src/bundled.ts'],
+    controls: ['plaindead.js'],
+  },
+  'sam-json': {
+    total: 1, grades: { SAFE: 1 },
+    live: ['src/hello.js'],
+    controls: ['src/plaindead.js'],
+  },
+  firebase: {
+    total: 3, grades: { SAFE: 2, KEEP: 1 },
+    live: ['functions/src/index.ts', 'functions/src/util.ts', 'check.js',
+      'hosting-check.js', 'functions/tools/pre.js'],
+    controls: ['echoonly.js', 'plaindead.js'],
+  },
+  azure: {
+    total: 2, grades: { KEEP: 1, SAFE: 1 },
+    live: ['src/hello.js', 'src/util.js', 'src/main.py'],
+    controls: ['src/plaindead.js'],
+  },
+  plain: {
+    total: 3, grades: { SAFE: 2, REVIEW: 1 },
+    live: [],
+    controls: ['src/dead.js', 'src/inline.js'],
+  },
+};
+
+test('function-entries: handler files are entries, controls stay SAFE (batch 107)', () => {
+  for (const [pkg, expected] of Object.entries(PACKAGES)) {
+    const { findings } = scan(path.join(FIXTURE, pkg));
+    assert.equal(findings.length, expected.total,
+      `${pkg}: exactly ${expected.total} findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+    const byGrade = {};
+    for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
+    assert.deepEqual(byGrade, expected.grades, `${pkg}: grade split`);
+    for (const file of expected.live) {
+      assert.equal(byFile(findings, file), undefined,
+        `${pkg}/${file}: no file finding (live handler entry)`);
+    }
+    for (const file of expected.controls) {
+      assert.ok(byFile(findings, file, 'SAFE'),
+        `${pkg}/${file}: file SAFE (precision control)`);
+    }
+  }
+  // The custom-only handler in serverless.ts and the bindings-less
+  // function.json target stay visible (REVIEW via the string net),
+  // never registered.
+  const ts = scan(path.join(FIXTURE, 'serverless-ts')).findings;
+  assert.ok(byFile(ts, 'src/customonly.ts', 'REVIEW'),
+    'serverless-ts/src/customonly.ts: REVIEW, not registered');
+  const plain = scan(path.join(FIXTURE, 'plain')).findings;
+  assert.ok(byFile(plain, 'src/notafunction.js', 'REVIEW'),
+    'plain/src/notafunction.js: REVIEW, not registered');
+});
+
+test('function-entries: readers read handler values only (batch 107)', () => {
+  const dir = path.join(FIXTURE, 'serverless');
+  const handlers = serverlessHandlerValues(
+    dir, fs.readFileSync(path.join(dir, 'serverless.yml'), 'utf8'), 'serverless.yml');
+  assert.deepEqual(handlers.map((h) => h.handler).sort(), [
+    'src.pyfunc.run', 'src/api/users.list', 'src/fallback.handler',
+    'src/hello.handler', 'src/varhello.handler',
+  ], 'serverless: functions handlers only, env/custom/comment/image out');
+
+  const samDir = path.join(FIXTURE, 'sam');
+  const sam = samHandlerEntries(
+    samDir, fs.readFileSync(path.join(samDir, 'template.yaml'), 'utf8'), 'template.yaml');
+  assert.deepEqual(sam.map((h) => path.relative(samDir, h.file)).sort(), [
+    'hello/hello.js', 'src/bundled.ts', 'src/main.py', 'src/other.py',
+  ], 'sam: CodeUri handlers + Globals + EntryPoints, image/bucket out');
+  // No SAM Transform: an inline-ZipFile Lambda names no local file.
+  const plainDir = path.join(FIXTURE, 'plain');
+  assert.deepEqual(samHandlerEntries(
+    plainDir, fs.readFileSync(path.join(plainDir, 'template.yaml'), 'utf8'),
+    'template.yaml'), [], 'sam: no Transform registers nothing');
+
+  const azureDir = path.join(FIXTURE, 'azure', 'hello');
+  const azure = azureFunctionEntries(
+    azureDir, fs.readFileSync(path.join(azureDir, 'function.json'), 'utf8'));
+  assert.deepEqual(azure.map((h) => h.handler), ['../src/hello.js'],
+    'azure: scriptFile read');
+  assert.deepEqual(azureFunctionEntries(azureDir, '{"scriptFile":"../src/hello.js"}'),
+    [], 'azure: no bindings registers nothing');
+
+  const firebaseDir = path.join(FIXTURE, 'firebase');
+  const firebase = firebaseConfigEntries(
+    firebaseDir, fs.readFileSync(path.join(firebaseDir, 'firebase.json'), 'utf8'));
+  assert.deepEqual(firebase.commands.map((c) => c.command), [
+    'node check.js', 'node functions/tools/pre.js', 'echo node echoonly.js',
+    'node hosting-check.js',
+  ], 'firebase: predeploy commands with $RESOURCE_DIR substituted');
+  assert.deepEqual(
+    firebase.entries.map((e) => path.relative(firebaseDir, e.file)),
+    ['functions/src/index.ts'],
+    'firebase: TS source entry behind a compiled main');
+});

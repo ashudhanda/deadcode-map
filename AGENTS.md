@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1929 findings,
-54 SAFE / 1550 REVIEW / 325 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1959 findings,
+54 SAFE / 1570 REVIEW / 335 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -524,6 +524,32 @@ external-template / pipe controls staying SAFE. The walk now
 descends into `.circleci` beside `.github`. The web analyzer
 reads none of these configs (pinned in test/web-batch15.test.js,
 not ported).
+Batch 107: the function-entries fixture (`fixtures/function-entries/`,
+one package per handler config — serverless/ with JS/Python/variable/
+fallback handlers and env/custom/comment/image controls,
+serverless-file/ with functions and one function loaded through
+file() references, serverless-ts/ and serverless-json/, sam/ with
+CodeUri + Handler, Globals defaults, an esbuild EntryPoints list and
+image/bucket controls, sam-json/, firebase/ with predeploy commands
+($RESOURCE_DIR substituted) and a TypeScript source entry behind a
+compiled main, azure/ with JS and Python scriptFile handlers, and
+plain/ controls — a custom-only handler, a no-Transform inline-ZipFile
+template and a bindings-less function.json) reports per package, each
+scanned as its own root: serverless 6 findings (4 SAFE / 2 KEEP),
+serverless-file 1 (1 SAFE), serverless-ts 7 (4 REVIEW / 3 KEEP),
+serverless-json 1 (1 SAFE), sam 6 (1 SAFE / 2 REVIEW / 3 KEEP),
+sam-json 1 (1 SAFE), firebase 3 (2 SAFE / 1 KEEP), azure 2
+(1 SAFE / 1 KEEP), plain 3 (2 SAFE / 1 REVIEW). In the whole-repo
+scan it adds +20 REVIEW / +10 KEEP with SAFE unchanged at 54 (every
+config counts anywhere; the standalone SAFEs read REVIEW there
+because the test file names them). The sharp proofs are the handler
+files and the utils only they import (no file finding per package;
+the probe's live handlers graded SAFE before this batch) and the
+env/custom/comment/image/no-Transform/no-bindings controls staying
+SAFE. A JS/TS serverless config registers itself only when it
+declares a handler, so adapter templates named serverless.js stay
+ordinary code. The web analyzer reads none of these configs (pinned
+in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -1861,3 +1861,27 @@ test('batch106 gap (web): other-CI entries are CLI-only', () => {
       `CLI: ${file} file SAFE in whole-fixture scan (root-anchored config)`);
   }
 });
+
+test('batch107 gap (web): function-handler entries are CLI-only', () => {
+  // Batch 107 is CLI-only: the web analyzer reads no Serverless
+  // Framework, SAM, Azure Functions or Firebase config, so on
+  // fixtures/function-entries/ the live handler files read file
+  // SAFE or REVIEW there. In the CLI whole-fixture scan every
+  // config counts anywhere (a monorepo service carries its own),
+  // so the handlers register and only the controls surface.
+  // Pinned, not ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('function-entries');
+  const cli = cliFindings('function-entries');
+  assert.equal(web.length, 47, 'web: exactly 47 findings');
+  assert.equal(cli.length, 30, 'CLI: 30 findings');
+  for (const file of [
+    'serverless/src/hello.js', 'sam/hello/hello.js',
+    'serverless-ts/src/hello.ts', 'firebase/check.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol
+      && (f.grade === 'SAFE' || f.grade === 'REVIEW')),
+    `web: ${file} file finding (no handler reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} live handler entry, no file finding`);
+  }
+});

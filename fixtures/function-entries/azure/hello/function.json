@@ -1,0 +1,5 @@
+{
+  "bindings": [{ "authLevel": "anonymous", "type": "httpTrigger", "direction": "in", "name": "req" }],
+  "scriptFile": "../src/hello.js",
+  "entryPoint": "run"
+}

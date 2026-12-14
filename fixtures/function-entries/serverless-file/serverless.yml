@@ -1,0 +1,5 @@
+service: fixture-serverless-file
+provider:
+  name: aws
+  runtime: nodejs20.x
+functions: ${file(./functions.yml)}

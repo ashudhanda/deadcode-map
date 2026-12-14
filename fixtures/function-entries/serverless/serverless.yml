@@ -1,0 +1,27 @@
+service: fixture-serverless
+provider:
+  name: aws
+  runtime: nodejs20.x
+  environment:
+    HANDLER_NAME: src/envonly.handler
+custom:
+  helloHandler: src/varhello.handler
+  handler: src/customonly.handler
+functions:
+  hello:
+    handler: src/hello.handler
+    events:
+      - httpApi: 'GET /hello'
+  users:
+    handler: src/api/users.list
+  pyfunc:
+    handler: src.pyfunc.run
+    runtime: python3.12
+  varhello:
+    handler: ${self:custom.helloHandler}
+  fallback:
+    handler: ${env:FALLBACK_HANDLER, 'src/fallback.handler'}
+  imageFn:
+    image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/fixture:latest
+# commented:
+#   handler: src/commented.handler

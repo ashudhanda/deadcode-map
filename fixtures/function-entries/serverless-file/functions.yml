@@ -1,0 +1,3 @@
+hello:
+  handler: src/hello.handler
+other: ${file(./other.yml)}

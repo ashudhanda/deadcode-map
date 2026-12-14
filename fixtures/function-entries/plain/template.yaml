@@ -1,0 +1,10 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  InlineFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: src/inline.handler
+      Runtime: nodejs20.x
+      Code:
+        ZipFile: |
+          exports.handler = async () => 1;

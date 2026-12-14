@@ -1,0 +1,10 @@
+{
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "predeploy": ["node check.js", "node $RESOURCE_DIR/tools/pre.js", "echo node echoonly.js"]
+    }
+  ],
+  "hosting": { "public": "public", "predeploy": ["node hosting-check.js"] }
+}

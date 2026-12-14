@@ -3715,6 +3715,443 @@ function appveyorEntries(root, text) {
   return out;
 }
 
+// Function-handler config entries (batch 107): a deployed
+// function's handler file is loaded by the platform by name, never
+// imported — Serverless Framework `functions.<name>.handler`, AWS
+// SAM `CodeUri` + `Handler`, Azure Functions `function.json`
+// `scriptFile`, and the Firebase functions source entry. Measured
+// first (probe at hidden_files/serverless-measure-2026-12-15/):
+// 31 findings, 19 SAFE — the Serverless JS handlers and the util
+// only one imports, the SAM handler and its util, the SAM Globals
+// JS handler, the Firebase predeploy root script and serverless.ts
+// itself graded file SAFE; Python handlers and the Azure scriptFile
+// only reached REVIEW through the string-mention net. A --fix
+// would delete a deployed function.
+//
+// A handler value is `<module>.<export>`: the module part is a
+// slash path for Node (`src/hello.handler` -> src/hello.js) and a
+// dotted path for Python (`src.pyfunc.run` -> src/pyfunc.py), so
+// resolution tries every dot split against the filesystem, literal
+// prefix before dotted prefix, and only an existing code file
+// registers — a handler naming a missing file, an image function,
+// a Java `com.example.Handler::method`, an environment/custom/
+// commented value or a variable with no static value registers
+// nothing. The runtime (function-level, else provider/Globals)
+// only orders the extension candidates when both a .js and a .py
+// file could match.
+function handlerExtsForRuntime(runtime) {
+  const r = String(runtime || '').toLowerCase();
+  const js = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx'];
+  if (r.startsWith('python')) return ['.py', ...js];
+  if (r.startsWith('nodejs') || r.startsWith('node')) return [...js, '.py'];
+  return [...js, '.py'];
+}
+
+function resolveHandlerFile(baseDir, handler, runtime) {
+  const value = String(handler || '').trim();
+  if (!value || /[\s${}!]/.test(value) || value.includes('::')
+    || value.includes('://') || path.isAbsolute(value)) return null;
+  const exts = handlerExtsForRuntime(runtime);
+  const candidates = [];
+  // The export is the last segment; earlier dots may belong to a
+  // dotted Python module path or a dotted filename, so try the
+  // rightmost split first and walk left.
+  for (let i = value.lastIndexOf('.'); i > 0; i = value.lastIndexOf('.', i - 1)) {
+    const prefix = value.slice(0, i);
+    if (!prefix || prefix.endsWith('/') || prefix.endsWith('.')) continue;
+    candidates.push(prefix);
+    const dotted = prefix.replace(/\./g, '/');
+    if (dotted !== prefix) candidates.push(dotted);
+  }
+  for (const prefix of candidates) {
+    const direct = path.resolve(baseDir, prefix);
+    if (isCodeFile(direct) && fs.existsSync(direct)
+      && fs.statSync(direct).isFile()) return direct;
+    for (const ext of exts) {
+      const file = direct + ext;
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+    }
+    // A package directory: `pkg.handler` where pkg/__init__.py or
+    // pkg/index.js carries the export.
+    for (const name of ['index', '__init__']) {
+      for (const ext of exts) {
+        const file = path.join(direct, name + ext);
+        if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+      }
+    }
+  }
+  return null;
+}
+
+// YAML node -> plain JS value (maps, lists, scalars, aliases and
+// merge keys), for the config readers that walk a whole document
+// instead of picking command fields out of it.
+function yamlNodeToJs(node, anchors, depth) {
+  if (!node || (depth || 0) > 24) return null;
+  const resolved = composeResolve(node, anchors);
+  if (!resolved) return null;
+  if (resolved.type === 'scalar') return resolved.value;
+  if (resolved.type === 'list') {
+    return resolved.items.map((item) => yamlNodeToJs(item, anchors, (depth || 0) + 1));
+  }
+  if (resolved.type === 'map') {
+    const out = {};
+    const entries = yamlEntries(resolved, anchors);
+    if (!entries) return out;
+    for (const [key, value] of entries) {
+      out[key] = yamlNodeToJs(value, anchors, (depth || 0) + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function configValueAtPath(root, dottedPath) {
+  let current = root;
+  for (const part of String(dottedPath || '').split('.')) {
+    if (!part) continue;
+    if (!current || typeof current !== 'object' || !(part in current)) return undefined;
+    current = current[part];
+  }
+  return current;
+}
+
+// The static values a Serverless Framework variable expression may
+// take, or [] when it has none: a literal, `${self:custom.x}` (a
+// lookup in the same config), `${file(./path.yml):key}` (a lookup
+// in a local YAML/JSON file — the documented way to split a large
+// config), and `${env:NAME, 'default'}` / `${opt:name, 'default'}`
+// (the fallback is a value the deploy may use, so it registers;
+// without a fallback the value is unknowable and registers
+// nothing). A variable may also stand for a whole object (the
+// `functions: ${file(./functions.yml)}` shape), so callers get the
+// raw values back, not only strings.
+function serverlessVariableValues(dir, value, root, depth) {
+  if (typeof value !== 'string') return value == null ? [] : [value];
+  const text = value.trim();
+  const m = text.match(/^\$\{([\s\S]*)\}$/);
+  if (!m) return text ? [text] : [];
+  if ((depth || 0) > 6) return [];
+  const inner = m[1].trim();
+  const self = inner.match(/^self:([\w.-]+)$/);
+  if (self) {
+    const found = configValueAtPath(root, self[1]);
+    return found === undefined
+      ? [] : serverlessVariableValues(dir, found, root, (depth || 0) + 1);
+  }
+  const file = inner.match(/^file\(([^)]+)\)(?::([\w.-]+))?$/);
+  if (file) {
+    const rel = stripYamlScalar(file[1].trim());
+    if (!rel || rel.includes('$') || path.isAbsolute(rel)) return [];
+    const target = path.resolve(dir, rel);
+    let loaded;
+    try {
+      const raw = fs.readFileSync(target, 'utf8');
+      if (/\.json$/i.test(target)) loaded = JSON.parse(raw);
+      else if (/\.ya?ml$/i.test(target)) {
+        const parsed = parseComposeYaml(raw);
+        loaded = yamlNodeToJs(parsed.root, parsed.anchors);
+      } else return [];
+    } catch (_) { return []; }
+    const found = file[2] ? configValueAtPath(loaded, file[2]) : loaded;
+    return found === undefined
+      ? [] : serverlessVariableValues(dir, found, root, (depth || 0) + 1);
+  }
+  const fallback = inner.match(/^(?:env|opt|sls):[^,]+,\s*(.+)$/);
+  if (fallback) {
+    const literal = stripYamlScalar(fallback[1].trim());
+    return literal && !literal.includes('${') ? [literal] : [];
+  }
+  return [];
+}
+
+// Serverless Framework handlers from a serverless.yml/.yaml/.json
+// document: `functions.<name>.handler`, with the function runtime
+// falling back to `provider.runtime`. Only the functions block is
+// read — a handler-shaped string under custom:, provider
+// environment or a comment names no deployed function. The
+// functions block itself, or one function, may be a variable
+// standing for an object in another file.
+function serverlessDocumentHandlers(dir, root) {
+  const out = [];
+  if (!root || typeof root !== 'object') return out;
+  const provider = root.provider && typeof root.provider === 'object'
+    ? root.provider : {};
+  const providerRuntime = typeof provider.runtime === 'string'
+    ? provider.runtime : '';
+  const functionMaps = serverlessVariableValues(dir, root.functions, root)
+    .filter((value) => value && typeof value === 'object' && !Array.isArray(value));
+  for (const functions of functionMaps) {
+    for (const [name, rawFn] of Object.entries(functions)) {
+      const fnValues = serverlessVariableValues(dir, rawFn, root)
+        .filter((value) => value && typeof value === 'object' && !Array.isArray(value));
+      for (const fn of fnValues) {
+        if (typeof fn.handler !== 'string') continue;
+        const runtime = typeof fn.runtime === 'string' && fn.runtime
+          ? fn.runtime : providerRuntime;
+        for (const handler of serverlessVariableValues(dir, fn.handler, root)) {
+          if (typeof handler === 'string' && handler) {
+            out.push({ handler, runtime, name });
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Serverless Framework handlers from a serverless.ts/.js/.mjs/.cjs
+// config-as-code: the exported config object's `functions` block,
+// each function's `handler` string (literal, same-file constant,
+// concatenation, ternary — the vercelCommandValues shapes). A
+// handler key under custom: or anywhere outside the exported
+// functions block registers nothing, and a file that declares no
+// function handler at all (the SvelteKit adapter serverless.js
+// templates) is not a Serverless config for this reader.
+function serverlessCodeHandlers(text) {
+  const out = [];
+  const clean = blankComments(String(text || ''));
+  const constants = new Map();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
+    const value = jsStringLiteralValue(m[2], constants);
+    if (value != null) constants.set(m[1], value);
+  }
+  let span = null;
+  const named = clean.match(/\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;/);
+  if (named) {
+    const decl = clean.match(new RegExp(
+      `\\b(?:const|let|var)\\s+${named[1]}\\s*(?::[^=]+)?=\\s*\\{`));
+    if (decl) {
+      const open = decl.index + decl[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) span = { start: open, end: close };
+    }
+  }
+  if (!span) {
+    const def = clean.match(/\bexport\s+default\s*\{/)
+      || clean.match(/\bmodule\.exports\s*=\s*\{/);
+    if (def) {
+      const open = def.index + def[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) span = { start: open, end: close };
+    }
+  }
+  if (!span) return out;
+  const body = clean.slice(span.start, span.end + 1);
+  let runtime = '';
+  const provider = objectSpanForKey(body, 'provider', 0);
+  if (provider) {
+    const inner = body.slice(provider.start, provider.end + 1);
+    for (const expr of configKeyExpressions(inner, 'runtime', 1)) {
+      const values = vercelCommandValues(expr, constants);
+      if (values.length) { runtime = values[0]; break; }
+    }
+  }
+  const functions = objectSpanForKey(body, 'functions', 0);
+  if (!functions) return out;
+  const inner = body.slice(functions.start, functions.end + 1);
+  for (const expr of configKeyExpressions(inner, 'handler', 2)) {
+    for (const handler of vercelCommandValues(expr, constants)) {
+      if (handler) out.push({ handler, runtime, name: '' });
+    }
+  }
+  return out;
+}
+
+function serverlessHandlerValues(dir, text, fileName) {
+  if (/\.ya?ml$/i.test(fileName)) {
+    const parsed = parseComposeYaml(text);
+    return serverlessDocumentHandlers(dir, yamlNodeToJs(parsed.root, parsed.anchors));
+  }
+  if (/\.json$/i.test(fileName)) {
+    let root = null;
+    try { root = JSON.parse(text); } catch (_) { return []; }
+    return serverlessDocumentHandlers(dir, root);
+  }
+  return serverlessCodeHandlers(text);
+}
+
+// AWS SAM handlers from a template.yaml/.yml/.json: only a
+// template carrying the SAM Transform counts (a plain
+// CloudFormation Lambda with an inline ZipFile handler names no
+// local file, and the same-named local file must stay SAFE). Each
+// AWS::Serverless::Function resolves its Handler inside its
+// CodeUri directory, with Globals.Function supplying the defaults
+// a function does not set. A CodeUri that is a local code file
+// registers itself; an S3/HTTP/variable CodeUri registers nothing.
+// Metadata BuildProperties EntryPoints (the esbuild builder's
+// entry list, relative to CodeUri) register the same way.
+function samHandlerEntries(dir, text, fileName) {
+  const out = [];
+  let root = null;
+  if (/\.json$/i.test(fileName)) {
+    try { root = JSON.parse(text); } catch (_) { return out; }
+  } else {
+    const parsed = parseComposeYaml(text);
+    root = yamlNodeToJs(parsed.root, parsed.anchors);
+  }
+  if (!root || typeof root !== 'object') return out;
+  const transforms = Array.isArray(root.Transform)
+    ? root.Transform : [root.Transform];
+  if (!transforms.includes('AWS::Serverless-2016-10-31')) return out;
+  const globals = root.Globals && typeof root.Globals === 'object'
+    && root.Globals.Function && typeof root.Globals.Function === 'object'
+    ? root.Globals.Function : {};
+  const resources = root.Resources && typeof root.Resources === 'object'
+    ? root.Resources : {};
+  for (const [name, resource] of Object.entries(resources)) {
+    if (!resource || typeof resource !== 'object'
+      || resource.Type !== 'AWS::Serverless::Function') continue;
+    const props = resource.Properties && typeof resource.Properties === 'object'
+      ? resource.Properties : {};
+    const codeUri = typeof props.CodeUri === 'string' && props.CodeUri
+      ? props.CodeUri
+      : (typeof globals.CodeUri === 'string' ? globals.CodeUri : '');
+    if (!codeUri || codeUri.includes('$') || codeUri.includes('://')
+      || codeUri.startsWith('!') || path.isAbsolute(codeUri)) continue;
+    const codeDir = path.resolve(dir, codeUri);
+    let codeStat = null;
+    try { codeStat = fs.statSync(codeDir); } catch (_) { continue; }
+    if (codeStat.isFile()) {
+      if (isCodeFile(codeDir)) {
+        out.push({ file: codeDir, name, handler: codeUri });
+      }
+      continue;
+    }
+    if (!codeStat.isDirectory()) continue;
+    const handler = typeof props.Handler === 'string' && props.Handler
+      ? props.Handler
+      : (typeof globals.Handler === 'string' ? globals.Handler : '');
+    const runtime = typeof props.Runtime === 'string' && props.Runtime
+      ? props.Runtime
+      : (typeof globals.Runtime === 'string' ? globals.Runtime : '');
+    if (handler && !handler.startsWith('!')) {
+      const file = resolveHandlerFile(codeDir, handler, runtime);
+      if (file) out.push({ file, name, handler });
+    }
+    const metadata = resource.Metadata && typeof resource.Metadata === 'object'
+      ? resource.Metadata : {};
+    const buildProps = metadata.BuildProperties
+      && typeof metadata.BuildProperties === 'object'
+      ? metadata.BuildProperties : {};
+    const entryPoints = Array.isArray(buildProps.EntryPoints)
+      ? buildProps.EntryPoints : [];
+    for (const entryPoint of entryPoints) {
+      if (typeof entryPoint !== 'string' || !entryPoint
+        || entryPoint.includes('$') || path.isAbsolute(entryPoint)) continue;
+      const file = path.resolve(codeDir, entryPoint);
+      if (isCodeFile(file) && fs.existsSync(file)
+        && fs.statSync(file).isFile()) {
+        out.push({ file, name, handler: entryPoint });
+      }
+    }
+  }
+  // A bundled function's handler file is also its EntryPoint;
+  // register it once.
+  const seen = new Set();
+  return out.filter((entry) => {
+    if (seen.has(entry.file)) return false;
+    seen.add(entry.file);
+    return true;
+  });
+}
+
+// Azure Functions (v3 model) handler from a function.json: the
+// scriptFile property names the file the runtime loads, relative
+// to the function directory. A bindings array is required — it is
+// what makes the file a function definition rather than some
+// other tool's function.json — and without scriptFile the default
+// index.js / __init__.py beside it is already an entry by name.
+function azureFunctionEntries(dir, text) {
+  const out = [];
+  let config = null;
+  try { config = JSON.parse(text); } catch (_) { return out; }
+  if (!config || typeof config !== 'object'
+    || !Array.isArray(config.bindings)) return out;
+  if (typeof config.scriptFile !== 'string' || !config.scriptFile
+    || path.isAbsolute(config.scriptFile)) return out;
+  const file = path.resolve(dir, config.scriptFile);
+  if (isCodeFile(file) && fs.existsSync(file)
+    && fs.statSync(file).isFile()) {
+    out.push({ file, handler: config.scriptFile });
+  }
+  return out;
+}
+
+// Firebase predeploy commands + functions source entries from a
+// firebase.json. A predeploy array (functions, hosting, firestore,
+// storage — object or array form) runs locally before upload, so
+// the files it executes are entries through the shared shell scan;
+// $RESOURCE_DIR in a functions predeploy is the codebase source
+// directory. The functions source directory's entry file (its
+// package.json main, else index.js/.ts/.mjs or main.py) is loaded
+// by the runtime by name — registered as an exact-file entry so
+// its exported functions grade with the file, including the
+// TypeScript shape whose main points at compiled output that is
+// not in the checkout.
+function firebaseConfigEntries(dir, text) {
+  const commands = [];
+  const entries = [];
+  let config = null;
+  try { config = JSON.parse(text); } catch (_) { return { commands, entries }; }
+  if (!config || typeof config !== 'object') return { commands, entries };
+  const blocks = [];
+  for (const key of ['functions', 'hosting', 'firestore', 'storage']) {
+    const value = config[key];
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item && typeof item === 'object') blocks.push({ key, block: item });
+      }
+    } else if (value && typeof value === 'object') {
+      blocks.push({ key, block: value });
+    }
+  }
+  for (const { key, block } of blocks) {
+    const source = typeof block.source === 'string' && block.source
+      ? block.source : '';
+    if (Array.isArray(block.predeploy)) {
+      for (const command of block.predeploy) {
+        if (typeof command !== 'string' || !command) continue;
+        commands.push({
+          command: source
+            ? command.replace(/\$RESOURCE_DIR\b/g, source)
+            : command,
+          source: `firebase.json ${key} predeploy`,
+        });
+      }
+    }
+    if (key !== 'functions' || !source || source.includes('$')
+      || path.isAbsolute(source)) continue;
+    const sourceDir = path.resolve(dir, source);
+    const candidates = [];
+    const manifest = readJson(path.join(sourceDir, 'package.json'));
+    const main = manifest && typeof manifest.main === 'string' ? manifest.main : '';
+    // A main inside a compiled-output directory (lib/, dist/,
+    // build/) names build output; the TypeScript source it was
+    // compiled from is the file a --fix must not delete.
+    if (/^(?:\.\/)?(?:lib|dist|build)\//.test(main)) {
+      candidates.push(path.join(sourceDir, 'src', 'index.ts'));
+      candidates.push(path.join(sourceDir, 'src', 'index.js'));
+    }
+    if (main) candidates.push(path.resolve(sourceDir, main));
+    for (const name of ['index.js', 'index.ts', 'index.mjs', 'main.py']) {
+      candidates.push(path.join(sourceDir, name));
+    }
+    // The TypeScript source entry beside a compiled main:
+    // src/index.ts is what the predeploy build compiles.
+    candidates.push(path.join(sourceDir, 'src', 'index.ts'));
+    candidates.push(path.join(sourceDir, 'src', 'index.js'));
+    for (const file of candidates) {
+      if (isCodeFile(file) && fs.existsSync(file)
+        && fs.statSync(file).isFile()) {
+        entries.push({ file, source });
+        break;
+      }
+    }
+  }
+  return { commands, entries };
+}
+
 // Taskfile entries (go-task, taskfile.dev): files a task command
 // executes are entry points. A task is a string command, an array
 // of commands, or an object with cmd/cmds (items are strings,
@@ -6087,6 +6524,78 @@ function discover(root, opts) {
       for (const p of containerFileEntries(dir, readText(f), 'earthfile')) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'Earthfile command');
       }
+    } else if (/^serverless\.(?:ya?ml|json|ts|mts|js|mjs|cjs)$/.test(base)) {
+      // Serverless Framework handler entries (batch 107): the file
+      // a functions.<name>.handler names is loaded by the platform
+      // by name. A JS/TS config that declares a handler is itself
+      // loaded by name, so it registers too; one that declares
+      // none (an adapter template named serverless.js) registers
+      // nothing. See serverlessHandlerValues.
+      const handlers = serverlessHandlerValues(dir, readText(f), base);
+      for (const h of handlers) {
+        const file = resolveHandlerFile(dir, h.handler, h.runtime);
+        if (file && !configEntryFiles.some((e) => e.file === file)) {
+          configEntryFiles.push({
+            kind: 'function-handler',
+            file,
+            reason: `Serverless Framework handler (${base}: functions${h.name ? `.${h.name}` : ''}.handler = "${h.handler}")`,
+          });
+        }
+      }
+      if (handlers.length && /\.(?:ts|mts|js|mjs|cjs)$/.test(base)
+        && !configEntryFiles.some((e) => e.file === f)) {
+        configEntryFiles.push({
+          kind: 'function-handler',
+          file: f,
+          reason: `Serverless Framework config (${base} declares function handlers)`,
+        });
+      }
+    } else if (/^template\.(?:ya?ml|json)$/.test(base)) {
+      // AWS SAM handler entries (batch 107): a template carrying
+      // the SAM Transform resolves each function's Handler inside
+      // its CodeUri. See samHandlerEntries.
+      for (const h of samHandlerEntries(dir, readText(f), base)) {
+        if (!configEntryFiles.some((e) => e.file === h.file)) {
+          configEntryFiles.push({
+            kind: 'function-handler',
+            file: h.file,
+            reason: `AWS SAM function handler (${base}: ${h.name} Handler = "${h.handler}")`,
+          });
+        }
+      }
+    } else if (base === 'firebase.json') {
+      // Firebase entries (batch 107): predeploy commands execute
+      // files by path, and the functions source entry file is
+      // loaded by name. See firebaseConfigEntries.
+      const firebase = firebaseConfigEntries(dir, readText(f));
+      for (const cmd of firebase.commands) {
+        const out = new Set();
+        shellScriptEntries(dir, dir, cmd.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, `Firebase predeploy command (${cmd.source})`);
+        }
+      }
+      for (const entry of firebase.entries) {
+        if (!configEntryFiles.some((e) => e.file === entry.file)) {
+          configEntryFiles.push({
+            kind: 'function-handler',
+            file: entry.file,
+            reason: `Firebase functions entry (firebase.json: functions source = "${entry.source}")`,
+          });
+        }
+      }
+    } else if (base === 'function.json') {
+      // Azure Functions handler entries (batch 107): scriptFile
+      // names the file the runtime loads. See azureFunctionEntries.
+      for (const h of azureFunctionEntries(dir, readText(f))) {
+        if (!configEntryFiles.some((e) => e.file === h.file)) {
+          configEntryFiles.push({
+            kind: 'function-handler',
+            file: h.file,
+            reason: `Azure Functions handler (function.json: scriptFile = "${h.handler}")`,
+          });
+        }
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -6336,4 +6845,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries };

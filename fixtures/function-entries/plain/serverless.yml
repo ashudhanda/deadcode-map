@@ -1,0 +1,5 @@
+service: fixture-plain
+provider:
+  name: aws
+custom:
+  handler: src/dead.handler
