@@ -1,0 +1,16 @@
+VERSION 0.8
+IMPORT github.com/example/lib AS remote
+FROM node:22
+WORKDIR /app
+RUN_IT:
+    FUNCTION
+    ARG script = fn-default.js
+    RUN node $script
+UNUSED_FN:
+    FUNCTION
+    RUN node unused-fn.js
+build:
+    COPY . .
+    DO +RUN_IT --script=fn-runner.js
+    DO +RUN_IT
+    DO remote+RUN_IT --script=remote-ctl.js

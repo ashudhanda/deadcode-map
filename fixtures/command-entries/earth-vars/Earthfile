@@ -1,0 +1,23 @@
+VERSION 0.8
+FROM node:22
+WORKDIR /app
+build:
+    COPY . .
+    LET tool = set-dead-choice.js
+    SET tool = set-live-choice.js
+    RUN node $tool
+    LET out = $(node gen-out.js)
+    RUN echo $out
+    ARG stamp = $(node arg-stamp.js)
+    RUN echo $stamp
+    FOR f IN for-a.js for-b.js
+        RUN node $f
+    END
+    FOR g IN $(ls)
+        RUN node $g
+    END
+    IF node if-check.js
+        RUN node if-body.js
+    ELSE IF node else-check.js
+        RUN echo ok
+    END

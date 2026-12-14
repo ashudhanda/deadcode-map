@@ -1874,6 +1874,22 @@ function justfileEntries(dir, text) {
 // variable is left so its token resolves to nothing. Comments,
 // echo/printf/rm segments and SAVE ARTIFACT outputs (files the
 // build writes, not runs) register nothing.
+//
+// Batch 104 reads the Earthfile invocation graph the linear pass
+// missed (probe at hidden_files/earthfile-do-measure-2026-12-14/:
+// 30 findings, 13 SAFE, 9 of them live files): DO +FUNCTION
+// --arg=value replays the function body in the caller's context
+// (an unused function registers nothing), BUILD / FROM / COPY
+// target references replay with their --arg overrides, local
+// IMPORT aliases resolve into the imported Earthfile (a remote
+// import registers nothing), SET reassigns a LET variable, FOR
+// replays its block per literal item, IF / ELSE IF conditions
+// scan as commands, dynamic $(...) values shell out in the
+// current state, and FROM DOCKERFILE reads that Dockerfile with
+// the named build context (and --build-arg overrides) instead of
+// its own directory. A Dockerfile an Earthfile names with a
+// different context is not also read standalone — the same-named
+// file in its own directory was the measured over-keep.
 function containerLogicalLines(text) {
   const rawLines = String(text || '').split('\n');
   const out = [];
@@ -1927,18 +1943,124 @@ function containerPathJoin(base, p) {
   return `/${parts.join('/')}`;
 }
 
-function containerFileEntries(dir, text, kind) {
+// Parse an Earthfile into its base recipe and named targets /
+// functions (batch 104). A function target is one whose first
+// instruction is FUNCTION (COMMAND before Earthly 0.8.7 renamed
+// it); functions run only when a DO invokes them, in the caller's
+// build context, so they are never read standalone.
+function parseEarthfile(text) {
+  const base = [];
+  const targets = new Map();
+  let current = base;
+  for (const entry of containerLogicalLines(text)) {
+    const target = entry.line.match(/^([A-Za-z0-9_-]+):\s*$/);
+    if (target) {
+      current = [];
+      targets.set(target[1], current);
+      continue;
+    }
+    current.push(entry);
+  }
+  const functions = new Set();
+  for (const [name, lines] of targets) {
+    const first = lines.find((l) => /^[A-Za-z]+/.test(l.line));
+    if (first && /^(?:FUNCTION|COMMAND)\b/.test(first.line)) functions.add(name);
+  }
+  return { base, targets, functions };
+}
+
+// Host Dockerfile + build context an Earthfile `FROM DOCKERFILE`
+// names (batch 104), or null for an artifact / remote reference.
+// `-f` is relative to the Earthfile; without it the Dockerfile
+// sits in the context directory.
+function earthfileDockerfileRef(dir, rest) {
+  const words = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(rest)) !== null) words.push(m[1] ?? m[2] ?? m[3]);
+  let dockerfile = null;
+  const buildArgs = new Map();
+  const positional = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '-f') { dockerfile = words[++i] || null; continue; }
+    if (w.startsWith('-f=') || w.startsWith('--file=')) {
+      dockerfile = w.slice(w.indexOf('=') + 1);
+      continue;
+    }
+    if (w === '--build-arg') {
+      const pair = words[++i] || '';
+      const eq = pair.indexOf('=');
+      if (eq > 0) buildArgs.set(pair.slice(0, eq), pair.slice(eq + 1));
+      continue;
+    }
+    if (w.startsWith('--build-arg=')) {
+      const pair = w.slice('--build-arg='.length);
+      const eq = pair.indexOf('=');
+      if (eq > 0) buildArgs.set(pair.slice(0, eq), pair.slice(eq + 1));
+      continue;
+    }
+    if (w === '--target' || w === '--platform') { i++; continue; }
+    if (w.startsWith('--')) continue;
+    positional.push(w);
+  }
+  const context = positional[positional.length - 1];
+  if (!context || context.includes('+') || context.includes('$')
+    || (dockerfile && (dockerfile.includes('+') || dockerfile.includes('$')))) {
+    return null;
+  }
+  const contextDir = path.resolve(dir, context);
+  return {
+    context: contextDir,
+    dockerfile: dockerfile ? path.resolve(dir, dockerfile) : path.join(contextDir, 'Dockerfile'),
+    buildArgs,
+  };
+}
+
+// Every host `FROM DOCKERFILE` reference in an Earthfile, so the
+// walk can tell a Dockerfile whose build context is not its own
+// directory from one built standalone (batch 104).
+function earthfileDockerfileRefs(dir, text) {
+  const refs = [];
+  for (const { line } of containerLogicalLines(text)) {
+    const m = line.match(/^FROM\s+DOCKERFILE\s+(.*)$/i);
+    if (!m) continue;
+    const ref = earthfileDockerfileRef(dir, m[1]);
+    if (ref) refs.push(ref);
+  }
+  return refs;
+}
+
+function containerFileEntries(dir, text, kind, opts) {
+  const options = opts || {};
   const out = new Set();
   const isEarth = kind === 'earthfile';
-  const stages = new Map(); // stage/target name -> copy map
-  const freshState = () => ({
-    workdir: '/', copyMap: [], vars: new Map(), locally: false, shell: null,
+  // Stage/target name -> COPY map, for COPY --from / +target.
+  let stages = new Map();
+  const freshState = (hostDir, earthDir) => ({
+    workdir: '/',
+    copyMap: [],
+    vars: new Map(),
+    locally: false,
+    shell: null,
+    // hostDir: where COPY sources and LOCALLY commands resolve.
+    // earthDir: where IMPORT / ./dir+target references resolve
+    // (the defining Earthfile's directory; a function inherits
+    // the caller's hostDir but keeps its own earthDir).
+    hostDir: hostDir || dir,
+    earthDir: earthDir || dir,
+    imports: new Map(), // alias -> absolute Earthfile directory
+    overrides: new Map(options.argOverrides || []),
   });
   let globalVars = new Map();
+  let globalImports = new Map();
   let state = freshState();
   let stageName = null;
   let baseState = null; // Earthfile base recipe, inherited by targets
   let inBase = isEarth;
+  const earth = isEarth ? parseEarthfile(text) : null;
+  const earthCache = new Map(); // dir -> { parsed, baseState, globalVars, globalImports }
+  const replayStack = new Set();
   const saveStage = () => {
     if (stageName) stages.set(stageName, state.copyMap);
   };
@@ -1948,13 +2070,17 @@ function containerFileEntries(dir, text, kind) {
     vars: new Map(from.vars),
     locally: false,
     shell: from.shell,
+    hostDir: from.hostDir,
+    earthDir: from.earthDir,
+    imports: new Map(from.imports),
+    overrides: new Map(),
   });
   // Host path a container path was COPYed from, or null. The
   // longest matching COPY destination wins (a later, narrower
   // COPY shadows a broader earlier one at the same prefix).
-  const hostFor = (containerPath) => {
+  const hostFor = (copyMap, containerPath) => {
     let best = null;
-    for (const entry of state.copyMap) {
+    for (const entry of copyMap) {
       if (containerPath === entry.container
         || containerPath.startsWith(`${entry.container}/`)) {
         if (!best || entry.container.length >= best.container.length) best = entry;
@@ -1966,17 +2092,41 @@ function containerFileEntries(dir, text, kind) {
   };
   const resolveContainerToken = (cwd, token) => {
     if (!token || token.includes('$')) return null;
-    if (state.locally) return path.resolve(dir, token);
-    return hostFor(containerPathJoin(cwd, token));
+    if (state.locally) return path.resolve(state.hostDir, token);
+    return hostFor(state.copyMap, containerPathJoin(cwd, token));
   };
   const scanCommand = (command) => {
     if (!command) return;
     const expanded = containerExpand(command, state.vars);
     if (state.locally) {
-      shellScriptEntries(dir, dir, expanded, out);
+      shellScriptEntries(state.hostDir, state.hostDir, expanded, out);
     } else {
-      shellScriptEntries(dir, state.workdir, expanded, out, null, resolveContainerToken);
+      shellScriptEntries(state.hostDir, state.workdir, expanded, out, null, resolveContainerToken);
     }
+  };
+  // Dynamic expressions `$(...)` execute in the build
+  // environment (Earthfile ARG dynamic form; shell-out-anywhere
+  // is on since Earthly 0.7, so LET / SET / ENV / DO / BUILD
+  // override values shell out too). Scan each balanced inner
+  // command in the current state; returns true when one was
+  // present, so the value itself stays unknown.
+  const scanDynamic = (value) => {
+    let found = false;
+    const s = String(value);
+    for (let i = 0; i + 1 < s.length; i++) {
+      if (s[i] !== '$' || s[i + 1] !== '(') continue;
+      let depth = 0;
+      let j = i + 1;
+      for (; j < s.length; j++) {
+        if (s[j] === '(') depth++;
+        else if (s[j] === ')' && --depth === 0) break;
+      }
+      if (j >= s.length) break;
+      found = true;
+      scanCommand(s.slice(i + 2, j));
+      i = j;
+    }
+    return found;
   };
   const scanExecOrShell = (rest, body) => {
     const value = rest.trim();
@@ -2008,6 +2158,136 @@ function containerFileEntries(dir, text, kind) {
     while ((m = re.exec(value)) !== null) words.push(m[1] ?? m[2] ?? m[3]);
     return words;
   };
+  // `--name=value` bindings after a DO / BUILD / FROM / COPY
+  // target reference. Values expand in the caller's scope; a
+  // dynamic value shells out in the caller and binds unknown.
+  // Earthly's own flags are not build args.
+  const NON_ARG_FLAGS = new Set(['platform', 'allow-privileged', 'pass-args', 'auto-skip']);
+  const parseBindings = (words) => {
+    const bindings = new Map();
+    for (const word of words) {
+      const m = word.match(/^--([A-Za-z_][A-Za-z0-9_-]*)=(.*)$/);
+      if (!m || NON_ARG_FLAGS.has(m[1])) continue;
+      const raw = m[2].replace(/^(['"])(.*)\1$/, '$2');
+      if (scanDynamic(raw)) {
+        bindings.set(m[1], `$${m[1]}`);
+      } else {
+        bindings.set(m[1], containerExpand(raw, state.vars));
+      }
+    }
+    return bindings;
+  };
+  // Resolve a target / function reference to { earthDir, name }:
+  // `+name` (this Earthfile), `alias+name` (IMPORT), or
+  // `./dir+name` / `../dir+name` / `/abs+name`. A remote
+  // reference (github.com/...) is not on disk and registers
+  // nothing — a same-named local file must not be kept for it.
+  const resolveEarthRef = (ref) => {
+    const plus = ref.lastIndexOf('+');
+    if (plus < 0) return null;
+    const name = ref.slice(plus + 1);
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) return null;
+    const head = ref.slice(0, plus);
+    if (!head) return { earthDir: state.earthDir, name };
+    if (/^[A-Za-z0-9_-]+$/.test(head)) {
+      const imported = state.imports.get(head);
+      return imported ? { earthDir: imported, name } : null;
+    }
+    if (head.startsWith('./') || head.startsWith('../') || head.startsWith('/')) {
+      return { earthDir: path.resolve(state.earthDir, head), name };
+    }
+    return null;
+  };
+  // Load (and cache) an Earthfile directory: parse it and read
+  // its base recipe once, so target replays inherit the right
+  // WORKDIR / global args / global imports.
+  const loadEarthfile = (earthDir) => {
+    if (earthCache.has(earthDir)) return earthCache.get(earthDir);
+    let parsed = null;
+    if (earthDir === dir && earth) {
+      parsed = earth;
+    } else {
+      try {
+        parsed = parseEarthfile(fs.readFileSync(path.join(earthDir, 'Earthfile'), 'utf8'));
+      } catch (_) {
+        parsed = null;
+      }
+    }
+    const entry = { parsed, baseState: null, globalVars: new Map(), globalImports: new Map() };
+    earthCache.set(earthDir, entry);
+    if (!parsed) return entry;
+    if (earthDir === dir && baseState) {
+      entry.baseState = baseState;
+      entry.globalVars = globalVars;
+      entry.globalImports = globalImports;
+      return entry;
+    }
+    const saved = { state, stageName, globalVars, globalImports, stages, inBase, baseState };
+    globalVars = new Map();
+    globalImports = new Map();
+    stages = new Map();
+    stageName = null;
+    inBase = true;
+    baseState = null;
+    state = freshState(earthDir, earthDir);
+    processLines(parsed.base);
+    entry.baseState = cloneState(state);
+    entry.baseState.locally = state.locally;
+    entry.globalVars = globalVars;
+    entry.globalImports = globalImports;
+    ({ state, stageName, globalVars, globalImports, stages, inBase, baseState } = saved);
+    return entry;
+  };
+  // Replay a target or function body. A function inherits the
+  // caller's build context and environment (COPY sources resolve
+  // from the caller's directory) with its own ARG scope: the
+  // defining Earthfile's global args plus the DO bindings. A
+  // target starts from its own Earthfile's base recipe, with the
+  // BUILD / FROM / COPY bindings overriding its ARG defaults.
+  // Returns the final state, or null when the reference does not
+  // resolve on disk. Cycle-guarded on directory + name + bindings.
+  const replayEarth = (ref, bindings, isFunction) => {
+    const resolved = resolveEarthRef(ref);
+    if (!resolved) return null;
+    const caller = state;
+    const key = `${resolved.earthDir}+${resolved.name}:${isFunction ? 'fn' : 'target'}:`
+      + [...bindings.entries()].sort().map(([k, v]) => `${k}=${v}`).join('&');
+    if (replayStack.has(key) || replayStack.size >= 16) return null;
+    const loaded = loadEarthfile(resolved.earthDir);
+    if (!loaded.parsed || !loaded.parsed.targets.has(resolved.name)) return null;
+    if (isFunction !== loaded.parsed.functions.has(resolved.name)) return null;
+    const saved = { state, stageName, globalVars, globalImports, stages, inBase, baseState };
+    globalVars = loaded.globalVars;
+    globalImports = loaded.globalImports;
+    stages = new Map();
+    stageName = null;
+    inBase = false;
+    baseState = loaded.baseState;
+    if (isFunction) {
+      state = cloneState(caller);
+      state.locally = caller.locally;
+      state.earthDir = resolved.earthDir;
+      state.vars = new Map([...loaded.globalVars, ...bindings]);
+      state.imports = new Map(loaded.globalImports);
+      state.overrides = new Map(bindings);
+    } else {
+      state = loaded.baseState ? cloneState(loaded.baseState) : freshState(resolved.earthDir, resolved.earthDir);
+      state.hostDir = resolved.earthDir;
+      state.earthDir = resolved.earthDir;
+      state.imports = new Map(loaded.globalImports);
+      state.overrides = new Map(bindings);
+      for (const [k, v] of bindings) state.vars.set(k, v);
+    }
+    replayStack.add(key);
+    try {
+      processLines(loaded.parsed.targets.get(resolved.name));
+    } finally {
+      replayStack.delete(key);
+    }
+    const finalState = state;
+    ({ state, stageName, globalVars, globalImports, stages, inBase, baseState } = saved);
+    return finalState;
+  };
   const handleCopy = (rest, body) => {
     if (body != null) return; // heredoc content is written, not a host file
     let value = rest.trim();
@@ -2017,6 +2297,19 @@ function containerFileEntries(dir, text, kind) {
       if (!flag) break;
       if (flag[1] === 'from') fromStage = (flag[2] || '').replace(/^['"]|['"]$/g, '');
       value = value.slice(flag[0].length);
+    }
+    // Earthfile artifact source with build-arg overrides:
+    // `COPY (+target/path --name=value) dest`.
+    let artifactBindings = null;
+    if (isEarth && value.startsWith('(')) {
+      const close = value.indexOf(')');
+      if (close > 0) {
+        const inner = splitWords(value.slice(1, close).trim());
+        if (inner.length) {
+          artifactBindings = parseBindings(inner.slice(1));
+          value = `${inner[0]} ${value.slice(close + 1).trim()}`;
+        }
+      }
     }
     let words;
     if (value.startsWith('[')) {
@@ -2033,24 +2326,35 @@ function containerFileEntries(dir, text, kind) {
     const destContainer = containerPathJoin(state.workdir, destRaw);
     for (const source of sources) {
       if (/^https?:\/\//.test(source) || source.includes('$')) continue;
-      // Earthfile artifact source: +target/path or ./dir+target/path.
-      const artifact = source.match(/^(?:[^+]*\+)?([A-Za-z0-9_-]+)\/(.*)$/);
+      // Earthfile artifact source: +target/path, alias+target/path
+      // or ./dir+target/path. With overrides (or a reference into
+      // another Earthfile) the target replays so its commands and
+      // COPY mapping reflect the bindings; a plain local artifact
+      // uses the stage map the linear pass already built.
+      const artifact = source.match(/^(.+)\/([^/].*)$/);
       if (fromStage || (isEarth && source.includes('+'))) {
-        const stageMap = stages.get(fromStage || (artifact && artifact[1]));
-        if (!stageMap) continue;
-        const srcContainer = fromStage
-          ? containerPathJoin('/', source)
-          : containerPathJoin('/', artifact[2]);
-        let best = null;
-        for (const entry of stageMap) {
-          if (srcContainer === entry.container
-            || srcContainer.startsWith(`${entry.container}/`)) {
-            if (!best || entry.container.length >= best.container.length) best = entry;
+        let stageMap = null;
+        let srcContainer = null;
+        if (fromStage) {
+          stageMap = stages.get(fromStage);
+          srcContainer = containerPathJoin('/', source);
+        } else if (artifact) {
+          const ref = artifact[1];
+          const resolved = resolveEarthRef(ref);
+          const localPlain = resolved && resolved.earthDir === state.earthDir
+            && (!artifactBindings || artifactBindings.size === 0)
+            && stages.has(resolved.name);
+          if (localPlain) {
+            stageMap = stages.get(resolved.name);
+          } else {
+            const replayed = replayEarth(ref, artifactBindings || new Map(), false);
+            if (replayed) stageMap = replayed.copyMap;
           }
+          srcContainer = containerPathJoin('/', artifact[2]);
         }
-        if (!best) continue;
-        const restPath = srcContainer.slice(best.container.length).replace(/^\//, '');
-        const host = restPath ? path.join(best.host, restPath) : best.host;
+        if (!stageMap || !srcContainer) continue;
+        const host = hostFor(stageMap, srcContainer);
+        if (!host) continue;
         const container = destIsDir
           ? containerPathJoin(destContainer, path.posix.basename(srcContainer))
           : destContainer;
@@ -2058,8 +2362,9 @@ function containerFileEntries(dir, text, kind) {
         continue;
       }
       // Host source, relative to the build context (the
-      // Dockerfile / Earthfile directory). Globs expand over the
-      // host tree; a source that does not exist maps nothing.
+      // Dockerfile / Earthfile directory, or the caller's
+      // directory inside a function). Globs expand over the host
+      // tree; a source that does not exist maps nothing.
       const hostMatches = [];
       if (/[*?]/.test(source)) {
         const pattern = source.split('/').map((segment) => segment
@@ -2076,9 +2381,9 @@ function containerFileEntries(dir, text, kind) {
             if (entry.isDirectory()) walk(path.join(current, entry.name), childRel);
           }
         };
-        walk(dir, '');
+        walk(state.hostDir, '');
       } else {
-        const host = path.resolve(dir, source);
+        const host = path.resolve(state.hostDir, source);
         if (fs.existsSync(host)) hostMatches.push(host);
       }
       for (const host of hostMatches) {
@@ -2096,107 +2401,272 @@ function containerFileEntries(dir, text, kind) {
       }
     }
   };
-  for (const { line, body } of containerLogicalLines(text)) {
-    // Earthfile target / function header: `name:` at column 0.
-    if (isEarth) {
-      const target = line.match(/^([A-Za-z0-9_-]+):\s*$/);
-      if (target) {
-        saveStage();
-        if (inBase) { baseState = cloneState(state); inBase = false; }
-        stageName = target[1];
-        state = baseState ? cloneState(baseState) : freshState();
+  const processLines = (lines) => {
+    for (let index = 0; index < lines.length; index++) {
+      const { line, body } = lines[index];
+      const instructionMatch = line.match(/^([A-Za-z]+)\s+(.*)$/) || line.match(/^([A-Za-z]+)$/);
+      if (!instructionMatch) continue;
+      let instruction = instructionMatch[1].toUpperCase();
+      let rest = instructionMatch[2] || '';
+      if (instruction === 'ONBUILD') {
+        const inner = rest.match(/^([A-Za-z]+)\s+(.*)$/);
+        if (!inner) continue;
+        instruction = inner[1].toUpperCase();
+        rest = inner[2];
+      }
+      if (instruction === 'FUNCTION' || instruction === 'COMMAND') continue;
+      if (isEarth && instruction === 'IMPORT') {
+        const words = splitWords(stripFlags(rest));
+        if (!words.length) continue;
+        const ref = words[0];
+        const asIndex = words.findIndex((w) => w.toUpperCase() === 'AS');
+        const alias = asIndex >= 0 ? words[asIndex + 1]
+          : ref.replace(/[:@].*$/, '').split('/').filter(Boolean).pop();
+        if (!alias) continue;
+        // Only a local reference resolves on disk; a remote
+        // import registers no alias, so alias+target finds
+        // nothing instead of keeping a same-named local file.
+        if (ref.startsWith('./') || ref.startsWith('../') || ref.startsWith('/')) {
+          const importedDir = path.resolve(state.earthDir, ref);
+          state.imports.set(alias, importedDir);
+          if (inBase) globalImports.set(alias, importedDir);
+        }
         continue;
       }
+      if (isEarth && (instruction === 'DO' || instruction === 'BUILD')) {
+        const words = splitWords(rest);
+        // BUILD options (--platform=...) precede the reference;
+        // DO takes --allow-privileged / --pass-args there.
+        let refIndex = 0;
+        while (refIndex < words.length && words[refIndex].startsWith('--')) refIndex++;
+        const ref = words[refIndex];
+        if (!ref || !ref.includes('+')) continue;
+        const bindings = parseBindings(words.slice(refIndex + 1));
+        const resolved = resolveEarthRef(ref);
+        // A plain local BUILD with no overrides is already read
+        // by the linear target pass; replay only what that pass
+        // cannot see (bindings, another Earthfile, a function).
+        if (instruction === 'BUILD' && resolved && resolved.earthDir === state.earthDir
+          && bindings.size === 0) continue;
+        replayEarth(ref, bindings, instruction === 'DO');
+        continue;
+      }
+      if (isEarth && instruction === 'FOR') {
+        // Collect the block to its matching END, then replay it
+        // once per literal item with the loop variable bound.
+        // A dynamic (`$(...)`) or glob expression binds nothing:
+        // the block still reads once for its literal commands,
+        // and the expression command itself executes.
+        const block = [];
+        let depth = 1;
+        let j = index + 1;
+        for (; j < lines.length; j++) {
+          const inner = lines[j].line.match(/^([A-Za-z]+)\b/);
+          const keyword = inner ? inner[1].toUpperCase() : '';
+          if (keyword === 'END') {
+            depth--;
+            if (depth === 0) break;
+          } else if (['FOR', 'IF', 'WITH', 'TRY', 'WAIT'].includes(keyword)) {
+            depth++;
+          }
+          block.push(lines[j]);
+        }
+        index = j;
+        const forMatch = stripFlags(rest).match(/^([A-Za-z_][A-Za-z0-9_]*)\s+IN\s+(.*)$/i);
+        if (!forMatch) { processLines(block); continue; }
+        const [, varName, expression] = forMatch;
+        const dynamic = scanDynamic(expression);
+        const values = dynamic ? [] : splitWords(containerExpand(expression, state.vars))
+          .filter((v) => !v.includes('$') && !/[*?]/.test(v));
+        const previous = state.vars.has(varName) ? state.vars.get(varName) : undefined;
+        if (!values.length) {
+          state.vars.delete(varName);
+          processLines(block);
+        } else {
+          for (const value of values) {
+            state.vars.set(varName, value);
+            processLines(block);
+          }
+        }
+        if (previous === undefined) state.vars.delete(varName);
+        else state.vars.set(varName, previous);
+        continue;
+      }
+      if (isEarth && (instruction === 'IF'
+        || (instruction === 'ELSE' && /^IF\b/i.test(rest)))) {
+        // The condition is a command evaluated in the build
+        // environment (`IF [ -f ./foo ]`, `IF ./check.sh`).
+        const condition = instruction === 'IF' ? rest : rest.replace(/^IF\s+/i, '');
+        scanCommand(stripFlags(condition));
+        continue;
+      }
+      if (instruction === 'FROM') {
+        if (isEarth && /^DOCKERFILE\b/i.test(rest)) {
+          // FROM DOCKERFILE: the Dockerfile's COPY sources
+          // resolve from the named build context, not from the
+          // Dockerfile's own directory, and --build-arg values
+          // override its ARG defaults.
+          const ref = earthfileDockerfileRef(state.earthDir,
+            containerExpand(rest.replace(/^DOCKERFILE\s*/i, ''), state.vars));
+          const keepImports = state.imports;
+          const keepEarthDir = state.earthDir;
+          state = freshState(state.hostDir, keepEarthDir);
+          state.imports = keepImports;
+          state.vars = new Map(globalVars);
+          if (ref) {
+            let dockerText = null;
+            try { dockerText = fs.readFileSync(ref.dockerfile, 'utf8'); } catch (_) { /* not on disk */ }
+            if (dockerText != null) {
+              for (const p of containerFileEntries(ref.context, dockerText, 'dockerfile',
+                { argOverrides: ref.buildArgs })) out.add(p);
+            }
+          }
+          continue;
+        }
+        saveStage();
+        const words = splitWords(containerExpand(rest, globalVars));
+        const asIndex = words.findIndex((w) => w.toUpperCase() === 'AS');
+        stageName = asIndex >= 0 ? words[asIndex + 1] : null;
+        const image = words[0] || '';
+        if (isEarth && image.includes('+')) {
+          // FROM +target / alias+target / ./dir+target, with
+          // optional --name=value overrides: replay the target
+          // and inherit its filesystem mapping and WORKDIR.
+          const bindings = parseBindings(words.slice(1)
+            .filter((w) => w.startsWith('--')));
+          const replayed = replayEarth(image, bindings, false);
+          const keepImports = state.imports;
+          const keepEarthDir = state.earthDir;
+          const keepHostDir = state.hostDir;
+          state = freshState(keepHostDir, keepEarthDir);
+          state.imports = keepImports;
+          if (replayed) {
+            state.copyMap = [...replayed.copyMap];
+            state.workdir = replayed.workdir;
+          } else if (baseState) {
+            state.workdir = baseState.workdir;
+          }
+        } else if (!isEarth && stages.has(image)) {
+          state = freshState(state.hostDir, state.earthDir);
+          state.copyMap = [...stages.get(image)];
+        } else if (isEarth && inBase) {
+          // The base recipe's FROM / WORKDIR are inherited.
+        } else if (isEarth && baseState) {
+          const inherited = cloneState(baseState);
+          state = freshState(state.hostDir, state.earthDir);
+          state.imports = new Map(globalImports);
+          state.workdir = inherited.workdir;
+          state.vars = inherited.vars;
+        } else {
+          const keepImports = state.imports;
+          state = freshState(state.hostDir, state.earthDir);
+          state.imports = keepImports;
+        }
+        state.vars = new Map([...globalVars, ...state.vars]);
+        continue;
+      }
+      if (instruction === 'WORKDIR') {
+        const value = containerExpand(rest.trim(), state.vars);
+        if (!value.includes('$')) {
+          state.workdir = state.locally ? state.workdir : containerPathJoin(state.workdir, value);
+        }
+        continue;
+      }
+      if (instruction === 'ARG' || instruction === 'LET'
+        || instruction === 'SET' || instruction === 'ENV') {
+        const isGlobal = /--global\b/.test(rest);
+        const value = stripFlags(rest);
+        const eq = value.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(.*)$/);
+        if (eq) {
+          const name = eq[1];
+          const raw = eq[2].trim().replace(/^(['"])(.*)\1$/, '$2');
+          if (instruction === 'ARG' && state.overrides.has(name)) {
+            // A BUILD / DO / --build-arg override wins over the
+            // default, and the dynamic default never runs.
+            state.vars.set(name, state.overrides.get(name));
+          } else if (isEarth && scanDynamic(raw)) {
+            state.vars.delete(name);
+          } else if (!raw.includes('$(')) {
+            state.vars.set(name, containerExpand(raw, state.vars));
+            if (isGlobal || inBase || !stageName) {
+              if (instruction === 'ARG' || instruction === 'LET') {
+                globalVars.set(name, state.vars.get(name));
+              }
+            }
+          } else {
+            state.vars.delete(name);
+          }
+        } else if (instruction === 'ARG') {
+          const name = value.trim().split(/\s+/)[0];
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+            if (state.overrides.has(name)) state.vars.set(name, state.overrides.get(name));
+            else if (globalVars.has(name)) state.vars.set(name, globalVars.get(name));
+          }
+        } else if (instruction === 'ENV') {
+          const pair = value.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/);
+          if (pair) {
+            if (isEarth && scanDynamic(pair[2])) state.vars.delete(pair[1]);
+            else if (!pair[2].includes('$(')) {
+              state.vars.set(pair[1], containerExpand(pair[2].trim(), state.vars));
+            }
+          }
+        }
+        continue;
+      }
+      if (instruction === 'LOCALLY') { state.locally = true; continue; }
+      if (instruction === 'SHELL') {
+        try {
+          const argv = JSON.parse(rest.trim());
+          if (Array.isArray(argv) && argv.length) state.shell = String(argv[0]);
+        } catch (_) { /* unreadable SHELL — keep scanning as shell */ }
+        continue;
+      }
+      if (instruction === 'COPY' || instruction === 'ADD') { handleCopy(rest, body); continue; }
+      if (instruction === 'RUN') { scanExecOrShell(stripFlags(rest), body); continue; }
+      if (instruction === 'CMD' || instruction === 'ENTRYPOINT') {
+        scanExecOrShell(rest, body);
+        continue;
+      }
+      if (instruction === 'HEALTHCHECK') {
+        const cmd = rest.match(/\bCMD\s+(.*)$/i);
+        if (cmd) scanExecOrShell(cmd[1], body);
+        continue;
+      }
+      // VERSION / EXPOSE / USER / VOLUME / LABEL / SAVE / ELSE /
+      // END / TRY / WAIT / WITH and the rest name no executed
+      // host file here. Instructions inside IF / WITH DOCKER /
+      // TRY blocks are read as they come; FOR blocks replay
+      // above with the loop variable bound.
     }
-    const instructionMatch = line.match(/^([A-Za-z]+)\s+(.*)$/) || line.match(/^([A-Za-z]+)$/);
-    if (!instructionMatch) continue;
-    let instruction = instructionMatch[1].toUpperCase();
-    let rest = instructionMatch[2] || '';
-    if (instruction === 'ONBUILD') {
-      const inner = rest.match(/^([A-Za-z]+)\s+(.*)$/);
-      if (!inner) continue;
-      instruction = inner[1].toUpperCase();
-      rest = inner[2];
-    }
-    if (instruction === 'FROM') {
+  };
+  if (isEarth) {
+    // Base recipe first, so every target (and every replay of a
+    // target defined later in the file) inherits it. Then each
+    // non-function target in order — any target can be invoked
+    // from the CLI, so all of them are entry surfaces. Function
+    // bodies read only through a DO, in the caller's context.
+    state = freshState(dir, dir);
+    inBase = true;
+    earthCache.set(dir, { parsed: earth, baseState: null, globalVars, globalImports });
+    processLines(earth.base);
+    baseState = cloneState(state);
+    baseState.locally = state.locally;
+    earthCache.set(dir, { parsed: earth, baseState, globalVars, globalImports });
+    inBase = false;
+    for (const [name, lines] of earth.targets) {
+      if (earth.functions.has(name)) continue;
+      stageName = name;
+      state = cloneState(baseState);
+      state.imports = new Map(globalImports);
+      processLines(lines);
       saveStage();
-      const words = splitWords(stripFlags(containerExpand(rest, globalVars)));
-      const asIndex = words.findIndex((w) => w.toUpperCase() === 'AS');
-      stageName = asIndex >= 0 ? words[asIndex + 1] : null;
-      const image = words[0] || '';
-      const fromTarget = image.match(/^(?:[^+]*\+)?([A-Za-z0-9_-]+)$/);
-      if (!isEarth && stages.has(image)) {
-        state = freshState();
-        state.copyMap = [...stages.get(image)];
-      } else if (isEarth && image.includes('+') && fromTarget && stages.has(fromTarget[1])) {
-        state = freshState();
-        state.copyMap = [...stages.get(fromTarget[1])];
-        if (baseState) state.workdir = baseState.workdir;
-      } else if (isEarth && inBase) {
-        // The base recipe's FROM / WORKDIR are inherited.
-      } else if (isEarth && baseState && !image.includes('+')) {
-        const inherited = cloneState(baseState);
-        state = freshState();
-        state.workdir = inherited.workdir;
-        state.vars = inherited.vars;
-      } else {
-        state = freshState();
-      }
-      state.vars = new Map([...globalVars, ...state.vars]);
-      continue;
     }
-    if (instruction === 'WORKDIR') {
-      const value = containerExpand(rest.trim(), state.vars);
-      if (!value.includes('$')) {
-        state.workdir = state.locally ? state.workdir : containerPathJoin(state.workdir, value);
-      }
-      continue;
-    }
-    if (instruction === 'ARG' || instruction === 'LET' || instruction === 'ENV') {
-      const value = stripFlags(rest);
-      const eq = value.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(.*)$/);
-      if (eq) {
-        const raw = eq[2].trim().replace(/^(['"])(.*)\1$/, '$2');
-        if (!raw.startsWith('$(')) {
-          state.vars.set(eq[1], containerExpand(raw, state.vars));
-          if (inBase || !stageName) globalVars.set(eq[1], state.vars.get(eq[1]));
-        }
-      } else if (instruction === 'ARG') {
-        const name = value.trim().split(/\s+/)[0];
-        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && globalVars.has(name)) {
-          state.vars.set(name, globalVars.get(name));
-        }
-      } else if (instruction === 'ENV') {
-        const pair = value.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/);
-        if (pair) state.vars.set(pair[1], containerExpand(pair[2].trim(), state.vars));
-      }
-      continue;
-    }
-    if (instruction === 'LOCALLY') { state.locally = true; continue; }
-    if (instruction === 'SHELL') {
-      try {
-        const argv = JSON.parse(rest.trim());
-        if (Array.isArray(argv) && argv.length) state.shell = String(argv[0]);
-      } catch (_) { /* unreadable SHELL — keep scanning as shell */ }
-      continue;
-    }
-    if (instruction === 'COPY' || instruction === 'ADD') { handleCopy(rest, body); continue; }
-    if (instruction === 'RUN') { scanExecOrShell(stripFlags(rest), body); continue; }
-    if (instruction === 'CMD' || instruction === 'ENTRYPOINT') {
-      scanExecOrShell(rest, body);
-      continue;
-    }
-    if (instruction === 'HEALTHCHECK') {
-      const cmd = rest.match(/\bCMD\s+(.*)$/i);
-      if (cmd) scanExecOrShell(cmd[1], body);
-      continue;
-    }
-    // VERSION / EXPOSE / USER / VOLUME / LABEL / SAVE / BUILD /
-    // DO / IMPORT / IF / FOR / TRY / WAIT / WITH / END and the
-    // rest name no executed host file here. Instructions inside
-    // IF / FOR / WITH DOCKER blocks are read as they come.
+    stageName = null;
+  } else {
+    state = freshState(dir, dir);
+    processLines(containerLogicalLines(text));
+    saveStage();
   }
-  saveStage();
   return out;
 }
 
@@ -4570,6 +5040,25 @@ function discover(root, opts) {
   // nearest manifest's map (exact keys, wildcard patterns, conditional
   // objects) — the raw map is needed, not just the entry targets.
   const subpathImports = [];
+  // Dockerfiles an Earthfile `FROM DOCKERFILE` names with a build
+  // context other than their own directory (batch 104): their
+  // COPY sources resolve from that context, so the standalone
+  // reading (context = own directory) must not also register —
+  // it kept a same-named file that is never copied. A reference
+  // whose context IS the Dockerfile's directory keeps the
+  // standalone reading.
+  const earthDockerfileContexts = new Map(); // dockerfile -> Set<context>
+  for (const f of allFiles) {
+    if (path.basename(f) !== 'Earthfile') continue;
+    let text = '';
+    try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+    for (const ref of earthfileDockerfileRefs(path.dirname(f), text)) {
+      if (!earthDockerfileContexts.has(ref.dockerfile)) {
+        earthDockerfileContexts.set(ref.dockerfile, new Set());
+      }
+      earthDockerfileContexts.get(ref.dockerfile).add(ref.context);
+    }
+  }
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
@@ -4935,7 +5424,11 @@ function discover(root, opts) {
     } else if (/^(?:Dockerfile|Containerfile)(?:\..+)?$/.test(base) || /\.(?:dockerfile|containerfile)$/i.test(base)) {
       // Dockerfile entries (batch 102): RUN / CMD / ENTRYPOINT
       // commands execute COPYed files by container path. See
-      // containerFileEntries.
+      // containerFileEntries. Skipped when an Earthfile names
+      // this Dockerfile with a different build context (batch
+      // 104) — that reading registers through the Earthfile.
+      const earthContexts = earthDockerfileContexts.get(f);
+      if (earthContexts && !earthContexts.has(dir)) continue;
       for (const p of containerFileEntries(dir, readText(f), 'dockerfile')) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'Dockerfile command');
       }
@@ -5205,4 +5698,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, justfileEntries, containerFileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml };

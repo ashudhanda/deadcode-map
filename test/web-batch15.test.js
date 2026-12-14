@@ -1776,8 +1776,8 @@ test('batch97 gap (web): action.yml entries are CLI-only', () => {
   }
 });
 
-test('batch100/101/102/103 gap (web): command-file entries are CLI-only', () => {
-  // Batches 100/101/102/103 are CLI-only: the web analyzer reads
+test('batch100/101/102/103/104 gap (web): command-file entries are CLI-only', () => {
+  // Batches 100/101/102/103/104 are CLI-only: the web analyzer reads
   // no vercel.json / vercel.ts command, Procfile, justfile,
   // netlify [dev] command / local plugin, Taskfile, Deno task,
   // Dockerfile / Earthfile or Docker Compose command, so on
@@ -1789,8 +1789,8 @@ test('batch100/101/102/103 gap (web): command-file entries are CLI-only', () => 
   // deprioritized (1 Dec 2026).
   const web = webFindings('command-entries');
   const cli = cliFindings('command-entries');
-  assert.equal(web.length, 417, 'web: exactly 417 findings');
-  assert.equal(cli.length, 318, 'CLI: 318 findings');
+  assert.equal(web.length, 483, 'web: exactly 483 findings');
+  assert.equal(cli.length, 365, 'CLI: 365 findings');
   for (const file of [
     'vercel/build-root.mjs', 'vercel/dev-server.js',
     'procfile/worker.py', 'procfile/ci/release.js',

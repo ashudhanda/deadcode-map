@@ -1,0 +1,11 @@
+VERSION 0.8
+FROM node:22
+WORKDIR /app
+RUN_IT:
+    FUNCTION
+    ARG script
+    RUN node $script
+worker:
+    ARG tool = lib-default.js
+    COPY . .
+    RUN node $tool

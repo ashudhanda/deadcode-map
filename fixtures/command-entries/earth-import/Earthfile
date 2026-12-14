@@ -1,0 +1,8 @@
+VERSION 0.8
+IMPORT ./lib AS lib
+FROM node:22
+WORKDIR /app
+build:
+    COPY . .
+    DO lib+RUN_IT --script=imported-runner.js
+    BUILD lib+worker --tool=imported-tool.js

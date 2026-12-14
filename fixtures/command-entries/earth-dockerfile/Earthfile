@@ -1,0 +1,3 @@
+VERSION 0.8
+build:
+    FROM DOCKERFILE -f ./sub/Dockerfile --build-arg tool=ctx-tool.js ./ctx

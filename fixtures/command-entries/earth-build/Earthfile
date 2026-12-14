@@ -1,0 +1,16 @@
+VERSION 0.8
+FROM node:22
+WORKDIR /app
+worker:
+    ARG tool = build-default.js
+    COPY . .
+    RUN node $tool
+    SAVE ARTIFACT $tool
+all:
+    BUILD +worker --tool=build-override.js
+from-override:
+    FROM +worker --tool=from-tool.js
+    RUN node from-tool.js
+copy-override:
+    COPY (+worker/copy-tool.js --tool=copy-tool.js) .
+    RUN node copy-tool.js

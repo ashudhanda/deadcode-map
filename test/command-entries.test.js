@@ -86,6 +86,7 @@ const {
   netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry,
   taskfileEntries, denoTaskCommands,
   vercelConfigCommands, containerFileEntries, composeEntries,
+  earthfileDockerfileRefs,
 } = require('../src/discover');
 
 const ROOT = path.join(__dirname, '..');
@@ -101,10 +102,10 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 318, `exactly 318 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  assert.equal(findings.length, 365, `exactly 365 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 206, REVIEW: 105, KEEP: 7 }, '206 SAFE / 105 REVIEW / 7 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 253, REVIEW: 105, KEEP: 7 }, '253 SAFE / 105 REVIEW / 7 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no
@@ -442,4 +443,77 @@ test('command-entries: compose reader reads command values only (batch 103)', ()
   assert.deepEqual([...composeEntries(appDir,
     'services:\n  web:\n    volumes:\n      - data:/app\n    command: node /app/server.js\n')], [],
     'compose: a named volume does not map a container path');
+});
+
+test('command-entries: Earthfile invocation graph is entries (batch 104)', () => {
+  const { findings } = scan(FIXTURE);
+  // Every live Earthfile-invoked file produces no file finding:
+  // SET / LET+ARG dynamic values / FOR items / IF + ELSE IF
+  // conditions, DO function bindings + the function ARG default,
+  // BUILD / FROM / COPY --arg overrides beside the ARG default,
+  // an imported function (caller context) and imported target,
+  // and FROM DOCKERFILE reading its Dockerfile from the named
+  // context with the --build-arg override.
+  for (const file of [
+    'earth-vars/set-live-choice.js', 'earth-vars/gen-out.js',
+    'earth-vars/arg-stamp.js', 'earth-vars/for-a.js', 'earth-vars/for-b.js',
+    'earth-vars/if-check.js', 'earth-vars/if-body.js', 'earth-vars/else-check.js',
+    'earth-do/fn-runner.js', 'earth-do/fn-default.js',
+    'earth-build/build-default.js', 'earth-build/build-override.js',
+    'earth-build/from-tool.js', 'earth-build/copy-tool.js',
+    'earth-import/imported-runner.js', 'earth-import/lib/imported-tool.js',
+    'earth-import/lib/lib-default.js',
+    'earth-dockerfile/ctx/ctx-tool.js', 'earth-dockerfile/ctx/ctx-runner.js',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live Earthfile entry)`);
+  }
+  // Precision controls surface file SAFE: the pre-SET value, a
+  // dynamic FOR expression binding nothing, an unused function,
+  // a remote-import DO naming a local file, the Dockerfile ARG
+  // default a --build-arg replaced, and the same-named files in
+  // the Dockerfile's own directory (never copied from there).
+  for (const file of [
+    'earth-vars/set-dead-choice.js', 'earth-vars/globctl.js',
+    'earth-vars/plain-dead.js',
+    'earth-do/unused-fn.js', 'earth-do/remote-ctl.js', 'earth-do/plain-dead.js',
+    'earth-build/plain-dead.js',
+    'earth-import/plain-dead.js', 'earth-import/lib/lib-dead.js',
+    'earth-dockerfile/ctx/default-tool.js',
+    'earth-dockerfile/sub/ctx-tool.js', 'earth-dockerfile/sub/ctx-runner.js',
+    'earth-dockerfile/sub/default-tool.js', 'earth-dockerfile/plain-dead.js',
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control, not an entry)`);
+  }
+});
+
+test('command-entries: Earthfile reader reads invocation values only (batch 104)', () => {
+  const doDir = path.join(FIXTURE, 'earth-do');
+  const entries = [...containerFileEntries(doDir,
+    fs.readFileSync(path.join(doDir, 'Earthfile'), 'utf8'), 'earthfile')]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(entries.sort(), ['earth-do/fn-default.js', 'earth-do/fn-runner.js'],
+    'earthfile: DO bindings + function default, unused/remote out');
+  const varsDir = path.join(FIXTURE, 'earth-vars');
+  const vars = [...containerFileEntries(varsDir,
+    fs.readFileSync(path.join(varsDir, 'Earthfile'), 'utf8'), 'earthfile')]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(vars.sort(), [
+    'earth-vars/arg-stamp.js', 'earth-vars/else-check.js',
+    'earth-vars/for-a.js', 'earth-vars/for-b.js', 'earth-vars/gen-out.js',
+    'earth-vars/if-body.js', 'earth-vars/if-check.js',
+    'earth-vars/set-live-choice.js',
+  ], 'earthfile: SET / dynamic / FOR / IF values, pre-SET + dynamic FOR out');
+  const dockerDir = path.join(FIXTURE, 'earth-dockerfile');
+  const refs = earthfileDockerfileRefs(dockerDir,
+    fs.readFileSync(path.join(dockerDir, 'Earthfile'), 'utf8'));
+  assert.equal(refs.length, 1, 'earthfile: one FROM DOCKERFILE reference');
+  assert.equal(path.relative(FIXTURE, refs[0].dockerfile).split(path.sep).join('/'),
+    'earth-dockerfile/sub/Dockerfile', 'earthfile: -f resolves from the Earthfile');
+  assert.equal(path.relative(FIXTURE, refs[0].context).split(path.sep).join('/'),
+    'earth-dockerfile/ctx', 'earthfile: context is the positional path');
+  assert.deepEqual([...refs[0].buildArgs], [['tool', 'ctx-tool.js']],
+    'earthfile: --build-arg read');
+  assert.deepEqual(earthfileDockerfileRefs(dockerDir,
+    'build:\n    FROM DOCKERFILE +ctx/dir\n'), [],
+    'earthfile: an artifact context registers nothing');
 });

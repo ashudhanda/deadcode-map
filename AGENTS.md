@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1512 findings,
-54 SAFE / 1135 REVIEW / 323 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1745 findings,
+54 SAFE / 1366 REVIEW / 325 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -478,14 +478,22 @@ absolute control; compose-anchor/ merge anchor, unused x-
 control, same-file + cross-file extends, override file;
 compose-include/ top-level include; compose-ctx/ build-context
 commands with same-named root controls); standalone the fixture
-reports 318 findings, 206 SAFE / 105 REVIEW / 7 KEEP. In the
+reports 365 findings, 253 SAFE / 105 REVIEW / 7 KEEP (318 /
+206 / 105 / 7 at batch 103; batch 104 adds the Earthfile
+invocation graph — earth-vars/ SET + dynamic $(...) + FOR + IF,
+earth-do/ DO bindings + unused/remote controls, earth-build/
+BUILD/FROM/COPY --arg overrides, earth-import/ local IMPORT,
+earth-dockerfile/ FROM DOCKERFILE with named context +
+--build-arg and same-named sub/ controls). In the
 whole-repo scan it adds +51 findings with SAFE unchanged at 54.
 Relative tokens resolve from working_dir mapped through a bind
 mount, else the build context, else the compose directory;
 absolute container tokens resolve only through a bind-mount
 mapping (a named volume maps nothing, a volume alone registers
-nothing). The web analyzer reads none of these (pinned, not
-ported).
+nothing). Earthfile functions read only through a DO in the
+caller's context; a Dockerfile named by FROM DOCKERFILE with a
+different context is not also read standalone. The web analyzer
+reads none of these (pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2
