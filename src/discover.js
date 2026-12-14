@@ -180,7 +180,7 @@ function walk(dir, out, includeFixtures, respectGitignore, inheritedRules) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github')) continue;
+      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci')) continue;
       if (!includeFixtures && FIXTURE_DIRS.has(e.name)) continue;
       if (respectGitignore && isIgnoredByGitignore(full, true, rules)) continue;
       walk(full, out, includeFixtures, respectGitignore, rules);
@@ -3296,6 +3296,425 @@ function composeEntries(dir, text, seenFiles) {
   return out;
 }
 
+// Other CI systems (batch 106): files a CircleCI / Azure
+// Pipelines / Bitbucket Pipelines / Travis CI / AppVeyor command
+// executes are entry points — the runner invokes them by path and
+// nothing imports them. Measured before this batch (probe at
+// hidden_files/ci-measure-2026-12-14/): 140 findings, 70 SAFE, 54
+// of them live files — the CI-executed scripts and the utils only
+// they import, in all five systems. A `--fix` would delete live
+// CI scripts. GitHub Actions (batch 93), GitLab CI (96) and
+// composite actions (97) already register theirs; these close the
+// CI family. All five readers share the compose YAML node parser
+// (anchors and aliases included — a Bitbucket definitions anchor
+// and a CircleCI alias step resolve through it) and run only
+// command values through the shared shell scan, so a filename in
+// a step name, an env/variables value, a comment or an echo
+// segment registers nothing, and tokens resolve as paths from the
+// step's working directory, never by basename search.
+function yamlEntries(node, anchors) {
+  const resolved = composeResolve(node, anchors);
+  if (!resolved || resolved.type !== 'map') return null;
+  const entries = new Map();
+  // Merge keys (`<<: *anchor`) fill in fields the map does not set.
+  const merge = resolved.entries.get('<<');
+  if (merge) {
+    const sources = merge.type === 'list' ? merge.items : [merge];
+    for (const source of sources) {
+      const merged = yamlEntries(source, anchors);
+      if (merged) {
+        for (const [key, value] of merged) {
+          if (!entries.has(key)) entries.set(key, value);
+        }
+      }
+    }
+  }
+  for (const [key, value] of resolved.entries) {
+    if (key !== '<<') entries.set(key, value);
+  }
+  return entries;
+}
+
+function yamlListItems(node, anchors) {
+  const resolved = composeResolve(node, anchors);
+  return resolved && resolved.type === 'list' ? resolved.items : [];
+}
+
+function yamlScalars(node, anchors) {
+  const resolved = composeResolve(node, anchors);
+  if (!resolved) return [];
+  if (resolved.type === 'scalar') return resolved.value ? [resolved.value] : [];
+  if (resolved.type === 'list') {
+    return resolved.items
+      .map((item) => composeScalar(item, anchors))
+      .filter((value) => value);
+  }
+  return [];
+}
+
+function ciShell(root, cwd, script, out) {
+  if (cwd && script) shellScriptEntries(root, cwd, script, out);
+}
+
+// CircleCI (.circleci/config.yml, repo root only — the only place
+// CircleCI reads it; the walk now descends into .circleci beside
+// .github). Jobs run steps; a step is `run:` (string, or a map
+// with command + working_directory), a reusable command invocation
+// (a bare name or a single-key map with parameters), or a
+// when/unless block nesting more steps. Reusable `commands:` are
+// read only when a job (or another invoked command) invokes them,
+// so an unused command's script stays SAFE. A job or step
+// working_directory of `~/...` or an absolute path is where the
+// checkout step put the repo, so relative tokens resolve from the
+// scan root; a relative step working_directory resolves from the
+// job's directory. An expression (`<< parameters.x >>`) working
+// directory is skipped, not guessed. Orb steps name no local file.
+function circleCwd(root, base, wd) {
+  if (!wd) return base;
+  if (wd.includes('<<') || wd.includes('$')) return null;
+  if (wd === '~' || wd.startsWith('~/') || path.isAbsolute(wd)) return root;
+  return path.resolve(base, wd);
+}
+
+function circleCiEntries(root, text) {
+  const out = new Set();
+  const { root: doc, anchors } = parseComposeYaml(text);
+  const top = yamlEntries(doc, anchors);
+  if (!top) return out;
+  const commands = yamlEntries(top.get('commands'), anchors);
+
+  function runSteps(items, jobCwd, stack) {
+    for (const item of items) {
+      const scalar = composeScalar(item, anchors);
+      if (scalar) {
+        // A bare step name: checkout, or a reusable command.
+        if (commands && commands.has(scalar)) invoke(scalar, jobCwd, stack);
+        continue;
+      }
+      const step = yamlEntries(item, anchors);
+      if (!step) continue;
+      if (step.has('run')) {
+        const runNode = composeResolve(step.get('run'), anchors);
+        if (runNode && runNode.type === 'scalar') {
+          ciShell(root, jobCwd, runNode.value, out);
+        } else {
+          const run = yamlEntries(step.get('run'), anchors);
+          if (run) {
+            const wd = composeScalar(run.get('working_directory'), anchors) || '';
+            ciShell(root, circleCwd(root, jobCwd, wd),
+              composeScalar(run.get('command'), anchors) || '', out);
+          }
+        }
+      } else if (step.has('when') || step.has('unless')) {
+        const block = yamlEntries(step.get(step.has('when') ? 'when' : 'unless'), anchors);
+        if (block) runSteps(yamlListItems(block.get('steps'), anchors), jobCwd, stack);
+      } else if (commands) {
+        // A single-key map invoking a reusable command with
+        // parameters; any other key (an orb step, store_artifacts,
+        // setup_remote_docker) names no local command.
+        for (const key of step.keys()) {
+          if (commands.has(key)) invoke(key, jobCwd, stack);
+        }
+      }
+    }
+  }
+
+  function invoke(name, jobCwd, stack) {
+    if (stack.has(name)) return;
+    const command = yamlEntries(commands.get(name), anchors);
+    if (!command) return;
+    stack.add(name);
+    runSteps(yamlListItems(command.get('steps'), anchors), jobCwd, stack);
+    stack.delete(name);
+  }
+
+  const jobs = yamlEntries(top.get('jobs'), anchors);
+  if (jobs) {
+    for (const jobNode of jobs.values()) {
+      const job = yamlEntries(jobNode, anchors);
+      if (!job) continue;
+      const wd = composeScalar(job.get('working_directory'), anchors) || '';
+      const jobCwd = circleCwd(root, root, wd);
+      if (jobCwd) runSteps(yamlListItems(job.get('steps'), anchors), jobCwd, new Set());
+    }
+  }
+  return out;
+}
+
+// Azure Pipelines (azure-pipelines.yml, anywhere in the tree —
+// Azure lets a pipeline point at any path, so a monorepo
+// subproject pipeline counts; commands resolve from the config
+// directory). Steps sit at the top level, under jobs, or under
+// stages > jobs (a deployment job nests them under strategy).
+// A step command is a script/bash/pwsh/powershell value, or a
+// Bash/PowerShell/CmdLine task's inputs.script / inputs.filePath,
+// or a PythonScript task's inputs.scriptPath. workingDirectory
+// (step key or task input) resolves relative to the config
+// directory, or from $(System.DefaultWorkingDirectory) /
+// $(Build.SourcesDirectory); any other variable or an absolute
+// agent path is skipped. A local `template:` file's steps/jobs/
+// stages are followed (a template in another repo, `path@alias`,
+// names no local file); variables, displayName and env values
+// register nothing.
+function azureCwd(root, wd) {
+  if (!wd) return root;
+  const rooted = wd.match(/^\$\((?:System\.DefaultWorkingDirectory|Build\.SourcesDirectory)\)\/?(.*)$/);
+  if (rooted) return path.resolve(root, rooted[1] || '.');
+  if (wd.includes('$') || wd.includes('${{') || path.isAbsolute(wd)) return null;
+  return path.resolve(root, wd);
+}
+
+function azurePipelinesEntries(root, text) {
+  const out = new Set();
+  const seenTemplates = new Set();
+
+  function registerFile(cwd, value) {
+    if (!cwd || !value || value.includes('$') || value.includes('${{')) return;
+    const file = path.resolve(cwd, value);
+    if (isCodeFile(file) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+      out.add(file);
+    }
+  }
+
+  function visitSteps(items, anchors, dir) {
+    for (const item of items) {
+      const step = yamlEntries(item, anchors);
+      if (!step) continue;
+      if (step.has('template')) {
+        visitTemplate(composeScalar(step.get('template'), anchors) || '', dir);
+        continue;
+      }
+      const wd = composeScalar(step.get('workingDirectory'), anchors) || '';
+      const cwd = azureCwd(root, wd);
+      for (const key of ['script', 'bash', 'pwsh', 'powershell']) {
+        if (step.has(key)) {
+          ciShell(root, cwd, composeScalar(step.get(key), anchors) || '', out);
+        }
+      }
+      const task = composeScalar(step.get('task'), anchors) || '';
+      if (/^(?:Bash|PowerShell|CmdLine|PythonScript)@/.test(task)) {
+        const inputs = yamlEntries(step.get('inputs'), anchors);
+        if (inputs) {
+          const inputWd = composeScalar(inputs.get('workingDirectory'), anchors) || '';
+          const taskCwd = inputWd ? azureCwd(root, inputWd) : cwd;
+          ciShell(root, taskCwd, composeScalar(inputs.get('script'), anchors) || '', out);
+          registerFile(taskCwd, composeScalar(inputs.get('filePath'), anchors) || '');
+          registerFile(taskCwd, composeScalar(inputs.get('scriptPath'), anchors) || '');
+        }
+      }
+    }
+  }
+
+  // Every `steps:` list inside a job (deployment jobs nest theirs
+  // under strategy > runOnce > deploy), without descending into
+  // variables/env/inputs, whose values execute nothing.
+  function visitJob(node, anchors, dir) {
+    const job = yamlEntries(node, anchors);
+    if (!job) return;
+    if (job.has('template')) {
+      visitTemplate(composeScalar(job.get('template'), anchors) || '', dir);
+      return;
+    }
+    const walk = (current) => {
+      const resolved = composeResolve(current, anchors);
+      if (!resolved) return;
+      if (resolved.type === 'list') {
+        for (const item of resolved.items) walk(item);
+      } else if (resolved.type === 'map') {
+        for (const [key, value] of resolved.entries) {
+          if (key === 'steps') visitSteps(yamlListItems(value, anchors), anchors, dir);
+          else if (!['variables', 'env', 'inputs', 'condition'].includes(key)) walk(value);
+        }
+      }
+    };
+    walk(node);
+  }
+
+  function visitDoc(doc, anchors, dir) {
+    const top = yamlEntries(doc, anchors);
+    if (!top) return;
+    visitSteps(yamlListItems(top.get('steps'), anchors), anchors, dir);
+    for (const job of yamlListItems(top.get('jobs'), anchors)) visitJob(job, anchors, dir);
+    for (const stageNode of yamlListItems(top.get('stages'), anchors)) {
+      const stage = yamlEntries(stageNode, anchors);
+      if (!stage) continue;
+      if (stage.has('template')) {
+        visitTemplate(composeScalar(stage.get('template'), anchors) || '', dir);
+        continue;
+      }
+      for (const job of yamlListItems(stage.get('jobs'), anchors)) visitJob(job, anchors, dir);
+    }
+  }
+
+  function visitTemplate(value, dir) {
+    if (!value || value.includes('@') || value.includes('$') || value.includes('${{')) return;
+    for (const base of [dir, root]) {
+      const file = path.resolve(base, value);
+      if (seenTemplates.has(file) || !fs.existsSync(file)) continue;
+      seenTemplates.add(file);
+      const parsed = parseComposeYaml(readText(file));
+      visitDoc(parsed.root, parsed.anchors, path.dirname(file));
+      return;
+    }
+  }
+
+  const { root: doc, anchors } = parseComposeYaml(text);
+  visitDoc(doc, anchors, root);
+  return out;
+}
+
+// Bitbucket Pipelines (bitbucket-pipelines.yml, repo root only).
+// Pipelines (default / branches / tags / pull-requests / custom)
+// hold step items, parallel groups and stages; a step's script
+// and after-script lists execute from the clone root. A
+// definitions.steps anchor registers only through the alias that
+// references it — an unreferenced definition runs nothing. A
+// `pipe:` item runs an external pipe image and registers nothing.
+function bitbucketPipelinesEntries(root, text) {
+  const out = new Set();
+  const { root: doc, anchors } = parseComposeYaml(text);
+  const top = yamlEntries(doc, anchors);
+  if (!top) return out;
+
+  function visitStep(node) {
+    const step = yamlEntries(node, anchors);
+    if (!step) return;
+    for (const key of ['script', 'after-script']) {
+      for (const line of yamlScalars(step.get(key), anchors)) {
+        ciShell(root, root, line, out);
+      }
+    }
+  }
+
+  function visitItems(items) {
+    for (const item of items) {
+      const map = yamlEntries(item, anchors);
+      if (!map) continue;
+      if (map.has('step')) visitStep(map.get('step'));
+      else if (map.has('parallel')) {
+        const parallel = composeResolve(map.get('parallel'), anchors);
+        if (parallel && parallel.type === 'list') visitItems(parallel.items);
+        else {
+          const group = yamlEntries(map.get('parallel'), anchors);
+          if (group) visitItems(yamlListItems(group.get('steps'), anchors));
+        }
+      } else if (map.has('stage')) {
+        const stage = yamlEntries(map.get('stage'), anchors);
+        if (stage) visitItems(yamlListItems(stage.get('steps'), anchors));
+      }
+    }
+  }
+
+  const pipelines = yamlEntries(top.get('pipelines'), anchors);
+  if (!pipelines) return out;
+  for (const [key, value] of pipelines) {
+    if (['default', 'branches', 'tags', 'pull-requests', 'custom'].includes(key)) {
+      const resolved = composeResolve(value, anchors);
+      if (resolved && resolved.type === 'list') visitItems(resolved.items);
+      else {
+        // branches/tags/custom map names to pipeline item lists.
+        const named = yamlEntries(value, anchors);
+        if (named) {
+          for (const items of named.values()) visitItems(yamlListItems(items, anchors));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Travis CI (.travis.yml, repo root only). The lifecycle keys
+// execute at the top level and inside jobs/matrix include items;
+// a script-provider deploy's script value executes too. env,
+// addons, notifications and cache values register nothing.
+const TRAVIS_LIFECYCLE_KEYS = [
+  'before_install', 'install', 'before_script', 'script',
+  'before_cache', 'after_success', 'after_failure', 'after_script',
+  'before_deploy', 'after_deploy',
+];
+
+function travisEntries(root, text) {
+  const out = new Set();
+  const { root: doc, anchors } = parseComposeYaml(text);
+  const top = yamlEntries(doc, anchors);
+  if (!top) return out;
+
+  function lifecycle(entries) {
+    for (const key of TRAVIS_LIFECYCLE_KEYS) {
+      for (const line of yamlScalars(entries.get(key), anchors)) {
+        ciShell(root, root, line, out);
+      }
+    }
+  }
+
+  lifecycle(top);
+  for (const section of ['jobs', 'matrix']) {
+    const block = yamlEntries(top.get(section), anchors);
+    if (!block) continue;
+    for (const item of yamlListItems(block.get('include'), anchors)) {
+      const job = yamlEntries(item, anchors);
+      if (job) lifecycle(job);
+    }
+  }
+  const deploy = composeResolve(top.get('deploy'), anchors);
+  const deploys = deploy && deploy.type === 'list' ? deploy.items : [top.get('deploy')];
+  for (const node of deploys) {
+    const entry = yamlEntries(node, anchors);
+    if (entry && composeScalar(entry.get('provider'), anchors) === 'script') {
+      for (const line of yamlScalars(entry.get('script'), anchors)) {
+        ciShell(root, root, line, out);
+      }
+    }
+  }
+  return out;
+}
+
+// AppVeyor (appveyor.yml / .appveyor.yml, repo root only). The
+// lifecycle keys hold command lists whose items are plain strings
+// or cmd/sh/ps maps; a `for:` matrix override can carry its own
+// lifecycle keys. environment, services and notifications values
+// register nothing.
+const APPVEYOR_LIFECYCLE_KEYS = [
+  'init', 'install', 'before_build', 'build_script', 'after_build',
+  'before_test', 'test_script', 'after_test', 'on_success',
+  'on_failure', 'on_finish', 'before_deploy', 'deploy_script',
+  'after_deploy',
+];
+
+function appveyorEntries(root, text) {
+  const out = new Set();
+  const { root: doc, anchors } = parseComposeYaml(text);
+  const top = yamlEntries(doc, anchors);
+  if (!top) return out;
+
+  function lifecycle(entries) {
+    for (const key of APPVEYOR_LIFECYCLE_KEYS) {
+      const node = composeResolve(entries.get(key), anchors);
+      if (!node) continue;
+      const items = node.type === 'list' ? node.items : [entries.get(key)];
+      for (const item of items) {
+        const scalar = composeScalar(item, anchors);
+        if (scalar) {
+          ciShell(root, root, scalar, out);
+          continue;
+        }
+        const map = yamlEntries(item, anchors);
+        if (!map) continue;
+        for (const shell of ['cmd', 'sh', 'ps']) {
+          ciShell(root, root, composeScalar(map.get(shell), anchors) || '', out);
+        }
+      }
+    }
+  }
+
+  lifecycle(top);
+  for (const item of yamlListItems(top.get('for'), anchors)) {
+    const override = yamlEntries(item, anchors);
+    if (override) lifecycle(override);
+  }
+  return out;
+}
+
 // Taskfile entries (go-task, taskfile.dev): files a task command
 // executes are entry points. A task is a string command, an array
 // of commands, or an object with cmd/cmds (items are strings,
@@ -5515,6 +5934,43 @@ function discover(root, opts) {
       for (const p of gitlabCiEntries(absRoot, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitLab CI script');
       }
+    } else if (/^\.circleci\/config\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // CircleCI entries (batch 106): files a job run step (or an
+      // invoked reusable command) executes are entry points. Only
+      // the repo-root .circleci/config.yml counts — the only place
+      // CircleCI reads it. See circleCiEntries.
+      for (const p of circleCiEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'CircleCI run step');
+      }
+    } else if (/^azure-pipelines\.ya?ml$/.test(base)) {
+      // Azure Pipelines entries (batch 106): files a step command
+      // executes are entry points. The file may sit anywhere
+      // (Azure lets a pipeline point at any path); commands
+      // resolve from its directory. See azurePipelinesEntries.
+      for (const p of azurePipelinesEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Azure Pipelines step');
+      }
+    } else if (/^bitbucket-pipelines\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // Bitbucket Pipelines entries (batch 106): files a step
+      // script executes are entry points. Only the repo-root
+      // config counts. See bitbucketPipelinesEntries.
+      for (const p of bitbucketPipelinesEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Bitbucket Pipelines step script');
+      }
+    } else if (/^\.travis\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // Travis CI entries (batch 106): files a lifecycle command
+      // executes are entry points. Only the repo-root config
+      // counts. See travisEntries.
+      for (const p of travisEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Travis CI lifecycle command');
+      }
+    } else if (/^\.?appveyor\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // AppVeyor entries (batch 106): files a lifecycle command
+      // executes are entry points. Only the repo-root config
+      // counts. See appveyorEntries.
+      for (const p of appveyorEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'AppVeyor lifecycle command');
+      }
     } else if (/^action\.ya?ml$/.test(base)) {
       // GitHub Actions action entries (batch 97): files an
       // action.yml executes — composite run steps, a JavaScript
@@ -5880,4 +6336,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries };

@@ -1,0 +1,29 @@
+trigger:
+  - main
+variables:
+  TOOL: node env-tool.js
+  script: node var-tool.js
+stages:
+  - stage: Build
+    jobs:
+      - job: BuildJob
+        steps:
+          - script: node plain-tool.js
+            displayName: Plain tool
+          - bash: |
+              node block-tool.js
+              echo node echo-tool.js
+            displayName: Block tool
+          - pwsh: node pwsh-tool.js
+            displayName: Pwsh tool
+          - script: node sub-tool.js
+            workingDirectory: sub
+            displayName: Sub tool
+          - task: Bash@3
+            inputs:
+              filePath: task-tool.js
+          - template: templates/steps.yml
+          - template: templates/ext.yml@other-repo
+          - task: PythonScript@0
+            inputs:
+              scriptPath: py-tool.py

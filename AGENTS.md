@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1820 findings,
-54 SAFE / 1441 REVIEW / 325 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1929 findings,
+54 SAFE / 1550 REVIEW / 325 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -499,6 +499,31 @@ nothing). Earthfile functions read only through a DO in the
 caller's context; a Dockerfile named by FROM DOCKERFILE with a
 different context is not also read standalone. The web analyzer
 reads none of these (pinned, not ported).
+Batch 106: the ci-entries fixture (`fixtures/ci-entries/`, one
+package per other-CI system — circle/ with plain/block/reusable/
+anchored/when run steps, a step working_directory, a `~/repo`
+checkout-dir job and unused-command / expression-wd / orb-step
+controls; azure/ with script/bash/pwsh steps under stages/jobs, a
+workingDirectory, a Bash@3 filePath, a local template, a
+PythonScript scriptPath and variables/external-template controls;
+bitbucket/ with step/parallel/stage/branch script lists, an
+after-script, a definitions anchor and unused-definition / pipe
+controls; travis/ with lifecycle lists, jobs + matrix include, a
+script-provider deploy and env/notifications controls; appveyor/
+with cmd/sh/ps lifecycle items, a `for:` matrix override and
+environment/notifications controls) reports per package, each
+scanned as its own root: circle 21 findings (7 SAFE / 14 REVIEW),
+azure 19 (6 / 13), bitbucket 14 (4 / 10), travis 15 (4 / 11),
+appveyor 14 (4 / 10). In the whole-repo scan it adds +109 REVIEW
+with SAFE unchanged at 54 (the root-anchored configs register
+nothing there; the Azure one does, anywhere being its rule). The
+sharp proofs are the CI-executed scripts and the utils only they
+import (no file finding per package; 54 live files graded SAFE
+before this batch) and the unused-command / unused-definition /
+external-template / pipe controls staying SAFE. The walk now
+descends into `.circleci` beside `.github`. The web analyzer
+reads none of these configs (pinned in test/web-batch15.test.js,
+not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

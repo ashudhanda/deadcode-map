@@ -1,0 +1,45 @@
+image: node:20
+definitions:
+  steps:
+    - step: &anchored
+        name: Anchored
+        script:
+          - node anchored-tool.js
+    - step: &unused
+        name: Unused
+        script:
+          - node unused-tool.js
+pipelines:
+  default:
+    - step:
+        name: Build
+        script:
+          - node plain-tool.js
+          - echo node echo-tool.js
+    - parallel:
+        - step:
+            name: Parallel one
+            script:
+              - node parallel-tool.js
+    - stage:
+        name: Deploy stage
+        steps:
+          - step:
+              name: Stage step
+              script:
+                - node stage-tool.js
+    - step: *anchored
+    - step:
+        name: Pipe step
+        script:
+          - pipe: atlassian/aws-s3-deploy:1.1.0
+            variables:
+              S3_BUCKET: node pipe-tool.js
+        after-script:
+          - node after-tool.js
+  branches:
+    main:
+      - step:
+          name: Branch step
+          script:
+            - node branch-tool.js

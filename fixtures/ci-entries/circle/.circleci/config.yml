@@ -1,0 +1,57 @@
+version: 2.1
+commands:
+  reusable:
+    steps:
+      - run:
+          name: Reusable step
+          command: node reusable-tool.js
+  unused:
+    steps:
+      - run: node unused-tool.js
+aliases:
+  - &anchored
+    run:
+      name: Anchored step
+      command: node anchored-tool.js
+jobs:
+  build:
+    docker:
+      - image: cimg/node:20.0
+    environment:
+      TOOL: node env-tool.js
+    steps:
+      - checkout
+      - run: node plain-tool.js
+      - run:
+          name: Block tool
+          command: |
+            node block-tool.js
+            echo node echo-tool.js
+      - run:
+          name: Sub tool
+          working_directory: sub
+          command: node sub-tool.js
+      - reusable
+      - *anchored
+      - when:
+          condition:
+            equal: [true, true]
+          steps:
+            - run: node when-tool.js
+  wdjob:
+    working_directory: ~/repo
+    docker:
+      - image: cimg/node:20.0
+    steps:
+      - checkout
+      - run: node wd-tool.js
+      - run:
+          name: Expression wd
+          working_directory: << parameters.dir >>
+          command: node expr-tool.js
+      - some-orb/some-step:
+          script: node orb-tool.js
+workflows:
+  main:
+    jobs:
+      - build

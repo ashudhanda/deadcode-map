@@ -1,0 +1,3 @@
+steps:
+  - script: node template-tool.js
+    displayName: Template tool

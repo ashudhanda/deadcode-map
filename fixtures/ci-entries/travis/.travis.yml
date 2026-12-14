@@ -1,0 +1,28 @@
+language: node_js
+node_js:
+  - 20
+env:
+  - TOOL="node env-tool.js"
+install:
+  - node install-tool.js
+before_script:
+  - node before-tool.js
+script:
+  - node plain-tool.js
+  - echo node echo-tool.js
+after_success:
+  - node after-tool.js
+jobs:
+  include:
+    - stage: extra
+      script: node job-tool.js
+matrix:
+  include:
+    - script: node matrix-tool.js
+notifications:
+  webhooks:
+    urls:
+      - https://example.com/node notify-tool.js
+deploy:
+  provider: script
+  script: node deploy-tool.js

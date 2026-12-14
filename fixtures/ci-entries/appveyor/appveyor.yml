@@ -1,0 +1,22 @@
+image: Visual Studio 2022
+environment:
+  TOOL: node env-tool.js
+install:
+  - cmd: node install-tool.js
+  - sh: node sh-tool.js
+build_script:
+  - cmd: node plain-tool.js
+  - cmd: echo node echo-tool.js
+test_script:
+  - ps: node test-tool.js
+for:
+  - matrix:
+      only:
+        - image: Ubuntu
+    build_script:
+      - sh: node for-tool.js
+notifications:
+  - provider: Webhook
+    url: https://example.com/node notify-tool.js
+on_success:
+  - cmd: node success-tool.js
