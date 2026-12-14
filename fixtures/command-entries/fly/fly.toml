@@ -1,0 +1,24 @@
+app = "demo"
+primary_region = "iad"
+console_command = "node console-tool.js"
+# web = "node commentctl.js"
+
+[build]
+  builder = "paketobuildpacks/builder:base"
+
+[build.args]
+  SCRIPT_NAME = "node argsctl.js"
+
+[deploy]
+  release_command = "node migrate.js"
+
+[env]
+  SCRIPT_NAME = "node envctl.js"
+
+[processes]
+  web = "node server.js"
+  worker = "python worker.py"
+
+[http_service]
+  internal_port = 8080
+  processes = ["web"]

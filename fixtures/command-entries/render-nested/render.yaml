@@ -1,0 +1,11 @@
+projects:
+  - name: acme
+    environments:
+      - name: production
+        services:
+          - type: web
+            name: api
+            runtime: node
+            rootDir: svc
+            buildCommand: node nested-build.js
+            startCommand: node nested-server.js

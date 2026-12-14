@@ -1707,7 +1707,14 @@ function vercelConfigCommands(text, fileName) {
 // path. `#` lines are comments and register nothing. Procfile.dev
 // is the foreman/hivemind local variant — same format, same
 // loading model. Commands resolve from the Procfile directory
-// (the app root the platform runs them in).
+// (the app root the platform runs them in). Batch 105 widens the
+// name set to the other conventional variants a runner is pointed
+// at with -f (Procfile.local / .test / .windows / .staging /
+// .production — measured first, probe at
+// hidden_files/deploy-measure-2026-12-14/: their scripts graded
+// file + symbol SAFE). A Procfile.txt / Procfile.bak is not a
+// process file (Heroku rejects the .txt name outright) and
+// registers nothing.
 function procfileEntries(dir, text) {
   const out = new Set();
   for (const rawLine of String(text || '').split('\n')) {
@@ -1716,6 +1723,165 @@ function procfileEntries(dir, text) {
     const m = line.match(/^[A-Za-z0-9_-]+:\s*(.+)$/);
     if (!m) continue;
     shellScriptEntries(dir, dir, m[1], out);
+  }
+  return out;
+}
+
+// Render Blueprint entries (batch 105): render.yaml declares
+// services whose buildCommand / startCommand / preDeployCommand /
+// dockerCommand Render runs by path — the Vercel/Netlify command
+// shape in a YAML file nothing read. Measured first (probe at
+// hidden_files/deploy-measure-2026-12-14/): 91 findings, 73 SAFE,
+// the rootDir build script, the dockerCommand script, both cron
+// scripts and the nested projects/environments scripts graded
+// file + symbol SAFE; path-shaped references only reached REVIEW
+// through the string-mention net. A `--fix` would delete live
+// deploy scripts.
+//
+// A service sits in the top-level `services:` list or nested under
+// `projects:` -> `environments:` -> `services:` (each environment
+// is a self-contained mini-Blueprint); both homes are read.
+// Commands run with the service's `rootDir` as the working
+// directory (Render's documented model — relative paths in the
+// command resolve from there), else the render.yaml directory; a
+// same-named file outside the rootDir is never kept. An envVars
+// value, a buildFilter path, a healthCheckPath or a comment names
+// no executed file and registers nothing. YAML anchors, aliases
+// and merge keys (`<<:`) fill in fields a service does not set
+// itself, the compose ruling; the indentation YAML reader is the
+// batch-103 one (parseComposeYaml — it is a generic subset reader
+// despite the name). dockerCommand replaces the container CMD; it
+// resolves from the rootDir like the other commands (the image
+// layout assumption every command reader here makes). Recorded
+// limits: a custom Blueprint path with a different filename is
+// invisible (the walk trigger is render.yaml / render.yml), and
+// a rootDir carrying a variable is skipped, not guessed.
+function renderServiceFields(node, anchors) {
+  const fields = { rootDir: '', commands: [] };
+  const resolved = composeResolve(node, anchors);
+  if (!resolved || resolved.type !== 'map') return fields;
+  const merged = [];
+  for (const [key, value] of resolved.entries) {
+    if (key === '<<') {
+      const target = composeResolve(value, anchors);
+      if (target && target.type === 'list') merged.push(...target.items);
+      else if (target) merged.push(target);
+    }
+  }
+  // Own keys win over merged ones, so read merged first.
+  for (const source of [...merged, resolved]) {
+    const map = composeResolve(source, anchors);
+    if (!map || map.type !== 'map') continue;
+    for (const [key, value] of map.entries) {
+      if (key === 'rootDir') {
+        const rootDir = composeScalar(value, anchors);
+        if (rootDir) fields.rootDir = rootDir;
+      } else if (['buildCommand', 'startCommand', 'preDeployCommand', 'dockerCommand'].includes(key)) {
+        const command = composeScalar(value, anchors);
+        if (command) fields.commands.push(command);
+      }
+    }
+  }
+  return fields;
+}
+
+function renderEntries(dir, text) {
+  const out = new Set();
+  const { root, anchors } = parseComposeYaml(text);
+  if (!root || root.type !== 'map') return out;
+  const serviceLists = [];
+  const collectServices = (node) => {
+    const resolved = composeResolve(node, anchors);
+    if (resolved && resolved.type === 'list') serviceLists.push(resolved.items);
+  };
+  collectServices(root.entries.get('services'));
+  const projects = composeResolve(root.entries.get('projects'), anchors);
+  if (projects && projects.type === 'list') {
+    for (const project of projects.items) {
+      const projectMap = composeResolve(project, anchors);
+      if (!projectMap || projectMap.type !== 'map') continue;
+      collectServices(projectMap.entries.get('services'));
+      const environments = composeResolve(projectMap.entries.get('environments'), anchors);
+      if (!environments || environments.type !== 'list') continue;
+      for (const environment of environments.items) {
+        const envMap = composeResolve(environment, anchors);
+        if (envMap && envMap.type === 'map') {
+          collectServices(envMap.entries.get('services'));
+        }
+      }
+    }
+  }
+  for (const services of serviceLists) {
+    for (const service of services) {
+      const fields = renderServiceFields(service, anchors);
+      if (!fields.commands.length) continue;
+      if (fields.rootDir && (fields.rootDir.includes('$')
+        || path.isAbsolute(fields.rootDir))) continue;
+      const cwd = fields.rootDir ? path.resolve(dir, fields.rootDir) : dir;
+      for (const command of fields.commands) {
+        shellScriptEntries(dir, cwd, command, out);
+      }
+    }
+  }
+  return out;
+}
+
+// Fly.io entries (batch 105): fly.toml names the commands Fly
+// runs in the app image — `[processes]` process groups (each
+// replaces the image CMD on its own Machines), the `[deploy]
+// release_command` one-off, and the top-level `console_command`
+// `fly console` runs. Measured first (same probe): the console
+// script graded file + symbol SAFE, the release/process scripts
+// only reached REVIEW through the string-mention net. Only those
+// values are read: an [env] or [build.args] value, the
+// [http_service] processes name list, and commented lines
+// register nothing. Dotted keys (`deploy.release_command = ...`,
+// `processes.web = ...`) and an inline processes table name the
+// same values. Commands resolve from the fly.toml directory —
+// the app root the image is built from, the Procfile ruling.
+// Recorded limit: a process command naming a path that only
+// exists inside the image at a different layout registers
+// nothing (the token must resolve to a real file here).
+function tomlStringValue(value) {
+  const v = String(value || '').trim();
+  const basic = v.match(/^"((?:\\.|[^"\\])*)"/);
+  if (basic) return basic[1].replace(/\\(.)/g, '$1');
+  const literal = v.match(/^'([^']*)'/);
+  if (literal) return literal[1];
+  return null;
+}
+
+function flyEntries(dir, text) {
+  const out = new Set();
+  let section = '';
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    const header = line.match(/^\[\[?([^\]]+)\]\]?$/);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    const kv = line.match(/^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const key = kv[1].replace(/^["']|["']$/g, '');
+    const commands = [];
+    if (!section && key === 'console_command') commands.push(tomlStringValue(kv[2]));
+    else if (!section && key === 'deploy.release_command') commands.push(tomlStringValue(kv[2]));
+    else if (!section && key.startsWith('processes.')) commands.push(tomlStringValue(kv[2]));
+    else if (!section && key === 'processes' && kv[2].trim().startsWith('{')) {
+      // Inline table: processes = { web = "node server.js" }
+      for (const m of kv[2].matchAll(/[A-Za-z0-9_-]+\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')/g)) {
+        commands.push(tomlStringValue(m[1]));
+      }
+    } else if (section === 'deploy' && key === 'release_command') {
+      commands.push(tomlStringValue(kv[2]));
+    } else if (section === 'processes') {
+      commands.push(tomlStringValue(kv[2]));
+    }
+    for (const command of commands) {
+      if (command) shellScriptEntries(dir, dir, command, out);
+    }
   }
   return out;
 }
@@ -5373,11 +5539,27 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, `Vercel command (${cmd.source})`);
         }
       }
-    } else if (base === 'Procfile' || base === 'Procfile.dev') {
-      // Procfile entries (batch 100): files a Procfile process
-      // command executes are entry points. See procfileEntries.
+    } else if (/^Procfile(?:\.(?:dev|local|test|windows|staging|production))?$/.test(base)) {
+      // Procfile entries (batch 100, variants batch 105): files a
+      // Procfile process command executes are entry points. See
+      // procfileEntries.
       for (const p of procfileEntries(dir, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'Procfile process command');
+      }
+    } else if (/^render\.ya?ml$/.test(base)) {
+      // Render Blueprint entries (batch 105): files a service
+      // build/start/pre-deploy/docker command executes are entry
+      // points, resolving from the service rootDir. See
+      // renderEntries.
+      for (const p of renderEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Render Blueprint command');
+      }
+    } else if (base === 'fly.toml') {
+      // Fly.io entries (batch 105): files a [processes] command,
+      // the release command or the console command executes are
+      // entry points. See flyEntries.
+      for (const p of flyEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Fly.io command');
       }
     } else if (/^(\.?justfile|Justfile)$/.test(base) || /\.just$/.test(base)) {
       // justfile recipe entries (batch 100): files a recipe
@@ -5698,4 +5880,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml };

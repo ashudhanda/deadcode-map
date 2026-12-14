@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: api
+    runtime: node
+    rootDir: app
+    buildCommand: node build-root.js && node ci/gen.js
+    preDeployCommand: node migrate.js
+    startCommand: node server.js --port $PORT
+    envVars:
+      - key: SCRIPT_NAME
+        value: node envctl.js
+    buildFilter:
+      paths:
+        - app/filterctl.js
+  - type: worker
+    name: jobs
+    runtime: python
+    buildCommand: python build.py
+    startCommand: python worker.py
+  - type: web
+    name: docker-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: node docker-server.js
+  - type: cron
+    name: nightly
+    runtime: node
+    schedule: "0 0 * * *"
+    buildCommand: node cron-build.js
+    startCommand: node cron-job.js
+# startCommand: node commentctl.js

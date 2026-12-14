@@ -74,6 +74,18 @@
  * findings, SAFE 20 -> 7 (the controls). Fixture exact set with
  * the batch-103 shapes: 318 findings, 206 SAFE / 105 REVIEW /
  * 7 KEEP.
+ *
+ * Batch 105 adds Render Blueprints (render.yaml service
+ * build/start/pre-deploy/docker commands, rootDir, nested
+ * projects/environments), Fly.io (fly.toml [processes] /
+ * release_command / console_command) and the Procfile variants
+ * beyond .dev — measured first (probe at
+ * hidden_files/deploy-measure-2026-12-14/): 91 findings, 73
+ * SAFE, the rootDir build, docker, cron, nested-environment,
+ * console and variant-Procfile scripts graded file + symbol
+ * SAFE. After: 75 findings, SAFE 73 -> 63 (controls). Fixture
+ * exact set with the batch-104 + batch-105 shapes: 440
+ * findings, 316 SAFE / 117 REVIEW / 7 KEEP.
  */
 
 const test = require('node:test');
@@ -82,7 +94,7 @@ const fs = require('fs');
 const path = require('path');
 const { scan } = require('../src/index');
 const {
-  vercelCommands, procfileEntries, justfileEntries,
+  vercelCommands, procfileEntries, renderEntries, flyEntries, justfileEntries,
   netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry,
   taskfileEntries, denoTaskCommands,
   vercelConfigCommands, containerFileEntries, composeEntries,
@@ -102,10 +114,10 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 365, `exactly 365 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  assert.equal(findings.length, 440, `exactly 440 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 253, REVIEW: 105, KEEP: 7 }, '253 SAFE / 105 REVIEW / 7 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 316, REVIEW: 117, KEEP: 7 }, '316 SAFE / 117 REVIEW / 7 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no
@@ -516,4 +528,124 @@ test('command-entries: Earthfile reader reads invocation values only (batch 104)
   assert.deepEqual(earthfileDockerfileRefs(dockerDir,
     'build:\n    FROM DOCKERFILE +ctx/dir\n'), [],
     'earthfile: an artifact context registers nothing');
+});
+
+test('command-entries: Render / Fly / Procfile-variant commands are entries (batch 105)', () => {
+  const { findings } = scan(FIXTURE);
+  // Every live deploy-command file produces no file finding:
+  // Render rootDir build/pre-deploy/start, worker, dockerCommand,
+  // cron, nested projects/environments, Fly console/release/
+  // processes, and the Procfile.local/.windows/.staging variants.
+  for (const file of [
+    'render/app/build-root.js', 'render/app/ci/gen.js',
+    'render/app/migrate.js', 'render/app/server.js',
+    'render/build.py', 'render/worker.py',
+    'render/docker-server.js', 'render/cron-build.js',
+    'render/cron-job.js',
+    'render-nested/svc/nested-build.js',
+    'render-nested/svc/nested-server.js',
+    'fly/console-tool.js', 'fly/migrate.js', 'fly/server.js',
+    'fly/worker.py',
+    'procfile-variants/local-tool.js',
+    'procfile-variants/windows-tool.js',
+    'procfile-variants/staging-tool.js',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live deploy entry)`);
+  }
+  assert.equal(findings.find((f) => f.file === 'render/app/ci/util.js' && f.symbol === 'util'), undefined,
+    'render/app/ci/util.js util: no finding (imported by a live entry)');
+
+  // Precision controls: env values, buildFilter paths, [env] /
+  // [build.args] values, comments, Procfile.txt / .bak, the
+  // same-named files outside the Render rootDir, and planted dead
+  // modules all surface.
+  for (const [file, symbol] of [
+    ['render/app/envctl.js', 'envCtl'],
+    ['render/build-root.js', 'rootBuildRoot'],
+    ['render-nested/nested-server.js', 'rootNestedServer'],
+    ['render/commentctl.js', 'commentCtl'],
+    ['render/plain-dead.js', 'plainDead'],
+    ['fly/envctl.js', 'envCtl'],
+    ['fly/argsctl.js', 'argsCtl'],
+    ['fly/commentctl.js', 'commentCtl'],
+    ['fly/plain-dead.js', 'plainDead'],
+    ['procfile-variants/txtctl.js', 'txtCtl'],
+    ['procfile-variants/bakctl.js', 'bakCtl'],
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE`);
+    assert.ok(bySymbol(findings, file, symbol, 'SAFE'), `${file}: ${symbol} SAFE`);
+  }
+  assert.ok(bySymbol(findings, 'render/app/filterctl.js', 'filterCtl', 'SAFE'),
+    'filterctl: SAFE (a buildFilter path executes nothing)');
+  assert.ok(bySymbol(findings, 'render/server.js', 'rootServer', 'SAFE'),
+    'render/server.js rootServer: SAFE (outside the rootDir)');
+  // Entry is not a blanket keep: dead exports inside live deploy
+  // entries (and beside the controls) still surface SAFE.
+  for (const [file, symbol] of [
+    ['render/app/build-root.js', 'buildRoot'],
+    ['render/app/ci/gen.js', 'deadInGen'],
+    ['render/app/ci/util.js', 'deadInUtil'],
+    ['render/app/envctl.js', 'deadInEnvCtl'],
+    ['render/app/filterctl.js', 'deadInFilterCtl'],
+    ['render/app/migrate.js', 'deadInMigrate'],
+    ['render/app/server.js', 'deadInServer'],
+    ['render/build-root.js', 'deadInRootBuildRoot'],
+    ['render/commentctl.js', 'deadInCommentCtl'],
+    ['render/cron-build.js', 'cronBuild'],
+    ['render/cron-build.js', 'deadInCronBuild'],
+    ['render/cron-job.js', 'cronJob'],
+    ['render/cron-job.js', 'deadInCronJob'],
+    ['render/docker-server.js', 'dockerServer'],
+    ['render/docker-server.js', 'deadInDockerServer'],
+    ['render/plain-dead.js', 'deadInPlainDead'],
+    ['render/server.js', 'deadInRootServer'],
+  ]) {
+    assert.ok(bySymbol(findings, file, symbol, 'SAFE'), `${file}: ${symbol} SAFE`);
+  }
+});
+
+test('command-entries: Render/Fly readers read command values only (batch 105)', () => {
+  const renderDir = path.join(FIXTURE, 'render');
+  const render = [...renderEntries(renderDir,
+    fs.readFileSync(path.join(renderDir, 'render.yaml'), 'utf8'))]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(render.sort(), [
+    'render/app/build-root.js', 'render/app/ci/gen.js',
+    'render/app/migrate.js', 'render/app/server.js',
+    'render/build.py', 'render/cron-build.js', 'render/cron-job.js',
+    'render/docker-server.js', 'render/worker.py',
+  ], 'render: service commands only, env/buildFilter/comment out');
+
+  // Anchors + merge keys fill a service's fields; an own key wins.
+  const anchored = [...renderEntries(renderDir, [
+    'x-base: &base',
+    '  rootDir: app',
+    '  buildCommand: node build-root.js',
+    'services:',
+    '  - <<: *base',
+    '    type: web',
+    '    name: api',
+    '    startCommand: node server.js',
+    '',
+  ].join('\n'))].map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(anchored.sort(), ['render/app/build-root.js', 'render/app/server.js'],
+    'render: merge-key anchor supplies rootDir + buildCommand');
+
+  const flyDir = path.join(FIXTURE, 'fly');
+  const fly = [...flyEntries(flyDir,
+    fs.readFileSync(path.join(flyDir, 'fly.toml'), 'utf8'))]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(fly.sort(), [
+    'fly/console-tool.js', 'fly/migrate.js', 'fly/server.js', 'fly/worker.py',
+  ], 'fly: console/release/processes only, env/build.args/comment out');
+
+  const dotted = [...flyEntries(flyDir, [
+    'deploy.release_command = "node migrate.js"',
+    'processes = { web = "node server.js" }',
+    '[env]',
+    '  SCRIPT_NAME = "node envctl.js"',
+    '',
+  ].join('\n'))].map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(dotted.sort(), ['fly/migrate.js', 'fly/server.js'],
+    'fly: dotted release_command + inline processes table, [env] out');
 });

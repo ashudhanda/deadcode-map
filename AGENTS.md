@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1745 findings,
-54 SAFE / 1366 REVIEW / 325 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (1820 findings,
+54 SAFE / 1441 REVIEW / 325 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -478,8 +478,13 @@ absolute control; compose-anchor/ merge anchor, unused x-
 control, same-file + cross-file extends, override file;
 compose-include/ top-level include; compose-ctx/ build-context
 commands with same-named root controls); standalone the fixture
-reports 365 findings, 253 SAFE / 105 REVIEW / 7 KEEP (318 /
-206 / 105 / 7 at batch 103; batch 104 adds the Earthfile
+reports 440 findings, 316 SAFE / 117 REVIEW / 7 KEEP (318 /
+206 / 105 / 7 at batch 103; batch 105 adds Render Blueprints
+(render/ rootDir build/pre-deploy/start + worker + dockerCommand
++ cron, render-nested/ projects/environments), Fly.io (fly/
+console/release/processes) and Procfile variants
+(procfile-variants/ .local/.windows/.staging, .txt/.bak
+controls); batch 104 adds the Earthfile
 invocation graph — earth-vars/ SET + dynamic $(...) + FOR + IF,
 earth-do/ DO bindings + unused/remote controls, earth-build/
 BUILD/FROM/COPY --arg overrides, earth-import/ local IMPORT,

@@ -1776,11 +1776,12 @@ test('batch97 gap (web): action.yml entries are CLI-only', () => {
   }
 });
 
-test('batch100/101/102/103/104 gap (web): command-file entries are CLI-only', () => {
-  // Batches 100/101/102/103/104 are CLI-only: the web analyzer reads
-  // no vercel.json / vercel.ts command, Procfile, justfile,
+test('batch100/101/102/103/104/105 gap (web): command-file entries are CLI-only', () => {
+  // Batches 100/101/102/103/104/105 are CLI-only: the web analyzer
+  // reads no vercel.json / vercel.ts command, Procfile, justfile,
   // netlify [dev] command / local plugin, Taskfile, Deno task,
-  // Dockerfile / Earthfile or Docker Compose command, so on
+  // Dockerfile / Earthfile, Docker Compose, Render Blueprint or
+  // Fly.io command, so on
   // fixtures/command-entries/ the live command
   // scripts false-SAFE or read file REVIEW there (the string net)
   // while the CLI registers them as entries and reports no file
@@ -1789,8 +1790,8 @@ test('batch100/101/102/103/104 gap (web): command-file entries are CLI-only', ()
   // deprioritized (1 Dec 2026).
   const web = webFindings('command-entries');
   const cli = cliFindings('command-entries');
-  assert.equal(web.length, 483, 'web: exactly 483 findings');
-  assert.equal(cli.length, 365, 'CLI: 365 findings');
+  assert.equal(web.length, 569, 'web: exactly 569 findings');
+  assert.equal(cli.length, 440, 'CLI: 440 findings');
   for (const file of [
     'vercel/build-root.mjs', 'vercel/dev-server.js',
     'procfile/worker.py', 'procfile/ci/release.js',
@@ -1802,6 +1803,8 @@ test('batch100/101/102/103/104 gap (web): command-file entries are CLI-only', ()
     'just-attr/sub/tool.js', 'docker/build-root.js', 'earth/local-tool.js',
     'compose-app/entry-string.js', 'compose-vol/vol-server.js',
     'compose-anchor/override-tool.js', 'compose-ctx/backend/ctx-tool.js',
+    'render/cron-job.js', 'render/docker-server.js',
+    'fly/console-tool.js', 'procfile-variants/local-tool.js',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol), `web: ${file} file finding (no command reader)`);
     assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,
