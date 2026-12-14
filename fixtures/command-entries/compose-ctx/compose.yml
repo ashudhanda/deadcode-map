@@ -1,0 +1,10 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: node backend-server.js
+  ctxstr:
+    build: ./backend
+    working_dir: /srv
+    command: node ctx-tool.js

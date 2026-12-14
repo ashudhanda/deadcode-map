@@ -62,6 +62,18 @@
  * same-named root file instead of the sub one. After: 106
  * findings, SAFE 132 -> 99. Fixture exact set with the batch-102
  * shapes: 267 findings, 198 SAFE / 62 REVIEW / 7 KEEP.
+ *
+ * Batch 103 adds Docker Compose service commands (compose.yml /
+ * docker-compose.yml + override and named variants) — measured
+ * first (probe at hidden_files/compose-measure-2026-12-14/): 63
+ * findings, 20 SAFE, 13 of them live service scripts (relative
+ * and list-form commands, entrypoint + command, sh -c,
+ * healthcheck, interpolation default, volume-mapped absolute
+ * container paths, working_dir, long-syntax bind mounts,
+ * anchor/extends/override, build-context commands). After: 44
+ * findings, SAFE 20 -> 7 (the controls). Fixture exact set with
+ * the batch-103 shapes: 318 findings, 206 SAFE / 105 REVIEW /
+ * 7 KEEP.
  */
 
 const test = require('node:test');
@@ -73,7 +85,7 @@ const {
   vercelCommands, procfileEntries, justfileEntries,
   netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry,
   taskfileEntries, denoTaskCommands,
-  vercelConfigCommands, containerFileEntries,
+  vercelConfigCommands, containerFileEntries, composeEntries,
 } = require('../src/discover');
 
 const ROOT = path.join(__dirname, '..');
@@ -89,10 +101,10 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 267, `exactly 267 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  assert.equal(findings.length, 318, `exactly 318 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 198, REVIEW: 62, KEEP: 7 }, '198 SAFE / 62 REVIEW / 7 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 206, REVIEW: 105, KEEP: 7 }, '206 SAFE / 105 REVIEW / 7 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no
@@ -367,4 +379,67 @@ test('command-entries: batch-102 readers read command values only', () => {
   assert.deepEqual(earth.sort(), [
     'earth/build-root.js', 'earth/ci/gen.js', 'earth/local-tool.js', 'earth/server.js',
   ], 'earthfile: target RUN / LOCALLY / ENTRYPOINT, comment/echo/rm out');
+});
+
+test('command-entries: compose service commands are entries (batch 103)', () => {
+  const { findings } = scan(FIXTURE);
+  // Every live compose-executed file produces no file finding:
+  // relative / list / block-list / block-scalar commands,
+  // entrypoint + command, entrypoint string, sh -c, healthcheck,
+  // interpolation default, volume-mapped absolute paths,
+  // working_dir through a bind mount, long-syntax bind mounts,
+  // anchor merge, same-file and cross-file extends, override
+  // file, include file and build-context commands.
+  for (const file of [
+    'compose-app/server.js', 'compose-app/worker.py', 'compose-app/api.js',
+    'compose-app/entry-string.js', 'compose-app/shc-tool.js',
+    'compose-app/shc-two.js', 'compose-app/ci/gen.js',
+    'compose-app/healthy-server.js', 'compose-app/health.js',
+    'compose-app/default-tool.js', 'compose-app/block-tool.js',
+    'compose-app/block-scalar.js',
+    'compose-vol/vol-server.js', 'compose-vol/src/deep.js',
+    'compose-vol/src/wd-tool.js', 'compose-vol/long/long-tool.js',
+    'compose-anchor/anchored.js', 'compose-anchor/base-tool.js',
+    'compose-anchor/main-tool.js', 'compose-anchor/override-tool.js',
+    'compose-anchor/remote-tool.js',
+    'compose-include/include-main.js', 'compose-include/included-tool.js',
+    'compose-ctx/backend/backend-server.js', 'compose-ctx/backend/ctx-tool.js',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live compose entry)`);
+  }
+  // Precision controls surface file SAFE: comment / environment /
+  // labels / echo names, an unused x- extension command, an
+  // unmapped absolute container path, and the same-named root
+  // files outside the working_dir mount / build context.
+  for (const file of [
+    'compose-anchor/plain-dead.js', 'compose-anchor/x-unused.js',
+    'compose-app/plain-dead.js', 'compose-ctx/backend-server.js',
+    'compose-ctx/plain-dead.js', 'compose-include/plain-dead.js',
+    'compose-vol/plain-dead.js', 'compose-vol/wd-tool.js',
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control, not an entry)`);
+  }
+});
+
+test('command-entries: compose reader reads command values only (batch 103)', () => {
+  const appDir = path.join(FIXTURE, 'compose-app');
+  const app = [...composeEntries(appDir,
+    fs.readFileSync(path.join(appDir, 'docker-compose.yml'), 'utf8'))]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(app.sort(), [
+    'compose-app/api.js', 'compose-app/block-scalar.js',
+    'compose-app/block-tool.js', 'compose-app/ci/gen.js',
+    'compose-app/default-tool.js', 'compose-app/entry-string.js',
+    'compose-app/health.js', 'compose-app/healthy-server.js',
+    'compose-app/server.js', 'compose-app/shc-tool.js',
+    'compose-app/shc-two.js', 'compose-app/worker.py',
+  ], 'compose: command/entrypoint/healthcheck forms, comment/env/labels/echo/unexpanded out');
+  assert.deepEqual([...composeEntries(appDir, 'services:\n  web:\n    image: node\n')], [],
+    'compose: an image-only service registers nothing');
+  assert.deepEqual([...composeEntries(appDir,
+    'x-tool:\n  command: node server.js\n')], [],
+    'compose: an x- extension block alone registers nothing');
+  assert.deepEqual([...composeEntries(appDir,
+    'services:\n  web:\n    volumes:\n      - data:/app\n    command: node /app/server.js\n')], [],
+    'compose: a named volume does not map a container path');
 });

@@ -1,0 +1,48 @@
+# commentctl: node commentctl.js
+services:
+  web:
+    build: .
+    command: node server.js
+    environment:
+      - SCRIPT=envctl.js
+    labels:
+      - "com.example.tool=labelctl.js"
+  worker:
+    build: .
+    command: ["python", "worker.py"]
+  api:
+    build: .
+    entrypoint: ["node"]
+    command: ["api.js"]
+  entrystr:
+    build: .
+    entrypoint: node entry-string.js
+  shc:
+    build: .
+    command: ["sh", "-c", "node shc-tool.js && node shc-two.js"]
+  gen:
+    build: .
+    command: node ci/gen.js
+  healthy:
+    build: .
+    command: node healthy-server.js
+    healthcheck:
+      test: ["CMD", "node", "health.js"]
+  echoctl:
+    build: .
+    command: echo echoctl.js
+  interp:
+    build: .
+    command: node ${SCRIPT:-default-tool.js}
+  unexpanded:
+    build: .
+    command: node $SCRIPT_FILE
+  blocklist:
+    build: .
+    command:
+      - node
+      - block-tool.js
+  blockscalar:
+    build: .
+    command: |
+      node block-scalar.js

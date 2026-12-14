@@ -2200,6 +2200,466 @@ function containerFileEntries(dir, text, kind) {
   return out;
 }
 
+// Docker Compose entries (batch 103): files a compose service
+// command / entrypoint / healthcheck executes are entry points —
+// the container runtime invokes them by path and nothing imports
+// them. Measured before this batch (probe at
+// hidden_files/compose-measure-2026-12-14/): 63 findings, 20 SAFE,
+// 13 of them live files — relative and list-form commands, an
+// entrypoint + command pair, an `sh -c` command, a healthcheck
+// script, an interpolation-default script, volume-mapped absolute
+// container paths, a working_dir script, long-syntax bind mounts,
+// anchor/extends/override commands and build-context commands all
+// graded file SAFE (path-shaped references only reached REVIEW
+// through the string-mention net). A `--fix` would delete live
+// service scripts. This is the container analogue of the batch-102
+// Dockerfile reader: compose overrides the image CMD, so a script
+// named only here was invisible even when the Dockerfile was read.
+//
+// Resolution model (the batch-102 precision ruling, adapted):
+// a relative token resolves from the service's effective host
+// directory — `working_dir` mapped through a bind-mount volume
+// when it sits inside one, else the build context directory (the
+// documented context assumption, same as the Dockerfile reader),
+// else the compose file directory. An absolute container token
+// resolves only through a bind-mount volume mapping (longest
+// target prefix wins); a token no mount placed registers nothing,
+// so `/app/server.js` never keeps a same-named host file by
+// guessing. A volume alone registers nothing (the COPY-alone
+// ruling), a named volume is not a bind mount, and a filename in
+// a comment, `environment:`, `labels:` or an unused `x-` extension
+// block registers nothing. YAML anchors + merge keys (`<<:`) and
+// same-file / cross-file `extends:` fill in the fields a service
+// does not set itself; top-level `include:` files are followed.
+// `${VAR:-default}` / `${VAR-default}` interpolation resolves to
+// its default; any other variable is left unexpanded so its token
+// registers nothing, not a guess. Recorded limits: `develop.watch`
+// actions, `configs:` / `secrets:` file values and profile-gated
+// service selection are not read (a profiled service's script is
+// still registered — it is live when the profile is enabled).
+function composeSplitKey(content) {
+  const m = content.match(/^("(?:[^"]*)"|'(?:[^']*)'|[^:\s][^:]*?):(?:\s+(.*))?$/);
+  if (!m) return null;
+  const key = stripYamlScalar(m[1]);
+  if (!key || key.includes(' #')) return null;
+  return { key, rest: m[2] === undefined ? '' : m[2].trim() };
+}
+
+function composeFlowItems(inner) {
+  const items = [];
+  let depth = 0;
+  let quote = '';
+  let current = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote && inner[i - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+    if (ch === '[' || ch === '{') depth++;
+    if (ch === ']' || ch === '}') depth--;
+    if (ch === ',' && depth === 0) { items.push(current.trim()); current = ''; continue; }
+    current += ch;
+  }
+  if (current.trim()) items.push(current.trim());
+  return items;
+}
+
+// A small indentation YAML reader for the compose subset: block
+// mappings and lists, flow lists/maps, block scalars, anchors,
+// aliases and merge keys. Nodes are { type: 'map'|'list'|'scalar'
+// |'alias', ... }; anchors register by name as they are read.
+function parseComposeYaml(text) {
+  const lines = [];
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.replace(/\r$/, '').replace(/\t/g, '  ');
+    const indent = line.match(/^ */)[0].length;
+    const content = line.slice(indent);
+    if (!content.trim() || content.trimStart().startsWith('#')) continue;
+    if (indent === 0 && (content.trim() === '---' || content.trim() === '...')) continue;
+    lines.push({ indent, content });
+  }
+  const anchors = new Map();
+  let pos = 0;
+
+  function parseValue(rest, keyIndent) {
+    let anchor = '';
+    let value = rest;
+    const anchorMatch = value.match(/^&([\w-]+)(?:\s+(.*))?$/);
+    if (anchorMatch) {
+      anchor = anchorMatch[1];
+      value = (anchorMatch[2] || '').trim();
+    }
+    let node;
+    if (!value) {
+      const next = lines[pos];
+      if (next && next.indent > keyIndent) node = parseBlock(next.indent);
+      else if (next && next.indent >= keyIndent
+        && (next.content === '-' || next.content.startsWith('- '))) node = parseBlock(next.indent);
+      else node = { type: 'scalar', value: '' };
+    } else if (/^\*[\w-]+$/.test(value)) {
+      node = { type: 'alias', name: value.slice(1) };
+    } else if (/^[|>][+-]?\d?\s*(#.*)?$/.test(value)) {
+      const folded = value.startsWith('>');
+      const block = [];
+      let blockIndent = -1;
+      while (pos < lines.length && lines[pos].indent > keyIndent) {
+        if (blockIndent === -1) blockIndent = lines[pos].indent;
+        block.push(' '.repeat(Math.max(0, lines[pos].indent - blockIndent)) + lines[pos].content);
+        pos++;
+      }
+      node = { type: 'scalar', value: block.join(folded ? ' ' : '\n') };
+    } else if (value.startsWith('[') || value.startsWith('{')) {
+      let flow = value;
+      const open = value[0];
+      const close = open === '[' ? ']' : '}';
+      while (!flow.includes(close) && pos < lines.length) {
+        flow += ' ' + lines[pos].content;
+        pos++;
+      }
+      const end = flow.indexOf(close);
+      const inner = end === -1 ? flow.slice(1) : flow.slice(1, end);
+      if (open === '[') {
+        node = {
+          type: 'list',
+          items: composeFlowItems(inner).map((item) => parseInline(item)),
+        };
+      } else {
+        const entries = new Map();
+        for (const item of composeFlowItems(inner)) {
+          const kv = composeSplitKey(item);
+          if (kv) entries.set(kv.key, parseInline(kv.rest));
+        }
+        node = { type: 'map', entries };
+      }
+    } else {
+      node = { type: 'scalar', value: stripYamlScalar(value) };
+    }
+    if (anchor) anchors.set(anchor, node);
+    return node;
+  }
+
+  function parseInline(item) {
+    const v = item.trim();
+    if (/^\*[\w-]+$/.test(v)) return { type: 'alias', name: v.slice(1) };
+    const anchorMatch = v.match(/^&([\w-]+)\s+(.*)$/);
+    if (anchorMatch) {
+      const node = { type: 'scalar', value: stripYamlScalar(anchorMatch[2]) };
+      anchors.set(anchorMatch[1], node);
+      return node;
+    }
+    if (v.startsWith('[') && v.endsWith(']')) {
+      return { type: 'list', items: composeFlowItems(v.slice(1, -1)).map(parseInline) };
+    }
+    if (v.startsWith('{') && v.endsWith('}')) {
+      const entries = new Map();
+      for (const part of composeFlowItems(v.slice(1, -1))) {
+        const kv = composeSplitKey(part);
+        if (kv) entries.set(kv.key, parseInline(kv.rest));
+      }
+      return { type: 'map', entries };
+    }
+    return { type: 'scalar', value: stripYamlScalar(v) };
+  }
+
+  function parseBlock(indent) {
+    const first = lines[pos];
+    if (!first) return { type: 'scalar', value: '' };
+    if (first.content === '-' || first.content.startsWith('- ')) return parseList(indent);
+    if (composeSplitKey(first.content)) return parseMap(indent);
+    pos++;
+    return { type: 'scalar', value: stripYamlScalar(first.content) };
+  }
+
+  function parseMap(indent) {
+    const entries = new Map();
+    while (pos < lines.length && lines[pos].indent === indent) {
+      const kv = composeSplitKey(lines[pos].content);
+      if (!kv) break;
+      pos++;
+      entries.set(kv.key, parseValue(kv.rest, indent));
+    }
+    return { type: 'map', entries };
+  }
+
+  function parseList(indent) {
+    const items = [];
+    while (pos < lines.length && lines[pos].indent === indent
+      && (lines[pos].content === '-' || lines[pos].content.startsWith('- '))) {
+      const afterDash = lines[pos].content.slice(1);
+      const itemIndent = indent + 1 + (afterDash.length - afterDash.trimStart().length);
+      const content = afterDash.trim();
+      pos++;
+      if (!content) {
+        const next = lines[pos];
+        items.push(next && next.indent > indent
+          ? parseBlock(next.indent) : { type: 'scalar', value: '' });
+        continue;
+      }
+      const kv = composeSplitKey(content);
+      if (kv && !content.startsWith('"') && !content.startsWith("'")) {
+        // A mapping item (`- type: bind`): the first key rides the
+        // dash line, the rest align at the item indent.
+        const entries = new Map();
+        entries.set(kv.key, parseValue(kv.rest, itemIndent));
+        while (pos < lines.length && lines[pos].indent === itemIndent) {
+          const nextKv = composeSplitKey(lines[pos].content);
+          if (!nextKv) break;
+          pos++;
+          entries.set(nextKv.key, parseValue(nextKv.rest, itemIndent));
+        }
+        items.push({ type: 'map', entries });
+      } else {
+        items.push(parseValue(content, indent));
+      }
+    }
+    return { type: 'list', items };
+  }
+
+  const root = lines.length ? parseBlock(lines[0].indent) : { type: 'map', entries: new Map() };
+  return { root, anchors };
+}
+
+function composeResolve(node, anchors) {
+  let current = node;
+  const seen = new Set();
+  while (current && current.type === 'alias' && !seen.has(current.name)) {
+    seen.add(current.name);
+    current = anchors.get(current.name);
+  }
+  return current || null;
+}
+
+function composeScalar(node, anchors) {
+  const resolved = composeResolve(node, anchors);
+  return resolved && resolved.type === 'scalar' ? resolved.value : null;
+}
+
+function composeWords(node, anchors) {
+  const resolved = composeResolve(node, anchors);
+  if (!resolved) return [];
+  if (resolved.type === 'scalar') return resolved.value ? [resolved.value] : [];
+  if (resolved.type === 'list') {
+    return resolved.items
+      .map((item) => composeScalar(item, anchors))
+      .filter((value) => value);
+  }
+  return [];
+}
+
+function composeInterpolate(value) {
+  return String(value || '').replace(
+    /\$\{[A-Za-z_][A-Za-z0-9_]*:-?([^}]*)\}/g, (match, fallback) => fallback);
+}
+
+// Extract the entry-relevant fields of one service (or anchored
+// template) mapping. Relative host paths (build context, bind
+// mount sources) resolve against the declaring file's directory
+// here, so inherited fields keep pointing at the right files.
+function composeServiceFields(node, anchors, dir) {
+  const fields = {
+    command: [], entrypoint: [], healthcheck: [],
+    workingDir: '', buildContext: null, mounts: [],
+    extendsRef: null, mergeAnchors: [],
+  };
+  const resolved = composeResolve(node, anchors);
+  if (!resolved || resolved.type !== 'map') return fields;
+  for (const [key, value] of resolved.entries) {
+    if (key === '<<') {
+      const merged = composeResolve(value, anchors);
+      if (value.type === 'alias') fields.mergeAnchors.push(value.name);
+      else if (merged && merged.type === 'list') {
+        for (const item of merged.items) {
+          if (item.type === 'alias') fields.mergeAnchors.push(item.name);
+        }
+      }
+    } else if (key === 'command') {
+      fields.command = composeWords(value, anchors).map(composeInterpolate);
+    } else if (key === 'entrypoint') {
+      fields.entrypoint = composeWords(value, anchors).map(composeInterpolate);
+    } else if (key === 'working_dir') {
+      fields.workingDir = composeInterpolate(composeScalar(value, anchors) || '');
+    } else if (key === 'build') {
+      const buildNode = composeResolve(value, anchors);
+      const context = buildNode && buildNode.type === 'map'
+        ? composeScalar(buildNode.entries.get('context'), anchors)
+        : composeScalar(value, anchors);
+      const cleaned = composeInterpolate(context || '');
+      if (cleaned && !/^(?:https?:\/\/|git@)/.test(cleaned) && !cleaned.includes('$')) {
+        fields.buildContext = path.resolve(dir, cleaned);
+      }
+    } else if (key === 'volumes') {
+      const volumesNode = composeResolve(value, anchors);
+      if (!volumesNode || volumesNode.type !== 'list') continue;
+      for (const item of volumesNode.items) {
+        const volume = composeResolve(item, anchors);
+        if (!volume) continue;
+        let source = '';
+        let target = '';
+        if (volume.type === 'scalar') {
+          const parts = composeInterpolate(volume.value).split(':');
+          if (parts.length < 2) continue;
+          [source, target] = parts;
+        } else if (volume.type === 'map') {
+          const type = composeScalar(volume.entries.get('type'), anchors);
+          if (type && type !== 'bind') continue;
+          source = composeInterpolate(composeScalar(volume.entries.get('source'), anchors) || '');
+          target = composeInterpolate(composeScalar(volume.entries.get('target'), anchors) || '');
+        }
+        // Only a bind mount maps a host path: a relative or
+        // absolute source. A bare name is a named volume and a
+        // `~` source is outside the checkout — neither maps.
+        if (!source || !target || source.includes('$') || target.includes('$')) continue;
+        if (!source.startsWith('.') && !source.startsWith('/')) continue;
+        fields.mounts.push({ host: path.resolve(dir, source), target });
+      }
+    } else if (key === 'healthcheck') {
+      const healthNode = composeResolve(value, anchors);
+      if (healthNode && healthNode.type === 'map') {
+        const words = composeWords(healthNode.entries.get('test'), anchors)
+          .map(composeInterpolate);
+        if (words[0] === 'CMD' || words[0] === 'CMD-SHELL') words.shift();
+        else if (words[0] === 'NONE') words.length = 0;
+        fields.healthcheck = words;
+      }
+    } else if (key === 'extends') {
+      const extendsNode = composeResolve(value, anchors);
+      if (extendsNode && extendsNode.type === 'map') {
+        fields.extendsRef = {
+          service: composeScalar(extendsNode.entries.get('service'), anchors) || '',
+          file: composeInterpolate(composeScalar(extendsNode.entries.get('file'), anchors) || ''),
+        };
+      } else {
+        const service = composeScalar(value, anchors);
+        if (service) fields.extendsRef = { service, file: '' };
+      }
+    }
+  }
+  return fields;
+}
+
+function composeEntries(dir, text, seenFiles) {
+  const out = new Set();
+  const { root, anchors } = parseComposeYaml(text);
+  if (!root || root.type !== 'map') return out;
+
+  // Top-level `include:` pulls in other compose files (their
+  // services run the same way); follow each once.
+  const seen = seenFiles || new Set();
+  const includeNode = composeResolve(root.entries.get('include'), anchors);
+  if (includeNode && includeNode.type === 'list') {
+    for (const item of includeNode.items) {
+      const itemNode = composeResolve(item, anchors);
+      const includePath = itemNode && itemNode.type === 'map'
+        ? composeScalar(itemNode.entries.get('path'), anchors)
+        : composeScalar(item, anchors);
+      const cleaned = composeInterpolate(includePath || '');
+      if (!cleaned || cleaned.includes('$')) continue;
+      const file = path.resolve(dir, cleaned);
+      if (seen.has(file) || !fs.existsSync(file)) continue;
+      seen.add(file);
+      for (const p of composeEntries(path.dirname(file), readText(file), seen)) out.add(p);
+    }
+  }
+
+  const servicesNode = composeResolve(root.entries.get('services'), anchors);
+  if (!servicesNode || servicesNode.type !== 'map') return out;
+  const ownFields = new Map();
+  for (const [name, node] of servicesNode.entries) {
+    ownFields.set(name, composeServiceFields(node, anchors, dir));
+  }
+
+  function fieldsFromFile(file, service) {
+    const filePath = path.resolve(dir, file);
+    if (seen.has(`extends:${filePath}:${service}`) || !fs.existsSync(filePath)) return null;
+    seen.add(`extends:${filePath}:${service}`);
+    const parsed = parseComposeYaml(readText(filePath));
+    if (!parsed.root || parsed.root.type !== 'map') return null;
+    const services = composeResolve(parsed.root.entries.get('services'), parsed.anchors);
+    if (!services || services.type !== 'map' || !services.entries.has(service)) return null;
+    return composeServiceFields(
+      services.entries.get(service), parsed.anchors, path.dirname(filePath));
+  }
+
+  // A service's effective fields: its own win, then `extends:`,
+  // then merge-key anchors; volumes union across all of them.
+  function effectiveFields(name, visiting) {
+    const own = ownFields.get(name);
+    if (!own || visiting.has(name)) return own;
+    visiting.add(name);
+    const sources = [];
+    if (own.extendsRef && own.extendsRef.service) {
+      const inherited = own.extendsRef.file
+        ? fieldsFromFile(own.extendsRef.file, own.extendsRef.service)
+        : effectiveFields(own.extendsRef.service, visiting);
+      if (inherited) sources.push(inherited);
+    }
+    for (const anchorName of own.mergeAnchors) {
+      const anchorNode = anchors.get(anchorName);
+      if (anchorNode) sources.push(composeServiceFields(anchorNode, anchors, dir));
+    }
+    const effective = { ...own, mounts: [...own.mounts] };
+    for (const source of sources) {
+      if (!effective.command.length) effective.command = source.command;
+      if (!effective.entrypoint.length) effective.entrypoint = source.entrypoint;
+      if (!effective.healthcheck.length) effective.healthcheck = source.healthcheck;
+      if (!effective.workingDir) effective.workingDir = source.workingDir;
+      if (!effective.buildContext) effective.buildContext = source.buildContext;
+      effective.mounts.push(...source.mounts);
+    }
+    return effective;
+  }
+
+  for (const name of ownFields.keys()) {
+    const fields = effectiveFields(name, new Set());
+    if (!fields) continue;
+    const scripts = [];
+    const main = [...fields.entrypoint, ...fields.command].join(' ');
+    if (main.trim()) scripts.push(main);
+    if (fields.healthcheck.length) scripts.push(fields.healthcheck.join(' '));
+    if (!scripts.length) continue;
+
+    const mountFor = (containerPath) => {
+      let best = null;
+      for (const mount of fields.mounts) {
+        const target = mount.target.replace(/\/+$/, '') || '/';
+        if (containerPath === target || containerPath.startsWith(`${target}/`)) {
+          if (!best || target.length > best.target.length) {
+            best = { host: mount.host, target };
+          }
+        }
+      }
+      return best;
+    };
+    let cwd = fields.buildContext || dir;
+    if (fields.workingDir) {
+      if (fields.workingDir.startsWith('/')) {
+        const mount = mountFor(fields.workingDir);
+        if (mount) {
+          cwd = path.join(mount.host, fields.workingDir.slice(mount.target.length));
+        }
+      } else if (!fields.workingDir.includes('$')) {
+        cwd = path.resolve(cwd, fields.workingDir);
+      }
+    }
+    const resolveOverride = (cwdArg, token) => {
+      if (!token || token.includes('$') || /^https?:\/\//.test(token)) return null;
+      if (token.startsWith('/')) {
+        const mount = mountFor(token);
+        if (!mount) return null;
+        return path.join(mount.host, token.slice(mount.target.length));
+      }
+      return path.resolve(cwdArg, token);
+    };
+    for (const script of scripts) {
+      shellScriptEntries(dir, cwd, script, out, null, resolveOverride);
+    }
+  }
+  return out;
+}
+
 // Taskfile entries (go-task, taskfile.dev): files a task command
 // executes are entry points. A task is a string command, an array
 // of commands, or an object with cmd/cmds (items are strings,
@@ -4479,6 +4939,16 @@ function discover(root, opts) {
       for (const p of containerFileEntries(dir, readText(f), 'dockerfile')) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'Dockerfile command');
       }
+    } else if (/^(?:docker-|podman-)?compose(?:\..+)?\.ya?ml$/.test(base)) {
+      // Docker Compose entries (batch 103): files a service
+      // command / entrypoint / healthcheck executes are entry
+      // points, resolved through bind-mount volumes and the build
+      // context. Override and named variants (docker-compose.
+      // override.yml, compose.prod.yaml) count the same way.
+      // See composeEntries.
+      for (const p of composeEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Docker Compose service command');
+      }
     } else if (base === 'Earthfile') {
       // Earthfile entries (batch 102): target RUN / LOCALLY
       // commands, resolved through the COPY mapping. See
@@ -4735,4 +5205,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, justfileEntries, containerFileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, justfileEntries, containerFileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml };

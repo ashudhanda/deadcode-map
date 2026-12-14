@@ -1,0 +1,6 @@
+include:
+  - ./included.yml
+services:
+  web:
+    build: .
+    command: node include-main.js

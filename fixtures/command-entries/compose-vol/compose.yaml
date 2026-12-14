@@ -1,0 +1,28 @@
+services:
+  web:
+    image: node:20
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: node /app/vol-server.js
+  deep:
+    image: node:20
+    volumes:
+      - ./src:/app/src
+    command: node /app/src/deep.js
+  wd:
+    image: node:20
+    working_dir: /app
+    volumes:
+      - ./src:/app
+    command: node wd-tool.js
+  longvol:
+    image: node:20
+    volumes:
+      - type: bind
+        source: ./long
+        target: /srv
+    command: ["node", "/srv/long-tool.js"]
+  nomap:
+    image: node:20
+    command: node /opt/elsewhere/nomap.js

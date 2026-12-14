@@ -1,0 +1,4 @@
+services:
+  remote:
+    build: .
+    command: node remote-tool.js

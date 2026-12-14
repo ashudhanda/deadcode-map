@@ -1,0 +1,3 @@
+services:
+  override-me:
+    command: node override-tool.js

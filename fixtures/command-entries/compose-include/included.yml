@@ -1,0 +1,4 @@
+services:
+  extra:
+    build: .
+    command: node included-tool.js

@@ -468,6 +468,24 @@ naming a file. Container commands resolve only through the COPY
 mapping under the stage WORKDIR; a token no COPY placed
 registers nothing. The web analyzer reads none of these
 (pinned, not ported).
+Batch 103: the command-entries fixture gains Docker Compose
+(compose-app/ relative + list + block-list + block-scalar
+commands, entrypoint + command, entrypoint string, sh -c,
+healthcheck, interpolation default, comment/environment/labels/
+echo/unexpanded controls; compose-vol/ bind-mount absolute
+paths, working_dir through a mount, long-syntax bind, unmapped
+absolute control; compose-anchor/ merge anchor, unused x-
+control, same-file + cross-file extends, override file;
+compose-include/ top-level include; compose-ctx/ build-context
+commands with same-named root controls); standalone the fixture
+reports 318 findings, 206 SAFE / 105 REVIEW / 7 KEEP. In the
+whole-repo scan it adds +51 findings with SAFE unchanged at 54.
+Relative tokens resolve from working_dir mapped through a bind
+mount, else the build context, else the compose directory;
+absolute container tokens resolve only through a bind-mount
+mapping (a named volume maps nothing, a volume alone registers
+nothing). The web analyzer reads none of these (pinned, not
+ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -1,0 +1,21 @@
+x-common: &common
+  build: .
+  command: node anchored.js
+x-unused: &unused
+  command: node x-unused.js
+services:
+  web:
+    <<: *common
+  base:
+    build: .
+    command: node base-tool.js
+  child:
+    extends:
+      service: base
+  override-me:
+    build: .
+    command: node main-tool.js
+  remote-child:
+    extends:
+      file: ./other.yml
+      service: remote
