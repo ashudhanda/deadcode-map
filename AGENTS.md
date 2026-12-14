@@ -440,6 +440,34 @@ files outside the task/include dir staying SAFE. Included
 Taskfiles resolve from the caller's directory by default
 (go-task's documented model), include dir: forces another.
 The web analyzer reads neither file (pinned, not ported).
+Batch 102: the command-entries fixture gains Vercel
+config-as-code (vercel-ts/ build/dev/install/ignore + functions
+installCommand with env/rewrite/comment controls, vercel-mjs/
+constant + ternary + concatenation commands, vercel-cjs/
+exports.config, vercel-default/ default export with a nested-env
+control), just recipe attributes (just-attr/ [working-directory]
+colon + parenthesis + stacked forms, [no-cd], [script('python3')]
+body control, shell [script] / shebang bodies with cd carrying;
+just-set/ [no-cd] cancelling set working-directory) and container
+files (docker/ Dockerfile RUN/CMD through the COPY mapping +
+Dockerfile.dev multi-stage COPY --from, ARG, glob COPY, heredoc
+RUN, python -m CMD, HEALTHCHECK; earth/ Earthfile target RUN,
+LOCALLY, ENTRYPOINT, FROM +target and COPY +target artifact
+shapes, comment/echo/rm controls); standalone the fixture
+reports 267 findings, 198 SAFE / 62 REVIEW / 7 KEEP. In the
+whole-repo scan it adds +133 REVIEW / +2 KEEP with SAFE unchanged
+at 54. The sharp proofs are the command-executed scripts (no
+file finding standalone; the vercel.ts, just-attribute and
+container scripts graded file + symbol SAFE before this batch,
+and the just recipes kept the same-named root file instead of
+the sub one), vercel.ts grading as a config file (its `config`
+export KEEP), and the controls staying SAFE — including a
+COPYed-but-never-run file (COPY alone registers nothing, so
+`COPY . .` cannot hide dead code) and a [script('python3')] body
+naming a file. Container commands resolve only through the COPY
+mapping under the stage WORKDIR; a token no COPY placed
+registers nothing. The web analyzer reads none of these
+(pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

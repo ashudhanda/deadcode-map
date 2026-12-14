@@ -1,0 +1,31 @@
+VERSION 0.8
+FROM node:20-alpine
+WORKDIR /app
+
+build:
+    COPY build-root.js .
+    COPY ci/gen.js ci/gen.js
+    RUN node build-root.js && node ci/gen.js
+    SAVE ARTIFACT build-root.js
+
+local:
+    LOCALLY
+    RUN node local-tool.js
+
+serve:
+    COPY server.js .
+    ENTRYPOINT ["node", "server.js"]
+    SAVE IMAGE app:latest
+
+reuse:
+    FROM +build
+    RUN node build-root.js
+
+artifact:
+    COPY +build/build-root.js .
+    RUN node build-root.js
+
+controls:
+    # RUN node commentctl.js
+    RUN echo node echoctl.js
+    RUN rm plain-dead.js

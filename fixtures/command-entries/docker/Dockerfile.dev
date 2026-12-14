@@ -1,0 +1,16 @@
+FROM node:20-alpine AS builder
+WORKDIR /app
+ARG TOOL=stage-tool.js
+COPY stage-tool.js .
+COPY gen-*.js ./
+COPY heredoc-tool.js .
+RUN node $TOOL && node gen-one.js
+RUN <<EOF
+node heredoc-tool.js
+EOF
+FROM node:20-alpine
+WORKDIR /app
+COPY --from=builder /app/stage-tool.js .
+COPY pkg/mod.py pkg/mod.py
+CMD ["python", "-m", "pkg.mod"]
+HEALTHCHECK CMD node stage-tool.js

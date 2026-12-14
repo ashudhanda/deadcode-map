@@ -1,0 +1,33 @@
+[working-directory: 'sub']
+run-sub:
+    node tool.js
+
+[working-directory('sub2')]
+run-sub2:
+    node tool2.js
+
+[private]
+[working-directory: 'sub']
+run-multi:
+    node multi.js
+
+[no-cd]
+run-nocd:
+    node nocd-tool.js
+
+[script('python3')]
+run-script:
+    print("node scriptctl.js")
+
+[script('bash')]
+run-bash-script:
+    cd sub
+    node bash-tool.js
+
+shebang:
+    #!/usr/bin/env bash
+    cd sub2
+    node shebang-tool.js
+
+plain:
+    node plain-tool.js

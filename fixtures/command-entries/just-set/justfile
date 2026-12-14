@@ -1,0 +1,8 @@
+set working-directory := 'sub'
+
+[no-cd]
+run-root:
+    node root-tool.js
+
+run-sub:
+    node sub-tool.js

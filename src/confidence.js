@@ -86,7 +86,7 @@ const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
 // must stay in step with ENTRY_PATTERNS in discover.js — the entry
 // pattern keeps the file, this keeps its symbols; either alone splits
 // file vs symbol grading (the batch-56 lesson).
-const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|\.d\.ts$)/;
+const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|\.d\.ts$)/;
 
 // A function's own local that the file-level keep does NOT cover
 // (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,

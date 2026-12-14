@@ -480,8 +480,11 @@ function parseWorkflowSteps(text) {
 // resolve as paths from `cwd`; a `cd` segment moves it for the
 // segments after it. Returns the final cwd so a caller whose lines
 // share one shell (.ONESHELL recipes) can carry it across lines.
-function shellScriptEntries(root, cwd, script, out, actionDir) {
+function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) {
   const resolveToken = (cwdArg, token) => {
+    // Container files (batch 102) resolve tokens through their
+    // COPY mapping instead of the host filesystem layout.
+    if (resolveOverride) return resolveOverride(cwdArg, token);
     let t = token;
     let base = cwdArg;
     // A bare directory variable (`cd $GITHUB_ACTION_PATH`): the
@@ -544,7 +547,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir) {
           if (words[w] === '-m' && /^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$/.test(words[w + 1])) {
             const modPath = words[w + 1].replace(/\./g, '/');
             for (const candidate of [`${modPath}.py`, `${modPath}/__main__.py`, `${modPath}/__init__.py`]) {
-              const p = path.resolve(cwd, candidate);
+              const p = resolveOverride ? resolveOverride(cwd, candidate) : path.resolve(cwd, candidate);
+              if (!p) continue;
               if (fs.existsSync(p) && fs.statSync(p).isFile()) { out.add(p); break; }
             }
           }
@@ -1442,6 +1446,262 @@ function vercelCommands(text) {
   return out;
 }
 
+// Vercel config-as-code commands (batch 102): vercel.ts (or
+// vercel.js / .mjs / .cjs / .mts — vercel.com/docs/
+// project-configuration/vercel-ts) executes at build time and its
+// exported `config` struct carries the same command keys as
+// vercel.json. Measured first (probe at
+// hidden_files/command-config-measure-2026-12-14/): every command
+// script graded file + symbol SAFE and vercel.ts itself graded
+// file + `config` SAFE. Only the exported config object is read —
+// a buildCommand key in some other object, an env value, a rewrite
+// destination or a comment registers nothing. A command value may
+// be a string literal, a template literal without interpolation
+// (or interpolating a same-file string constant), a concatenation
+// of literals, a ternary / || / ?? of those (every branch is a
+// command Vercel may run), or an identifier bound to a same-file
+// string constant. Anything else (a function call, process.env
+// arithmetic, a spread) is left unread, never guessed.
+function splitTopLevelExpr(expr, separators) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (c === "'" || c === '"' || c === '`') {
+      i++;
+      while (i < expr.length && expr[i] !== c) {
+        if (expr[i] === '\\') i++;
+        i++;
+      }
+      continue;
+    }
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (depth === 0) {
+      for (const sep of separators) {
+        if (expr.startsWith(sep, i)) {
+          parts.push(expr.slice(start, i));
+          i += sep.length - 1;
+          start = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+function jsStringLiteralValue(expr, constants) {
+  const m = expr.match(/^(['"`])((?:\\.|(?!\1)[\s\S])*)\1$/);
+  if (!m) return null;
+  let value = m[2];
+  if (m[1] === '`' && value.includes('${')) {
+    let ok = true;
+    value = value.replace(/\$\{\s*([A-Za-z_$][\w$]*)\s*\}/g, (whole, name) => {
+      if (constants && constants.has(name)) return constants.get(name);
+      ok = false;
+      return whole;
+    });
+    if (!ok || value.includes('${')) return null;
+  }
+  return value
+    .replace(/\\n/g, '\n').replace(/\\t/g, '\t')
+    .replace(/\\(['"`\\])/g, '$1');
+}
+
+// Every string a config command expression may evaluate to, or []
+// when the expression is not statically readable.
+function vercelCommandValues(expr, constants, depth) {
+  let e = String(expr || '').trim().replace(/;$/, '').trim();
+  if (!e || (depth || 0) > 6) return [];
+  if (e === 'null' || e === 'undefined') return [];
+  // Strip one pair of wrapping parentheses.
+  if (e.startsWith('(') && e.endsWith(')')) {
+    const inner = e.slice(1, -1);
+    if (splitTopLevelExpr(inner, [')']).length === 1) e = inner.trim();
+  }
+  // Ternary: both branches are commands Vercel may run. The
+  // condition itself names no command.
+  const question = splitTopLevelExpr(e, ['?']);
+  if (question.length > 1 && !e.startsWith('?.')) {
+    const rest = question.slice(1).join('?');
+    const branches = splitTopLevelExpr(rest, [':']);
+    if (branches.length >= 2) {
+      return [
+        ...vercelCommandValues(branches[0], constants, (depth || 0) + 1),
+        ...vercelCommandValues(branches.slice(1).join(':'), constants, (depth || 0) + 1),
+      ];
+    }
+  }
+  const alternatives = splitTopLevelExpr(e, ['||', '??']);
+  if (alternatives.length > 1) {
+    return alternatives.flatMap((part) => vercelCommandValues(part, constants, (depth || 0) + 1));
+  }
+  const concatenated = splitTopLevelExpr(e, ['+']);
+  if (concatenated.length > 1) {
+    let combos = [''];
+    for (const part of concatenated) {
+      const values = vercelCommandValues(part, constants, (depth || 0) + 1);
+      if (!values.length) return [];
+      combos = combos.flatMap((prefix) => values.map((v) => prefix + v)).slice(0, 8);
+    }
+    return combos;
+  }
+  const literal = jsStringLiteralValue(e, constants);
+  if (literal != null) return literal ? [literal] : [];
+  if (/^[A-Za-z_$][\w$]*$/.test(e) && constants.has(e)) return [constants.get(e)];
+  return [];
+}
+
+// The value expression of `key:` at exactly `wantDepth` inside an
+// object-literal body (depth 1 is the object's own keys), or null.
+function configKeyExpressions(body, key, wantDepth) {
+  const out = [];
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const start = i;
+      i++;
+      while (i < body.length && body[i] !== c) {
+        if (body[i] === '\\') i++;
+        i++;
+      }
+      // A quoted key: 'buildCommand': ...
+      if (depth === wantDepth && jsStringLiteralValue(body.slice(start, i + 1), new Map()) === key) {
+        let j = i + 1;
+        while (j < body.length && /\s/.test(body[j])) j++;
+        if (body[j] === ':') out.push(j + 1);
+      }
+      continue;
+    }
+    if ('([{'.includes(c)) { depth++; continue; }
+    if (')]}'.includes(c)) { depth--; continue; }
+    if (depth === wantDepth && (i === 0 || /[\s{,]/.test(body[i - 1]))
+      && body.startsWith(key, i)
+      && !/[\w$]/.test(body[i + key.length] || '')) {
+      let j = i + key.length;
+      while (j < body.length && /\s/.test(body[j])) j++;
+      if (body[j] === ':') out.push(j + 1);
+    }
+  }
+  return out.map((start) => {
+    // The expression runs to the next top-level comma or the
+    // closing brace of the object it sits in.
+    let d = 0;
+    for (let i = start; i < body.length; i++) {
+      const c = body[i];
+      if (c === "'" || c === '"' || c === '`') {
+        i++;
+        while (i < body.length && body[i] !== c) {
+          if (body[i] === '\\') i++;
+          i++;
+        }
+        continue;
+      }
+      if ('([{'.includes(c)) d++;
+      else if (')]}'.includes(c)) {
+        if (d === 0) return body.slice(start, i);
+        d--;
+      } else if (c === ',' && d === 0) return body.slice(start, i);
+    }
+    return body.slice(start);
+  });
+}
+
+function vercelConfigCommands(text, fileName) {
+  const out = [];
+  const clean = blankComments(String(text || ''));
+  const constants = new Map();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
+    const value = jsStringLiteralValue(m[2], constants);
+    if (value != null) constants.set(m[1], value);
+  }
+  // The exported config object literal, in the documented shapes:
+  // `export const config (: Type)? = { ... }`, a plain declaration
+  // re-exported by name or as default, `export default { ... }`,
+  // and the CommonJS `exports.config = { ... }` /
+  // `module.exports = { config: { ... } }`.
+  let span = null;
+  const decl = clean.match(/\b(?:export\s+)?(?:const|let|var)\s+config\s*(?::[^=]+)?=\s*\{/);
+  if (decl && (/\bexport\s+(?:const|let|var)\s+config\b/.test(clean)
+    || /\bexport\s*\{[^}]*\bconfig\b[^}]*\}/.test(clean)
+    || /\bexport\s+default\s+config\b/.test(clean))) {
+    const open = decl.index + decl[0].length - 1;
+    const close = matchingBrace(clean, open);
+    if (close >= 0) span = { start: open, end: close };
+  }
+  if (!span) {
+    // `const settings = { ... }; export default settings;`
+    const named = clean.match(/\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;/);
+    if (named) {
+      const declNamed = clean.match(new RegExp(
+        `\\b(?:const|let|var)\\s+${named[1]}\\s*(?::[^=]+)?=\\s*\\{`));
+      if (declNamed) {
+        const open = declNamed.index + declNamed[0].length - 1;
+        const close = matchingBrace(clean, open);
+        if (close >= 0) span = { start: open, end: close };
+      }
+    }
+  }
+  if (!span) {
+    const def = clean.match(/\bexport\s+default\s*\{/);
+    if (def) {
+      const open = def.index + def[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) span = { start: open, end: close };
+    }
+  }
+  if (!span) {
+    const cjs = clean.match(/\b(?:module\.)?exports\.config\s*=\s*\{/);
+    if (cjs) {
+      const open = cjs.index + cjs[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) span = { start: open, end: close };
+    }
+  }
+  if (!span) {
+    const cjs = clean.match(/\bmodule\.exports\s*=\s*\{/);
+    if (cjs) {
+      const open = cjs.index + cjs[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) {
+        const inner = objectSpanForKey(clean.slice(open, close + 1), 'config', 0);
+        if (inner) span = { start: open + inner.start, end: open + inner.end };
+      }
+    }
+  }
+  if (!span) return out;
+  const body = clean.slice(span.start, span.end + 1);
+  const name = fileName || 'vercel.ts';
+  const seen = new Set();
+  const add = (command, source) => {
+    const key = `${source}\n${command}`;
+    if (!command || seen.has(key)) return;
+    seen.add(key);
+    out.push({ command, source });
+  };
+  for (const key of ['buildCommand', 'devCommand', 'installCommand', 'ignoreCommand']) {
+    for (const expr of configKeyExpressions(body, key, 1)) {
+      for (const command of vercelCommandValues(expr, constants)) {
+        add(command, `${name} ${key}`);
+      }
+    }
+  }
+  const functions = objectSpanForKey(body, 'functions', 0);
+  if (functions) {
+    const inner = body.slice(functions.start, functions.end + 1);
+    for (const expr of configKeyExpressions(inner, 'installCommand', 2)) {
+      for (const command of vercelCommandValues(expr, constants)) {
+        add(command, `${name} functions installCommand`);
+      }
+    }
+  }
+  return out;
+}
+
 // Procfile process entries (Heroku / Railway / Render / foreman):
 // each `name: command` line is a process the platform starts by
 // path. `#` lines are comments and register nothing. Procfile.dev
@@ -1463,43 +1723,480 @@ function procfileEntries(dir, text) {
 // justfile recipe entries (just.systems): a recipe body is the
 // indented lines under a `name:` line, each run in its own shell
 // from the justfile directory (or the `set working-directory`
-// directory). Simple variable assignments (`name := "value"`)
-// expand where a recipe interpolates them (`{{name}}`), the
-// Makefile-variable shape; a variable no recipe interpolates
-// registers nothing. A backtick assignment runs when just parses
-// the file, so its command registers too. Recipe-line prefixes
-// (`@` quiet, `-` ignore-errors) are stripped. Comments and the
-// recipe header line itself (dependencies, parameters) name no
-// executed file. Imported / module files (`import`, `mod`) are
-// covered by the walk trigger matching *.just, the same way
-// *.mk covers included Makefiles.
+// directory). Batch 102 reads recipes one by one so the recipe
+// attributes that move that directory are honoured — measured
+// first (probe at hidden_files/command-config-measure-2026-12-14/):
+// a `[working-directory: 'sub']` recipe's script graded file +
+// symbol SAFE while the same-named root file was wrongly kept, and
+// a `[no-cd]` recipe under `set working-directory := 'sub'` kept
+// the sub copy instead of the root one. `[working-directory]`
+// (colon or parenthesis form, alone or comma-combined) resolves
+// relative to the default working directory; `[no-cd]` /
+// `set no-cd` cancels the setting and resolves from the justfile
+// directory (the invocation directory itself is unknowable from
+// the repo — invoking from the justfile directory is the
+// documented default shape). A `[script(...)]` / shebang recipe
+// whose interpreter is not a shell (python3, node, ...) has a
+// program body, not shell lines, so its body registers nothing; a
+// shell script recipe body is one shell, so `cd` carries. Simple
+// variable assignments (`name := "value"`) expand where a recipe
+// interpolates them (`{{name}}`), the Makefile-variable shape; a
+// variable no recipe interpolates registers nothing. A backtick
+// assignment runs when just parses the file, so its command
+// registers too. Recipe-line prefixes (`@` quiet, `-` ignore
+// errors) are stripped. Comments and the recipe header line itself
+// (dependencies, parameters) name no executed file. Imported /
+// module files (`import`, `mod`) are covered by the walk trigger
+// matching *.just, the same way *.mk covers included Makefiles.
 function justfileEntries(dir, text) {
   const out = new Set();
   const variables = new Map();
   let workingDirectory = null;
+  let setNoCd = false;
+  let scriptInterpreter = null;
   const lines = String(text || '').split('\n');
   for (const rawLine of lines) {
     const setWd = rawLine.match(/^set\s+working-directory\s*:=\s*(['"])(.+?)\1\s*$/);
     if (setWd) { workingDirectory = setWd[2]; continue; }
+    if (/^set\s+no-cd\s*$/.test(rawLine) || /^set\s+no-cd\s*:=\s*true\s*$/.test(rawLine)) {
+      setNoCd = true;
+      continue;
+    }
+    const setScript = rawLine.match(/^set\s+script-interpreter\s*:=\s*\[\s*(['"])(.+?)\1/);
+    if (setScript) { scriptInterpreter = setScript[2]; continue; }
     const assign = rawLine.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:=\s*(.+?)\s*$/);
     if (!assign) continue;
     const value = assign[2];
     const quoted = value.match(/^(['"])(.*)\1$/);
     if (quoted) variables.set(assign[1], quoted[2]);
     else if (value.startsWith('`') && value.endsWith('`') && value.length > 1) {
-      shellScriptEntries(dir, dir, value.slice(1, -1), out);
+      // Backticks run in the default working directory (the
+      // working-directory setting, not a recipe attribute).
+      const backtickCwd = workingDirectory && !workingDirectory.includes('$')
+        && !path.isAbsolute(workingDirectory)
+        ? path.resolve(dir, workingDirectory) : dir;
+      shellScriptEntries(dir, backtickCwd, value.slice(1, -1), out);
     }
   }
-  const cwd = workingDirectory && !workingDirectory.includes('$') && !path.isAbsolute(workingDirectory)
+  const defaultCwd = !setNoCd && workingDirectory && !workingDirectory.includes('$')
+    && !path.isAbsolute(workingDirectory)
     ? path.resolve(dir, workingDirectory) : dir;
   const expand = (line) => line.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}/g,
     (whole, name) => (variables.has(name) ? variables.get(name) : whole));
-  for (const rawLine of lines) {
-    if (!/^[ \t]/.test(rawLine)) continue; // recipe bodies are indented
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    shellScriptEntries(dir, cwd, expand(line.replace(/^[@-]+/, '')), out);
+  const shellInterpreters = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'fish']);
+  const isShellInterpreter = (command) => {
+    if (!command) return true; // [script] with no argument: sh -eu by default
+    const first = String(command).trim().split(/\s+/)[0];
+    return shellInterpreters.has(path.basename(first));
+  };
+  let pendingAttrs = [];
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!trimmed) { pendingAttrs = []; continue; }
+    if (trimmed.startsWith('#')) continue;
+    if (/^\[.*\]$/.test(trimmed) && !/^[ \t]/.test(rawLine)) {
+      pendingAttrs.push(trimmed);
+      continue;
+    }
+    const header = rawLine.match(/^@?([A-Za-z_][A-Za-z0-9_-]*)[^:]*:(?!=)/);
+    const isRecipe = header && !/^[ \t]/.test(rawLine)
+      && !/^(set|import|mod|alias|export)\b/.test(rawLine);
+    if (!isRecipe) { pendingAttrs = []; continue; }
+    const attrs = pendingAttrs.join('\n');
+    pendingAttrs = [];
+    // The body: following indented lines (blank lines inside a
+    // body do not end it when an indented line follows).
+    const body = [];
+    let j = i + 1;
+    while (j < lines.length) {
+      const bodyLine = lines[j];
+      if (/^[ \t]/.test(bodyLine) && bodyLine.trim()) { body.push(bodyLine.trim()); j++; continue; }
+      if (!bodyLine.trim()) {
+        let k = j + 1;
+        while (k < lines.length && !lines[k].trim()) k++;
+        if (k < lines.length && /^[ \t]/.test(lines[k])) { j = k; continue; }
+      }
+      break;
+    }
+    i = j - 1;
+    if (!body.length) continue;
+    let cwd = defaultCwd;
+    const wdAttr = attrs.match(/working-directory\s*(?::\s*|\(\s*)(['"])(.+?)\1/);
+    const noCd = /\bno-cd\b/.test(attrs);
+    if (wdAttr && !wdAttr[2].includes('$') && !wdAttr[2].includes('{{')) {
+      if (path.isAbsolute(wdAttr[2])) continue; // an absolute path names no repo file
+      cwd = path.resolve(defaultCwd, wdAttr[2]);
+    } else if (noCd) {
+      cwd = dir;
+    }
+    // Script recipes: [script('python3')] / [script] with a
+    // non-shell script-interpreter setting, or a shebang first
+    // body line. A non-shell body is a program, not shell lines.
+    const scriptAttr = attrs.match(/\bscript\s*(?:\(\s*(['"])(.+?)\1)?/);
+    const shebang = body[0].startsWith('#!')
+      ? body[0].slice(2).trim().split(/\s+/).filter((w) => !w.startsWith('-')).pop()
+      : null;
+    if (scriptAttr || shebang) {
+      const interpreter = shebang || (scriptAttr[2] || scriptInterpreter);
+      if (!isShellInterpreter(interpreter)) continue;
+      const scriptBody = (shebang ? body.slice(1) : body)
+        .map((line) => expand(line.replace(/^[@-]+/, ''))).join('\n');
+      shellScriptEntries(dir, cwd, scriptBody, out);
+      continue;
+    }
+    for (const line of body) {
+      if (line.startsWith('#')) continue;
+      shellScriptEntries(dir, cwd, expand(line.replace(/^[@-]+/, '')), out);
+    }
   }
+  return out;
+}
+
+// Container-file entries (batch 102): a Dockerfile / Containerfile
+// and an Earthfile name the files a build executes — `RUN node
+// build.js`, `CMD ["node", "server.js"]`, an Earthfile target's
+// `RUN` / `LOCALLY` commands. Measured first (probe at
+// hidden_files/command-config-measure-2026-12-14/): the build
+// script, its imported util and the server entry all graded SAFE
+// under both files. The container path a command names is not a
+// host path, so resolution goes through the COPY mapping: a
+// command token registers only when an earlier COPY (in the same
+// stage / target) placed that host file at that container path
+// under the stage WORKDIR. COPY alone registers nothing — `COPY
+// . .` must not hide every dead file in the repo — and a token no
+// COPY placed (a generated file, a same-named host file never
+// copied in) registers nothing. `COPY --from=<stage>` and an
+// Earthfile `COPY +target/...` propagate the source stage's
+// mapping when it is known. An Earthfile `LOCALLY` target runs on
+// the host, so its commands resolve from the Earthfile directory.
+// ARG / ENV / LET values expand in commands and paths; an unknown
+// variable is left so its token resolves to nothing. Comments,
+// echo/printf/rm segments and SAVE ARTIFACT outputs (files the
+// build writes, not runs) register nothing.
+function containerLogicalLines(text) {
+  const rawLines = String(text || '').split('\n');
+  const out = [];
+  let escape = '\\';
+  for (let i = 0; i < rawLines.length; i++) {
+    let line = rawLines[i].replace(/\r$/, '');
+    const directive = line.match(/^#\s*escape\s*=\s*(\S)/i);
+    if (directive) { escape = directive[1]; continue; }
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    // Join continuation lines.
+    while (line.endsWith(escape) && i + 1 < rawLines.length) {
+      line = line.slice(0, -1) + rawLines[++i].replace(/\r$/, '');
+    }
+    // Heredocs (RUN <<EOF ... EOF, COPY <<EOF dest): the body is
+    // the command (RUN) or file content (COPY, discarded).
+    const heredoc = line.match(/<<[-]?(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/);
+    let body = null;
+    if (heredoc) {
+      const collected = [];
+      i++;
+      while (i < rawLines.length && rawLines[i].trim() !== heredoc[2]) {
+        collected.push(rawLines[i].replace(/\r$/, ''));
+        i++;
+      }
+      body = collected.join('\n');
+    }
+    out.push({ line: line.trim(), body });
+  }
+  return out;
+}
+
+function containerExpand(value, vars) {
+  return String(value).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+?])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (whole, braced, op, arg, bare) => {
+      const name = braced || bare;
+      if (vars.has(name) && vars.get(name)) return vars.get(name);
+      if (op && op.includes('-')) return arg || '';
+      if (vars.has(name)) return vars.get(name);
+      return whole;
+    });
+}
+
+function containerPathJoin(base, p) {
+  const joined = p.startsWith('/') ? p : `${base.replace(/\/$/, '')}/${p}`;
+  const parts = [];
+  for (const part of joined.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  return `/${parts.join('/')}`;
+}
+
+function containerFileEntries(dir, text, kind) {
+  const out = new Set();
+  const isEarth = kind === 'earthfile';
+  const stages = new Map(); // stage/target name -> copy map
+  const freshState = () => ({
+    workdir: '/', copyMap: [], vars: new Map(), locally: false, shell: null,
+  });
+  let globalVars = new Map();
+  let state = freshState();
+  let stageName = null;
+  let baseState = null; // Earthfile base recipe, inherited by targets
+  let inBase = isEarth;
+  const saveStage = () => {
+    if (stageName) stages.set(stageName, state.copyMap);
+  };
+  const cloneState = (from) => ({
+    workdir: from.workdir,
+    copyMap: [...from.copyMap],
+    vars: new Map(from.vars),
+    locally: false,
+    shell: from.shell,
+  });
+  // Host path a container path was COPYed from, or null. The
+  // longest matching COPY destination wins (a later, narrower
+  // COPY shadows a broader earlier one at the same prefix).
+  const hostFor = (containerPath) => {
+    let best = null;
+    for (const entry of state.copyMap) {
+      if (containerPath === entry.container
+        || containerPath.startsWith(`${entry.container}/`)) {
+        if (!best || entry.container.length >= best.container.length) best = entry;
+      }
+    }
+    if (!best) return null;
+    const rest = containerPath.slice(best.container.length).replace(/^\//, '');
+    return rest ? path.join(best.host, rest) : best.host;
+  };
+  const resolveContainerToken = (cwd, token) => {
+    if (!token || token.includes('$')) return null;
+    if (state.locally) return path.resolve(dir, token);
+    return hostFor(containerPathJoin(cwd, token));
+  };
+  const scanCommand = (command) => {
+    if (!command) return;
+    const expanded = containerExpand(command, state.vars);
+    if (state.locally) {
+      shellScriptEntries(dir, dir, expanded, out);
+    } else {
+      shellScriptEntries(dir, state.workdir, expanded, out, null, resolveContainerToken);
+    }
+  };
+  const scanExecOrShell = (rest, body) => {
+    const value = rest.trim();
+    if (body != null) { scanCommand(body); return; }
+    if (value.startsWith('[')) {
+      try {
+        const argv = JSON.parse(value);
+        if (Array.isArray(argv)) { scanCommand(argv.join(' ')); return; }
+      } catch (_) { /* not exec form — fall through to shell */ }
+    }
+    // A non-POSIX SHELL (powershell / cmd) does not run shell
+    // syntax; its tokens are not scanned as shell.
+    if (state.shell && !/(sh|bash|zsh|dash|ash|ksh)/.test(state.shell)) return;
+    scanCommand(value);
+  };
+  const stripFlags = (rest) => {
+    let value = rest.trim();
+    for (;;) {
+      const flag = value.match(/^--([A-Za-z][\w-]*)(?:=("[^"]*"|'[^']*'|\S+))?\s+/);
+      if (!flag) break;
+      value = value.slice(flag[0].length);
+    }
+    return value;
+  };
+  const splitWords = (value) => {
+    const words = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let m;
+    while ((m = re.exec(value)) !== null) words.push(m[1] ?? m[2] ?? m[3]);
+    return words;
+  };
+  const handleCopy = (rest, body) => {
+    if (body != null) return; // heredoc content is written, not a host file
+    let value = rest.trim();
+    let fromStage = null;
+    for (;;) {
+      const flag = value.match(/^--([A-Za-z][\w-]*)(?:=("[^"]*"|'[^']*'|\S+))?\s+/);
+      if (!flag) break;
+      if (flag[1] === 'from') fromStage = (flag[2] || '').replace(/^['"]|['"]$/g, '');
+      value = value.slice(flag[0].length);
+    }
+    let words;
+    if (value.startsWith('[')) {
+      try { words = JSON.parse(value); } catch (_) { return; }
+      if (!Array.isArray(words) || words.length < 2) return;
+    } else {
+      words = splitWords(value);
+      if (words.length < 2) return;
+    }
+    const destRaw = containerExpand(words[words.length - 1], state.vars);
+    const sources = words.slice(0, -1).map((s) => containerExpand(s, state.vars));
+    const destIsDir = destRaw.endsWith('/') || destRaw === '.' || destRaw.endsWith('/.')
+      || sources.length > 1;
+    const destContainer = containerPathJoin(state.workdir, destRaw);
+    for (const source of sources) {
+      if (/^https?:\/\//.test(source) || source.includes('$')) continue;
+      // Earthfile artifact source: +target/path or ./dir+target/path.
+      const artifact = source.match(/^(?:[^+]*\+)?([A-Za-z0-9_-]+)\/(.*)$/);
+      if (fromStage || (isEarth && source.includes('+'))) {
+        const stageMap = stages.get(fromStage || (artifact && artifact[1]));
+        if (!stageMap) continue;
+        const srcContainer = fromStage
+          ? containerPathJoin('/', source)
+          : containerPathJoin('/', artifact[2]);
+        let best = null;
+        for (const entry of stageMap) {
+          if (srcContainer === entry.container
+            || srcContainer.startsWith(`${entry.container}/`)) {
+            if (!best || entry.container.length >= best.container.length) best = entry;
+          }
+        }
+        if (!best) continue;
+        const restPath = srcContainer.slice(best.container.length).replace(/^\//, '');
+        const host = restPath ? path.join(best.host, restPath) : best.host;
+        const container = destIsDir
+          ? containerPathJoin(destContainer, path.posix.basename(srcContainer))
+          : destContainer;
+        state.copyMap.push({ container, host });
+        continue;
+      }
+      // Host source, relative to the build context (the
+      // Dockerfile / Earthfile directory). Globs expand over the
+      // host tree; a source that does not exist maps nothing.
+      const hostMatches = [];
+      if (/[*?]/.test(source)) {
+        const pattern = source.split('/').map((segment) => segment
+          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+          .replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')).join('/');
+        const re = new RegExp(`^${pattern}$`);
+        const walk = (current, rel) => {
+          let entries;
+          try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch (_) { return; }
+          for (const entry of entries) {
+            if (entry.name === 'node_modules' || entry.name === '.git') continue;
+            const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+            if (re.test(childRel)) hostMatches.push(path.join(current, entry.name));
+            if (entry.isDirectory()) walk(path.join(current, entry.name), childRel);
+          }
+        };
+        walk(dir, '');
+      } else {
+        const host = path.resolve(dir, source);
+        if (fs.existsSync(host)) hostMatches.push(host);
+      }
+      for (const host of hostMatches) {
+        let isDir = false;
+        try { isDir = fs.statSync(host).isDirectory(); } catch (_) { continue; }
+        if (isDir) {
+          // Copying a directory copies its contents into dest.
+          state.copyMap.push({ container: destContainer, host });
+        } else {
+          const container = destIsDir
+            ? containerPathJoin(destContainer, path.basename(host))
+            : destContainer;
+          state.copyMap.push({ container, host });
+        }
+      }
+    }
+  };
+  for (const { line, body } of containerLogicalLines(text)) {
+    // Earthfile target / function header: `name:` at column 0.
+    if (isEarth) {
+      const target = line.match(/^([A-Za-z0-9_-]+):\s*$/);
+      if (target) {
+        saveStage();
+        if (inBase) { baseState = cloneState(state); inBase = false; }
+        stageName = target[1];
+        state = baseState ? cloneState(baseState) : freshState();
+        continue;
+      }
+    }
+    const instructionMatch = line.match(/^([A-Za-z]+)\s+(.*)$/) || line.match(/^([A-Za-z]+)$/);
+    if (!instructionMatch) continue;
+    let instruction = instructionMatch[1].toUpperCase();
+    let rest = instructionMatch[2] || '';
+    if (instruction === 'ONBUILD') {
+      const inner = rest.match(/^([A-Za-z]+)\s+(.*)$/);
+      if (!inner) continue;
+      instruction = inner[1].toUpperCase();
+      rest = inner[2];
+    }
+    if (instruction === 'FROM') {
+      saveStage();
+      const words = splitWords(stripFlags(containerExpand(rest, globalVars)));
+      const asIndex = words.findIndex((w) => w.toUpperCase() === 'AS');
+      stageName = asIndex >= 0 ? words[asIndex + 1] : null;
+      const image = words[0] || '';
+      const fromTarget = image.match(/^(?:[^+]*\+)?([A-Za-z0-9_-]+)$/);
+      if (!isEarth && stages.has(image)) {
+        state = freshState();
+        state.copyMap = [...stages.get(image)];
+      } else if (isEarth && image.includes('+') && fromTarget && stages.has(fromTarget[1])) {
+        state = freshState();
+        state.copyMap = [...stages.get(fromTarget[1])];
+        if (baseState) state.workdir = baseState.workdir;
+      } else if (isEarth && inBase) {
+        // The base recipe's FROM / WORKDIR are inherited.
+      } else if (isEarth && baseState && !image.includes('+')) {
+        const inherited = cloneState(baseState);
+        state = freshState();
+        state.workdir = inherited.workdir;
+        state.vars = inherited.vars;
+      } else {
+        state = freshState();
+      }
+      state.vars = new Map([...globalVars, ...state.vars]);
+      continue;
+    }
+    if (instruction === 'WORKDIR') {
+      const value = containerExpand(rest.trim(), state.vars);
+      if (!value.includes('$')) {
+        state.workdir = state.locally ? state.workdir : containerPathJoin(state.workdir, value);
+      }
+      continue;
+    }
+    if (instruction === 'ARG' || instruction === 'LET' || instruction === 'ENV') {
+      const value = stripFlags(rest);
+      const eq = value.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(.*)$/);
+      if (eq) {
+        const raw = eq[2].trim().replace(/^(['"])(.*)\1$/, '$2');
+        if (!raw.startsWith('$(')) {
+          state.vars.set(eq[1], containerExpand(raw, state.vars));
+          if (inBase || !stageName) globalVars.set(eq[1], state.vars.get(eq[1]));
+        }
+      } else if (instruction === 'ARG') {
+        const name = value.trim().split(/\s+/)[0];
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && globalVars.has(name)) {
+          state.vars.set(name, globalVars.get(name));
+        }
+      } else if (instruction === 'ENV') {
+        const pair = value.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/);
+        if (pair) state.vars.set(pair[1], containerExpand(pair[2].trim(), state.vars));
+      }
+      continue;
+    }
+    if (instruction === 'LOCALLY') { state.locally = true; continue; }
+    if (instruction === 'SHELL') {
+      try {
+        const argv = JSON.parse(rest.trim());
+        if (Array.isArray(argv) && argv.length) state.shell = String(argv[0]);
+      } catch (_) { /* unreadable SHELL — keep scanning as shell */ }
+      continue;
+    }
+    if (instruction === 'COPY' || instruction === 'ADD') { handleCopy(rest, body); continue; }
+    if (instruction === 'RUN') { scanExecOrShell(stripFlags(rest), body); continue; }
+    if (instruction === 'CMD' || instruction === 'ENTRYPOINT') {
+      scanExecOrShell(rest, body);
+      continue;
+    }
+    if (instruction === 'HEALTHCHECK') {
+      const cmd = rest.match(/\bCMD\s+(.*)$/i);
+      if (cmd) scanExecOrShell(cmd[1], body);
+      continue;
+    }
+    // VERSION / EXPOSE / USER / VOLUME / LABEL / SAVE / BUILD /
+    // DO / IMPORT / IF / FOR / TRY / WAIT / WITH / END and the
+    // rest name no executed host file here. Instructions inside
+    // IF / FOR / WITH DOCKER blocks are read as they come.
+  }
+  saveStage();
   return out;
 }
 
@@ -1968,6 +2665,12 @@ const ENTRY_PATTERNS = [
   /setup\.py$/, /conftest\.py$/, /\/__init__\.py$/,
   /webpack\.config\./, /vite\.config\./, /rollup\.config\./,
   /tailwind\.config\./, /jest\.config\./, /babel\.config\./,
+  // Vercel config-as-code (batch 102): vercel.ts / .js / .mjs /
+  // .cjs / .mts is loaded by Vercel by name and its exported
+  // `config` struct is consumed by name, so it grades like a
+  // config file (CONFIG_FILE in confidence.js carries the same
+  // pattern for its symbols).
+  /(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$/,
 ];
 
 function isManualScriptPath(rel) {
@@ -3758,6 +4461,31 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, `Deno task command (${cmd.source})`);
         }
       }
+    } else if (/^vercel\.(?:ts|mts|js|mjs|cjs)$/.test(base)) {
+      // Vercel config-as-code entries (batch 102): the exported
+      // config's command keys execute files by path, exactly like
+      // vercel.json. See vercelConfigCommands.
+      for (const cmd of vercelConfigCommands(readText(f), base)) {
+        const out = new Set();
+        shellScriptEntries(dir, dir, cmd.command, out);
+        for (const p of out) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, `Vercel command (${cmd.source})`);
+        }
+      }
+    } else if (/^(?:Dockerfile|Containerfile)(?:\..+)?$/.test(base) || /\.(?:dockerfile|containerfile)$/i.test(base)) {
+      // Dockerfile entries (batch 102): RUN / CMD / ENTRYPOINT
+      // commands execute COPYed files by container path. See
+      // containerFileEntries.
+      for (const p of containerFileEntries(dir, readText(f), 'dockerfile')) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Dockerfile command');
+      }
+    } else if (base === 'Earthfile') {
+      // Earthfile entries (batch 102): target RUN / LOCALLY
+      // commands, resolved through the COPY mapping. See
+      // containerFileEntries.
+      for (const p of containerFileEntries(dir, readText(f), 'earthfile')) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Earthfile command');
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -4007,4 +4735,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, procfileEntries, justfileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, justfileEntries, containerFileEntries, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands };

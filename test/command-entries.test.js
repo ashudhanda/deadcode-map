@@ -50,6 +50,18 @@
  * 42 findings, SAFE 16 -> 5 (the controls). Fixture exact set
  * with the batch-101 shapes: 132 findings, 72 SAFE / 55 REVIEW /
  * 5 KEEP.
+ *
+ * Batch 102 adds Vercel config-as-code (vercel.ts / .js / .mjs /
+ * .cjs), just recipe attributes ([working-directory], [no-cd],
+ * [script] / shebang bodies) and container files (Dockerfile /
+ * Earthfile RUN / CMD / ENTRYPOINT resolved through the COPY
+ * mapping) — measured first (probe at
+ * hidden_files/command-config-measure-2026-12-14/): 132 findings,
+ * all SAFE, the live command scripts and vercel.ts itself among
+ * them, and the just working-directory recipes keeping the
+ * same-named root file instead of the sub one. After: 106
+ * findings, SAFE 132 -> 99. Fixture exact set with the batch-102
+ * shapes: 267 findings, 198 SAFE / 62 REVIEW / 7 KEEP.
  */
 
 const test = require('node:test');
@@ -61,6 +73,7 @@ const {
   vercelCommands, procfileEntries, justfileEntries,
   netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry,
   taskfileEntries, denoTaskCommands,
+  vercelConfigCommands, containerFileEntries,
 } = require('../src/discover');
 
 const ROOT = path.join(__dirname, '..');
@@ -76,10 +89,10 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 132, `exactly 132 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  assert.equal(findings.length, 267, `exactly 267 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 72, REVIEW: 55, KEEP: 5 }, '72 SAFE / 55 REVIEW / 5 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 198, REVIEW: 62, KEEP: 7 }, '198 SAFE / 62 REVIEW / 7 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no
@@ -253,4 +266,105 @@ test('command-entries: Taskfile/Deno readers read command values only (batch 101
   assert.deepEqual(denoTaskCommands('not json'), [], 'deno: invalid JSON registers nothing');
   assert.deepEqual(denoTaskCommands('{"tasks": {"x": {"description": "node x.js"}}}'), [],
     'deno: a description-only task registers nothing');
+});
+
+test('command-entries: vercel config-as-code, just attributes, container files are entries (batch 102)', () => {
+  const { findings } = scan(FIXTURE);
+  // Every live command-executed file produces no file finding:
+  // the vercel.ts build/dev/install/ignore + functions install
+  // commands, the vercel.mjs constant / ternary / concatenation
+  // commands, vercel.cjs exports.config, vercel.js default
+  // export, the just [working-directory] (colon, parenthesis and
+  // stacked-attribute forms), [no-cd] and shell [script] /
+  // shebang recipes, and the Dockerfile / Earthfile RUN / CMD /
+  // ENTRYPOINT / LOCALLY / heredoc / ARG / glob-COPY /
+  // multi-stage COPY --from / python -m commands.
+  for (const file of [
+    'vercel-ts/build-root.mjs', 'vercel-ts/ci/gen.js', 'vercel-ts/dev-server.js',
+    'vercel-ts/install-check.js', 'vercel-ts/ignore-check.js', 'vercel-ts/fn-install.js',
+    'vercel-ts/vercel.ts',
+    'vercel-mjs/var-tool.js', 'vercel-mjs/ci-tool.js', 'vercel-mjs/local-tool.js',
+    'vercel-mjs/concat-tool.js', 'vercel-mjs/vercel.mjs',
+    'vercel-cjs/cjs-tool.js', 'vercel-cjs/vercel.cjs',
+    'vercel-default/default-tool.js', 'vercel-default/vercel.js',
+    'just-attr/sub/tool.js', 'just-attr/sub2/tool2.js', 'just-attr/sub/multi.js',
+    'just-attr/nocd-tool.js', 'just-attr/plain-tool.js',
+    'just-attr/sub/bash-tool.js', 'just-attr/sub2/shebang-tool.js',
+    'just-set/root-tool.js', 'just-set/sub/sub-tool.js',
+    'earth/build-root.js', 'earth/ci/gen.js', 'earth/local-tool.js', 'earth/server.js',
+    'docker/build-root.js', 'docker/ci/gen.js', 'docker/server.js',
+    'docker/stage-tool.js', 'docker/gen-one.js', 'docker/heredoc-tool.js',
+    'docker/pkg/mod.py',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live command entry)`);
+  }
+  assert.equal(findings.find((f) => f.file === 'earth/ci/util.js' && f.symbol === 'util'), undefined,
+    'earth/ci/util.js util: no finding (imported by a live entry)');
+  assert.equal(findings.find((f) => f.file === 'docker/ci/util.js' && f.symbol === 'util'), undefined,
+    'docker/ci/util.js util: no finding (imported by a live entry)');
+
+  // The exported config struct is consumed by Vercel by name.
+  assert.ok(bySymbol(findings, 'vercel-ts/vercel.ts', 'config', 'KEEP'), 'vercel.ts config KEEP');
+  assert.ok(bySymbol(findings, 'vercel-mjs/vercel.mjs', 'config', 'KEEP'), 'vercel.mjs config KEEP');
+
+  // Precision controls surface file SAFE: a commented / env /
+  // rewrite / nested-env command name, the same-named root files
+  // outside a just working directory (and inside the cancelled
+  // set working-directory), a [script('python3')] body naming a
+  // file, a COPYed-but-never-run file (COPY alone is no entry),
+  // and comment / echo / rm container commands.
+  for (const file of [
+    'vercel-ts/commentctl.js', 'vercel-ts/envctl.js', 'vercel-ts/rewritectl.js',
+    'vercel-default/nestedctl.js',
+    'just-attr/tool.js', 'just-attr/tool2.js', 'just-attr/scriptctl.js',
+    'just-attr/bash-tool.js', 'just-attr/shebang-tool.js',
+    'just-set/sub/root-tool.js', 'just-set/sub-tool.js',
+    'docker/gen-two.js', 'docker/commentctl.js', 'docker/echoctl.js',
+    'earth/commentctl.js', 'earth/echoctl.js', 'earth/plain-dead.js',
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control, not an entry)`);
+  }
+});
+
+test('command-entries: batch-102 readers read command values only', () => {
+  const ts = vercelConfigCommands(
+    fs.readFileSync(path.join(FIXTURE, 'vercel-ts', 'vercel.ts'), 'utf8'), 'vercel.ts');
+  assert.deepEqual(ts.map((c) => c.source), [
+    'vercel.ts buildCommand', 'vercel.ts devCommand',
+    'vercel.ts installCommand', 'vercel.ts ignoreCommand',
+    'vercel.ts functions installCommand',
+  ], 'vercel.ts: four command keys + functions installCommand, env/rewrites/comment out');
+  assert.deepEqual(vercelConfigCommands('const x = { buildCommand: "node x.js" };', 'vercel.ts'), [],
+    'vercel.ts: an unexported object registers nothing');
+  assert.deepEqual(vercelConfigCommands(
+    'export const config = { buildCommand: makeCommand() };', 'vercel.ts'), [],
+    'vercel.ts: a function-call command is not guessed');
+  assert.deepEqual(vercelConfigCommands(
+    'export const config = { buildCommand: null };', 'vercel.ts'), [],
+    'vercel.ts: a null command registers nothing');
+
+  const justDir = path.join(FIXTURE, 'just-attr');
+  const just = [...justfileEntries(justDir, fs.readFileSync(path.join(justDir, 'justfile'), 'utf8'))]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(just.sort(), [
+    'just-attr/nocd-tool.js', 'just-attr/plain-tool.js',
+    'just-attr/sub/bash-tool.js', 'just-attr/sub/multi.js',
+    'just-attr/sub/tool.js', 'just-attr/sub2/shebang-tool.js',
+    'just-attr/sub2/tool2.js',
+  ], 'justfile: attribute working directories + shell script bodies, controls out');
+
+  const dockerDir = path.join(FIXTURE, 'docker');
+  const docker = [...containerFileEntries(dockerDir,
+    fs.readFileSync(path.join(dockerDir, 'Dockerfile'), 'utf8'), 'dockerfile')]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(docker.sort(), [
+    'docker/build-root.js', 'docker/ci/gen.js', 'docker/server.js',
+  ], 'dockerfile: RUN + CMD through the COPY mapping, comment/echo out');
+  const earthDir = path.join(FIXTURE, 'earth');
+  const earth = [...containerFileEntries(earthDir,
+    fs.readFileSync(path.join(earthDir, 'Earthfile'), 'utf8'), 'earthfile')]
+    .map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
+  assert.deepEqual(earth.sort(), [
+    'earth/build-root.js', 'earth/ci/gen.js', 'earth/local-tool.js', 'earth/server.js',
+  ], 'earthfile: target RUN / LOCALLY / ENTRYPOINT, comment/echo/rm out');
 });
