@@ -1,0 +1,30 @@
+{
+  "services": {
+    "web": {
+      "root": "apps/web",
+      "entrypoint": "src/index.ts",
+      "buildCommand": "node ci/build-web.js",
+      "installCommand": "node ci/install-web.js"
+    },
+    "server": {
+      "root": "apps/server",
+      "entrypoint": "src/index.ts",
+      "buildCommand": "node ci/build-server.js"
+    },
+    "backend": {
+      "root": "backend",
+      "entrypoint": "main:app"
+    }
+  },
+  "env": {
+    "SCRIPT_NAME": "node envctl.js"
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "server"
+      }
+    }
+  ]
+}

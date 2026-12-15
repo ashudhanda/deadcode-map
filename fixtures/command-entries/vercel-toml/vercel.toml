@@ -1,0 +1,12 @@
+# buildCommand = "node commentctl.js"
+buildCommand = "node toml-build.js && node ci/gen.js"
+devCommand = 'node toml-dev.js'
+installCommand = "node toml-install.js"
+ignoreCommand = "node toml-ignore.js"
+[functions."api/task.js"]
+installCommand = "node toml-fn-install.js"
+[env]
+SCRIPT_NAME = "node envctl.js"
+[[rewrites]]
+source = "/x"
+destination = "/node rewritectl.js"

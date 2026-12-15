@@ -1,0 +1,7 @@
+[services.backend]
+root = "backend/"
+entrypoint = "main:app"
+buildCommand = "node ci/build-backend.js"
+[services.web]
+root = "apps/web"
+entrypoint = "src/index.ts"

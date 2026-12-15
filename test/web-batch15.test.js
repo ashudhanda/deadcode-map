@@ -1776,9 +1776,10 @@ test('batch97 gap (web): action.yml entries are CLI-only', () => {
   }
 });
 
-test('batch100/101/102/103/104/105 gap (web): command-file entries are CLI-only', () => {
-  // Batches 100/101/102/103/104/105 are CLI-only: the web analyzer
-  // reads no vercel.json / vercel.ts command, Procfile, justfile,
+test('batch100/101/102/103/104/105/110 gap (web): command-file entries are CLI-only', () => {
+  // Batches 100/101/102/103/104/105/110 are CLI-only: the web
+  // analyzer reads no vercel.json / vercel.toml / vercel.ts
+  // command (composed config and Services included), Procfile, justfile,
   // netlify [dev] command / local plugin, Taskfile, Deno task,
   // Dockerfile / Earthfile, Docker Compose, Render Blueprint or
   // Fly.io command, so on
@@ -1790,8 +1791,8 @@ test('batch100/101/102/103/104/105 gap (web): command-file entries are CLI-only'
   // deprioritized (1 Dec 2026).
   const web = webFindings('command-entries');
   const cli = cliFindings('command-entries');
-  assert.equal(web.length, 569, 'web: exactly 569 findings');
-  assert.equal(cli.length, 440, 'CLI: 440 findings');
+  assert.equal(web.length, 710, 'web: exactly 710 findings');
+  assert.equal(cli.length, 554, 'CLI: 554 findings');
   for (const file of [
     'vercel/build-root.mjs', 'vercel/dev-server.js',
     'procfile/worker.py', 'procfile/ci/release.js',
@@ -1805,6 +1806,9 @@ test('batch100/101/102/103/104/105 gap (web): command-file entries are CLI-only'
     'compose-anchor/override-tool.js', 'compose-ctx/backend/ctx-tool.js',
     'render/cron-job.js', 'render/docker-server.js',
     'fly/console-tool.js', 'procfile-variants/local-tool.js',
+    'vercel-toml/toml-build.js', 'vercel-services/apps/web/ci/build-web.js',
+    'vercel-spread/spread-build.js', 'vercel-import/imported-build.js',
+    'vercel-member/member-build.js', 'vercel-services-ts/apps/api/ci/build-api.js',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol), `web: ${file} file finding (no command reader)`);
     assert.equal(cli.find((f) => f.file === file && f.category === 'file'), undefined,

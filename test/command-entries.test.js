@@ -86,6 +86,16 @@
  * SAFE. After: 75 findings, SAFE 73 -> 63 (controls). Fixture
  * exact set with the batch-104 + batch-105 shapes: 440
  * findings, 316 SAFE / 117 REVIEW / 7 KEEP.
+ *
+ * Batch 110 adds vercel.toml, Vercel Services (json / toml / ts)
+ * and composed vercel.ts config objects (same-file and imported
+ * spread, imported constants, member access) — measured first
+ * (probe at hidden_files/vercel-config-measure-2026-12-15/):
+ * 134 findings, 115 SAFE, 15 live files false-SAFE file-level
+ * and service entrypoint symbols SAFE. After: 114 findings,
+ * SAFE 115 -> 92, the remaining file-level SAFEs exactly the
+ * controls. Fixture exact set with the batch-110 shapes: 554
+ * findings, 408 SAFE / 120 REVIEW / 26 KEEP.
  */
 
 const test = require('node:test');
@@ -114,10 +124,10 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 440, `exactly 440 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  assert.equal(findings.length, 554, `exactly 554 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 316, REVIEW: 117, KEEP: 7 }, '316 SAFE / 117 REVIEW / 7 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 408, REVIEW: 120, KEEP: 26 }, '408 SAFE / 120 REVIEW / 26 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no
@@ -648,4 +658,111 @@ test('command-entries: Render/Fly readers read command values only (batch 105)',
   ].join('\n'))].map((p) => path.relative(FIXTURE, p).split(path.sep).join('/'));
   assert.deepEqual(dotted.sort(), ['fly/migrate.js', 'fly/server.js'],
     'fly: dotted release_command + inline processes table, [env] out');
+});
+
+test('command-entries: vercel.toml, Services, composed config are entries (batch 110)', () => {
+  const { findings } = scan(FIXTURE);
+  // Every live file named only through vercel.toml, a service
+  // root/entrypoint/command, or a spread / imported / member
+  // composed vercel.ts produces no file finding.
+  for (const file of [
+    'vercel-toml/toml-build.js', 'vercel-toml/toml-dev.js',
+    'vercel-toml/toml-install.js', 'vercel-toml/toml-ignore.js',
+    'vercel-toml/toml-fn-install.js', 'vercel-toml/ci/gen.js',
+    'vercel-services/apps/web/ci/build-web.js',
+    'vercel-services/apps/web/ci/install-web.js',
+    'vercel-services/apps/server/ci/build-server.js',
+    'vercel-services/apps/web/src/index.ts',
+    'vercel-services/apps/server/src/index.ts',
+    'vercel-services/backend/main.py',
+    'vercel-spread/spread-build.js', 'vercel-spread/spread-install.js',
+    'vercel-spread/spread-fn.js', 'vercel-spread/spread-dev.js',
+    'vercel-spread/live-ignore.js',
+    'vercel-import/imported-build.js', 'vercel-import/imported-fn.js',
+    'vercel-import/imported-const.js', 'vercel-import/local-dev.js',
+    'vercel-member/member-build.js', 'vercel-member/member-dev.js',
+    'vercel-member/member-fn.js',
+    'vercel-services-ts/apps/api/ci/build-api.js',
+    'vercel-services-ts/apps/api/src/main.ts',
+    'vercel-services-ts/backend/main.py',
+    'vercel-toml-services/backend/ci/build-backend.js',
+    'vercel-toml-services/backend/main.py',
+    'vercel-toml-services/apps/web/src/index.ts',
+  ]) {
+    assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live Vercel entry)`);
+  }
+  // Service entrypoint symbols grade with their file.
+  for (const [file, symbol] of [
+    ['vercel-services/apps/web/src/index.ts', 'webMain'],
+    ['vercel-services/apps/server/src/index.ts', 'serverMain'],
+    ['vercel-services/backend/main.py', 'app'],
+    ['vercel-services-ts/apps/api/src/main.ts', 'apiMain'],
+    ['vercel-toml-services/apps/web/src/index.ts', 'webMain'],
+    ['vercel-toml-services/backend/main.py', 'app'],
+  ]) {
+    assert.ok(bySymbol(findings, file, symbol, 'KEEP'), `${file} ${symbol} KEEP`);
+  }
+  // Precision controls surface file SAFE: comment / env / rewrite
+  // names, the same-named root copy outside the service root, the
+  // overridden spread key, and unused same-file / imported
+  // objects.
+  for (const file of [
+    'vercel-toml/commentctl.js', 'vercel-toml/envctl.js',
+    'vercel-toml/rewritectl.js', 'vercel-toml/plain-dead.js',
+    'vercel-services/envctl.js',
+    'vercel-spread/overridden.js', 'vercel-spread/unused-base.js',
+    'vercel-import/unused-imported.js',
+  ]) {
+    assert.ok(byFile(findings, file, 'SAFE'), `${file}: file SAFE (control, not an entry)`);
+  }
+  // The same-named root copy is not the service's build script:
+  // standalone it grades file SAFE; in the whole-fixture scan the
+  // string net lifts the file to REVIEW, but its symbols stay
+  // SAFE and it is never an entry.
+  assert.ok(bySymbol(findings, 'vercel-services/ci/build-web.js', 'rootBuildWebCopy', 'SAFE'),
+    'vercel-services/ci/build-web.js rootBuildWebCopy SAFE (outside the service root)');
+});
+
+test('command-entries: batch-110 readers read command values only', () => {
+  const { vercelTomlCommands, vercelTomlServices, vercelJsonServices, vercelConfigServices } =
+    require('../src/discover');
+  const toml = vercelTomlCommands(fs.readFileSync(
+    path.join(FIXTURE, 'vercel-toml', 'vercel.toml'), 'utf8'));
+  assert.deepEqual(toml.map((c) => c.source), [
+    'vercel.toml buildCommand', 'vercel.toml devCommand',
+    'vercel.toml installCommand', 'vercel.toml ignoreCommand',
+    'vercel.toml functions["api/task.js"].installCommand',
+  ], 'vercel.toml: four command keys + functions installCommand, env/rewrites/comment out');
+  // Dotted keys and inline tables name the same values.
+  const dotted = vercelTomlCommands([
+    'services.web.root = "apps/web"',
+    'services.web.buildCommand = "node ci/build.js"',
+    'functions = { "api/x.js" = { installCommand = "node fn.js" } }',
+    '[env]',
+    'SCRIPT_NAME = "node envctl.js"',
+    '',
+  ].join('\n'));
+  assert.deepEqual(dotted.map((c) => [c.source, c.root, c.command]), [
+    ['vercel.toml functions["api/x.js"].installCommand', '', 'node fn.js'],
+    ['vercel.toml services.web buildCommand', 'apps/web', 'node ci/build.js'],
+  ], 'vercel.toml: dotted service keys + inline functions table, [env] out');
+  assert.deepEqual(vercelTomlServices(fs.readFileSync(
+    path.join(FIXTURE, 'vercel-toml-services', 'vercel.toml'), 'utf8'))
+    .map((s) => [s.name, s.root, s.entrypoint]),
+  [['backend', 'backend/', 'main:app'], ['web', 'apps/web', 'src/index.ts']],
+  'vercel.toml services: root + entrypoint per service');
+  assert.deepEqual(vercelJsonServices('{"services":{"web":{"root":"apps/web"}}}'), [],
+    'vercel.json: a service with no entrypoint registers no entry file');
+  assert.deepEqual(vercelConfigServices(
+    'export const config = { services: { web: { root: "apps/web", entrypoint: "src/index.ts" } } };',
+    'vercel.ts', FIXTURE).map((s) => [s.name, s.root, s.entrypoint]),
+  [['web', 'apps/web', 'src/index.ts']], 'vercel.ts services: root + entrypoint');
+  // An unexported composed object and a function-call spread
+  // register nothing.
+  assert.deepEqual(vercelConfigCommands(
+    'const base = { buildCommand: "node x.js" }; const config = { ...base };', 'vercel.ts'), [],
+    'vercel.ts: an unexported composed config registers nothing');
+  assert.deepEqual(vercelConfigCommands(
+    'export const config = { ...makeBase() };', 'vercel.ts'), [],
+    'vercel.ts: a function-call spread is not guessed');
 });

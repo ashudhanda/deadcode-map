@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2049 findings,
-54 SAFE / 1656 REVIEW / 339 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2163 findings,
+54 SAFE / 1751 REVIEW / 358 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -592,6 +592,27 @@ per package; 8 live files graded SAFE in the probe before this batch)
 and the controls staying SAFE. A Terraform directory is read as one
 unit; CDK reads only files importing the CDK, only inside a *Function
 construct's props. The web analyzer reads neither (pinned in
+test/web-batch15.test.js, not ported).
+Batch 110: the command-entries fixture gains vercel-toml/
+(vercel.toml build/dev/install/ignore + a functions installCommand
+with comment/env/rewrite controls), vercel-services/ (vercel.json
+services: web + server JS entrypoints and root-relative commands
+with a same-named root-copy control, backend Python `main:app`),
+vercel-spread/ (same-file `...base` with an overridden-key and an
+unused-object control), vercel-import/ (imported `...shared` +
+imported string constant, unused imported object control),
+vercel-member/ (commands.build / commands['dev'] + a functions
+spread), vercel-services-ts/ and vercel-toml-services/ packages;
+standalone the fixture reports 554 findings, 408 SAFE / 120 REVIEW /
+26 KEEP. In the whole-repo scan it adds +95 REVIEW / +19 KEEP with
+SAFE unchanged at 54. The sharp proofs are the command-executed
+scripts and service entrypoints (no file finding, entrypoint symbols
+KEEP; 15 live files graded SAFE and entrypoint symbols SAFE in the
+probe before this batch) and the comment/env/rewrite/overridden/
+unused/same-named-root-copy controls staying SAFE. Spread merging is
+order-aware, so an explicit key after a spread overrides it exactly
+as JavaScript evaluates; only objects the exported config reaches
+are read. The web analyzer reads none of these (pinned in
 test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with

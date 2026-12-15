@@ -1424,26 +1424,248 @@ function gitlabCiEntries(root, text) {
 // functions. Only those keys are read — env values, rewrites and
 // headers name no executed file. A null / empty value (the
 // documented "skip" shape) registers nothing.
-function vercelCommands(text) {
+// Batch 110: the same command keys also live in vercel.toml
+// (shipped 2 Nov 2026, all vercel.json properties) and, since
+// Services (public beta 30 Jun 2026), inside services.<name> in
+// any of the three config formats — measured first (probe at
+// hidden_files/vercel-config-measure-2026-12-15/): 134 findings,
+// 115 SAFE, 15 live files false-SAFE file-level (every
+// vercel.toml command script, spread/imported/member-composed
+// vercel.ts command scripts, a service buildCommand script) and
+// service entrypoint symbols SAFE. A service's root is relative
+// to the config file, its entrypoint relative to the root, and
+// its commands run from the root (the generated-config evidence:
+// a service installCommand of `cd ../.. && bun install` from
+// apps/web). Only the command / root / entrypoint keys are read.
+const VERCEL_COMMAND_KEYS = ['buildCommand', 'devCommand', 'installCommand', 'ignoreCommand'];
+
+function vercelServiceRoot(service) {
+  if (!service || typeof service !== 'object') return '';
+  const root = typeof service.root === 'string' ? service.root.trim() : '';
+  return root && !path.isAbsolute(root) ? root : '';
+}
+
+function vercelObjectCommands(config, label) {
   const out = [];
-  let config = null;
-  try { config = JSON.parse(text); } catch (_) { return out; }
   if (!config || typeof config !== 'object') return out;
-  for (const key of ['buildCommand', 'devCommand', 'installCommand', 'ignoreCommand']) {
-    if (typeof config[key] === 'string' && config[key]) {
-      out.push({ command: config[key], source: `vercel.json ${key}` });
-    }
-  }
-  const functions = config.functions;
-  if (functions && typeof functions === 'object') {
-    for (const [pattern, value] of Object.entries(functions)) {
-      if (value && typeof value === 'object'
-        && typeof value.installCommand === 'string' && value.installCommand) {
-        out.push({ command: value.installCommand, source: `vercel.json functions["${pattern}"].installCommand` });
+  const addCommands = (holder, prefix, root) => {
+    if (!holder || typeof holder !== 'object') return;
+    for (const key of VERCEL_COMMAND_KEYS) {
+      if (typeof holder[key] === 'string' && holder[key]) {
+        out.push({ command: holder[key], source: `${prefix} ${key}`, root });
       }
+    }
+    const functions = holder.functions;
+    if (functions && typeof functions === 'object') {
+      for (const [pattern, value] of Object.entries(functions)) {
+        if (value && typeof value === 'object'
+          && typeof value.installCommand === 'string' && value.installCommand) {
+          out.push({
+            command: value.installCommand,
+            source: `${prefix} functions["${pattern}"].installCommand`,
+            root,
+          });
+        }
+      }
+    }
+  };
+  addCommands(config, label, '');
+  const services = config.services;
+  if (services && typeof services === 'object') {
+    for (const [name, service] of Object.entries(services)) {
+      addCommands(service, `${label} services.${name}`, vercelServiceRoot(service));
     }
   }
   return out;
+}
+
+function vercelObjectServices(config, label) {
+  const out = [];
+  if (!config || typeof config !== 'object') return out;
+  const services = config.services;
+  if (!services || typeof services !== 'object') return out;
+  for (const [name, service] of Object.entries(services)) {
+    if (!service || typeof service !== 'object') continue;
+    const entrypoint = typeof service.entrypoint === 'string'
+      ? service.entrypoint.trim() : '';
+    if (!entrypoint) continue;
+    out.push({
+      name,
+      root: vercelServiceRoot(service),
+      entrypoint,
+      source: `${label} services.${name}`,
+    });
+  }
+  return out;
+}
+
+function vercelCommands(text) {
+  let config = null;
+  try { config = JSON.parse(text); } catch (_) { return []; }
+  return vercelObjectCommands(config, 'vercel.json');
+}
+
+function vercelJsonServices(text) {
+  let config = null;
+  try { config = JSON.parse(text); } catch (_) { return []; }
+  return vercelObjectServices(config, 'vercel.json');
+}
+
+// A small TOML reader for vercel.toml: sections, dotted keys,
+// quoted key segments ([functions."api/task.js"]), inline tables
+// and string values — enough to build the same object shape
+// vercel.json parses to, so both formats share the readers
+// above. Comments, [env] values and [[rewrites]] destinations
+// land in the object under their own keys and are never read as
+// commands. Arrays and non-string scalars keep a placeholder.
+function tomlKeyPath(text) {
+  const parts = [];
+  let current = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote && text[i - 1] !== '\\') quote = '';
+      else current += c;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '.') {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += c;
+    }
+  }
+  parts.push(current.trim());
+  return parts.filter((part) => part !== '');
+}
+
+function tomlValue(text) {
+  const v = String(text || '').trim();
+  if (v.startsWith('"""') || v.startsWith("'''")) {
+    const end = v.indexOf(v.slice(0, 3), 3);
+    return end >= 0 ? v.slice(3, end) : v.slice(3);
+  }
+  const str = tomlStringValue(v);
+  if (str != null) return str;
+  if (v.startsWith('{') && v.endsWith('}')) {
+    const out = {};
+    for (const part of splitTopLevelExpr(v.slice(1, -1), [','])) {
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const keys = tomlKeyPath(part.slice(0, eq));
+      let target = out;
+      for (const key of keys.slice(0, -1)) {
+        if (!target[key] || typeof target[key] !== 'object') target[key] = {};
+        target = target[key];
+      }
+      if (keys.length) target[keys[keys.length - 1]] = tomlValue(part.slice(eq + 1));
+    }
+    return out;
+  }
+  if (v.startsWith('[')) return [];
+  return v;
+}
+
+function parseTomlConfig(text) {
+  const root = {};
+  let section = root;
+  const setPath = (holder, keys, value) => {
+    let target = holder;
+    for (const key of keys.slice(0, -1)) {
+      if (!target[key] || typeof target[key] !== 'object' || Array.isArray(target[key])) {
+        target[key] = {};
+      }
+      target = target[key];
+    }
+    if (keys.length) target[keys[keys.length - 1]] = value;
+    return keys.length ? target[keys[keys.length - 1]] : target;
+  };
+  const lines = String(text || '').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    let line = stripTomlComment(lines[i]).trim();
+    // Join a value that spans lines (inline table, array or a
+    // triple-quoted string) until its brackets balance.
+    const unbalanced = (s) => {
+      let depth = 0;
+      let quote = '';
+      for (let j = 0; j < s.length; j++) {
+        const c = s[j];
+        if (quote) {
+          if (c === quote && s[j - 1] !== '\\') quote = '';
+        } else if (c === '"' || c === "'") quote = c;
+        else if ('[{'.includes(c)) depth++;
+        else if (']}'.includes(c)) depth--;
+      }
+      return depth > 0 || quote !== '';
+    };
+    while (line && unbalanced(line) && i + 1 < lines.length) {
+      i++;
+      line += `\n${stripTomlComment(lines[i]).trim()}`;
+    }
+    if (!line) continue;
+    const header = line.match(/^\[\[?([^\]]+)\]\]?$/);
+    if (header) {
+      const keys = tomlKeyPath(header[1]);
+      let holder = root;
+      for (const key of keys.slice(0, -1)) {
+        if (!holder[key] || typeof holder[key] !== 'object') holder[key] = {};
+        holder = holder[key];
+      }
+      const last = keys[keys.length - 1];
+      if (line.startsWith('[[')) {
+        if (!Array.isArray(holder[last])) holder[last] = [];
+        section = {};
+        holder[last].push(section);
+      } else {
+        if (!holder[last] || typeof holder[last] !== 'object' || Array.isArray(holder[last])) {
+          holder[last] = {};
+        }
+        section = holder[last];
+      }
+      continue;
+    }
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    setPath(section, tomlKeyPath(line.slice(0, eq)), tomlValue(line.slice(eq + 1)));
+  }
+  return root;
+}
+
+function vercelTomlCommands(text) {
+  return vercelObjectCommands(parseTomlConfig(text), 'vercel.toml');
+}
+
+function vercelTomlServices(text) {
+  return vercelObjectServices(parseTomlConfig(text), 'vercel.toml');
+}
+
+// The exact file a service entrypoint names: a JS/TS path as-is
+// (extension added when omitted), or a Python `module:app`
+// resolved like a handler. Only an existing code file registers.
+function resolveVercelEntrypoint(dir, service) {
+  const root = path.resolve(dir, service.root || '.');
+  const entrypoint = String(service.entrypoint || '').trim();
+  if (!entrypoint || path.isAbsolute(entrypoint) || /[\s${}]/.test(entrypoint)) return null;
+  const colon = entrypoint.indexOf(':');
+  if (colon > 0 && !entrypoint.slice(0, colon).includes('/')) {
+    return resolveHandlerFile(root, entrypoint.replace(':', '.'), 'python');
+  }
+  const direct = path.resolve(root, entrypoint);
+  if (isCodeFile(direct) && fs.existsSync(direct) && fs.statSync(direct).isFile()) {
+    return direct;
+  }
+  for (const ext of ['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.cjs', '.py']) {
+    const file = direct + ext;
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+  }
+  for (const name of ['index', '__init__']) {
+    for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.py']) {
+      const file = path.join(direct, name + ext);
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+    }
+  }
+  return null;
 }
 
 // Vercel config-as-code commands (batch 102): vercel.ts (or
@@ -1513,7 +1735,7 @@ function jsStringLiteralValue(expr, constants) {
 
 // Every string a config command expression may evaluate to, or []
 // when the expression is not statically readable.
-function vercelCommandValues(expr, constants, depth) {
+function vercelCommandValues(expr, constants, depth, ctx) {
   let e = String(expr || '').trim().replace(/;$/, '').trim();
   if (!e || (depth || 0) > 6) return [];
   if (e === 'null' || e === 'undefined') return [];
@@ -1530,20 +1752,20 @@ function vercelCommandValues(expr, constants, depth) {
     const branches = splitTopLevelExpr(rest, [':']);
     if (branches.length >= 2) {
       return [
-        ...vercelCommandValues(branches[0], constants, (depth || 0) + 1),
-        ...vercelCommandValues(branches.slice(1).join(':'), constants, (depth || 0) + 1),
+        ...vercelCommandValues(branches[0], constants, (depth || 0) + 1, ctx),
+        ...vercelCommandValues(branches.slice(1).join(':'), constants, (depth || 0) + 1, ctx),
       ];
     }
   }
   const alternatives = splitTopLevelExpr(e, ['||', '??']);
   if (alternatives.length > 1) {
-    return alternatives.flatMap((part) => vercelCommandValues(part, constants, (depth || 0) + 1));
+    return alternatives.flatMap((part) => vercelCommandValues(part, constants, (depth || 0) + 1, ctx));
   }
   const concatenated = splitTopLevelExpr(e, ['+']);
   if (concatenated.length > 1) {
     let combos = [''];
     for (const part of concatenated) {
-      const values = vercelCommandValues(part, constants, (depth || 0) + 1);
+      const values = vercelCommandValues(part, constants, (depth || 0) + 1, ctx);
       if (!values.length) return [];
       combos = combos.flatMap((prefix) => values.map((v) => prefix + v)).slice(0, 8);
     }
@@ -1552,6 +1774,24 @@ function vercelCommandValues(expr, constants, depth) {
   const literal = jsStringLiteralValue(e, constants);
   if (literal != null) return literal ? [literal] : [];
   if (/^[A-Za-z_$][\w$]*$/.test(e) && constants.has(e)) return [constants.get(e)];
+  // Batch 110: a member of a same-file or imported object
+  // (commands.build, commands['dev']) and an imported string
+  // constant resolve through the config context.
+  if (ctx) {
+    const member = e.match(/^([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(['"])((?:\\.|(?!\3)[\s\S])*)\3\s*\])$/);
+    if (member) {
+      const entries = resolveObjectEntries(member[1], ctx, (depth || 0) + 1);
+      const prop = entries && entries.get(member[2] || member[4]);
+      if (prop) return vercelCommandValues(prop.expr, prop.ctx.constants, (depth || 0) + 1, prop.ctx);
+      return [];
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(e)) {
+      const imported = importedBinding(ctx, e);
+      if (imported && imported.ctx.constants.has(imported.name)) {
+        return [imported.ctx.constants.get(imported.name)];
+      }
+    }
+  }
   return [];
 }
 
@@ -1611,93 +1851,297 @@ function configKeyExpressions(body, key, wantDepth) {
   });
 }
 
-function vercelConfigCommands(text, fileName) {
-  const out = [];
+// Batch 110: the exported config object may be composed — a
+// same-file or one-hop imported object spread into it
+// ({ ...base, devCommand: ... }, order-aware: a later explicit
+// key overrides the spread key, which then registers nothing),
+// an imported string constant, a member access
+// (commands.build), or a spread inside a functions / services
+// value. Measured first (same probe): the spread, imported and
+// member command scripts graded file SAFE, while the overridden
+// spread key and the unused same-file / imported objects
+// correctly stayed SAFE — only objects the exported config
+// actually reaches are read. A function call or an
+// env-computed value is still left unread.
+function jsConfigContext(text, dir) {
   const clean = blankComments(String(text || ''));
   const constants = new Map();
   for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
     const value = jsStringLiteralValue(m[2], constants);
     if (value != null) constants.set(m[1], value);
   }
-  // The exported config object literal, in the documented shapes:
-  // `export const config (: Type)? = { ... }`, a plain declaration
-  // re-exported by name or as default, `export default { ... }`,
-  // and the CommonJS `exports.config = { ... }` /
-  // `module.exports = { config: { ... } }`.
-  let span = null;
-  const decl = clean.match(/\b(?:export\s+)?(?:const|let|var)\s+config\s*(?::[^=]+)?=\s*\{/);
+  const objects = new Map();
+  for (const m of clean.matchAll(/\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*\{/g)) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingBrace(clean, open);
+    if (close >= 0) objects.set(m[1], clean.slice(open, close + 1));
+  }
+  const imports = new Map();
+  for (const m of clean.matchAll(/\bimport\s+([\s\S]*?)\s+from\s+(['"])((?:\\.|(?!\2)[\s\S])*)\2/g)) {
+    const clause = m[1].trim();
+    const spec = m[3];
+    const named = clause.match(/\{([\s\S]*)\}/);
+    if (named) {
+      for (const part of named[1].split(',')) {
+        const pair = part.trim().match(/^(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+        if (pair) imports.set(pair[2] || pair[1], { spec, name: pair[1] });
+      }
+    }
+    const namespace = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/);
+    if (namespace) imports.set(namespace[1], { spec, name: '*' });
+    const rest = clause.replace(/\{[\s\S]*\}/, '').replace(/\*\s+as\s+[A-Za-z_$][\w$]*/, '')
+      .replace(/,/g, ' ').trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(rest)) imports.set(rest, { spec, name: 'default' });
+  }
+  // CommonJS: const { shared } = require('./shared/config');
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2\s*\)/g)) {
+    for (const part of m[1].split(',')) {
+      const pair = part.trim().match(/^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?$/);
+      if (pair) imports.set(pair[2] || pair[1], { spec: m[3], name: pair[1] });
+    }
+  }
+  return { clean, constants, objects, imports, dir: dir || null, cache: new Map() };
+}
+
+// The context of the file a local import binding came from, with
+// the exported name it binds — or null when the specifier is not
+// a relative path to a real file (a package import names no
+// local config).
+function importedBinding(ctx, localName) {
+  if (!ctx || !ctx.dir || !ctx.imports.has(localName)) return null;
+  const binding = ctx.imports.get(localName);
+  if (!binding.spec.startsWith('.')) return null;
+  if (ctx.cache.has(localName)) return ctx.cache.get(localName);
+  let result = null;
+  const base = path.resolve(ctx.dir, binding.spec);
+  const candidates = [base];
+  for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) {
+    candidates.push(base + ext, path.join(base, `index${ext}`));
+  }
+  for (const file of candidates) {
+    let stat = null;
+    try { stat = fs.statSync(file); } catch (_) { continue; }
+    if (!stat.isFile() || !isCodeFile(file)) continue;
+    let text = '';
+    try { text = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+    result = { ctx: jsConfigContext(text, path.dirname(file)), name: binding.name };
+    break;
+  }
+  ctx.cache.set(localName, result);
+  return result;
+}
+
+// The ordered key -> { expr, ctx } entries of an object
+// expression: a literal, an identifier bound to a same-file or
+// imported object, a member of one, or a namespace member.
+// Spreads merge in order, so a later key overrides an earlier
+// spread key exactly as JavaScript evaluates it. Null when the
+// expression is not a statically readable object.
+function resolveObjectEntries(expr, ctx, depth) {
+  if (!ctx || (depth || 0) > 6) return null;
+  let e = String(expr || '').trim().replace(/;$/, '').trim();
+  e = e.replace(/\s+as\s+(?:const|[A-Za-z_$][\w$.]*(?:<[\s\S]*>)?)$/, '').trim();
+  if (e.startsWith('(') && e.endsWith(')')) {
+    const inner = e.slice(1, -1);
+    if (splitTopLevelExpr(inner, [')']).length === 1) e = inner.trim();
+  }
+  if (e.startsWith('{') && e.endsWith('}')) {
+    const out = new Map();
+    for (const rawPart of splitTopLevelExpr(e.slice(1, -1), [','])) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      if (part.startsWith('...')) {
+        const spread = resolveObjectEntries(part.slice(3), ctx, (depth || 0) + 1);
+        if (spread) for (const [key, value] of spread) out.set(key, value);
+        continue;
+      }
+      const keyed = part.match(/^(?:([A-Za-z_$][\w$]*)|(['"])((?:\\.|(?!\2)[\s\S])*)\2)\s*:\s*([\s\S]+)$/);
+      if (keyed) {
+        out.set(keyed[1] || keyed[3], { expr: keyed[4].trim(), ctx });
+        continue;
+      }
+      if (/^[A-Za-z_$][\w$]*$/.test(part)) out.set(part, { expr: part, ctx });
+      // A method or getter names no static value; skipped.
+    }
+    return out;
+  }
+  if (/^[A-Za-z_$][\w$]*$/.test(e)) {
+    if (ctx.objects.has(e)) return resolveObjectEntries(ctx.objects.get(e), ctx, (depth || 0) + 1);
+    const imported = importedBinding(ctx, e);
+    if (imported) {
+      if (imported.name === 'default') {
+        const def = imported.ctx.clean.match(/\bexport\s+default\s*\{/);
+        if (def) {
+          const open = def.index + def[0].length - 1;
+          const close = matchingBrace(imported.ctx.clean, open);
+          if (close >= 0) {
+            return resolveObjectEntries(
+              imported.ctx.clean.slice(open, close + 1), imported.ctx, (depth || 0) + 1);
+          }
+        }
+        const named = imported.ctx.clean.match(/\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;/);
+        if (named) return resolveObjectEntries(named[1], imported.ctx, (depth || 0) + 1);
+        return null;
+      }
+      if (imported.ctx.objects.has(imported.name)) {
+        return resolveObjectEntries(
+          imported.ctx.objects.get(imported.name), imported.ctx, (depth || 0) + 1);
+      }
+    }
+    return null;
+  }
+  const member = e.match(/^([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(['"])((?:\\.|(?!\3)[\s\S])*)\3\s*\])$/);
+  if (member) {
+    const prop = member[2] || member[4];
+    const imported = importedBinding(ctx, member[1]);
+    if (imported && imported.name === '*') {
+      return resolveObjectEntries(prop, imported.ctx, (depth || 0) + 1);
+    }
+    const entries = resolveObjectEntries(member[1], ctx, (depth || 0) + 1);
+    const value = entries && entries.get(prop);
+    if (value) return resolveObjectEntries(value.expr, value.ctx, (depth || 0) + 1);
+  }
+  return null;
+}
+
+// The exported config object of a vercel.ts-style file as
+// ordered entries, in the documented shapes: `export const
+// config (: Type)? = { ... }`, a plain declaration re-exported
+// by name or as default, `export default { ... }`, and the
+// CommonJS `exports.config = { ... }` /
+// `module.exports = { config: { ... } }`. The value may also be
+// an identifier or member naming a composed object.
+function vercelConfigObject(text, dir) {
+  const ctx = jsConfigContext(text, dir);
+  const clean = ctx.clean;
+  let expr = null;
+  const decl = clean.match(/\b(?:export\s+)?(?:const|let|var)\s+config\s*(?::[^=]+)?=\s*([{\w$])/);
   if (decl && (/\bexport\s+(?:const|let|var)\s+config\b/.test(clean)
     || /\bexport\s*\{[^}]*\bconfig\b[^}]*\}/.test(clean)
     || /\bexport\s+default\s+config\b/.test(clean))) {
-    const open = decl.index + decl[0].length - 1;
-    const close = matchingBrace(clean, open);
-    if (close >= 0) span = { start: open, end: close };
+    expr = decl[1] === '{' ? 'config' : clean.slice(decl.index + decl[0].length - 1).split(';')[0];
+    if (decl[1] !== '{') expr = expr.trim();
   }
-  if (!span) {
-    // `const settings = { ... }; export default settings;`
+  if (!expr) {
     const named = clean.match(/\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;/);
-    if (named) {
-      const declNamed = clean.match(new RegExp(
-        `\\b(?:const|let|var)\\s+${named[1]}\\s*(?::[^=]+)?=\\s*\\{`));
-      if (declNamed) {
-        const open = declNamed.index + declNamed[0].length - 1;
-        const close = matchingBrace(clean, open);
-        if (close >= 0) span = { start: open, end: close };
-      }
-    }
+    if (named && ctx.objects.has(named[1])) expr = named[1];
   }
-  if (!span) {
+  if (!expr) {
     const def = clean.match(/\bexport\s+default\s*\{/);
     if (def) {
       const open = def.index + def[0].length - 1;
       const close = matchingBrace(clean, open);
-      if (close >= 0) span = { start: open, end: close };
+      if (close >= 0) expr = clean.slice(open, close + 1);
     }
   }
-  if (!span) {
-    const cjs = clean.match(/\b(?:module\.)?exports\.config\s*=\s*\{/);
+  if (!expr) {
+    const cjs = clean.match(/\b(?:module\.)?exports\.config\s*=\s*([{\w$])/);
     if (cjs) {
-      const open = cjs.index + cjs[0].length - 1;
-      const close = matchingBrace(clean, open);
-      if (close >= 0) span = { start: open, end: close };
+      if (cjs[1] === '{') {
+        const open = cjs.index + cjs[0].length - 1;
+        const close = matchingBrace(clean, open);
+        if (close >= 0) expr = clean.slice(open, close + 1);
+      } else {
+        expr = clean.slice(cjs.index + cjs[0].length - 1).split(';')[0].trim();
+      }
     }
   }
-  if (!span) {
+  if (!expr) {
     const cjs = clean.match(/\bmodule\.exports\s*=\s*\{/);
     if (cjs) {
       const open = cjs.index + cjs[0].length - 1;
       const close = matchingBrace(clean, open);
       if (close >= 0) {
-        const inner = objectSpanForKey(clean.slice(open, close + 1), 'config', 0);
-        if (inner) span = { start: open + inner.start, end: open + inner.end };
+        const outer = resolveObjectEntries(clean.slice(open, close + 1), ctx, 0);
+        const inner = outer && outer.get('config');
+        if (inner) return resolveObjectEntries(inner.expr, inner.ctx, 1);
       }
     }
   }
-  if (!span) return out;
-  const body = clean.slice(span.start, span.end + 1);
+  if (!expr) return null;
+  return resolveObjectEntries(expr, ctx, 0);
+}
+
+function vercelConfigCommands(text, fileName, dir) {
+  const out = [];
+  const entries = vercelConfigObject(text, dir);
+  if (!entries) return out;
   const name = fileName || 'vercel.ts';
   const seen = new Set();
-  const add = (command, source) => {
-    const key = `${source}\n${command}`;
+  const add = (command, source, root) => {
+    const key = `${source}\n${root || ''}\n${command}`;
     if (!command || seen.has(key)) return;
     seen.add(key);
-    out.push({ command, source });
+    out.push({ command, source, root: root || '' });
   };
-  for (const key of ['buildCommand', 'devCommand', 'installCommand', 'ignoreCommand']) {
-    for (const expr of configKeyExpressions(body, key, 1)) {
-      for (const command of vercelCommandValues(expr, constants)) {
-        add(command, `${name} ${key}`);
+  const addFrom = (holder, prefix, root) => {
+    if (!holder) return;
+    for (const key of VERCEL_COMMAND_KEYS) {
+      const value = holder.get(key);
+      if (!value) continue;
+      for (const command of vercelCommandValues(value.expr, value.ctx.constants, 0, value.ctx)) {
+        add(command, `${prefix} ${key}`, root);
+      }
+    }
+    const functions = holder.get('functions');
+    if (!functions) return;
+    const patterns = resolveObjectEntries(functions.expr, functions.ctx, 0);
+    if (!patterns) return;
+    for (const pattern of patterns.values()) {
+      const fn = resolveObjectEntries(pattern.expr, pattern.ctx, 0);
+      const install = fn && fn.get('installCommand');
+      if (!install) continue;
+      for (const command of vercelCommandValues(install.expr, install.ctx.constants, 0, install.ctx)) {
+        add(command, `${prefix} functions installCommand`, root);
+      }
+    }
+  };
+  addFrom(entries, name, '');
+  const services = entries.get('services');
+  if (services) {
+    const byName = resolveObjectEntries(services.expr, services.ctx, 0);
+    if (byName) {
+      for (const [serviceName, serviceExpr] of byName) {
+        const service = resolveObjectEntries(serviceExpr.expr, serviceExpr.ctx, 0);
+        if (!service) continue;
+        const rootValue = service.get('root');
+        const root = rootValue
+          ? vercelCommandValues(rootValue.expr, rootValue.ctx.constants, 0, rootValue.ctx)[0] || ''
+          : '';
+        addFrom(service, `${name} services.${serviceName}`,
+          root && !path.isAbsolute(root) ? root : '');
       }
     }
   }
-  const functions = objectSpanForKey(body, 'functions', 0);
-  if (functions) {
-    const inner = body.slice(functions.start, functions.end + 1);
-    for (const expr of configKeyExpressions(inner, 'installCommand', 2)) {
-      for (const command of vercelCommandValues(expr, constants)) {
-        add(command, `${name} functions installCommand`);
-      }
-    }
+  return out;
+}
+
+function vercelConfigServices(text, fileName, dir) {
+  const out = [];
+  const entries = vercelConfigObject(text, dir);
+  if (!entries) return out;
+  const name = fileName || 'vercel.ts';
+  const services = entries.get('services');
+  if (!services) return out;
+  const byName = resolveObjectEntries(services.expr, services.ctx, 0);
+  if (!byName) return out;
+  const stringValue = (holder, key) => {
+    const value = holder && holder.get(key);
+    if (!value) return '';
+    return vercelCommandValues(value.expr, value.ctx.constants, 0, value.ctx)[0] || '';
+  };
+  for (const [serviceName, serviceExpr] of byName) {
+    const service = resolveObjectEntries(serviceExpr.expr, serviceExpr.ctx, 0);
+    if (!service) continue;
+    const entrypoint = stringValue(service, 'entrypoint').trim();
+    if (!entrypoint) continue;
+    const root = stringValue(service, 'root').trim();
+    out.push({
+      name: serviceName,
+      root: root && !path.isAbsolute(root) ? root : '',
+      entrypoint,
+      source: `${name} services.${serviceName}`,
+    });
   }
   return out;
 }
@@ -7280,17 +7724,40 @@ function discover(root, opts) {
       for (const p of actionEntries(absRoot, dir, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitHub Actions action entry point');
       }
-    } else if (base === 'vercel.json') {
-      // Vercel command entries (batch 100): files a vercel.json
-      // build/dev/install/ignore command executes are entry
-      // points — Vercel runs them by path and nothing imports
-      // them. Commands resolve from the vercel.json directory
-      // (the project root). See vercelCommands.
-      for (const cmd of vercelCommands(readText(f))) {
+    } else if (base === 'vercel.json' || base === 'vercel.toml'
+      || /^vercel\.(?:ts|mts|js|mjs|cjs)$/.test(base)) {
+      // Vercel command entries (batch 100 json, batch 102
+      // config-as-code, batch 110 toml + Services + composed
+      // config objects): files a build/dev/install/ignore
+      // command executes are entry points — Vercel runs them by
+      // path and nothing imports them. Top-level commands
+      // resolve from the config directory (the project root); a
+      // service's commands resolve from its root, and its
+      // entrypoint registers as an exact file so the entry
+      // symbol grades with it. See vercelCommands /
+      // vercelTomlCommands / vercelConfigCommands.
+      const text = readText(f);
+      const commands = base === 'vercel.json' ? vercelCommands(text)
+        : base === 'vercel.toml' ? vercelTomlCommands(text)
+          : vercelConfigCommands(text, base, dir);
+      for (const cmd of commands) {
         const out = new Set();
-        shellScriptEntries(dir, dir, cmd.command, out);
+        shellScriptEntries(dir, cmd.root ? path.resolve(dir, cmd.root) : dir, cmd.command, out);
         for (const p of out) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, `Vercel command (${cmd.source})`);
+        }
+      }
+      const services = base === 'vercel.json' ? vercelJsonServices(text)
+        : base === 'vercel.toml' ? vercelTomlServices(text)
+          : vercelConfigServices(text, base, dir);
+      for (const service of services) {
+        const file = resolveVercelEntrypoint(dir, service);
+        if (file && !configEntryFiles.some((e) => e.file === file)) {
+          configEntryFiles.push({
+            kind: 'function-handler',
+            file,
+            reason: `Vercel service entrypoint (${service.source}.entrypoint = "${service.entrypoint}")`,
+          });
         }
       }
     } else if (/^Procfile(?:\.(?:dev|local|test|windows|staging|production))?$/.test(base)) {
@@ -7344,17 +7811,6 @@ function discover(root, opts) {
         shellScriptEntries(dir, dir, cmd.command, out);
         for (const p of out) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, `Deno task command (${cmd.source})`);
-        }
-      }
-    } else if (/^vercel\.(?:ts|mts|js|mjs|cjs)$/.test(base)) {
-      // Vercel config-as-code entries (batch 102): the exported
-      // config's command keys execute files by path, exactly like
-      // vercel.json. See vercelConfigCommands.
-      for (const cmd of vercelConfigCommands(readText(f), base)) {
-        const out = new Set();
-        shellScriptEntries(dir, dir, cmd.command, out);
-        for (const p of out) {
-          if (!pkgEntries.has(p)) pkgEntries.set(p, `Vercel command (${cmd.source})`);
         }
       }
     } else if (/^(?:Dockerfile|Containerfile)(?:\..+)?$/.test(base) || /\.(?:dockerfile|containerfile)$/i.test(base)) {
@@ -7739,4 +8195,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries };
