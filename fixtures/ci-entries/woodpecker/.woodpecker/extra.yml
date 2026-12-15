@@ -1,0 +1,5 @@
+steps:
+  - name: extra
+    image: node:20
+    commands:
+      - node dir-tool.js

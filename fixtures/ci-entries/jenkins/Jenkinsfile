@@ -1,0 +1,24 @@
+pipeline {
+  agent any
+  environment { TOOL = 'node env-tool.js' }
+  stages {
+    stage('Build') {
+      steps {
+        sh 'node plain-tool.js'
+        sh(script: 'node named-tool.js', returnStdout: true)
+        sh '''
+          node block-tool.js
+          echo node echo-tool.js
+        '''
+        dir('sub') {
+          sh 'node sub-tool.js'
+        }
+        bat "node bat-tool.js"
+        powershell 'node ps-tool.js'
+        echo 'node echo-tool.js'
+        // sh 'node comment-tool.js'
+        script { def cmd = 'node var-tool.js' }
+      }
+    }
+  }
+}

@@ -180,7 +180,7 @@ function walk(dir, out, includeFixtures, respectGitignore, inheritedRules) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci')) continue;
+      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker')) continue;
       if (!includeFixtures && FIXTURE_DIRS.has(e.name)) continue;
       if (respectGitignore && isIgnoredByGitignore(full, true, rules)) continue;
       walk(full, out, includeFixtures, respectGitignore, rules);
@@ -3715,6 +3715,271 @@ function appveyorEntries(root, text) {
   return out;
 }
 
+// Jenkins / Buildkite / Drone / Woodpecker command entries
+// (batch 108): the last unread CI family. Measured first (probe at
+// hidden_files/jenkins-buildkite-drone-measure-2026-12-15/, each
+// package scanned as its own root): 134 findings, 66 SAFE, 28 of
+// them live files — the Jenkins sh/bat/powershell scripts and
+// their utils, the Buildkite command/group scripts, the Drone
+// pipeline/service scripts (both documents of a multi-pipeline
+// file) and the Woodpecker map-form and directory-form scripts.
+// A --fix would delete live CI scripts. The walk did not even
+// descend into .buildkite / .woodpecker.
+//
+// Jenkins (Jenkinsfile / Jenkinsfile.*, anywhere — a job's script
+// path can point at any of them; commands resolve from the scan
+// root, the workspace a checkout puts them in, not from the
+// Jenkinsfile's directory): a Groovy token scan, so a filename in
+// an echo step, an environment value, a variable assignment or a
+// comment registers nothing. Only the shell steps execute —
+// sh / bat / powershell / pwsh, as a bare string, a parenthesised
+// string or a script: named argument, single, double or triple
+// quoted — and dir('sub') { ... } / ws('sub') { ... } move the
+// working directory for the steps inside the block (nested dirs
+// compose; an absolute or interpolated dir is skipped, not
+// guessed, and a bare `node sub-tool.js` inside dir('sub') keeps
+// the sub copy, never the same-named root file). A command built
+// from a variable (sh cmd) has no static value and registers
+// nothing. Recorded limits: slashy Groovy strings, a shared
+// library's vars/ steps and load-ed Groovy files are not read.
+//
+// Buildkite (.buildkite/pipeline.yml|yaml|json, repo root only —
+// the default upload path): steps' command / commands values
+// (scalar, block or list), group steps nested inside; label, env
+// and plugin settings register nothing, wait/block/trigger steps
+// run no local command. A dynamically uploaded pipeline file
+// other than pipeline.* is not read — the upload command names
+// it, and only its generator script registers through the shell
+// scan.
+//
+// Drone (.drone.yml|yaml, repo root only) and Woodpecker
+// (.woodpecker.yml|yaml or .woodpecker/*.yml|yaml, repo root
+// only): each YAML document is a pipeline; Drone documents count
+// only with kind: pipeline (a kind: secret document's data runs
+// nothing), Woodpecker has no kind header. Steps (a list, or
+// Woodpecker's older map form) and services run their commands /
+// command lists from the clone root; settings and environment
+// values register nothing.
+function jenkinsTokens(text) {
+  const tokens = [];
+  const src = String(text || '');
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+    } else if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end === -1 ? src.length : end + 2;
+    } else if (ch === "'" || ch === '"') {
+      const triple = src.startsWith(ch.repeat(3), i);
+      const quote = triple ? ch.repeat(3) : ch;
+      let j = i + quote.length;
+      let value = '';
+      let interpolation = 0;
+      while (j < src.length) {
+        if (interpolation > 0) {
+          if (src[j] === '{') interpolation++;
+          else if (src[j] === '}') interpolation--;
+          value += src[j];
+          j++;
+          continue;
+        }
+        if (src[j] === '\\' && j + 1 < src.length) {
+          const next = src[j + 1];
+          value += next === 'n' ? '\n' : next === 't' ? '\t' : next;
+          j += 2;
+          continue;
+        }
+        if (ch === '"' && src[j] === '$' && src[j + 1] === '{') {
+          interpolation = 1;
+          value += '${';
+          j += 2;
+          continue;
+        }
+        if (src.startsWith(quote, j)) break;
+        if (!triple && src[j] === '\n') break;
+        value += src[j];
+        j++;
+      }
+      tokens.push({ type: 'string', value });
+      i = j + quote.length;
+    } else if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[A-Za-z0-9_$]/.test(src[j])) j++;
+      tokens.push({ type: 'ident', value: src.slice(i, j) });
+      i = j;
+    } else if ('{}():,.'.includes(ch)) {
+      tokens.push({ type: ch, value: ch });
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return tokens;
+}
+
+function jenkinsEntries(root, text) {
+  const out = new Set();
+  const tokens = jenkinsTokens(text);
+  // Stack of { depth, cwd }: a dir/ws block's cwd applies while
+  // the brace depth is at or below the depth its block opened at.
+  const dirStack = [];
+  let depth = 0;
+  const cwd = () => (dirStack.length ? dirStack[dirStack.length - 1].cwd : root);
+
+  // The string argument of a step call starting after the step
+  // name: a bare string, a parenthesised string, or a script:
+  // (dir/ws: path:) named argument in either form. Returns
+  // { value, next } with next past the argument list, or null
+  // when the argument is not a static string.
+  function stepArgument(start, namedKey) {
+    let i = start;
+    const parenthesised = tokens[i] && tokens[i].type === '(';
+    if (parenthesised) i++;
+    let value = null;
+    let parenDepth = parenthesised ? 1 : 0;
+    for (; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.type === '(') parenDepth++;
+      else if (token.type === ')') {
+        parenDepth--;
+        if (parenDepth <= 0) { i++; break; }
+      } else if ((token.type === '{' || token.type === '}') && parenDepth === 0) break;
+      else if (token.type === 'string' && value === null
+        && (i === start || (parenthesised && i === start + 1))) {
+        value = token.value;
+      } else if (token.type === 'ident' && token.value === namedKey
+        && tokens[i + 1] && tokens[i + 1].type === ':'
+        && tokens[i + 2] && tokens[i + 2].type === 'string') {
+        value = tokens[i + 2].value;
+      }
+      if (!parenthesised && token.type === 'ident' && i > start
+        && !(tokens[i + 1] && tokens[i + 1].type === ':')) break;
+    }
+    return value === null ? null : { value, next: i };
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === '{') { depth++; continue; }
+    if (token.type === '}') {
+      depth--;
+      while (dirStack.length && dirStack[dirStack.length - 1].depth > depth) {
+        dirStack.pop();
+      }
+      continue;
+    }
+    if (token.type !== 'ident') continue;
+    // A method call on an object (foo.sh) is not the pipeline step.
+    if (i > 0 && tokens[i - 1].type === '.') continue;
+    if (token.value === 'dir' || token.value === 'ws') {
+      const arg = stepArgument(i + 1, 'path');
+      // Only a dir/ws with a closure block moves the directory.
+      let j = arg ? arg.next : i + 1;
+      if (tokens[j] && tokens[j].type === '{') {
+        let nextCwd = null;
+        const base = cwd();
+        if (arg && base) {
+          if (!arg.value) nextCwd = root;
+          else if (!arg.value.includes('$') && !path.isAbsolute(arg.value)) {
+            nextCwd = path.resolve(base, arg.value);
+          }
+        }
+        depth++;
+        dirStack.push({ depth, cwd: nextCwd });
+        i = j;
+      }
+      continue;
+    }
+    if (['sh', 'bat', 'powershell', 'pwsh'].includes(token.value)) {
+      const arg = stepArgument(i + 1, 'script');
+      if (arg && cwd()) {
+        const script = token.value === 'sh'
+          ? arg.value : arg.value.replace(/\\/g, '/');
+        shellScriptEntries(root, cwd(), script, out);
+        i = arg.next - 1;
+      }
+    }
+  }
+  return out;
+}
+
+function buildkiteEntries(root, text, fileName) {
+  const out = new Set();
+  function visitSteps(steps) {
+    if (!Array.isArray(steps)) return;
+    for (const step of steps) {
+      if (!step || typeof step !== 'object') continue;
+      for (const key of ['command', 'commands']) {
+        const value = step[key];
+        const commands = Array.isArray(value) ? value : [value];
+        for (const command of commands) {
+          if (typeof command === 'string') ciShell(root, root, command, out);
+        }
+      }
+      visitSteps(step.steps);
+    }
+  }
+  if (/\.json$/i.test(fileName || '')) {
+    let doc = null;
+    try { doc = JSON.parse(String(text || '')); } catch (_) { doc = null; }
+    if (doc) visitSteps(doc.steps);
+    return out;
+  }
+  const { root: doc, anchors } = parseComposeYaml(text);
+  const top = yamlEntries(doc, anchors);
+  if (!top) return out;
+  function visitYamlSteps(items) {
+    for (const item of items) {
+      const step = yamlEntries(item, anchors);
+      if (!step) continue;
+      for (const key of ['command', 'commands']) {
+        for (const command of yamlScalars(step.get(key), anchors)) {
+          ciShell(root, root, command, out);
+        }
+      }
+      visitYamlSteps(yamlListItems(step.get('steps'), anchors));
+    }
+  }
+  visitYamlSteps(yamlListItems(top.get('steps'), anchors));
+  return out;
+}
+
+function droneEntries(root, text, requireKind) {
+  const out = new Set();
+  const documents = String(text || '').split(/^---[ \t]*$/m);
+  for (const document of documents) {
+    if (!document.trim()) continue;
+    const { root: doc, anchors } = parseComposeYaml(document);
+    const top = yamlEntries(doc, anchors);
+    if (!top) continue;
+    if (requireKind
+      && composeScalar(top.get('kind'), anchors) !== 'pipeline') continue;
+    function visitStep(node) {
+      const step = yamlEntries(node, anchors);
+      if (!step) return;
+      for (const key of ['commands', 'command']) {
+        for (const command of yamlScalars(step.get(key), anchors)) {
+          ciShell(root, root, command, out);
+        }
+      }
+    }
+    for (const section of ['steps', 'services']) {
+      const resolved = composeResolve(top.get(section), anchors);
+      if (!resolved) continue;
+      if (resolved.type === 'list') {
+        for (const item of resolved.items) visitStep(item);
+      } else if (resolved.type === 'map') {
+        // Woodpecker's older map form: step names as keys.
+        const named = yamlEntries(top.get(section), anchors);
+        if (named) for (const item of named.values()) visitStep(item);
+      }
+    }
+  }
+  return out;
+}
+
 // Function-handler config entries (batch 107): a deployed
 // function's handler file is loaded by the platform by name, never
 // imported — Serverless Framework `functions.<name>.handler`, AWS
@@ -6408,6 +6673,39 @@ function discover(root, opts) {
       for (const p of appveyorEntries(absRoot, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'AppVeyor lifecycle command');
       }
+    } else if (/^Jenkinsfile(?:\..+)?$/.test(base)) {
+      // Jenkins entries (batch 108): files an sh / bat /
+      // powershell / pwsh step executes are entry points. The
+      // Jenkinsfile may sit anywhere (a job's script path can
+      // point at it); commands resolve from the scan root, the
+      // workspace, with dir() blocks moving the directory. See
+      // jenkinsEntries.
+      for (const p of jenkinsEntries(absRoot, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Jenkins pipeline shell step');
+      }
+    } else if (/^\.buildkite\/pipeline\.(?:ya?ml|json)$/.test(toPosix(path.relative(absRoot, f)))) {
+      // Buildkite entries (batch 108): files a step command
+      // executes are entry points. Only the repo-root
+      // .buildkite/pipeline.* counts — the default upload path.
+      // See buildkiteEntries.
+      for (const p of buildkiteEntries(absRoot, readText(f), base)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Buildkite step command');
+      }
+    } else if (/^\.drone\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // Drone entries (batch 108): files a pipeline step or
+      // service command executes are entry points; only
+      // kind: pipeline documents count. See droneEntries.
+      for (const p of droneEntries(absRoot, readText(f), true)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Drone pipeline step command');
+      }
+    } else if (/^\.woodpecker\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))
+      || /^\.woodpecker\/[^/]+\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
+      // Woodpecker entries (batch 108): the Drone fork's config,
+      // as a single file or a directory of workflow files, with
+      // no kind header. See droneEntries.
+      for (const p of droneEntries(absRoot, readText(f), false)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'Woodpecker pipeline step command');
+      }
     } else if (/^action\.ya?ml$/.test(base)) {
       // GitHub Actions action entries (batch 97): files an
       // action.yml executes — composite run steps, a JavaScript
@@ -6845,4 +7143,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries };

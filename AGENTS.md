@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (1959 findings,
-54 SAFE / 1570 REVIEW / 335 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2027 findings,
+54 SAFE / 1638 REVIEW / 335 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -550,6 +550,30 @@ SAFE. A JS/TS serverless config registers itself only when it
 declares a handler, so adapter templates named serverless.js stay
 ordinary code. The web analyzer reads none of these configs (pinned
 in test/web-batch15.test.js, not ported).
+Batch 108: the ci-entries fixture gains jenkins/ (sh plain +
+script: named + triple-quoted block, dir('sub') with a same-named
+root control, bat, powershell, echo/environment/comment/variable
+controls), buildkite/ (.buildkite/pipeline.yml command, commands
+list, block command, group steps, label/env/plugin controls),
+drone/ (multi-document .drone.yml — two kind: pipeline documents
+plus a kind: secret control, service commands, settings/
+environment controls) and woodpecker/ (.woodpecker.yml map-form
+steps plus a .woodpecker/extra.yml directory-form workflow)
+packages; per package, each scanned as its own root: jenkins 27
+findings (10 SAFE / 17 REVIEW), buildkite 24 (10 / 14), drone 23
+(10 / 13), woodpecker 18 (8 / 10). In the whole-repo scan it
+adds +68 REVIEW with SAFE unchanged at 54 (the root-anchored
+configs register nothing there and the Jenkinsfile's commands
+resolve from the repo root, where its scripts do not sit; the
+standalone SAFEs read REVIEW through the test file's string
+mentions). The sharp proofs are the CI-executed scripts and the
+utils only they import (no file finding per package; 28 live
+files graded SAFE before this batch) and the echo/environment/
+comment/variable/label/plugin/settings/secret-document controls
+staying SAFE. The walk now descends into `.buildkite` and
+`.woodpecker` beside `.github` / `.circleci`. The web analyzer
+reads none of these configs (pinned in test/web-batch15.test.js,
+not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

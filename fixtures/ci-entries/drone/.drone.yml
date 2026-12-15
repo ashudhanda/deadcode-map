@@ -1,0 +1,33 @@
+kind: pipeline
+type: docker
+name: default
+steps:
+  - name: test
+    image: node:20
+    environment:
+      TOOL: node env-tool.js
+    commands:
+      - node plain-tool.js
+      - echo node echo-tool.js
+  - name: publish
+    image: plugins/docker
+    settings:
+      script: node settings-tool.js
+services:
+  - name: db
+    image: node:20
+    commands:
+      - node service-tool.js
+---
+kind: pipeline
+type: docker
+name: second
+steps:
+  - name: second
+    image: node:20
+    commands:
+      - node second-tool.js
+---
+kind: secret
+name: x
+data: node secret-tool.js

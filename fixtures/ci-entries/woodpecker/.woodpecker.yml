@@ -1,0 +1,8 @@
+steps:
+  build:
+    image: node:20
+    environment:
+      TOOL: node env-tool.js
+    commands:
+      - node plain-tool.js
+      - echo node echo-tool.js

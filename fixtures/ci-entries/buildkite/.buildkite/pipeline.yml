@@ -1,0 +1,19 @@
+env:
+  TOOL: node env-tool.js
+steps:
+  - label: "node label-tool.js"
+    command: node plain-tool.js
+  - commands:
+      - node list-tool.js
+      - echo node echo-tool.js
+  - command: |
+      node block-tool.js
+  - group: "Group"
+    steps:
+      - command: node group-tool.js
+  - wait
+  - block: "Release"
+  - label: "Plugin"
+    plugins:
+      - some/plugin#v1:
+          script: node plugin-tool.js

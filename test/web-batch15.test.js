@@ -1828,10 +1828,11 @@ test('batch100/101/102/103/104/105 gap (web): command-file entries are CLI-only'
   }
 });
 
-test('batch106 gap (web): other-CI entries are CLI-only', () => {
-  // Batch 106 is CLI-only: the web analyzer reads no CircleCI,
-  // Azure Pipelines, Bitbucket Pipelines, Travis or AppVeyor
-  // config, so on fixtures/ci-entries/ the live CI scripts read
+test('batch106+108 gap (web): other-CI entries are CLI-only', () => {
+  // Batches 106+108 are CLI-only: the web analyzer reads no
+  // CircleCI, Azure Pipelines, Bitbucket Pipelines, Travis,
+  // AppVeyor, Jenkins, Buildkite, Drone or Woodpecker config, so
+  // on fixtures/ci-entries/ the live CI scripts read
   // file REVIEW there (the string net). In the CLI whole-fixture
   // scan only the Azure scripts register (azure-pipelines.yml
   // counts anywhere); the other four configs are root-anchored,
@@ -1841,12 +1842,14 @@ test('batch106 gap (web): other-CI entries are CLI-only', () => {
   // (1 Dec 2026).
   const web = webFindings('ci-entries');
   const cli = cliFindings('ci-entries');
-  assert.equal(web.length, 122, 'web: exactly 122 findings');
-  assert.equal(cli.length, 161, 'CLI: 161 findings');
+  assert.equal(web.length, 221, 'web: exactly 221 findings');
+  assert.equal(cli.length, 295, 'CLI: 295 findings');
   for (const file of [
     'circle/plain-tool.js', 'azure/plain-tool.js',
     'bitbucket/plain-tool.js', 'travis/plain-tool.js',
-    'appveyor/plain-tool.js',
+    'appveyor/plain-tool.js', 'jenkins/plain-tool.js',
+    'buildkite/plain-tool.js', 'drone/plain-tool.js',
+    'woodpecker/plain-tool.js',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'),
       `web: ${file} file REVIEW (no CI reader)`);
@@ -1856,6 +1859,8 @@ test('batch106 gap (web): other-CI entries are CLI-only', () => {
   for (const file of [
     'circle/plain-tool.js', 'bitbucket/plain-tool.js',
     'travis/plain-tool.js', 'appveyor/plain-tool.js',
+    'jenkins/plain-tool.js', 'buildkite/plain-tool.js',
+    'drone/plain-tool.js', 'woodpecker/plain-tool.js',
   ]) {
     assert.ok(cli.find((f) => f.file === file && f.category === 'file' && f.grade === 'SAFE'),
       `CLI: ${file} file SAFE in whole-fixture scan (root-anchored config)`);
