@@ -46,6 +46,7 @@ const {
   serverlessHandlerValues, samHandlerEntries,
   azureFunctionEntries, firebaseConfigEntries,
   terraformHandlerEntries, cdkFunctionEntries,
+  sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries,
 } = require('../src/discover');
 
 const ROOT = path.join(__dirname, '..');
@@ -136,9 +137,41 @@ const PACKAGES = {
     live: [],
     controls: ['lambda/ghost.js', 'plaindead.js'],
   },
+  // Batch 111: SST + Pulumi handler configs.
+  sst: {
+    total: 22, grades: { SAFE: 1, REVIEW: 9, KEEP: 12 },
+    live: ['src/api.ts', 'src/apiutil.ts', 'functions/pyapi.py',
+      'src/worker.ts', 'src/worker2.ts', 'subscriber.ts',
+      'src/nightly.ts', 'src/legacy.ts', 'src/get.ts', 'src/post.ts',
+      'src/extra.ts', 'infra/extra.ts'],
+    controls: [],
+  },
+  pulumi: {
+    total: 12, grades: { SAFE: 7, REVIEW: 4, KEEP: 1 },
+    live: ['lambda/index.js', 'lambda/helper.js', 'lambda/worker.js',
+      'pyfunc/app.py'],
+    controls: ['lambda/commentctrl.js', 'lambda/envctrl.js',
+      'lambda/plainctrl.js', 'lambda/plaindead.js', 'lambda/s3ctrl.js'],
+  },
+  'pulumi-py': {
+    total: 8, grades: { REVIEW: 7, KEEP: 1 },
+    live: ['function/handler.py', 'function/helper.py'],
+    controls: [],
+  },
+  'pulumi-yaml': {
+    total: 4, grades: { SAFE: 3, KEEP: 1 },
+    live: ['function/handler.py', 'lambda/index.js'],
+    controls: ['lambda/plainctrl.js', 'lambda/plaindead.js',
+      'lambda/s3ctrl.js'],
+  },
+  'sst-pulumi-plain': {
+    total: 9, grades: { SAFE: 9 },
+    live: [],
+    controls: ['src/ghost.ts', 'src/ghost2.ts', 'src/plaindead.ts'],
+  },
 };
 
-test('function-entries: handler files are entries, controls stay SAFE (batches 107+109)', () => {
+test('function-entries: handler files are entries, controls stay SAFE (batches 107+109+111)', () => {
   for (const [pkg, expected] of Object.entries(PACKAGES)) {
     const { findings } = scan(path.join(FIXTURE, pkg));
     assert.equal(findings.length, expected.total,
@@ -164,6 +197,20 @@ test('function-entries: handler files are entries, controls stay SAFE (batches 1
   const plain = scan(path.join(FIXTURE, 'plain')).findings;
   assert.ok(byFile(plain, 'src/notafunction.js', 'REVIEW'),
     'plain/src/notafunction.js: REVIEW, not registered');
+  // Batch 111 controls named by handler-shaped strings stay
+  // visible (REVIEW via the string net), never registered:
+  // environment / plain-object / commented SST handlers and the
+  // Pulumi Python environment / plain-object handlers.
+  const sst = scan(path.join(FIXTURE, 'sst')).findings;
+  for (const file of ['src/envctrl.ts', 'src/plainctrl.ts', 'src/commentctrl.ts']) {
+    assert.ok(byFile(sst, file, 'REVIEW'),
+      `sst/${file}: REVIEW, not registered`);
+  }
+  const pulumiPy = scan(path.join(FIXTURE, 'pulumi-py')).findings;
+  for (const file of ['function/envctrl.py', 'function/plainctrl.py']) {
+    assert.ok(byFile(pulumiPy, file, 'REVIEW'),
+      `pulumi-py/${file}: REVIEW, not registered`);
+  }
 });
 
 test('function-entries: readers read handler values only (batch 107)', () => {
@@ -244,4 +291,57 @@ test('function-entries: readers read handler values only (batch 107)', () => {
       "new Function('x', { handler: 'ghost.handler', code: Code.fromAsset('lambda') });",
       'stack.ts'),
     [], 'cdk: no CDK import registers nothing');
+
+  // Batch 111 readers: SST components (Function JS+Python, Queue
+  // subscribe string/object/bare, CronV2 function, Cron job,
+  // ApiGatewayV2 route string/object; environment/plain/comment/
+  // ARN controls out; an infra/ file resolves handlers from the
+  // project root) and Pulumi (FileArchive + AssetArchive handlers
+  // in TS and Python, fn::fileArchive in YAML; inline StringAsset,
+  // S3, environment/plain/comment and no-gate controls out).
+  const sstDir = path.join(FIXTURE, 'sst');
+  const sstText = fs.readFileSync(path.join(sstDir, 'sst.config.ts'), 'utf8');
+  assert.deepEqual(
+    sstFunctionEntries(sstDir, sstDir, sstText, 'sst.config.ts')
+      .map((h) => path.relative(sstDir, h.file)).sort(),
+    ['functions/pyapi.py', 'src/api.ts', 'src/get.ts', 'src/legacy.ts',
+      'src/nightly.ts', 'src/post.ts', 'src/worker.ts', 'src/worker2.ts',
+      'subscriber.ts'],
+    'sst: Function/subscribe/Cron/route handlers only');
+  const infraText = fs.readFileSync(path.join(sstDir, 'infra', 'extra.ts'), 'utf8');
+  assert.deepEqual(
+    sstFunctionEntries(path.join(sstDir, 'infra'), sstDir, infraText, 'extra.ts')
+      .map((h) => path.relative(sstDir, h.file)),
+    ['src/extra.ts'], 'sst: infra file handler resolves from project root');
+  assert.deepEqual(
+    sstFunctionEntries(sstDir, sstDir,
+      'const x = { handler: "src/api.handler" };', 'plain.ts'),
+    [], 'sst: no sst.aws/$config gate registers nothing');
+
+  const pulumiDir = path.join(FIXTURE, 'pulumi');
+  const pulumiText = fs.readFileSync(path.join(pulumiDir, 'index.ts'), 'utf8');
+  assert.deepEqual(
+    pulumiFunctionEntries(pulumiDir, pulumiDir, pulumiText, 'index.ts')
+      .map((h) => path.relative(pulumiDir, h.file)).sort(),
+    ['lambda/index.js', 'lambda/worker.js', 'pyfunc/app.py'],
+    'pulumi: FileArchive/AssetArchive handlers only');
+  const pulumiPyDir = path.join(FIXTURE, 'pulumi-py');
+  const pulumiPyText = fs.readFileSync(path.join(pulumiPyDir, '__main__.py'), 'utf8');
+  assert.deepEqual(
+    pulumiFunctionEntries(pulumiPyDir, pulumiPyDir, pulumiPyText, '__main__.py')
+      .map((h) => path.relative(pulumiPyDir, h.file)),
+    ['function/handler.py'], 'pulumi-py: FileArchive handler only');
+  assert.deepEqual(
+    pulumiFunctionEntries(pulumiDir, pulumiDir,
+      "new aws.lambda.Function('x', { handler: 'worker.handler', code: new pulumi.asset.FileArchive('./lambda') });",
+      'index.ts'),
+    [], 'pulumi: no @pulumi import registers nothing');
+
+  const pulumiYamlDir = path.join(FIXTURE, 'pulumi-yaml');
+  assert.deepEqual(
+    pulumiYamlFunctionEntries(pulumiYamlDir,
+      fs.readFileSync(path.join(pulumiYamlDir, 'Pulumi.yaml'), 'utf8'))
+      .map((h) => path.relative(pulumiYamlDir, h.file)).sort(),
+    ['function/handler.py', 'lambda/index.js'],
+    'pulumi-yaml: fn::fileArchive handlers only, S3/non-Lambda out');
 });

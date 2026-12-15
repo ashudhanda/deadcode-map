@@ -5423,6 +5423,299 @@ function cdkFunctionEntries(dir, root, text, fileName) {
   return out;
 }
 
+
+// SST + Pulumi Lambda handler entries (batch 111): the two IaC
+// surfaces batch 109 left unread. SST names the handler file in
+// sst.config.ts (and the infra/*.ts files it dynamically imports,
+// where `sst` is a global): sst.aws.Function `handler`, a Queue
+// `.subscribe(...)`, a Cron/CronV2 `function`/`job`, and an
+// ApiGatewayV2/WebSocket `.route(...)` — each a handler string
+// (`src/api.handler`, resolved from the project root) or a
+// FunctionArgs object carrying `handler`. Pulumi names it in the
+// program: aws.lambda.Function (JS/TS), aws.lambda_.Function
+// (Python) and `type: aws:lambda:Function` (Pulumi YAML), each
+// pairing `handler` with a local code archive
+// (pulumi.asset.FileArchive, an AssetArchive of FileArchives, or
+// YAML `fn::fileArchive`) — the handler resolves inside that
+// archive, under its AssetArchive key when one is set. Measured
+// first (probe at hidden_files/sst-pulumi-measure-2026-12-15/,
+// each package scanned as its own root): 68 findings, 21 SAFE —
+// every live SST handler file and symbol flagged REVIEW through
+// the string-mention net (an entry file is never supposed to be
+// flagged at all), the Pulumi archive worker graded file SAFE (a
+// --fix deletes a deployed function), and the Python/YAML
+// handlers flagged REVIEW. Only a file carrying the gate is read
+// (sst.aws./$config for SST, a @pulumi import / pulumi_aws for
+// Pulumi), and only inside the construct/call props — a handler
+// string in a plain object, an environment value, a comment, an
+// ARN subscriber, an inline StringAsset function or an S3/image
+// function registers nothing.
+function jsStringConstants(clean) {
+  const constants = new Map();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
+    const value = jsStringLiteralValue(m[2], constants);
+    if (value != null) constants.set(m[1], value);
+  }
+  return constants;
+}
+
+// The props object of a construct call's argument list: the object
+// literal argument, or a same-file variable holding one.
+function constructProps(clean, argsText) {
+  let props = null;
+  for (const arg of splitTopLevelExpr(argsText, [','])) {
+    const trimmed = arg.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      props = cdkPropsMap(trimmed.slice(1, -1), ':');
+    } else if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) {
+      const decl = clean.match(new RegExp(
+        `\\b(?:const|let|var)\\s+${trimmed}\\s*(?::[^=]+)?=\\s*\\{`));
+      if (decl) {
+        const brace = decl.index + decl[0].length - 1;
+        const end = matchingBrace(clean, brace);
+        if (end >= 0) props = cdkPropsMap(clean.slice(brace + 1, end), ':');
+      }
+    }
+  }
+  return props;
+}
+
+function handlerRegister(out, file, construct, handler) {
+  if (file && isCodeFile(file) && fs.existsSync(file)
+    && fs.statSync(file).isFile()
+    && !out.some((e) => e.file === file)) {
+    out.push({ file, construct, handler });
+  }
+}
+
+// A handler string or FunctionArgs object expression -> the
+// handler values it may carry, with the runtime beside them.
+function functionArgHandlers(expr, constants, clean) {
+  const text = String(expr || '').trim();
+  if (!text) return [];
+  if (text.startsWith('{') && text.endsWith('}')) {
+    const props = cdkPropsMap(text.slice(1, -1), ':');
+    const runtime = vercelCommandValues(props.get('runtime') || '', constants)[0] || '';
+    return vercelCommandValues(props.get('handler') || '', constants)
+      .map((handler) => ({ handler, runtime }));
+  }
+  if (/^[A-Za-z_$][\w$]*$/.test(text) && clean) {
+    const props = constructProps(clean, text);
+    if (props && props.has('handler')) {
+      const runtime = vercelCommandValues(props.get('runtime') || '', constants)[0] || '';
+      return vercelCommandValues(props.get('handler') || '', constants)
+        .map((handler) => ({ handler, runtime }));
+    }
+  }
+  return vercelCommandValues(text, constants)
+    .filter((handler) => !handler.startsWith('arn:'))
+    .map((handler) => ({ handler, runtime: '' }));
+}
+
+function sstFunctionEntries(dir, root, text, fileName) {
+  const out = [];
+  if (/\.py$/.test(fileName)) return out;
+  if (!/\bsst\.aws\.|\$config\s*\(/.test(text)) return out;
+  const clean = blankComments(text);
+  const constants = jsStringConstants(clean);
+  const register = (handler, runtime, construct) => {
+    if (!handler || handler.startsWith('arn:')) return;
+    // Handler paths are relative to the project root (where
+    // sst.config.ts sits), not to an infra/ file naming them;
+    // fall back to the naming file's directory.
+    for (const base of [root, dir]) {
+      if (!base) continue;
+      const file = resolveHandlerFile(base, handler, runtime);
+      if (file) { handlerRegister(out, file, construct, handler); return; }
+    }
+  };
+  // sst.aws.Function / Cron / CronV2 construct props.
+  const constructRe = /\bnew\s+sst\.aws\.(Function|CronV2|Cron)\s*\(/g;
+  let m;
+  while ((m = constructRe.exec(clean)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingDelimiter(clean, open, '(', ')');
+    if (close < 0) continue;
+    const props = constructProps(clean, clean.slice(open + 1, close));
+    if (props) {
+      if (m[1] === 'Function') {
+        const runtime = vercelCommandValues(props.get('runtime') || '', constants)[0] || '';
+        for (const handler of vercelCommandValues(props.get('handler') || '', constants)) {
+          register(handler, runtime, 'sst.aws.Function');
+        }
+      } else {
+        for (const key of ['function', 'job']) {
+          for (const h of functionArgHandlers(props.get(key), constants, clean)) {
+            register(h.handler, h.runtime, `sst.aws.${m[1]}`);
+          }
+        }
+      }
+    }
+    constructRe.lastIndex = close + 1;
+  }
+  // Queue/Bucket/Dynamo .subscribe(...) and ApiGateway .route(...):
+  // the handler argument is a string or a FunctionArgs object.
+  // Every argument is checked the same way (the static
+  // Queue.subscribe(queueArn, handler) form puts an ARN or a
+  // variable first, which registers nothing; a route string like
+  // "GET /" resolves to no file).
+  const callRe = /\.(subscribe|route)\s*\(/g;
+  while ((m = callRe.exec(clean)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingDelimiter(clean, open, '(', ')');
+    if (close < 0) continue;
+    for (const arg of splitTopLevelExpr(clean.slice(open + 1, close), [','])) {
+      for (const h of functionArgHandlers(arg, constants, clean)) {
+        register(h.handler, h.runtime, `.${m[1]}()`);
+      }
+    }
+    callRe.lastIndex = close + 1;
+  }
+  return out;
+}
+
+// The local archives a Pulumi `code` expression names, as
+// { prefix, archivePath } pairs: a bare FileArchive sits at the
+// archive root (prefix ''), an AssetArchive entry sits under its
+// key ('.' is the root). An inline StringAsset/FileAsset names no
+// handler file on disk and yields nothing.
+function pulumiCodeArchives(codeExpr, constants) {
+  const text = String(codeExpr || '');
+  const archives = [];
+  const archiveRe = /FileArchive\s*\(\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|[A-Za-z_$][\w$]*)\s*\)/g;
+  let m;
+  while ((m = archiveRe.exec(text)) !== null) {
+    const archivePath = vercelCommandValues(m[1], constants)[0]
+      || (m[1].match(/^'([^']*)'$/) || m[1].match(/^"([^"]*)"$/) || [])[1];
+    if (!archivePath) continue;
+    // An AssetArchive key directly before this entry:
+    // { ".": new pulumi.asset.FileArchive(...) } (JS) or
+    // {".": pulumi.FileArchive(...)} (Python).
+    const before = text.slice(Math.max(0, m.index - 80), m.index);
+    const key = before.match(/(?:^|[{,])\s*(['"])((?:\\.|(?!\1)[^\\])*)\1\s*:\s*(?:new\s+)?[\w$.]*$/);
+    archives.push({ prefix: key ? key[2] : '', archivePath });
+  }
+  return archives;
+}
+
+function pulumiRegisterArchives(out, dir, root, codeExpr, handler, runtime, constants, construct) {
+  for (const { prefix, archivePath } of pulumiCodeArchives(codeExpr, constants)) {
+    let inner = handler;
+    if (prefix && prefix !== '.') {
+      const head = `${prefix.replace(/\/$/, '')}/`;
+      if (!inner.startsWith(head)) continue;
+      inner = inner.slice(head.length);
+    }
+    for (const base of [dir, root]) {
+      if (!base || path.isAbsolute(archivePath)) continue;
+      const archiveDir = path.resolve(base, archivePath);
+      let stat = null;
+      try { stat = fs.statSync(archiveDir); } catch (_) { continue; }
+      if (stat.isFile()) {
+        handlerRegister(out, archiveDir, construct, handler);
+        return;
+      }
+      if (!stat.isDirectory()) continue;
+      const file = resolveHandlerFile(archiveDir, inner, runtime);
+      if (file) { handlerRegister(out, file, construct, handler); return; }
+    }
+  }
+}
+
+function pulumiFunctionEntries(dir, root, text, fileName) {
+  const out = [];
+  const isPython = /\.py$/.test(fileName);
+  if (isPython) {
+    if (!/\bpulumi_aws\b|\bimport\s+pulumi\b|\bfrom\s+pulumi\b/.test(text)) return out;
+    const constants = new Map();
+    for (const m of text.matchAll(/^([A-Za-z_]\w*)\s*=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*$/gm)) {
+      const value = (m[2].match(/^'([^']*)'$/) || m[2].match(/^"([^"]*)"$/) || [])[1];
+      if (value != null) constants.set(m[1], value);
+    }
+    const callRe = /\blambda_?\.Function\s*\(/g;
+    let m;
+    while ((m = callRe.exec(text)) !== null) {
+      const open = m.index + m[0].length - 1;
+      const close = matchingDelimiter(text, open, '(', ')');
+      if (close < 0) continue;
+      const props = cdkPropsMap(text.slice(open + 1, close), '=');
+      const handler = vercelCommandValues(props.get('handler') || '', constants)[0]
+        || ((props.get('handler') || '').trim().match(/^'([^']*)'$/) || [])[1] || '';
+      const runtime = vercelCommandValues(props.get('runtime') || '', constants)[0]
+        || ((props.get('runtime') || '').trim().match(/^'([^']*)'$/) || [])[1] || '';
+      if (handler && props.has('code')) {
+        pulumiRegisterArchives(out, dir, root, props.get('code'),
+          handler, runtime, constants, 'aws.lambda_.Function');
+      }
+      callRe.lastIndex = close + 1;
+    }
+    return out;
+  }
+  if (!/@pulumi\/(?:pulumi|aws)\b/.test(text)) return out;
+  const clean = blankComments(text);
+  const constants = jsStringConstants(clean);
+  const callRe = /\bnew\s+[\w$.]*\.lambda\.Function\s*\(/g;
+  let m;
+  while ((m = callRe.exec(clean)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingDelimiter(clean, open, '(', ')');
+    if (close < 0) continue;
+    const props = constructProps(clean, clean.slice(open + 1, close));
+    if (props && props.has('code')) {
+      const handler = vercelCommandValues(props.get('handler') || '', constants)[0] || '';
+      const runtimeRaw = props.get('runtime') || '';
+      const runtime = vercelCommandValues(runtimeRaw, constants)[0]
+        || (/PYTHON/i.test(runtimeRaw) ? 'python'
+          : (/NODE/i.test(runtimeRaw) ? 'nodejs' : ''));
+      if (handler) {
+        pulumiRegisterArchives(out, dir, root, props.get('code'),
+          handler, runtime, constants, 'aws.lambda.Function');
+      }
+    }
+    callRe.lastIndex = close + 1;
+  }
+  return out;
+}
+
+// Pulumi YAML program (Pulumi.yaml with `runtime: yaml`): each
+// `type: aws:lambda:Function` resource pairs properties.handler
+// with properties.code.fn::fileArchive. A stack config
+// (Pulumi.<stack>.yaml) carries no resources and is not read.
+function pulumiYamlFunctionEntries(dir, text) {
+  const out = [];
+  const parsed = parseComposeYaml(text);
+  const root = yamlNodeToJs(parsed.root, parsed.anchors);
+  if (!root || typeof root !== 'object') return out;
+  const resources = root.resources && typeof root.resources === 'object'
+    ? root.resources : {};
+  for (const resource of Object.values(resources)) {
+    if (!resource || typeof resource !== 'object'
+      || resource.type !== 'aws:lambda:Function') continue;
+    const props = resource.properties && typeof resource.properties === 'object'
+      ? resource.properties : {};
+    const handler = typeof props.handler === 'string' ? props.handler : '';
+    const runtime = typeof props.runtime === 'string' ? props.runtime : '';
+    const code = props.code && typeof props.code === 'object' ? props.code : {};
+    // The compose YAML parser reads the nested fn::fileArchive
+    // key as a scalar continuation of `code:` (its key carries
+    // colons), so accept that shape beside the object shape.
+    const archivePath = typeof code['fn::fileArchive'] === 'string'
+      ? code['fn::fileArchive']
+      : ((typeof props.code === 'string'
+        && props.code.match(/^fn::fileArchive:\s*(\S+)\s*$/)) || [])[1] || '';
+    if (!handler || !archivePath || path.isAbsolute(archivePath)) continue;
+    const archiveDir = path.resolve(dir, archivePath);
+    let stat = null;
+    try { stat = fs.statSync(archiveDir); } catch (_) { continue; }
+    if (stat.isFile()) handlerRegister(out, archiveDir, 'aws:lambda:Function', handler);
+    else if (stat.isDirectory()) {
+      handlerRegister(out, resolveHandlerFile(archiveDir, handler, runtime),
+        'aws:lambda:Function', handler);
+    }
+  }
+  return out;
+}
+
 // Taskfile entries (go-task, taskfile.dev): files a task command
 // executes are entry points. A task is a string command, an array
 // of commands, or an object with cmd/cmds (items are strings,
@@ -7930,10 +8223,26 @@ function discover(root, opts) {
           }
         }
       }
+    } else if (/^Pulumi\.ya?ml$/.test(base)) {
+      // Pulumi YAML Lambda entries (batch 111): an
+      // aws:lambda:Function resource's handler resolves inside
+      // its fn::fileArchive. See pulumiYamlFunctionEntries.
+      for (const h of pulumiYamlFunctionEntries(dir, readText(f))) {
+        if (!configEntryFiles.some((e) => e.file === h.file)) {
+          configEntryFiles.push({
+            kind: 'function-handler',
+            file: h.file,
+            reason: `Pulumi YAML Lambda handler (${base}: handler = "${h.handler}")`,
+          });
+        }
+      }
     } else if (isCodeFile(f)) {
       // AWS CDK Lambda entries (batch 109): only a file importing
       // the CDK is read, and only inside a *Function construct's
-      // props. See cdkFunctionEntries.
+      // props. See cdkFunctionEntries. SST + Pulumi Lambda
+      // entries (batch 111) share the branch: each reader gates
+      // on its own import/global marker. See sstFunctionEntries
+      // and pulumiFunctionEntries.
       const text = readText(f);
       if (/aws-cdk-lib|@aws-cdk\/|\baws_cdk\b/.test(text)) {
         for (const h of cdkFunctionEntries(dir, absRoot, text, base)) {
@@ -7942,6 +8251,28 @@ function discover(root, opts) {
               kind: 'function-handler',
               file: h.file,
               reason: `AWS CDK ${h.construct} handler (${base}${h.handler ? `: handler = "${h.handler}"` : ''})`,
+            });
+          }
+        }
+      }
+      if (/\bsst\.aws\.|\$config\s*\(/.test(text)) {
+        for (const h of sstFunctionEntries(dir, absRoot, text, base)) {
+          if (!configEntryFiles.some((e) => e.file === h.file)) {
+            configEntryFiles.push({
+              kind: 'function-handler',
+              file: h.file,
+              reason: `SST ${h.construct} handler (${base}: handler = "${h.handler}")`,
+            });
+          }
+        }
+      }
+      if (/@pulumi\/(?:pulumi|aws)\b|\bpulumi_aws\b|\bimport\s+pulumi\b/.test(text)) {
+        for (const h of pulumiFunctionEntries(dir, absRoot, text, base)) {
+          if (!configEntryFiles.some((e) => e.file === h.file)) {
+            configEntryFiles.push({
+              kind: 'function-handler',
+              file: h.file,
+              reason: `Pulumi ${h.construct} handler (${base}: handler = "${h.handler}")`,
             });
           }
         }
@@ -8195,4 +8526,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries };

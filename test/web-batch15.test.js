@@ -1871,10 +1871,10 @@ test('batch106+108 gap (web): other-CI entries are CLI-only', () => {
   }
 });
 
-test('batch107+109 gap (web): function-handler entries are CLI-only', () => {
-  // Batches 107+109 are CLI-only: the web analyzer reads no
+test('batch107+109+111 gap (web): function-handler entries are CLI-only', () => {
+  // Batches 107+109+111 are CLI-only: the web analyzer reads no
   // Serverless Framework, SAM, Azure Functions, Firebase,
-  // Terraform or CDK config, so on
+  // Terraform, CDK, SST or Pulumi config, so on
   // fixtures/function-entries/ the live handler files read file
   // SAFE or REVIEW there. In the CLI whole-fixture scan every
   // config counts anywhere (a monorepo service carries its own),
@@ -1882,13 +1882,15 @@ test('batch107+109 gap (web): function-handler entries are CLI-only', () => {
   // Pinned, not ported — web work is deprioritized (1 Dec 2026).
   const web = webFindings('function-entries');
   const cli = cliFindings('function-entries');
-  assert.equal(web.length, 79, 'web: exactly 79 findings');
-  assert.equal(cli.length, 52, 'CLI: 52 findings');
+  assert.equal(web.length, 146, 'web: exactly 146 findings');
+  assert.equal(cli.length, 108, 'CLI: 108 findings');
   for (const file of [
     'serverless/src/hello.js', 'sam/hello/hello.js',
     'serverless-ts/src/hello.ts', 'firebase/check.js',
     'terraform/lambda/hello.js', 'terraform/beside.js',
     'cdk/lambda/hello.js', 'cdk/src/api.ts',
+    'sst/src/api.ts', 'pulumi/lambda/worker.js',
+    'pulumi-py/function/handler.py', 'pulumi-yaml/function/handler.py',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol
       && (f.grade === 'SAFE' || f.grade === 'REVIEW')),

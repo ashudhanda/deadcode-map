@@ -1,0 +1,33 @@
+name: probe
+runtime: yaml
+resources:
+  fn:
+    type: aws:lambda:Function
+    properties:
+      runtime: python3.12
+      handler: handler.handler
+      role: ${roleArn}
+      code:
+        fn::fileArchive: ./function
+  jsfn:
+    type: aws:lambda:Function
+    properties:
+      runtime: nodejs20.x
+      handler: index.handler
+      role: ${roleArn}
+      code:
+        fn::fileArchive: ./lambda
+  s3fn:
+    type: aws:lambda:Function
+    properties:
+      runtime: nodejs20.x
+      handler: s3ctrl.handler
+      s3Bucket: bucket
+      s3Key: key.zip
+  other:
+    type: aws:s3:Bucket
+    properties:
+      handler: plainctrl.handler
+config:
+  roleArn:
+    type: string

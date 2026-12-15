@@ -614,6 +614,28 @@ order-aware, so an explicit key after a spread overrides it exactly
 as JavaScript evaluates; only objects the exported config reaches
 are read. The web analyzer reads none of these (pinned in
 test/web-batch15.test.js, not ported).
+Batch 111: the function-entries fixture gains sst/ (sst.aws.Function
+JS + Python, Queue subscribe string/object/bare-root, CronV2
+function, Cron job, ApiGatewayV2 route string/object, an infra/
+file naming its own Function, environment/plain-object/comment/ARN
+controls), pulumi/ (aws.lambda.Function FileArchive index + worker,
+AssetArchive Python, inline StringAsset + S3 + environment/plain/
+comment controls), pulumi-py/ (aws.lambda_.Function FileArchive),
+pulumi-yaml/ (aws:lambda:Function fn::fileArchive Python + JS, S3
+and non-Lambda controls) and sst-pulumi-plain/ (handler shapes with
+no gate) packages; per package, each scanned as its own root: sst 22
+findings (1 SAFE / 9 REVIEW / 12 KEEP), pulumi 12 (7/4/1),
+pulumi-py 8 (7 REVIEW / 1 KEEP), pulumi-yaml 4 (3 SAFE / 1 KEEP),
+sst-pulumi-plain 9 SAFE. In the whole-repo scan it adds +42 REVIEW /
++14 KEEP with SAFE unchanged at 54. The sharp proofs are the live
+handler files and symbols (no file finding, symbol KEEP; the Pulumi
+archive worker graded file SAFE and every live SST handler flagged
+REVIEW in the probe before this batch) and the controls staying
+SAFE/REVIEW unregistered. SST reads only sst.aws./$config files and
+resolves handlers from the project root; Pulumi reads only
+@pulumi/pulumi_aws files (Pulumi.yaml for the YAML program) and
+resolves the handler inside its FileArchive. The web analyzer reads
+none of these (pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2
