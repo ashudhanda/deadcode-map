@@ -137,9 +137,11 @@ const PACKAGES = {
     live: [],
     controls: ['lambda/ghost.js', 'plaindead.js'],
   },
-  // Batch 111: SST + Pulumi handler configs.
+  // Batch 111: SST + Pulumi handler configs. Batch 112: the infra
+  // export (`extra.extra` in sst.config.ts) is member-read, so the
+  // one SAFE is gone.
   sst: {
-    total: 22, grades: { SAFE: 1, REVIEW: 9, KEEP: 12 },
+    total: 21, grades: { REVIEW: 9, KEEP: 12 },
     live: ['src/api.ts', 'src/apiutil.ts', 'functions/pyapi.py',
       'src/worker.ts', 'src/worker2.ts', 'subscriber.ts',
       'src/nightly.ts', 'src/legacy.ts', 'src/get.ts', 'src/post.ts',

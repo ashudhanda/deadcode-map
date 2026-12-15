@@ -1010,10 +1010,30 @@ test('dynamic-import-destructure (known web gap): the web grades live dynamic-im
       assert.equal(bySymbol(cli, file, symbol, 'SAFE').grade, 'SAFE', `CLI: ${symbol} in ${file} SAFE`);
     }
   }
+  // Batch 112 member reads widen the same gap: the web credits none
+  // of the new live member-read exports either (10 more live SAFE;
+  // the computed pair stays REVIEW via the string net and the
+  // require() read is credited), and its object-key over-keep hides
+  // controlVal. CLI credits all 12 and surfaces controlVal SAFE.
+  for (const [file, symbol] of [
+    ['src/mod-member-same.js', 'extra'], ['src/mod-member-bare.js', 'bareVal'],
+    ['src/mod-member-optional.js', 'optVal'], ['src/mod-member-assign.js', 'assignVal'],
+    ['src/mod-member-direct.js', 'directVal'], ['src/mod-member-then.js', 'thenVal'],
+    ['src/mod-member-then.js', 'thenDestructured'], ['src/mod-member-promise.js', 'promiseVal'],
+    ['src/mod-member-default.js', 'defMemberFn'], ['src/mod-member-promise-all.js', 'promiseAllVal'],
+  ]) {
+    assert.equal(bySymbol(web, file, symbol, 'SAFE').grade, 'SAFE', `web: ${symbol} still SAFE`);
+    assert.equal(bySymbol(cli, file, symbol), undefined, `CLI: ${symbol} has no finding`);
+  }
+  assert.equal(bySymbol(web, 'src/mod-member-control.js', 'controlVal'), undefined,
+    'web: object-key control over-kept');
+  assert.equal(bySymbol(cli, 'src/mod-member-control.js', 'controlVal', 'SAFE').grade, 'SAFE',
+    'CLI: object-key control SAFE');
   // The web's SAFE set on this fixture is exactly the 8 live exports
-  // above plus the 8 planted dead ones — no other false SAFE.
+  // above plus the 8 planted dead ones, plus batch 112's 10 live
+  // member reads and 12 planted dead — no other false SAFE.
   const safe = web.filter((x) => x.grade === 'SAFE');
-  assert.equal(safe.length, 16, `expected 16 web SAFE findings, got ${safe.length}`);
+  assert.equal(safe.length, 38, `expected 38 web SAFE findings, got ${safe.length}`);
   // The web-only REVIEW file findings on the three dynamically
   // imported modules (the CLI has no file finding for any of them).
   for (const file of ['src/mod-direct.js', 'src/mod-ns.js', 'src/mod-member.js']) {

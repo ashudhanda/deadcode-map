@@ -1883,7 +1883,9 @@ test('batch107+109+111 gap (web): function-handler entries are CLI-only', () => 
   const web = webFindings('function-entries');
   const cli = cliFindings('function-entries');
   assert.equal(web.length, 146, 'web: exactly 146 findings');
-  assert.equal(cli.length, 108, 'CLI: 108 findings');
+  // Batch 112: the SST infra export is member-read (`extra.extra`),
+  // so the CLI whole-fixture count drops 108 -> 107.
+  assert.equal(cli.length, 107, 'CLI: 107 findings');
   for (const file of [
     'serverless/src/hello.js', 'sam/hello/hello.js',
     'serverless-ts/src/hello.ts', 'firebase/check.js',

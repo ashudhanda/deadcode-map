@@ -8,6 +8,8 @@
  *   exports     [{ name, local, kind, range }]
  *   definitions [{ name, kind, exported, range, startLine, endLine, isDefault }]
  *   references  Set<string>  — identifier / member / JSX names used in the file
+ *   memberRefs  string[] — names read through a member (`obj.foo`,
+ *               `obj['foo']`, destructuring keys, `ns.Type`)
  *   calls       [{ name, line }] — callee names (identifier or member property)
  *   dynamic     boolean — dynamic import() / require(variable) / lazy loading
  *   strings     string[] — string literal contents (for the string-reference pass)
@@ -519,6 +521,7 @@ function parseJsTs(filePath, src, ext) {
     result.strings = errorStrings;
     result.topLevelUses = [];
     result.bareReferences = [];
+    result.memberRefs = [];
     return result;
   }
 
@@ -1023,6 +1026,25 @@ function parseJsTs(filePath, src, ext) {
   // the file also called a same-named method. Serialised as a sorted
   // array, like topLevelUses, so the parse cache round-trips it.
   const bareReferences = new Set();
+  // Member reads, recorded explicitly (batch 112): `obj.foo`,
+  // `obj['foo']`, a destructuring key (`const { foo } = obj`,
+  // `({ foo: bar }) => ...`) and a qualified type (`ns.Foo`) each
+  // read the member `foo` off some object. The graph credits an
+  // export of an imported module when the importer member-reads its
+  // name (the require()/dynamic-import namespace channel). It used
+  // to infer member reads as `references - bareReferences`, which
+  // loses the read whenever the same name is ALSO used bare in the
+  // importer (`const extra = await import('./infra/extra');
+  // extra.extra`, or a local `readVal` beside `ns.readVal`) — only
+  // member CALLS had a rescue, so a live non-call member read
+  // graded SAFE. The inference also over-kept: an object-literal
+  // key (`{ controlVal: 1 }`) is a property_identifier reference
+  // with no bare use, so it read as a member access it never was.
+  // An explicit set fixes both directions. Object-literal keys,
+  // method/field declarations and `exports.NAME =` names are NOT
+  // member reads and stay out. Serialised sorted, like
+  // bareReferences, so the parse cache round-trips it.
+  const memberRefs = new Set();
   const addRef = (name, node, startIndex) => {
     if (!name) return;
     result.references.add(name);
@@ -1189,6 +1211,37 @@ function parseJsTs(filePath, src, ext) {
       // on the left of an `exports.NAME = ...` assignment is an export
       // name, not a use either (isExportsAssignmentName above).
       if (!isPropertyDefinitionSite(node) && !isExportsAssignmentName(node)) addRef(text(node, src), node);
+      // Member reads (see memberRefs above): the property of a member
+      // expression (`ns.foo`, `ns?.foo`, `<ns.Widget />`, a decorator
+      // `@ns.foo`) or the key of a destructuring pair
+      // (`const { foo: bar } = obj` reads obj.foo). An object-literal
+      // pair key is neither — it writes a key, it reads nothing.
+      const p = node.parent;
+      if (p && !isExportsAssignmentName(node)
+        && ((p.type === 'member_expression' && sameNode(childByField(p, 'property'), node))
+          || (p.type === 'pair_pattern' && sameNode(childByField(p, 'key'), node)))) {
+        memberRefs.add(text(node, src));
+      }
+    } else if (node.type === 'shorthand_property_identifier_pattern') {
+      // `const { foo } = obj` / `import('./x').then(({ foo }) => ...)`
+      // reads obj.foo; the binding itself is a definition, not a
+      // reference to a same-named local, so only memberRefs records it.
+      memberRefs.add(text(node, src));
+    } else if (node.type === 'subscript_expression') {
+      // `ns['foo']` / ns[`foo`] read the same member as `ns.foo`. A
+      // computed key (`ns[key]`, ns[`x${y}`]) names no static member.
+      const index = childByField(node, 'index');
+      if (index && (index.type === 'string' || index.type === 'template_string')) {
+        const raw = text(index, src);
+        if (!raw.includes('${')) {
+          const name = raw.replace(/^['"`]|['"`]$/g, '');
+          if (name) memberRefs.add(name);
+        }
+      }
+    } else if (node.type === 'nested_type_identifier') {
+      // `type T = ns.Foo` reads the type member Foo off the namespace.
+      const right = childByField(node, 'right') || node.namedChild(node.namedChildCount - 1);
+      if (right) memberRefs.add(text(right, src));
     } else if (node.type === 'jsx_identifier' || node.type === 'jsx_namespace_name') {
       addBareRef(text(node, src), node);
     } else if (node.type === 'comment') {
@@ -1390,6 +1443,7 @@ function parseJsTs(filePath, src, ext) {
   for (const d of result.definitions) d.uses = [...(usesByDef.get(d) || [])].sort();
   result.topLevelUses = [...topLevelUses].sort();
   result.bareReferences = [...bareReferences].sort();
+  result.memberRefs = [...memberRefs].sort();
 
   // JSX-pragma imports count as uses when the file contains JSX (see
   // the decision block above): the transform calls the pragma factory

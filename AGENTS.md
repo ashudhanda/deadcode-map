@@ -623,8 +623,9 @@ AssetArchive Python, inline StringAsset + S3 + environment/plain/
 comment controls), pulumi-py/ (aws.lambda_.Function FileArchive),
 pulumi-yaml/ (aws:lambda:Function fn::fileArchive Python + JS, S3
 and non-Lambda controls) and sst-pulumi-plain/ (handler shapes with
-no gate) packages; per package, each scanned as its own root: sst 22
-findings (1 SAFE / 9 REVIEW / 12 KEEP), pulumi 12 (7/4/1),
+no gate) packages; per package, each scanned as its own root: sst 21
+findings (9 REVIEW / 12 KEEP; batch 112 removed the one SAFE, the
+infra export), pulumi 12 (7/4/1),
 pulumi-py 8 (7 REVIEW / 1 KEEP), pulumi-yaml 4 (3 SAFE / 1 KEEP),
 sst-pulumi-plain 9 SAFE. In the whole-repo scan it adds +42 REVIEW /
 +14 KEEP with SAFE unchanged at 54. The sharp proofs are the live
@@ -636,6 +637,29 @@ resolves handlers from the project root; Pulumi reads only
 @pulumi/pulumi_aws files (Pulumi.yaml for the YAML program) and
 resolves the handler inside its FileArchive. The web analyzer reads
 none of these (pinned in test/web-batch15.test.js, not ported).
+Batch 112: JS/TS member reads are recorded explicitly
+(`memberRefs` in src/parse-js.js: member-expression properties,
+subscript string/template keys, destructuring keys, qualified type
+names; Svelte merges them; cache FORMAT_VERSION 16) and the graph's
+member-use channel credits an imported module's export from that
+set, plus `ns.default` to the isDefault definition. The old
+inference (`references - bareReferences`) lost a non-call member
+read whenever the same name was also used bare in the importer
+(`extra.extra`, a local beside `ns.readVal` — live exports graded
+SAFE; probe 25 findings / 23 SAFE -> 14, all controls) and
+over-kept exports named only as object-literal keys. The
+js-dynamic-import-destructure fixture gains the member-read shapes
+(same-name, bare local, optional chain, assignment, direct await,
+.then() member/destructured, promise + Promise.all destructuring,
+computed, require(), ns.default, object-key control): 21 findings,
+all SAFE planted/control. Bench: 9/13 byte-identical; umami +1
+REVIEW, nestjs -8/+15, date-fns -1/+1, sveltekit -5/+9, all
+REVIEW/KEEP, no SAFE change — lost findings are genuine member
+reads (NestJS `testingModule['preloadLazyPackages']()`, Promise.all
+dynamic-import destructuring in repl.ts, `App.Locals` qualified
+types), gained ones were over-kept by object-key/interface-name
+inference. The web analyzer credits none of this (pinned in
+test/web-batch14.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

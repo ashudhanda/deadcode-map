@@ -616,8 +616,51 @@ test('js-dynamic-import-destructure: names destructured from await import() are 
     assert.equal(bySymbol(f, file, 'neverCalled').grade, 'SAFE');
     assert.equal(bySymbol(f, file, 'neverVal').grade, 'SAFE');
   }
+  // Batch 112: non-call member reads of a namespace whose name is
+  // also used bare in the importer (`extra.extra` — the SST infra
+  // shape — a local `bareVal` beside `bareNs.bareVal`, optional
+  // chain, assignment binding, direct `(await import()).directVal`,
+  // .then() member + destructured forms, a promise variable,
+  // computed `ns['compVal']` / ns[`compTpl`], require() member read
+  // and `ns.default`) all graded SAFE: the graph inferred member
+  // reads as references-minus-bare, and only member CALLS had a
+  // rescue. The parser now records memberRefs explicitly.
+  for (const [file, symbol] of [
+    ['src/mod-member-same.js', 'extra'], ['src/mod-member-bare.js', 'bareVal'],
+    ['src/mod-member-optional.js', 'optVal'], ['src/mod-member-assign.js', 'assignVal'],
+    ['src/mod-member-direct.js', 'directVal'], ['src/mod-member-then.js', 'thenVal'],
+    ['src/mod-member-then.js', 'thenDestructured'], ['src/mod-member-promise.js', 'promiseVal'],
+    ['src/mod-member-computed.js', 'compVal'], ['src/mod-member-computed.js', 'compTpl'],
+    ['src/mod-member-req.js', 'reqVal'], ['src/mod-member-default.js', 'defMemberFn'],
+    ['src/mod-member-promise-all.js', 'promiseAllVal'],
+  ]) {
+    assert.equal(bySymbol(f, file, symbol), undefined, `${symbol} in ${file} is member-read and must not be flagged`);
+  }
+  // Precision control: an object-literal key is not a member read,
+  // so controlVal (named only as `{ controlVal: 99 }` in a
+  // side-effect importer) is genuinely dead — the old inference
+  // over-kept it.
+  assert.equal(bySymbol(f, 'src/mod-member-control.js', 'controlVal').grade, 'SAFE');
+  for (const [file, symbol] of [
+    ['src/mod-member-same.js', 'neverSame'], ['src/mod-member-bare.js', 'neverBare'],
+    ['src/mod-member-optional.js', 'neverOpt'], ['src/mod-member-assign.js', 'neverAssign'],
+    ['src/mod-member-direct.js', 'neverDirect'], ['src/mod-member-then.js', 'neverThen'],
+    ['src/mod-member-promise.js', 'neverPromise'], ['src/mod-member-computed.js', 'neverComp'],
+    ['src/mod-member-req.js', 'neverReq'], ['src/mod-member-default.js', 'neverDefault'],
+    ['src/mod-member-control.js', 'neverControl'], ['src/mod-member-promise-all.js', 'neverPromiseAll'],
+  ]) {
+    assert.equal(bySymbol(f, file, symbol).grade, 'SAFE', `${symbol} in ${file} is planted dead`);
+  }
+  // Parser pin: memberRefs holds member reads only — no object keys,
+  // no method/field declaration names, no exports.NAME writes.
+  const { parseJsTs } = require('../src/parse-js');
+  const parsed = parseJsTs('x.js',
+    "const a = ns.foo; const b = ns['bar']; const { qux, ren: r } = obj;"
+    + ' const o = { keyOnly: 1, method() {} }; exports.out = 1;'
+    + ' class C { field = 1; meth() {} }', '.js');
+  assert.deepEqual(parsed.memberRefs, ['bar', 'foo', 'qux', 'ren']);
   const safe = f.filter((x) => x.grade === 'SAFE');
-  assert.equal(safe.length, 8, 'exactly the eight planted dead exports are SAFE');
+  assert.equal(safe.length, 21, 'exactly the planted dead exports plus the object-key control are SAFE');
 });
 
 test('js-jsdoc-link: an import used only in a JSDoc {@link} is live', () => {

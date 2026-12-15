@@ -1366,20 +1366,27 @@ function analyze(root, discovery, opts) {
         // global, or an explicitly imported name (handled by the named
         // branch above). Only a MEMBER access (`x.bar`, `obj.method()`)
         // can reach an export through an imported object. The parsers
-        // separate the two: `bareReferences` holds identifiers used
-        // bare, so `references - bareReferences` is exactly the set of
-        // member-accessed names (Python records the same set in
-        // `attributeRefs`). A parser that records no bareReferences
-        // falls back to every reference counting, as before.
+        // separate the two. JS/TS records member reads explicitly
+        // (`memberRefs`, batch 112): `obj.foo`, `obj['foo']` and
+        // destructuring keys, and nothing else — an object-literal
+        // key is not a read. The old inference (`references -
+        // bareReferences`) lost a member read whenever the same name
+        // was also used bare in the importer (`extra.extra`, a local
+        // `readVal` beside `ns.readVal`), grading a live export
+        // SAFE, and over-kept exports named only as object keys.
+        // Parsers without memberRefs (Python, Java, GJS salvage)
+        // keep the inference; Python also records `attributeRefs`.
         // Rescue for the combined shape (a local of the same name AND
         // a member call of it): a call whose `full` form ends in
         // `.name` is a member call even when the name is also used
         // bare, so it still counts.
         const bare = new Set(Array.isArray(importerInfo.parsed.bareReferences)
           ? importerInfo.parsed.bareReferences : []);
-        const memberNames = new Set(
-          [...(importerInfo.parsed.references || [])].filter((n) => !bare.has(n)),
-        );
+        const memberNames = Array.isArray(importerInfo.parsed.memberRefs)
+          ? new Set(importerInfo.parsed.memberRefs)
+          : new Set(
+            [...(importerInfo.parsed.references || [])].filter((n) => !bare.has(n)),
+          );
         for (const n of importerInfo.parsed.attributeRefs || []) memberNames.add(n);
         const memberCalled = (name) => (importerInfo.parsed.calls || []).some((c) => c.full
           && c.full.endsWith(`.${name}`));
@@ -1393,6 +1400,18 @@ function analyze(root, discovery, opts) {
         // alias map, same as the named-import branch above.
         for (const [exported, local] of exportAliases.get(e.target) || []) {
           if (targetMap.has(local) && isMemberUse(exported)) targetMap.get(local).importedBy.add(f);
+        }
+        // `ns.default` / `const { default: x } = ns` reads the default
+        // export, whose record names the local (`export default
+        // function defFn`), not 'default' — credit the isDefault
+        // definition, same as the named-import branch above.
+        if (isMemberUse('default')) {
+          const targetInfo = files.get(e.target);
+          for (const [name, u] of targetMap) {
+            const def = targetInfo && targetInfo.parsed
+              ? targetInfo.parsed.definitions.find((d) => d.name === name) : null;
+            if (def && def.isDefault) u.importedBy.add(f);
+          }
         }
         // Re-exported modules: an importer that reaches a package
         // through its __init__ (`import typer`, `from typer import

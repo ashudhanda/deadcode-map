@@ -79,11 +79,13 @@ function parseSvelte(file, src) {
     hasErrors: false,
     topLevelUses: [],
     bareReferences: [],
+    memberRefs: [],
     // Marker for the confidence file branch: a component file never
     // gets a file finding of its own (see the header comment).
     isSvelteFile: true,
   };
   const bare = new Set();
+  const member = new Set();
   const topLevel = new Set();
 
   let m;
@@ -123,12 +125,14 @@ function parseSvelte(file, src) {
       });
     }
     for (const b of parsed.bareReferences || []) bare.add(b);
+    for (const m of parsed.memberRefs || []) member.add(m);
     for (const t of parsed.topLevelUses || []) topLevel.add(t);
     if (parsed.dynamic) result.dynamic = true;
     for (const r of parsed.dynamicReasons || []) result.dynamicReasons.push(r);
     if (parsed.hasJsx) result.hasJsx = true;
   }
   result.bareReferences = [...bare].sort();
+  result.memberRefs = [...member].sort();
   result.topLevelUses = [...topLevel].sort();
   return result;
 }

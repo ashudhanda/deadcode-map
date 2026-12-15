@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 15; // v15: JS/TS parses record an explicit type annotation on variable declarators (batch 81) — v14 caches miss typeAnnotation so annotated variables look flaggable; v14: Python parses count augmented-assignment targets as references and record full dotted class bases (batch 81) — v13 caches miss the `+=` read and flag `+=`-used imports unused, and miss fullBases so TestCase imports look unguarded
+const FORMAT_VERSION = 16; // v16: JS/TS parses record memberRefs (batch 112) — v15 caches miss it, so the graph falls back to the references-minus-bare inference that graded live member reads SAFE; v15: JS/TS parses record an explicit type annotation on variable declarators (batch 81) — v14 caches miss typeAnnotation so annotated variables look flaggable; v14: Python parses count augmented-assignment targets as references and record full dotted class bases (batch 81) — v13 caches miss the `+=` read and flag `+=`-used imports unused, and miss fullBases so TestCase imports look unguarded
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 
