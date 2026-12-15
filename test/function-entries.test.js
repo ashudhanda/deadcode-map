@@ -45,6 +45,7 @@ const { scan } = require('../src/index');
 const {
   serverlessHandlerValues, samHandlerEntries,
   azureFunctionEntries, firebaseConfigEntries,
+  terraformHandlerEntries, cdkFunctionEntries,
 } = require('../src/discover');
 
 const ROOT = path.join(__dirname, '..');
@@ -104,9 +105,40 @@ const PACKAGES = {
     live: [],
     controls: ['src/dead.js', 'src/inline.js'],
   },
+  // Batch 109: Terraform + CDK handler configs.
+  terraform: {
+    total: 8, grades: { SAFE: 7, KEEP: 1 },
+    live: ['lambda/hello.js', 'lambda/hello-util.js', 'pyfunc/app.py',
+      'pyfunc/helper.py', 'modfunc/worker.js', 'beside.js', 'varlive.js',
+      'localive.js'],
+    controls: ['commentctrl.js', 'envctrl.js', 'heredocctrl.js',
+      'imagectrl.js', 'localctrl.js', 'plaindead.js', 's3ctrl.js'],
+  },
+  'terraform-json': {
+    total: 1, grades: { SAFE: 1 },
+    live: ['jfunc.js'],
+    controls: ['plaindead.js'],
+  },
+  cdk: {
+    total: 5, grades: { SAFE: 2, KEEP: 2, REVIEW: 1 },
+    live: ['lambda/hello.js', 'lambda/util.js', 'src/api.ts',
+      'src/api-util.ts', 'py/main.py', 'py/helper.py',
+      'propsfn/propslive.js'],
+    controls: ['ctrl.js', 'plaindead.js'],
+  },
+  'cdk-py': {
+    total: 4, grades: { SAFE: 2, KEEP: 2 },
+    live: ['lambda/hello.js', 'py/main.py'],
+    controls: ['ctrl.js', 'plaindead.js'],
+  },
+  'cdk-plain': {
+    total: 4, grades: { SAFE: 3, REVIEW: 1 },
+    live: [],
+    controls: ['lambda/ghost.js', 'plaindead.js'],
+  },
 };
 
-test('function-entries: handler files are entries, controls stay SAFE (batch 107)', () => {
+test('function-entries: handler files are entries, controls stay SAFE (batches 107+109)', () => {
   for (const [pkg, expected] of Object.entries(PACKAGES)) {
     const { findings } = scan(path.join(FIXTURE, pkg));
     assert.equal(findings.length, expected.total,
@@ -174,4 +206,42 @@ test('function-entries: readers read handler values only (batch 107)', () => {
     firebase.entries.map((e) => path.relative(firebaseDir, e.file)),
     ['functions/src/index.ts'],
     'firebase: TS source entry behind a compiled main');
+
+  // Batch 109 readers: Terraform directory-as-unit (variables.tf
+  // default, locals reference, archive source_file/source_dir,
+  // module source_path, beside-the-.tf filename; comment / env /
+  // heredoc / image / S3 / unreferenced-local controls out) and
+  // CDK constructs (fromAsset, NodejsFunction entry,
+  // PythonFunction entry+index, props variable; plain-object
+  // handler control out, no-import file out).
+  const tfDir = path.join(FIXTURE, 'terraform');
+  assert.deepEqual(
+    terraformHandlerEntries(tfDir).map((h) => path.relative(tfDir, h.file)).sort(),
+    ['beside.js', 'lambda/hello.js', 'localive.js', 'modfunc/worker.js',
+      'pyfunc/app.py', 'varlive.js'],
+    'terraform: archive/module/beside/var/local handlers only');
+  const tfJsonDir = path.join(FIXTURE, 'terraform-json');
+  assert.deepEqual(
+    terraformHandlerEntries(tfJsonDir).map((h) => path.relative(tfJsonDir, h.file)),
+    ['jfunc.js'], 'terraform-json: .tf.json handler read');
+
+  const cdkDir = path.join(FIXTURE, 'cdk');
+  const stackText = fs.readFileSync(path.join(cdkDir, 'lib', 'stack.ts'), 'utf8');
+  assert.deepEqual(
+    cdkFunctionEntries(path.join(cdkDir, 'lib'), cdkDir, stackText, 'stack.ts')
+      .map((h) => path.relative(cdkDir, h.file)).sort(),
+    ['lambda/hello.js', 'propsfn/propslive.js', 'py/main.py', 'src/api.ts'],
+    'cdk: Function/NodejsFunction/PythonFunction/props-variable entries');
+  const cdkPyDir = path.join(FIXTURE, 'cdk-py');
+  const pyStackText = fs.readFileSync(path.join(cdkPyDir, 'lib', 'stack.py'), 'utf8');
+  assert.deepEqual(
+    cdkFunctionEntries(path.join(cdkPyDir, 'lib'), cdkPyDir, pyStackText, 'stack.py')
+      .map((h) => path.relative(cdkPyDir, h.file)).sort(),
+    ['lambda/hello.js', 'py/main.py'],
+    'cdk-py: from_asset + PythonFunction entries');
+  assert.deepEqual(
+    cdkFunctionEntries(cdkDir, cdkDir,
+      "new Function('x', { handler: 'ghost.handler', code: Code.fromAsset('lambda') });",
+      'stack.ts'),
+    [], 'cdk: no CDK import registers nothing');
 });

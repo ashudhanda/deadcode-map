@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2027 findings,
-54 SAFE / 1638 REVIEW / 335 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2049 findings,
+54 SAFE / 1656 REVIEW / 339 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -574,6 +574,25 @@ staying SAFE. The walk now descends into `.buildkite` and
 `.woodpecker` beside `.github` / `.circleci`. The web analyzer
 reads none of these configs (pinned in test/web-batch15.test.js,
 not ported).
+Batch 109: the function-entries fixture gains terraform/ (archive
+source_file + source_dir handlers, a lambda-module source_path, a
+beside-the-.tf filename handler, var-default and locals-referenced
+handlers split across main.tf/variables.tf, plus comment / env /
+heredoc / image / S3 / unreferenced-local controls), terraform-json/
+(.tf.json), cdk/ (lambda.Function fromAsset, NodejsFunction entry,
+PythonFunction entry+index, a props-variable construct, plain-object
+handler control), cdk-py/ (aws_cdk from_asset + PythonFunction) and
+cdk-plain/ (CDK-shaped code with no CDK import) packages; per package,
+each scanned as its own root: terraform 8 findings (7 SAFE / 1 KEEP),
+terraform-json 1 SAFE, cdk 5 (2 SAFE / 2 KEEP / 1 REVIEW), cdk-py 4
+(2 SAFE / 2 KEEP), cdk-plain 4 (3 SAFE / 1 REVIEW). In the whole-repo
+scan it adds +22 findings with SAFE unchanged at 54. The sharp proofs
+are the handler files and the utils only they import (no file finding
+per package; 8 live files graded SAFE in the probe before this batch)
+and the controls staying SAFE. A Terraform directory is read as one
+unit; CDK reads only files importing the CDK, only inside a *Function
+construct's props. The web analyzer reads neither (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -1,0 +1,12 @@
+{
+  "resource": {
+    "aws_lambda_function": {
+      "j": {
+        "function_name": "j",
+        "filename": "j.zip",
+        "handler": "jfunc.handler",
+        "runtime": "nodejs20.x"
+      }
+    }
+  }
+}

@@ -4417,6 +4417,568 @@ function firebaseConfigEntries(dir, text) {
   return { commands, entries };
 }
 
+
+// Terraform Lambda handler entries (batch 109): an
+// aws_lambda_function's handler file is zipped and loaded by AWS
+// by name, never imported — the zip comes from a data
+// "archive_file" (source_file / source_dir, linked by
+// filename = data.archive_file.<name>.output_path), from a
+// literal filename beside the .tf files, or from a lambda module's
+// source_path. Measured first (probe at
+// hidden_files/terraform-cdk-measure-2026-12-15/, each package
+// scanned as its own root): 21 findings, 16 SAFE — the archive
+// hello handler and its util, the module worker, the beside-the-.tf
+// handler, the var-default handler and the .tf.json handler graded
+// file SAFE; the Python archive handler only reached REVIEW
+// through the string-mention net. A --fix would delete a deployed
+// function.
+//
+// A Terraform directory is read as one unit (main.tf,
+// variables.tf and lambda.tf split the blocks in real repos):
+// variable defaults and locals resolve handler / filename /
+// source values, ${path.module} and ${path.root} resolve to the
+// directory, and any other interpolation or reference registers
+// nothing. A handler named only in a comment, an environment
+// variable, an unreferenced local or another resource type keeps
+// nothing; an image/S3 function (no local filename) keeps
+// nothing either — its code is not in the checkout.
+function hclBlankComments(text) {
+  const out = String(text || '').split('');
+  const blank = (from, to) => {
+    for (let k = from; k < to && k < out.length; k++) {
+      if (out[k] !== '\n') out[k] = ' ';
+    }
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+      i++;
+    } else if (c === '#' || (c === '/' && text[i + 1] === '/')) {
+      const start = i;
+      while (i < text.length && text[i] !== '\n') i++;
+      blank(start, i);
+    } else if (c === '/' && text[i + 1] === '*') {
+      const start = i;
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i = Math.min(i + 2, text.length);
+      blank(start, i);
+    } else if (c === '<' && text[i + 1] === '<') {
+      // Heredoc: <<[-]MARKER ... MARKER — the body is a string
+      // value (often a policy or user-data script), never blocks.
+      const m = text.slice(i).match(/^<<-?\s*"?([A-Za-z_][\w]*)"?[ \t]*\r?\n/);
+      if (!m) { i++; continue; }
+      const start = i;
+      i += m[0].length;
+      const marker = m[1];
+      while (i < text.length) {
+        const lineEnd = text.indexOf('\n', i);
+        const line = text.slice(i, lineEnd < 0 ? text.length : lineEnd);
+        i = lineEnd < 0 ? text.length : lineEnd + 1;
+        if (line.trim() === marker) break;
+      }
+      blank(start, i);
+    } else {
+      i++;
+    }
+  }
+  return out.join('');
+}
+
+// Index of the delimiter matching the one at `open`, skipping
+// string literals. Returns -1 when it never balances.
+function matchingDelimiter(text, open, openCh, closeCh) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === '`') {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === openCh) {
+      depth++;
+    } else if (c === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// Top-level HCL blocks: [{ type, labels, body }] for
+// `resource "aws_lambda_function" "hello" { ... }` and friends.
+// Only depth-0 blocks are returned; nested blocks stay in the
+// body for hclAttributes to skip.
+function hclBlocks(text) {
+  const clean = hclBlankComments(text);
+  const blocks = [];
+  let i = 0;
+  while (i < clean.length) {
+    const m = clean.slice(i).match(/^([A-Za-z_][\w-]*)/);
+    if (!m) { i++; continue; }
+    const type = m[1];
+    let j = i + m[0].length;
+    const labels = [];
+    for (;;) {
+      const rest = clean.slice(j);
+      const label = rest.match(/^\s+"([^"]*)"/);
+      if (!label) break;
+      labels.push(label[1]);
+      j += label[0].length;
+    }
+    const open = clean.slice(j).match(/^\s*\{/);
+    if (!open) { i = j; continue; }
+    const brace = j + open[0].length - 1;
+    const close = matchingDelimiter(clean, brace, '{', '}');
+    if (close < 0) break;
+    blocks.push({ type, labels, body: clean.slice(brace + 1, close) });
+    i = close + 1;
+  }
+  return blocks;
+}
+
+// Top-level attributes of an HCL block body: name -> raw value
+// text. Nested blocks (environment { ... }) and their attributes
+// are skipped, so an environment variable named HANDLER is never
+// read as the function's handler.
+function hclAttributes(body) {
+  const attrs = {};
+  let i = 0;
+  while (i < body.length) {
+    const m = body.slice(i).match(/^\s*([A-Za-z_][\w-]*)/);
+    if (!m) { i++; continue; }
+    const name = m[1];
+    let j = i + m[0].length;
+    // A label or a brace next means a nested block: skip it whole.
+    const label = body.slice(j).match(/^\s+"[^"]*"/);
+    if (label) j += label[0].length;
+    const brace = body.slice(j).match(/^\s*\{/);
+    if (brace) {
+      const open = j + brace[0].length - 1;
+      const close = matchingDelimiter(body, open, '{', '}');
+      i = close < 0 ? body.length : close + 1;
+      continue;
+    }
+    const eq = body.slice(j).match(/^\s*=(?!=)\s*/);
+    if (!eq) { i = j; continue; }
+    j += eq[0].length;
+    const start = j;
+    let depth = 0;
+    while (j < body.length) {
+      const c = body[j];
+      if (c === '"') {
+        j++;
+        while (j < body.length && body[j] !== '"') {
+          if (body[j] === '\\') j++;
+          j++;
+        }
+      } else if (c === '{' || c === '[' || c === '(') {
+        depth++;
+      } else if (c === '}' || c === ']' || c === ')') {
+        if (depth === 0) break;
+        depth--;
+      } else if (c === '\n' && depth === 0) {
+        break;
+      }
+      j++;
+    }
+    attrs[name] = body.slice(start, j).trim();
+    i = j;
+  }
+  return attrs;
+}
+
+// The static string an HCL value expression names, or null:
+// a quoted string (${path.module} / ${path.root} resolve to the
+// Terraform directory, ${var.x} / ${local.x} to their defaults —
+// any other interpolation is unknowable), or a bare var.x /
+// local.x reference. Lists and maps return null here; callers
+// that accept them use hclListValues.
+function hclStringValue(raw, vars, locals, depth) {
+  if (typeof raw !== 'string' || (depth || 0) > 6) return null;
+  const text = raw.trim();
+  const ref = text.match(/^(var|local)\.([A-Za-z_][\w-]*)$/);
+  if (ref) {
+    const table = ref[1] === 'var' ? vars : locals;
+    return table && ref[2] in table
+      ? hclStringValue(table[ref[2]], vars, locals, (depth || 0) + 1)
+      : null;
+  }
+  const quoted = text.match(/^"((?:\\.|[^"\\])*)"$/);
+  if (!quoted) return null;
+  let ok = true;
+  const value = quoted[1].replace(/\$\{([^}]*)\}/g, (whole, inner) => {
+    const expr = inner.trim();
+    if (expr === 'path.module' || expr === 'path.root') return '.';
+    const innerRef = expr.match(/^(var|local)\.([A-Za-z_][\w-]*)$/);
+    if (innerRef) {
+      const table = innerRef[1] === 'var' ? vars : locals;
+      const resolved = table && innerRef[2] in table
+        ? hclStringValue(table[innerRef[2]], vars, locals, (depth || 0) + 1)
+        : null;
+      if (resolved != null) return resolved;
+    }
+    ok = false;
+    return whole;
+  });
+  return ok ? value : null;
+}
+
+// The static strings an HCL list value names: ["a", "b"] or a
+// list of objects carrying a path ("source_path" in the lambda
+// module accepts both). A bare string is a one-item list.
+function hclListValues(raw, vars, locals) {
+  if (typeof raw !== 'string') return [];
+  const text = raw.trim();
+  if (!text.startsWith('[')) {
+    const single = hclStringValue(text, vars, locals);
+    return single == null ? [] : [single];
+  }
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  const items = [];
+  for (let i = 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === '{' || c === '[' || c === '(') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (c === '}' || c === ']' || c === ')') {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        items.push(text.slice(start, i + 1));
+        start = -1;
+      } else if (depth < 0) {
+        break;
+      }
+    } else if (c === ',' && depth === 0) {
+      // Bare items are collected by the string scan below.
+    }
+  }
+  if (items.length) {
+    for (const item of items) {
+      const attrs = hclAttributes(item.startsWith('{') ? item.slice(1, -1) : item);
+      const value = hclStringValue(attrs.path, vars, locals);
+      if (value != null) out.push(value);
+    }
+    return out;
+  }
+  for (const m of text.matchAll(/"((?:\\.|[^"\\])*)"/g)) {
+    const value = hclStringValue(`"${m[1]}"`, vars, locals);
+    if (value != null) out.push(value);
+  }
+  return out;
+}
+
+function terraformHandlerEntries(dir) {
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_) { return out; }
+  const vars = {};
+  const locals = {};
+  const archives = new Map(); // name -> { sourceFile, sourceDir }
+  const lambdas = []; // { name, attrs, json }
+  const modules = [];
+  const readAttrs = (attrs) => attrs;
+  for (const name of names.sort()) {
+    const file = path.join(dir, name);
+    let stat = null;
+    try { stat = fs.statSync(file); } catch (_) { continue; }
+    if (!stat.isFile()) continue;
+    if (/\.tf$/.test(name)) {
+      let text = '';
+      try { text = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+      for (const block of hclBlocks(text)) {
+        const attrs = hclAttributes(block.body);
+        if (block.type === 'variable' && block.labels[0]
+          && typeof attrs.default === 'string') {
+          vars[block.labels[0]] = attrs.default;
+        } else if (block.type === 'locals') {
+          Object.assign(locals, attrs);
+        } else if (block.type === 'data' && block.labels[0] === 'archive_file'
+          && block.labels[1]) {
+          archives.set(block.labels[1], { attrs });
+        } else if (block.type === 'resource'
+          && block.labels[0] === 'aws_lambda_function') {
+          lambdas.push({ name: block.labels[1] || '', attrs, source: name });
+        } else if (block.type === 'module' && block.labels[0]) {
+          modules.push({ name: block.labels[0], attrs, source: name });
+        }
+      }
+    } else if (/\.tf\.json$/.test(name)) {
+      let root = null;
+      try { root = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { continue; }
+      if (!root || typeof root !== 'object') continue;
+      const jsonAttrs = (obj) => {
+        const attrs = {};
+        if (!obj || typeof obj !== 'object') return attrs;
+        for (const [key, value] of Object.entries(obj)) {
+          if (typeof value === 'string') attrs[key] = `"${value}"`;
+          else if (Array.isArray(value)) {
+            attrs[key] = `[${value.map((v) => (typeof v === 'string'
+              ? `"${v}"`
+              : (v && typeof v === 'object' && typeof v.path === 'string'
+                ? `{ path = "${v.path}" }` : '""'))).join(', ')}]`;
+          }
+        }
+        return attrs;
+      };
+      for (const [varName, def] of Object.entries(root.variable || {})) {
+        if (def && typeof def.default === 'string') {
+          vars[varName] = `"${def.default}"`;
+        }
+      }
+      for (const [localName, value] of Object.entries(root.locals || {})) {
+        if (typeof value === 'string') locals[localName] = `"${value}"`;
+      }
+      const dataArchives = (root.data && root.data.archive_file) || {};
+      for (const [archiveName, def] of Object.entries(dataArchives)) {
+        archives.set(archiveName, { attrs: jsonAttrs(def) });
+      }
+      const resources = (root.resource && root.resource.aws_lambda_function) || {};
+      for (const [lambdaName, def] of Object.entries(resources)) {
+        lambdas.push({ name: lambdaName, attrs: readAttrs(jsonAttrs(def)), source: name });
+      }
+      for (const [moduleName, def] of Object.entries(root.module || {})) {
+        modules.push({ name: moduleName, attrs: jsonAttrs(def), source: name });
+      }
+    }
+  }
+  const register = (file, name, handler, source) => {
+    if (file && !out.some((e) => e.file === file)) {
+      out.push({ file, name, handler, source });
+    }
+  };
+  const resolveIn = (base, handler, runtime, name, source) => {
+    if (!base || path.isAbsolute(base)) return;
+    const baseDir = path.resolve(dir, base);
+    let stat = null;
+    try { stat = fs.statSync(baseDir); } catch (_) { return; }
+    if (stat.isFile()) {
+      if (isCodeFile(baseDir)) register(baseDir, name, handler, source);
+      return;
+    }
+    if (stat.isDirectory()) {
+      register(resolveHandlerFile(baseDir, handler, runtime), name, handler, source);
+    }
+  };
+  for (const lambda of lambdas) {
+    const handler = hclStringValue(lambda.attrs.handler, vars, locals);
+    if (!handler) continue;
+    const runtime = hclStringValue(lambda.attrs.runtime, vars, locals) || '';
+    const filenameRaw = typeof lambda.attrs.filename === 'string'
+      ? lambda.attrs.filename.trim() : '';
+    const archiveRef = filenameRaw.match(
+      /data\.archive_file\.([A-Za-z_][\w-]*)\.output_path/);
+    if (archiveRef) {
+      const archive = archives.get(archiveRef[1]);
+      if (!archive) continue;
+      const sourceFile = hclStringValue(archive.attrs.source_file, vars, locals);
+      const sourceDir = hclStringValue(archive.attrs.source_dir, vars, locals);
+      if (sourceFile) resolveIn(sourceFile, handler, runtime, lambda.name, lambda.source);
+      else if (sourceDir) resolveIn(sourceDir, handler, runtime, lambda.name, lambda.source);
+      continue;
+    }
+    // A literal (or variable-defaulted) zip filename: the handler
+    // source sits beside the .tf files. No filename at all means
+    // an S3 or container-image function — no local code to keep.
+    const filename = hclStringValue(filenameRaw, vars, locals);
+    if (!filename) continue;
+    register(resolveHandlerFile(dir, handler, runtime),
+      lambda.name, handler, lambda.source);
+  }
+  for (const mod of modules) {
+    const handler = hclStringValue(mod.attrs.handler, vars, locals);
+    if (!handler || typeof mod.attrs.source_path !== 'string') continue;
+    const runtime = hclStringValue(mod.attrs.runtime, vars, locals) || '';
+    for (const sourcePath of hclListValues(mod.attrs.source_path, vars, locals)) {
+      resolveIn(sourcePath, handler, runtime, mod.name, mod.source);
+    }
+  }
+  return out;
+}
+
+// AWS CDK Lambda entries (batch 109): a CDK stack names the
+// handler file in code — lambda.Function with handler +
+// Code.fromAsset(dir), NodejsFunction with an entry file, and
+// PythonFunction with an entry directory + index. The same probe
+// measured the CDK shapes: the fromAsset hello handler and its
+// util graded file SAFE, the NodejsFunction entry file and the
+// PythonFunction index only reached REVIEW through the string
+// net. Only a file that imports the CDK (aws-cdk-lib / @aws-cdk /
+// aws_cdk) is read, and only inside a *Function construct's
+// props — a handler-shaped string in a plain object in the same
+// file keeps nothing. path.join(__dirname, ...) resolves from
+// the stack file; a bare string asset/entry resolves from the
+// stack file's directory, then the scan root (CDK resolves it
+// from the working directory, which is the project root).
+function cdkPathValue(expr, constants) {
+  const text = String(expr || '').trim();
+  const literal = vercelCommandValues(text, constants)[0];
+  if (literal != null) return { value: literal, dirnameBased: false };
+  const join = text.match(/^(?:[\w$.]+\.)?(?:join|resolve)\s*\(([\s\S]*)\)$/);
+  if (!join) return null;
+  const args = splitTopLevelExpr(join[1], [',']).map((a) => a.trim());
+  let dirnameBased = false;
+  const parts = [];
+  for (const arg of args) {
+    if (arg === '__dirname'
+      || /^path\.dirname\s*\(\s*__filename\s*\)$/.test(arg)
+      || /^os\.path\.dirname\s*\(\s*__file__\s*\)$/.test(arg)) {
+      dirnameBased = true;
+      continue;
+    }
+    const part = jsStringLiteralValue(arg, constants)
+      || (arg.match(/^'([^']*)'$/) || arg.match(/^"([^"]*)"$/) || [])[1];
+    if (part == null) return null;
+    parts.push(part);
+  }
+  if (!parts.length) return null;
+  return { value: parts.join('/'), dirnameBased };
+}
+
+function cdkResolvePath(dir, root, pathValue) {
+  if (!pathValue || !pathValue.value || path.isAbsolute(pathValue.value)) {
+    return null;
+  }
+  const candidates = [path.resolve(dir, pathValue.value)];
+  if (!pathValue.dirnameBased && root && root !== dir) {
+    candidates.push(path.resolve(root, pathValue.value));
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
+// Top-level `key: value` / `key=value` pairs of a props object or
+// a Python kwargs list, as a Map of key -> raw value text.
+function cdkPropsMap(body, separator) {
+  const props = new Map();
+  for (const part of splitTopLevelExpr(body, [','])) {
+    const m = part.match(new RegExp(
+      `^\\s*['"]?([A-Za-z_$][\\w$]*)['"]?\\s*${separator}\\s*([\\s\\S]+)$`));
+    if (m) props.set(m[1], m[2].trim());
+  }
+  return props;
+}
+
+function cdkRegisterConstruct(out, dir, root, construct, props, constants) {
+  const handler = vercelCommandValues(props.get('handler') || '', constants)[0] || '';
+  const runtimeRaw = props.get('runtime') || '';
+  const runtime = /PYTHON/i.test(runtimeRaw) ? 'python'
+    : (/NODEJS|NODE/i.test(runtimeRaw) ? 'nodejs' : '');
+  const register = (file) => {
+    if (file && isCodeFile(file) && fs.existsSync(file)
+      && fs.statSync(file).isFile()
+      && !out.some((e) => e.file === file)) {
+      out.push({ file, construct, handler });
+    }
+  };
+  if (construct === 'NodejsFunction') {
+    const entry = cdkResolvePath(dir, root, cdkPathValue(props.get('entry'), constants));
+    if (entry) register(entry);
+    return;
+  }
+  if (construct === 'PythonFunction') {
+    const entry = cdkResolvePath(dir, root, cdkPathValue(props.get('entry'), constants));
+    if (!entry) return;
+    let stat = null;
+    try { stat = fs.statSync(entry); } catch (_) { return; }
+    if (stat.isFile()) { register(entry); return; }
+    const index = vercelCommandValues(props.get('index') || '', constants)[0]
+      || 'index.py';
+    register(path.join(entry, index));
+    return;
+  }
+  // lambda.Function: handler + Code.fromAsset(dir).
+  if (!handler) return;
+  const code = props.get('code') || '';
+  const asset = code.match(/from_?[Aa]sset\s*\(([\s\S]*)\)\s*$/);
+  if (!asset) return;
+  const assetArgs = splitTopLevelExpr(asset[1], [',']);
+  const assetDir = cdkResolvePath(dir, root, cdkPathValue(assetArgs[0], constants));
+  if (!assetDir) return;
+  let stat = null;
+  try { stat = fs.statSync(assetDir); } catch (_) { return; }
+  if (stat.isFile()) { register(assetDir); return; }
+  register(resolveHandlerFile(assetDir, handler, runtime));
+}
+
+function cdkFunctionEntries(dir, root, text, fileName) {
+  const out = [];
+  const isPython = /\.py$/.test(fileName);
+  if (isPython) {
+    if (!/\baws_cdk\b/.test(text)) return out;
+  } else if (!/aws-cdk-lib|@aws-cdk\//.test(text)) {
+    return out;
+  }
+  const clean = isPython ? text : blankComments(text);
+  const constants = new Map();
+  if (!isPython) {
+    for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
+      const value = jsStringLiteralValue(m[2], constants);
+      if (value != null) constants.set(m[1], value);
+    }
+  }
+  const callRe = isPython
+    ? /(?<![\w.])([\w.]+)\s*\(/g
+    : /\bnew\s+([\w$.]+)\s*\(/g;
+  let m;
+  while ((m = callRe.exec(clean)) !== null) {
+    const construct = m[1].split('.').pop();
+    if (!['Function', 'NodejsFunction', 'PythonFunction'].includes(construct)) {
+      continue;
+    }
+    const open = m.index + m[0].length - 1;
+    const close = matchingDelimiter(clean, open, '(', ')');
+    if (close < 0) continue;
+    const argsText = clean.slice(open + 1, close);
+    let props = null;
+    if (isPython) {
+      props = cdkPropsMap(argsText, '=');
+    } else {
+      const args = splitTopLevelExpr(argsText, [',']);
+      for (const arg of args) {
+        const trimmed = arg.trim();
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          props = cdkPropsMap(trimmed.slice(1, -1), ':');
+        } else if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) {
+          const decl = clean.match(new RegExp(
+            `\\b(?:const|let|var)\\s+${trimmed}\\s*(?::[^=]+)?=\\s*\\{`));
+          if (decl) {
+            const brace = decl.index + decl[0].length - 1;
+            const end = matchingBrace(clean, brace);
+            if (end >= 0) {
+              props = cdkPropsMap(clean.slice(brace + 1, end), ':');
+            }
+          }
+        }
+      }
+    }
+    if (props && props.size) {
+      cdkRegisterConstruct(out, dir, root, construct, props, constants);
+    }
+    callRe.lastIndex = close + 1;
+  }
+  return out;
+}
+
 // Taskfile entries (go-task, taskfile.dev): files a task command
 // executes are entry points. A task is a string command, an array
 // of commands, or an object with cmd/cmds (items are strings,
@@ -6300,6 +6862,7 @@ function discover(root, opts) {
   // the framework packs (loadFrameworks configEntryFiles) read the
   // same list, so a file and its symbols never split.
   const configEntryFiles = [];
+  const terraformDirsSeen = new Set(); // batch 109: one read per Terraform directory
   // Netlify Server entry (batch 86): registered when a package
   // shows either Netlify signal — a netlify.toml, or the
   // @netlify/server dependency the docs tell you to install for
@@ -6894,6 +7457,39 @@ function discover(root, opts) {
           });
         }
       }
+    } else if (/\.tf(?:\.json)?$/.test(base)) {
+      // Terraform Lambda handler entries (batch 109): a Terraform
+      // directory is read as one unit, so the first .tf file seen
+      // in a directory registers for the whole directory. See
+      // terraformHandlerEntries.
+      if (!terraformDirsSeen.has(dir)) {
+        terraformDirsSeen.add(dir);
+        for (const h of terraformHandlerEntries(dir)) {
+          if (!configEntryFiles.some((e) => e.file === h.file)) {
+            configEntryFiles.push({
+              kind: 'function-handler',
+              file: h.file,
+              reason: `Terraform Lambda handler (${h.source}: ${h.name} handler = "${h.handler}")`,
+            });
+          }
+        }
+      }
+    } else if (isCodeFile(f)) {
+      // AWS CDK Lambda entries (batch 109): only a file importing
+      // the CDK is read, and only inside a *Function construct's
+      // props. See cdkFunctionEntries.
+      const text = readText(f);
+      if (/aws-cdk-lib|@aws-cdk\/|\baws_cdk\b/.test(text)) {
+        for (const h of cdkFunctionEntries(dir, absRoot, text, base)) {
+          if (!configEntryFiles.some((e) => e.file === h.file)) {
+            configEntryFiles.push({
+              kind: 'function-handler',
+              file: h.file,
+              reason: `AWS CDK ${h.construct} handler (${base}${h.handler ? `: handler = "${h.handler}"` : ''})`,
+            });
+          }
+        }
+      }
     } else if (/^mkdocs.*\.ya?ml$/.test(base)) {
       for (const p of configFileEntries(f)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
@@ -7143,4 +7739,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries };
