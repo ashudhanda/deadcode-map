@@ -6489,7 +6489,9 @@ const EMBER_ADDON_TEST_SUPPORT_PATTERN = /(^|\/)addon-test-support\//;
 // file and its symbols never split. Auto-imported
 // composables/utils names are deliberately NOT registered here:
 // Nuxt credits them by name, so an unused candidate must still
-// surface — that is a name-credit mechanism, measured separately.
+// surface — that is a name-credit mechanism (batch 115, in
+// src/graph.js, which has the parsed exports the name map needs;
+// this file only records the packages and their srcDirs).
 const NUXT_DEPS = new Set(['nuxt', 'nuxt-nightly']);
 const NUXT_JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs']);
 const NUXT_SRCDIR_MARKER_DIRS = ['pages', 'components', 'composables', 'middleware', 'plugins', 'layouts', 'utils', 'assets'];
@@ -8554,8 +8556,14 @@ function discover(root, opts) {
     if (parts.length === 1) return true;
     return parts.length === 2 && path.basename(abs, path.extname(abs)) === 'index';
   };
+  // The packages and their resolved srcDirs, for the auto-import
+  // name credit in src/graph.js (batch 115): the name map is built
+  // from parsed exports there, but the package gate and the srcDir
+  // rule live here, next to the entry registration they share.
+  const nuxtPackages = [];
   for (const dir of nuxtDirs) {
     const srcDir = nuxtSrcDir(dir);
+    nuxtPackages.push({ dir, srcDir, serverDir: path.join(dir, 'server') });
     const registerNuxtFile = (abs, label) => {
       if (!NUXT_JS_EXTS.has(path.extname(abs).toLowerCase())) return;
       if (configEntryFiles.some((e) => e.file === abs)) return;
@@ -8727,7 +8735,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages };
 }
 
 const PROJECT_ROOT_MARKERS = [

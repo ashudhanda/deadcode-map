@@ -1904,18 +1904,21 @@ test('batch107+109+111 gap (web): function-handler entries are CLI-only', () => 
 });
 
 test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
-  // Batch 114 is CLI-only: the web analyzer has no Nuxt pack and
-  // no per-package gate, so on fixtures/framework-nuxt-gate/ the
-  // live Nitro server files grade file SAFE there (a false SAFE),
-  // the api entry's imported util cascades to SAFE, and the vue
-  // dependency reports REVIEW. In the other direction the web's
-  // ungated app/ pattern keeps the Nuxt 4 app's planted dead code
-  // KEEP. Pinned, not ported — web work is deprioritized
-  // (1 Dec 2026).
+  // Batches 114-115 are CLI-only: the web analyzer has no Nuxt
+  // pack, no per-package gate and no auto-import name credit, so
+  // on fixtures/framework-nuxt-gate/ the live Nitro server files
+  // grade file SAFE there (a false SAFE), the api entry's
+  // imported util cascades to SAFE, the auto-imported server
+  // util grades SAFE (batch 115 credits it in the CLI), and the
+  // vue dependency reports REVIEW. In the other direction the
+  // web's ungated app/ pattern keeps the Nuxt 4 app's planted
+  // dead code KEEP, and keeps the auto-imported composables for
+  // the wrong reason (the pattern, not a name reference).
+  // Pinned, not ported — web work is deprioritized (1 Dec 2026).
   const web = webFindings('framework-nuxt-gate');
   const cli = cliFindings('framework-nuxt-gate');
-  assert.equal(web.length, 39, 'web: exactly 39 findings');
-  assert.equal(cli.length, 36, 'CLI: 36 findings');
+  assert.equal(web.length, 68, 'web: exactly 68 findings');
+  assert.equal(cli.length, 65, 'CLI: 65 findings');
   for (const file of [
     'nuxt4-app/server/api/hello.ts', 'nuxt4-app/server/api/nested/deep.ts',
     'nuxt4-app/server/middleware/log.ts',
@@ -1943,4 +1946,13 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
     'web: planted dead code under app/ kept by the ungated app/ pattern');
   assert.ok(bySymbol(cli, 'nuxt4-app/app/lib/plain-dead.ts', 'plainDead', 'SAFE'),
     'CLI: the same dead code surfaces SAFE');
+  // Batch 115: auto-import name credit is CLI-only.
+  assert.ok(bySymbol(web, 'nuxt4-app/server/utils/format.ts', 'formatServer', 'SAFE'),
+    'web: the auto-imported server util grades SAFE (no name credit)');
+  assert.equal(bySymbol(cli, 'nuxt4-app/server/utils/format.ts', 'formatServer'), undefined,
+    'CLI: formatServer credited by its bare call in the api entry');
+  assert.ok(bySymbol(web, 'nuxt4-app/app/composables/useCounter.ts', 'useCounter', 'KEEP'),
+    'web: useCounter kept by the ungated app/ pattern, not by its app.vue reference');
+  assert.equal(bySymbol(cli, 'nuxt4-app/app/composables/useCounter.ts', 'useCounter'), undefined,
+    'CLI: useCounter credited by name from app.vue');
 });

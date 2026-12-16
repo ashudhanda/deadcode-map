@@ -21,18 +21,40 @@
  * dependency (keepDependencies): Nuxt consumes it through its
  * runtime and the SFC compiler, so app code never imports it.
  *
+ * Batch 115: auto-import name credit (src/graph.js). Nuxt
+ * registers composables/, utils/ and server/utils/ exports and
+ * components/ files by name, so app/server code uses them with
+ * no import statement. The graph registers each candidate's
+ * exported names (top-level and *​/index files only; a default
+ * export under the camelCase filename; index re-exports against
+ * the defining file; components under their path-prefixed
+ * PascalCase name with duplicate segments removed, `Lazy`
+ * resolving to the same component) and adds an import-shaped
+ * edge from every referrer that bare-references a registered
+ * name — parsed JS/TS in the same package and scope (app names
+ * for app code, server names for server code only; a local
+ * binding or import shadows the auto-import; a member access
+ * earns nothing), and live .vue files (script identifiers,
+ * template expressions and tags; a .vue file is live when Nuxt
+ * loads it by path, or a parsed/live-.vue referrer imports or
+ * tags it). Unreferenced candidates, dead exports in live
+ * files, nested non-index candidates, cross-scope names and
+ * names referenced only by dead files or unrendered components
+ * still surface — the credit is an edge, not an entry
+ * directory, so the dead-file cascade decides.
+ *
  * Measured before gating (research 2026-12-16, probe at
  * hidden_files/nuxt-measure-2026-12-16/): 75 findings, 52 SAFE —
  * 15 live files false-SAFE at file level across a Nuxt 4 and a
  * Nuxt 3 package, 2 import cascades from dead-graded entry
- * files, and the `vue` dependency REVIEW in every Nuxt package.
- * After this batch: 55 findings, 36 SAFE — every false SAFE
- * gone, every control unchanged, the plain package byte-identical.
- * Auto-imported composables/utils names still grade as before
- * (REVIEW through the .vue string net, SAFE from parsed server
- * code): name credit is the next measured step, deliberately not
- * an entry directory, so unused candidates keep surfacing. The
- * web analyzer has no Nuxt pack — the CLI/web divergence on this
+ * files, the `vue` dependency REVIEW in every Nuxt package,
+ * the auto-imported server util SAFE from parsed code, and app
+ * auto-imports REVIEW through the .vue string net. After batch
+ * 114: 55 findings, 36 SAFE. After batch 115: 45 findings,
+ * 34 SAFE — `formatServer`, `useCounter`, `formatPrice`,
+ * `slugify` and `useRoot` credited with no finding, every
+ * control unchanged, the plain package byte-identical. The web
+ * analyzer has no Nuxt pack — the CLI/web divergence on this
  * fixture is pinned in test/web-batch15.test.js, not ported.
  *
  * The fixture `fixtures/framework-nuxt-gate/` holds a Nuxt 4 app
@@ -42,8 +64,10 @@
  * root: the Nuxt apps' framework files must have no file finding
  * and their symbols must be KEEP; nested non-index middleware /
  * plugin / module files, dead code and every plain-app file must
- * surface as SAFE; the auto-imported server util still surfaces
- * SAFE (step 2 owns it).
+ * surface as SAFE; auto-imported names referenced from live
+ * code must have no finding, while unused candidates, shadowed
+ * and cross-scope names, member-only names and names referenced
+ * only by dead files or unrendered components must surface.
  */
 
 const test = require('node:test');
@@ -76,6 +100,12 @@ function key(f) {
 function keysOf(result) {
   return new Set(result.findings.map(key));
 }
+
+const NUXT_PKG = JSON.stringify({
+  name: 'nuxt-app', private: true, type: 'module',
+  scripts: { dev: 'nuxt dev' },
+  dependencies: { nuxt: '^4.0.0', vue: '^3.5.0' },
+});
 
 // --- Unit: packApplies + keepDependencies for nuxt.json ---------------
 
@@ -112,17 +142,50 @@ const EXPECTED_SAFE = new Set([
   'SAFE|file|nuxt4-app/modules/nested/deep.ts|',
   'SAFE|file|nuxt4-app/server/lib/dead.ts|',
   'SAFE|function|nuxt4-app/server/lib/dead.ts|serverDead',
-  // Auto-import name credit is step 2: the server util called
-  // without an import still surfaces (the measured gap this
-  // batch deliberately leaves for the name-credit mechanism).
-  'SAFE|file|nuxt4-app/server/utils/format.ts|',
-  'SAFE|function|nuxt4-app/server/utils/format.ts|formatServer',
   'SAFE|function|nuxt4-app/server/utils/format.ts|deadServerUtil',
-  // The plain package: same shapes, no Nuxt signal.
+  // Batch 115 controls: unused auto-import candidates surface.
+  'SAFE|file|nuxt4-app/app/composables/useUnused.ts|',
+  'SAFE|function|nuxt4-app/app/composables/useUnused.ts|useUnused',
+  'SAFE|file|nuxt4-app/app/utils/unused-util.ts|',
+  'SAFE|function|nuxt4-app/app/utils/unused-util.ts|unusedUtil',
+  'SAFE|file|nuxt4-app/server/utils/unused-server.ts|',
+  'SAFE|function|nuxt4-app/server/utils/unused-server.ts|unusedServer',
+  // A JS component nobody renders surfaces.
+  'SAFE|file|nuxt4-app/app/components/UnusedBadge.ts|',
+  'SAFE|function|nuxt4-app/app/components/UnusedBadge.ts|UnusedBadge',
+  // Referenced only by a dead file: the cascade surfaces both.
+  'SAFE|file|nuxt4-app/app/lib/dead-referrer.ts|',
+  'SAFE|function|nuxt4-app/app/lib/dead-referrer.ts|deadReferrer',
+  'SAFE|file|nuxt4-app/app/utils/dead-ref.ts|',
+  'SAFE|function|nuxt4-app/app/utils/dead-ref.ts|deadRefUtil',
+  // A local binding shadows the auto-import: utils/shout is not
+  // credited by the same-named local in local-shout.ts.
+  'SAFE|file|nuxt4-app/app/lib/local-shout.ts|',
+  'SAFE|function|nuxt4-app/app/lib/local-shout.ts|localShout',
+  'SAFE|function|nuxt4-app/app/lib/local-shout.ts|shout',
+  'SAFE|file|nuxt4-app/app/utils/shout.ts|',
+  'SAFE|function|nuxt4-app/app/utils/shout.ts|shout',
+  // Cross-scope names earn no credit in either direction.
+  'SAFE|file|nuxt4-app/app/lib/cross-scope.ts|',
+  'SAFE|function|nuxt4-app/app/lib/cross-scope.ts|crossScope',
+  'SAFE|file|nuxt4-app/server/utils/server-only.ts|',
+  'SAFE|function|nuxt4-app/server/utils/server-only.ts|serverOnlyUtil',
+  'SAFE|file|nuxt4-app/app/utils/app-only.ts|',
+  'SAFE|function|nuxt4-app/app/utils/app-only.ts|appOnlyUtil',
+  // A member access is not a bare reference.
+  'SAFE|file|nuxt4-app/server/utils/member-only.ts|',
+  'SAFE|function|nuxt4-app/server/utils/member-only.ts|memberOnly',
+  // The plain package: same shapes, no Nuxt signal. The bare
+  // useThing() call in lib/use-thing-user.ts earns no credit
+  // without the gate.
   'SAFE|file|plain-app/components/global/g.ts|',
   'SAFE|function|plain-app/components/global/g.ts|globalThing',
+  'SAFE|file|plain-app/composables/useThing.ts|',
+  'SAFE|function|plain-app/composables/useThing.ts|useThing',
   'SAFE|file|plain-app/lib/plain-dead.ts|',
   'SAFE|function|plain-app/lib/plain-dead.ts|plainDead',
+  'SAFE|file|plain-app/lib/use-thing-user.ts|',
+  'SAFE|function|plain-app/lib/use-thing-user.ts|useThingUser',
   'SAFE|file|plain-app/plugins/p.ts|',
   'SAFE|function|plain-app/plugins/p.ts|plugin',
   'SAFE|file|plain-app/router.options.ts|',
@@ -131,10 +194,17 @@ const EXPECTED_SAFE = new Set([
 ]);
 
 const EXPECTED_REVIEW = new Set([
-  // Called only from a .vue page: the raw-text string net demotes
-  // it to REVIEW until auto-import name credit lands (step 2).
-  'REVIEW|file|nuxt4-app/app/composables/useCounter.ts|',
-  'REVIEW|function|nuxt4-app/app/composables/useCounter.ts|useCounter',
+  // Batch 115 no-credit proofs that read REVIEW through the .vue
+  // raw-text string net: credit would remove the finding
+  // entirely, so REVIEW here proves the name was NOT credited.
+  // A nested non-index composable is never registered, even
+  // when app.vue calls it.
+  'REVIEW|file|nuxt4-app/app/composables/nested/useNested.ts|',
+  'REVIEW|function|nuxt4-app/app/composables/nested/useNested.ts|useNested',
+  // Used only inside DeadWidget.vue, which nothing renders: the
+  // component is not a live referrer.
+  'REVIEW|file|nuxt4-app/app/utils/dead-widget-util.ts|',
+  'REVIEW|function|nuxt4-app/app/utils/dead-widget-util.ts|deadWidgetUtil',
   // The nested module's setup method is named by the live
   // modules' setup methods through the string net; its file is
   // SAFE (above), which is the sharp proof.
@@ -162,14 +232,35 @@ const EXPECTED_KEEP = new Set([
   'KEEP|method|nuxt4-app/server/tasks/db/seed.ts|run',
 ]);
 
-test('batch114: the nuxt gate fixture grades exactly (36 findings)', () => {
+test('batch115: the nuxt gate fixture grades exactly (65 findings)', () => {
   const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate'), {});
   const keys = keysOf(result);
-  assert.equal(result.findings.length, 36,
-    `exactly 36 findings, got: ${JSON.stringify([...keys].sort())}`);
+  assert.equal(result.findings.length, 65,
+    `exactly 65 findings, got: ${JSON.stringify([...keys].sort())}`);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('SAFE|'))), EXPECTED_SAFE);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('REVIEW|'))), EXPECTED_REVIEW);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('KEEP|'))), EXPECTED_KEEP);
+});
+
+test('batch115: auto-imported names referenced from live code have no finding', () => {
+  const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate'), {});
+  const credited = {
+    'nuxt4-app/app/composables/useCounter.ts': 'useCounter', // called from app.vue script
+    'nuxt4-app/app/composables/nested/use-flag.ts': 'useFlag', // live only through the composables/index.ts re-export
+    'nuxt4-app/app/composables/use-theme/index.ts': 'useTheme', // */index candidate, called from app.vue
+    'nuxt4-app/app/utils/format-price.ts': 'formatPrice', // default export, used in a template expression
+    'nuxt4-app/app/utils/slugify.ts': 'slugify', // used only inside MyButton.vue, tagged <my-button> in app.vue
+    'nuxt4-app/app/utils/base-card-label.ts': 'baseCardLabel', // used only inside base/BaseCard.vue, tagged <LazyBaseCard>
+    'nuxt4-app/app/components/StatBadge.ts': 'StatBadge', // JS component credited by its template tag
+    'nuxt4-app/server/utils/format.ts': 'formatServer', // called from parsed server code
+    'nuxt3-app/composables/useRoot.ts': 'useRoot', // root-layout srcDir, called from app.vue
+  };
+  for (const [file, symbol] of Object.entries(credited)) {
+    assert.equal(result.findings.some((f) => f.file === file && f.category === 'file'), false,
+      `${file} must have no file finding`);
+    assert.equal(result.findings.some((f) => f.file === file && f.symbol === symbol), false,
+      `${symbol} in ${file} must be credited (no symbol finding)`);
+  }
 });
 
 test('batch114: framework files have no file finding in any Nuxt package', () => {
@@ -220,6 +311,8 @@ test('batch114: scanned alone, the plain package surfaces every shape SAFE and r
     'SAFE|function|modules/mod/index.ts|mod',
     'SAFE|file|server/api/hello.ts|',
     'SAFE|function|server/api/hello.ts|handler',
+    'SAFE|file|composables/useThing.ts|',
+    'SAFE|function|composables/useThing.ts|useThing',
     'REVIEW|dependency|package.json|vue',
   ]) {
     assert.ok(keys.has(k), `plain-app alone: ${k} present`);
@@ -233,6 +326,8 @@ test('batch114: scanned alone, the Nuxt 4 package credits vue and keeps its entr
   const keys = keysOf(result);
   assert.ok(keys.has('KEEP|function|app/middleware/auth.ts|deadMiddlewareHelper'));
   assert.ok(keys.has('SAFE|file|app/middleware/nested/deep.ts|'));
+  assert.equal(keys.has('SAFE|function|server/utils/format.ts|formatServer'), false,
+    'batch 115: the auto-imported server util is credited when scanned alone too');
 });
 
 test('batch114: a config-only Nuxt package (no nuxt dependency) still gates and credits vue', () => {
@@ -277,4 +372,103 @@ test('batch114: a Nuxt 4 app/ with srcDir markers moves the gate under app/', ()
     'a root middleware/ directory is not scanned when srcDir is app/');
   assert.ok(keys.has('SAFE|file|server/api/hello.py|'),
     'Nitro loads only JS/TS from server/ — a .py file there still surfaces');
+});
+
+// --- Batch 115: auto-import name credit shapes ----------------------------
+
+test('batch115: a composable calling another composable credits it (parsed to parsed)', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'app/app.vue': '<script setup lang="ts">\nconst a = useA()\n</script>\n<template><div>{{ a }}</div></template>\n',
+    'app/composables/useA.ts': 'export function useA() { return useB() }\n',
+    'app/composables/useB.ts': 'export function useB() { return 1 }\n\nexport function deadB() { return 2 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal(keys.has('SAFE|function|app/composables/useB.ts|useB'), false,
+    'useB is credited through useA, itself credited from app.vue');
+  assert.equal(keys.has('SAFE|file|app/composables/useB.ts|'), false);
+  assert.ok(keys.has('SAFE|function|app/composables/useB.ts|deadB'),
+    'the dead export in the credited file still surfaces');
+});
+
+test('batch115: a default export registers under the camelCase filename, not its local name', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'app/app.vue': '<script setup lang="ts">\nconst p = formatPrice(5)\nconst q = internalName(5)\n</script>\n<template><div>{{ p }} {{ q }}</div></template>\n',
+    'app/utils/format-price.ts': 'export default function internalName(value: number) { return String(value) }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal([...keys].some((k) => k.includes('format-price')), false,
+    'formatPrice (the filename name) credits the default export; the local name is not a second registration');
+});
+
+test('batch115: an import of the same name shadows the auto-import', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'app/pages/index.vue': '<script setup lang="ts">\nimport { slugify } from \'../lib/slugify-impl\'\nconst s = slugify(\'x\')\n</script>\n<template><div>{{ s }}</div></template>\n',
+    'app/lib/slugify-impl.ts': 'export function slugify(t: string) { return t }\n',
+    'app/utils/slugify.ts': 'export function slugify(t: string) { return t.toLowerCase() }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  // REVIEW, not no finding: the .vue raw-text string net names
+  // slugify, but name credit would remove the finding entirely —
+  // so REVIEW is the proof the shadowed candidate earned none.
+  assert.ok(keys.has('REVIEW|function|app/utils/slugify.ts|slugify'),
+    'the page imports its own slugify, so the auto-import candidate earns no credit');
+  assert.equal(keys.has('SAFE|function|app/lib/slugify-impl.ts|slugify'), false,
+    'the explicitly imported implementation is not dead (path mention in the page; a real .vue import edge is step 3)');
+});
+
+test('batch115: a component imported explicitly by alias lends its references', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'app/pages/index.vue': '<script setup lang="ts">\nimport Panel from \'~/components/Panel.vue\'\n</script>\n<template><Panel /></template>\n',
+    'app/components/Panel.vue': '<script setup lang="ts">\nconst label = panelLabel()\n</script>\n<template><section>{{ label }}</section></template>\n',
+    'app/utils/panel-label.ts': 'export function panelLabel() { return \'panel\' }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal([...keys].some((k) => k.includes('panel-label')), false,
+    'Panel.vue is live through the explicit alias import, so its auto-import reference credits panelLabel');
+});
+
+test('batch115: component names dedupe path segments and skip grouping directories', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'app/app.vue': '<template><div><BaseCard /><FormInput /><GroupedWidget /></div></template>\n',
+    'app/components/base/BaseCard.vue': '<script setup lang="ts">\nconst a = cardLabel()\n</script>\n<template><div>{{ a }}</div></template>\n',
+    'app/components/form/FormInput.vue': '<script setup lang="ts">\nconst b = inputLabel()\n</script>\n<template><div>{{ b }}</div></template>\n',
+    'app/components/(group)/GroupedWidget.vue': '<script setup lang="ts">\nconst c = widgetLabel()\n</script>\n<template><div>{{ c }}</div></template>\n',
+    'app/utils/card-label.ts': 'export function cardLabel() { return 1 }\n',
+    'app/utils/input-label.ts': 'export function inputLabel() { return 1 }\n',
+    'app/utils/widget-label.ts': 'export function widgetLabel() { return 1 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  for (const util of ['card-label', 'input-label', 'widget-label']) {
+    assert.equal([...keys].some((k) => k.includes(util)), false,
+      `${util} credited: its component is live under the deduplicated/grouped name`);
+  }
+});
+
+test('batch115: a same-named method does not shadow the auto-import', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'app/middleware/auth.ts': 'import { callIt } from \'../lib/holder\'\nexport default defineNuxtRouteMiddleware(() => callIt())\n',
+    'app/composables/useThing.ts': 'export function useThing() { return 1 }\n',
+    'app/lib/holder.ts': 'export class Holder { useThing() { return 2 } }\nexport function callIt() { return useThing() }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal(keys.has('SAFE|function|app/composables/useThing.ts|useThing'), false,
+    'a bare useThing() call resolves to the auto-import, never to Holder.useThing');
+});
+
+test('batch115: nuxt.config is not an auto-import referrer', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': 'export default defineNuxtConfig({})\nconst x = configOnlyUtil()\n',
+    'app/app.vue': '<template><div>Home</div></template>\n',
+    'app/utils/config-only.ts': 'export function configOnlyUtil() { return 1 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.ok(keys.has('SAFE|function|app/utils/config-only.ts|configOnlyUtil'),
+    'the config loads before the auto-import transform exists, so its bare call credits nothing');
 });

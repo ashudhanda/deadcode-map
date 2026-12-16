@@ -782,6 +782,465 @@ function analyze(root, discovery, opts) {
     importsByFile.set(f, edges);
   }
 
+  // --- Nuxt auto-import name credit (batch 115) ---
+  // Nuxt registers composables/, utils/ and server/utils/ exports
+  // and components/ files by NAME: app/server code uses them with
+  // no import statement, so the import graph alone grades a live
+  // auto-imported util SAFE (measured 2026-12-16: the probe's
+  // server util `formatServer`, called from parsed .ts, graded
+  // file + symbol SAFE; app names called from .vue reached only
+  // REVIEW through the raw-text string net). The credit is an
+  // import edge in everything but source text: this section
+  // registers each candidate's exported names, then adds an edge
+  // from every referrer that bare-references a registered name,
+  // so reachability, symbol usage and the dead-file cascade treat
+  // an auto-import exactly like a written import — a candidate
+  // referenced only by a dead file still surfaces SAFE in the
+  // cascade, and an unreferenced candidate surfaces at once. It
+  // is deliberately NOT an entry directory (batch 114's ruling):
+  // entry status would hide genuinely unused candidates.
+  //
+  // Registration (per Nuxt package, from src/discover.js
+  // nuxtPackages — the same gate and srcDir rule as batch 114):
+  // top-level and */index files of srcDir/composables and
+  // srcDir/utils register their named exports under their export
+  // names and a default export under the camelCase filename
+  // (`format-price.ts` -> `formatPrice`); a candidate's re-exports
+  // register the re-exported names against the defining file
+  // (the index re-export shape Nuxt documents for nesting).
+  // server/utils registers the same way into a separate server
+  // map: Nitro auto-imports server names into server code only,
+  // so an app file naming a server util (or a server file naming
+  // a composable) earns no credit. components/ files register
+  // under their path-prefixed PascalCase name
+  // (`base/MyButton.vue` -> `BaseMyButton`; a `global/` prefix
+  // registers with and without it), and a `Lazy` prefix on a
+  // reference resolves to the same component. Two candidates
+  // registering one name both take the credit: Nuxt itself
+  // rejects the conflict at build time, and crediting both is
+  // the direction that never deletes live code.
+  //
+  // Referrers: a bare reference (parsed.bareReferences — values,
+  // type names and JSX names, never a member name, so
+  // `helpers.formatServer()` earns nothing) in a parsed JS/TS
+  // file of the same package, unless the referrer binds the name
+  // itself (an import local or a top-level definition shadows
+  // the auto-import, exactly as unimport leaves it alone).
+  // nuxt.config.* is not a referrer: the config loads before the
+  // auto-import transform exists. A live .vue file is a referrer
+  // too: identifiers in its <script> blocks and template
+  // expressions, plus template tags for components. A .vue file
+  // is live when Nuxt loads it by path (app.vue, error.vue,
+  // pages/, layouts/, components/global/), when a parsed file
+  // imports or tags it, or when a live .vue file imports or tags
+  // it — so a util used only inside a component nobody renders
+  // still surfaces. .vue files themselves stay ungraded here
+  // (step 3 owns .vue parsing and findings); they only lend
+  // their references. Not registered: shared/utils (its
+  // auto-import status is unverified on a primary source) and
+  // anything nuxt.config declares (imports.dirs, dir overrides,
+  // imports.autoImport: false — step 3).
+  const nuxtLiveVueFiles = new Set();
+  const nuxtPackages = discovery.nuxtPackages || [];
+  if (nuxtPackages.length > 0) {
+    const nuxtPkgByDir = new Map(nuxtPackages.map((p) => [p.dir, p]));
+    const manifestDirs = discovery.manifestDirs || new Set();
+    const scanRoot = discovery.root || root;
+    // The file's Nuxt package is its NEAREST package when that
+    // package is a Nuxt app: a plain package nested inside a Nuxt
+    // repo is ordinary code, and a Nuxt package nested inside a
+    // plain repo still credits its own files.
+    const nuxtPackageFor = (abs) => {
+      let dir = path.dirname(abs);
+      for (;;) {
+        if (nuxtPkgByDir.has(dir)) return nuxtPkgByDir.get(dir);
+        if (manifestDirs.has(dir)) return null;
+        if (dir === scanRoot || path.dirname(dir) === dir) return null;
+        dir = path.dirname(dir);
+      }
+    };
+    const isUnderDir = (abs, dir) => abs.startsWith(dir + path.sep);
+    const isTopOrIndex = (abs, baseDir) => {
+      const rel = path.relative(baseDir, abs);
+      if (!rel || rel.startsWith('..')) return false;
+      const parts = rel.split(path.sep);
+      if (parts.length === 1) return true;
+      return parts.length === 2 && path.basename(abs, path.extname(abs)) === 'index';
+    };
+    const camelCaseStem = (abs) => {
+      let stem = path.basename(abs, path.extname(abs));
+      if (stem === 'index') stem = path.basename(path.dirname(abs));
+      const parts = stem.split(/[^A-Za-z0-9$]+/).filter(Boolean);
+      if (parts.length === 0) return '';
+      return parts[0][0].toLowerCase() + parts[0].slice(1)
+        + parts.slice(1).map((p) => p[0].toUpperCase() + p.slice(1)).join('');
+    };
+    const pascalCase = (s) => s.split(/[^A-Za-z0-9$]+/).filter(Boolean)
+      .map((p) => p[0].toUpperCase() + p.slice(1)).join('');
+    const defaultLocalOf = (file) => {
+      const info = files.get(file);
+      if (!info || !info.parsed) return null;
+      const def = (info.parsed.definitions || []).find((d) => d.isDefault);
+      return def ? def.name : null;
+    };
+    const validLocalOf = (file, local) => {
+      if (!local || local === 'default') return null;
+      const info = files.get(file);
+      if (!info || !info.parsed) return null;
+      return (info.parsed.definitions || []).some((d) => d.name === local) ? local : null;
+    };
+    // Resolve an export name to the file and local definition that
+    // provide it, following re-export edges (the index shape:
+    // `export { useFlag } from './nested/use-flag'`, `export *`).
+    const resolveExportLocal = (file, exportName, seen = new Set()) => {
+      if (!file || seen.has(file)) return null;
+      seen.add(file);
+      const info = files.get(file);
+      if (!info || !info.parsed) return null;
+      for (const e of info.parsed.exports || []) {
+        if (e.reExport) continue;
+        if (exportName === 'default') {
+          if (e.isDefault || e.kind === 'default') return { file, local: defaultLocalOf(file) };
+        } else if (e.name === exportName) {
+          return { file, local: validLocalOf(file, e.local || e.name) };
+        }
+      }
+      for (const edge of importsByFile.get(file) || []) {
+        if (!edge.reExport) continue;
+        for (const n of edge.names || []) {
+          if (n.imported === '*' && n.local === '*') {
+            if (exportName === 'default') continue;
+            const hit = resolveExportLocal(edge.target, exportName, seen);
+            if (hit) return hit;
+          } else if (n.local === exportName) {
+            const hit = resolveExportLocal(edge.target, n.imported, seen);
+            if (hit) return hit;
+            return { file: edge.target, local: null };
+          }
+        }
+      }
+      return null;
+    };
+    const collectExportNames = (file, seen = new Set(), out = new Set()) => {
+      if (!file || seen.has(file)) return out;
+      seen.add(file);
+      const info = files.get(file);
+      if (!info || !info.parsed) return out;
+      for (const e of info.parsed.exports || []) {
+        if (e.reExport || e.isDefault || e.kind === 'default' || e.kind === 'namespace') continue;
+        if (e.name) out.add(e.name);
+      }
+      for (const edge of importsByFile.get(file) || []) {
+        if (!edge.reExport) continue;
+        for (const n of edge.names || []) {
+          if (n.imported === '*' && n.local === '*') collectExportNames(edge.target, seen, out);
+          else if (n.local && n.local !== '*') out.add(n.local);
+        }
+      }
+      return out;
+    };
+    const registerInto = (map, name, target) => {
+      if (!name || !target || !target.file) return;
+      if (!map.has(name)) map.set(name, []);
+      if (!map.get(name).some((t) => t.file === target.file && t.local === target.local)) {
+        map.get(name).push(target);
+      }
+    };
+    const registerCandidate = (file, map) => {
+      const info = files.get(file);
+      if (!info || !info.parsed) return;
+      for (const e of info.parsed.exports || []) {
+        if (e.reExport || e.kind === 'namespace') continue;
+        if (e.isDefault || e.kind === 'default') {
+          registerInto(map, camelCaseStem(file), { file, local: defaultLocalOf(file) });
+        } else if (e.name) {
+          registerInto(map, e.name, { file, local: validLocalOf(file, e.local || e.name) });
+        }
+      }
+      for (const edge of importsByFile.get(file) || []) {
+        if (!edge.reExport) continue;
+        for (const n of edge.names || []) {
+          if (n.imported === '*' && n.local === '*') {
+            for (const name of collectExportNames(edge.target)) {
+              registerInto(map, name, resolveExportLocal(edge.target, name) || { file: edge.target, local: null });
+            }
+          } else if (n.local && n.local !== '*') {
+            registerInto(map, n.local, resolveExportLocal(edge.target, n.imported) || { file: edge.target, local: null });
+          }
+        }
+      }
+    };
+    // Per-package maps: app names, server names, components.
+    const pkgMaps = new Map();
+    for (const pkg of nuxtPackages) {
+      pkgMaps.set(pkg, { app: new Map(), server: new Map(), components: new Map() });
+    }
+    const registerComponent = (pkg, abs, isVue) => {
+      const componentsDir = path.join(pkg.srcDir, 'components');
+      const rel = path.relative(componentsDir, abs);
+      if (!rel || rel.startsWith('..')) return;
+      const parts = rel.split(path.sep);
+      // A `.client` / `.server` suffix selects where the component
+      // renders, not its name (Comments.client.vue -> Comments).
+      parts[parts.length - 1] = path.basename(abs, path.extname(abs)).replace(/\.(client|server)$/, '');
+      if (parts[parts.length - 1] === 'index') parts.pop();
+      // Grouping directories `(foo)` organise files without
+      // joining the name (nuxt.com/docs/5.x/directory-structure/
+      // app/components).
+      const named = parts.filter((p) => !/^\(.*\)$/.test(p));
+      if (named.length === 0) return;
+      // The name is the path in PascalCase with duplicate segments
+      // removed (same source): base/BaseCard.vue is BaseCard, not
+      // BaseBaseCard, and base/foo/FooButton.vue is BaseFooButton.
+      const wordsOf = (part) => {
+        const words = [];
+        for (const seg of part.split(/[^A-Za-z0-9$]+/).filter(Boolean)) {
+          for (const w of seg.match(/[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z][a-z0-9]*/g) || [seg]) words.push(w);
+        }
+        return words;
+      };
+      const componentName = (segments) => {
+        const words = [];
+        for (const seg of segments) {
+          for (const w of wordsOf(seg)) {
+            if (words.length > 0 && words[words.length - 1].toLowerCase() === w.toLowerCase()) continue;
+            words.push(w);
+          }
+        }
+        return words.map((w) => w[0].toUpperCase() + w.slice(1)).join('');
+      };
+      const target = { file: abs, isVue, local: isVue ? null : defaultLocalOf(abs) };
+      const maps = pkgMaps.get(pkg);
+      registerInto(maps.components, componentName(named), target);
+      if (named[0] === 'global' && named.length > 1) {
+        registerInto(maps.components, componentName(named.slice(1)), target);
+      }
+    };
+    for (const [f, info] of files) {
+      if (info.language !== 'js' || !info.parsed || !JS_EXTS.includes(info.ext)) continue;
+      const pkg = nuxtPackageFor(f);
+      if (!pkg) continue;
+      const maps = pkgMaps.get(pkg);
+      if (isTopOrIndex(f, path.join(pkg.srcDir, 'composables'))
+        || isTopOrIndex(f, path.join(pkg.srcDir, 'utils'))) {
+        registerCandidate(f, maps.app);
+      }
+      if (isTopOrIndex(f, path.join(pkg.serverDir, 'utils'))) {
+        registerCandidate(f, maps.server);
+      }
+      if (isUnderDir(f, path.join(pkg.srcDir, 'components'))) registerComponent(pkg, f, false);
+    }
+    // --- .vue referrers ---
+    const vueFiles = (discovery.textFiles || []).filter((f) => path.extname(f).toLowerCase() === '.vue');
+    const vueSet = new Set(vueFiles);
+    const resolveVueImport = (fromFile, source, pkg) => {
+      if (!source) return null;
+      let base = null;
+      if (source.startsWith('./') || source.startsWith('../')) base = path.resolve(path.dirname(fromFile), source);
+      else if (source.startsWith('~/') || source.startsWith('@/')) base = path.join(pkg.srcDir, source.slice(2));
+      else if (source.startsWith('~~/') || source.startsWith('@@/')) base = path.join(pkg.dir, source.slice(3));
+      else return null;
+      for (const cand of [base, `${base}.vue`, path.join(base, 'index.vue')]) {
+        if (vueSet.has(cand)) return cand;
+      }
+      return null;
+    };
+    const stripJsComments = (src) => {
+      let out = '';
+      let i = 0;
+      while (i < src.length) {
+        const ch = src[i];
+        const next = src[i + 1] || '';
+        if (ch === '/' && next === '/') {
+          while (i < src.length && src[i] !== '\n') i++;
+          out += ' ';
+        } else if (ch === '/' && next === '*') {
+          i += 2;
+          while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+          i += 2;
+          out += ' ';
+        } else if (ch === "'" || ch === '"' || ch === '`') {
+          const quote = ch;
+          out += ch;
+          i++;
+          while (i < src.length && src[i] !== quote) {
+            if (src[i] === '\\') { out += src[i]; i++; }
+            if (i < src.length) { out += src[i]; i++; }
+          }
+          if (i < src.length) { out += src[i]; i++; }
+        } else {
+          out += ch;
+          i++;
+        }
+      }
+      return out;
+    };
+    const identifiersOf = (text) => {
+      const out = new Set();
+      for (const m of String(text).matchAll(/[A-Za-z_$][\w$]*/g)) out.add(m[0]);
+      return out;
+    };
+    const vueInfoByFile = new Map(); // abs .vue -> { pkg, refs, tags, vueImports }
+    for (const f of vueFiles) {
+      const pkg = nuxtPackageFor(f);
+      if (!pkg) continue;
+      if (isUnderDir(f, path.join(pkg.srcDir, 'components'))) registerComponent(pkg, f, true);
+      let text = '';
+      try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+      const scriptBlocks = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+      const scriptText = scriptBlocks.map(stripJsComments).join('\n');
+      const bound = new Set();
+      for (const m of scriptText.matchAll(/\bimport\s+([^'";]+?)\s+from\s*['"][^'"]+['"]/g)) {
+        for (const part of m[1].split(',')) {
+          const cleaned = part.replace(/[{}]/g, ' ').trim();
+          const asMatch = cleaned.match(/\bas\s+([A-Za-z_$][\w$]*)/);
+          if (asMatch) bound.add(asMatch[1]);
+          else {
+            const nameMatch = cleaned.match(/([A-Za-z_$][\w$]*)/);
+            if (nameMatch && nameMatch[1] !== 'type') bound.add(nameMatch[1]);
+          }
+        }
+      }
+      for (const m of scriptText.matchAll(/(?:^|[;\n{}])\s*(?:export\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g)) bound.add(m[1]);
+      for (const m of scriptText.matchAll(/(?:const|let|var)\s*[{[]([^}\]]*)[}\]]/g)) {
+        for (const part of m[1].split(',')) {
+          const nameMatch = part.match(/(?:^|:|\.\.\.)\s*([A-Za-z_$][\w$]*)/);
+          if (nameMatch) bound.add(nameMatch[1]);
+        }
+      }
+      const refs = identifiersOf(scriptText);
+      const templateText = text.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ');
+      for (const m of templateText.matchAll(/\{\{([\s\S]*?)\}\}/g)) {
+        for (const id of identifiersOf(m[1])) refs.add(id);
+      }
+      for (const m of templateText.matchAll(/\s(?:[:@][\w.-]+|v-[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        for (const id of identifiersOf(m[1] ?? m[2] ?? '')) refs.add(id);
+      }
+      for (const name of bound) refs.delete(name);
+      const tags = new Set();
+      for (const m of templateText.matchAll(/<\/?([A-Za-z][\w.-]*)/g)) tags.add(pascalCase(m[1]));
+      const vueImports = new Set();
+      for (const m of scriptText.matchAll(/(?:from\s*|import\s*\(\s*|import\s+)['"]([^'"]+)['"]/g)) {
+        const hit = resolveVueImport(f, m[1], pkg);
+        if (hit) vueImports.add(hit);
+      }
+      vueInfoByFile.set(f, { pkg, refs, tags, vueImports });
+    }
+    const componentTargetsFor = (pkg, name) => {
+      const maps = pkgMaps.get(pkg);
+      if (maps.components.has(name)) return maps.components.get(name);
+      if (name.startsWith('Lazy') && maps.components.has(name.slice(4))) return maps.components.get(name.slice(4));
+      return null;
+    };
+    // Live .vue files: framework-loaded by path, imported or
+    // tagged by a parsed file, or imported or tagged by a live
+    // .vue file (fixpoint). A component nobody renders is not
+    // live, so its references credit nothing.
+    for (const [f, vinfo] of vueInfoByFile) {
+      const { pkg } = vinfo;
+      const base = path.basename(f);
+      const isSeed = isUnderDir(f, pkg.srcDir)
+        && ((path.dirname(f) === pkg.srcDir && (base === 'app.vue' || base === 'error.vue'))
+          || isUnderDir(f, path.join(pkg.srcDir, 'pages'))
+          || isUnderDir(f, path.join(pkg.srcDir, 'layouts'))
+          || isUnderDir(f, path.join(pkg.srcDir, 'components', 'global')));
+      if (isSeed) nuxtLiveVueFiles.add(f);
+    }
+    for (const [f, info] of files) {
+      if (info.language !== 'js' || !info.parsed || !JS_EXTS.includes(info.ext)) continue;
+      const pkg = nuxtPackageFor(f);
+      if (!pkg) continue;
+      for (const imp of info.parsed.imports || []) {
+        const hit = resolveVueImport(f, imp.source, pkg);
+        if (hit) nuxtLiveVueFiles.add(hit);
+      }
+      for (const dyn of info.parsed.dynamicImports || []) {
+        const hit = resolveVueImport(f, dyn, pkg);
+        if (hit) nuxtLiveVueFiles.add(hit);
+      }
+      const bare = Array.isArray(info.parsed.bareReferences) ? info.parsed.bareReferences : [...(info.parsed.references || [])];
+      for (const name of bare) {
+        const targets = componentTargetsFor(pkg, name);
+        if (targets) for (const t of targets) if (t.isVue) nuxtLiveVueFiles.add(t.file);
+      }
+    }
+    let vueGrew = true;
+    while (vueGrew) {
+      vueGrew = false;
+      for (const f of [...nuxtLiveVueFiles]) {
+        const vinfo = vueInfoByFile.get(f);
+        if (!vinfo) continue;
+        const addLive = (target) => {
+          if (!nuxtLiveVueFiles.has(target)) { nuxtLiveVueFiles.add(target); vueGrew = true; }
+        };
+        for (const hit of vinfo.vueImports) addLive(hit);
+        for (const name of [...vinfo.tags, ...vinfo.refs]) {
+          const targets = componentTargetsFor(vinfo.pkg, name);
+          if (targets) for (const t of targets) if (t.isVue) addLive(t.file);
+        }
+      }
+    }
+    // --- credit edges ---
+    const autoEdgeKeys = new Set();
+    const addAutoEdge = (referrer, target, local, autoName) => {
+      if (!target || referrer === target) return;
+      const key = `${referrer}\0${target}\0${local || ''}`;
+      if (autoEdgeKeys.has(key)) return;
+      autoEdgeKeys.add(key);
+      if (!importsByFile.has(referrer)) importsByFile.set(referrer, []);
+      importsByFile.get(referrer).push({
+        target,
+        source: 'nuxt-auto-import',
+        names: local ? [{ imported: local, local: autoName, kind: 'named' }] : [],
+        range: null,
+        autoImport: true,
+      });
+      if (!importers.has(target)) importers.set(target, new Set());
+      importers.get(target).add(referrer);
+    };
+    for (const [f, info] of files) {
+      if (info.language !== 'js' || !info.parsed || !JS_EXTS.includes(info.ext)) continue;
+      if (/^nuxt\.config\./.test(path.basename(f))) continue;
+      const pkg = nuxtPackageFor(f);
+      if (!pkg) continue;
+      const maps = pkgMaps.get(pkg);
+      const bound = new Set();
+      for (const imp of info.parsed.imports || []) for (const n of imp.names || []) bound.add(n.local);
+      // Only bindings a bare identifier can resolve to shadow the
+      // auto-import: a method or class member of the same name
+      // binds nothing at module scope (`useThing()` never calls
+      // `Holder.useThing`), so it must not block the credit.
+      for (const d of info.parsed.definitions || []) {
+        if (!d.local && d.kind !== 'method' && !d.className) bound.add(d.name);
+      }
+      const bare = Array.isArray(info.parsed.bareReferences) ? info.parsed.bareReferences : [...(info.parsed.references || [])];
+      const inServer = isUnderDir(f, pkg.serverDir);
+      const nameMap = inServer ? maps.server : maps.app;
+      for (const name of bare) {
+        if (bound.has(name)) continue;
+        const targets = nameMap.get(name);
+        if (targets) for (const t of targets) addAutoEdge(f, t.file, t.local, name);
+        if (!inServer) {
+          const compTargets = componentTargetsFor(pkg, name);
+          if (compTargets) for (const t of compTargets) if (!t.isVue) addAutoEdge(f, t.file, t.local, name);
+        }
+      }
+    }
+    for (const f of nuxtLiveVueFiles) {
+      const vinfo = vueInfoByFile.get(f);
+      if (!vinfo) continue;
+      const maps = pkgMaps.get(vinfo.pkg);
+      for (const name of vinfo.refs) {
+        const targets = maps.app.get(name);
+        if (targets) for (const t of targets) addAutoEdge(f, t.file, t.local, name);
+      }
+      for (const name of [...vinfo.tags, ...vinfo.refs]) {
+        const compTargets = componentTargetsFor(vinfo.pkg, name);
+        if (compTargets) for (const t of compTargets) if (!t.isVue) addAutoEdge(f, t.file, t.local, name);
+      }
+    }
+  }
+
   // --- re-exported modules ---
   // A module bound by name through a re-export — Python
   // `from . import colors as colors` in `__init__.py`, JS
@@ -845,6 +1304,12 @@ function analyze(root, discovery, opts) {
 
   // --- reachability from entry points ---
   const reachable = new Set(discovery.entries.keys());
+  // Live .vue files (batch 115) are framework-loaded roots for
+  // reachability: Nuxt loads pages/layouts by path and renders
+  // tagged components, so their auto-import edges reach the
+  // candidates they credit. The .vue paths themselves are not
+  // graded files; only their edges propagate.
+  for (const v of nuxtLiveVueFiles) reachable.add(v);
   const queue = [...reachable];
   while (queue.length) {
     const cur = queue.pop();

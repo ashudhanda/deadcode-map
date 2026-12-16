@@ -49,8 +49,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2163 findings,
-54 SAFE / 1751 REVIEW / 358 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2340 findings,
+58 SAFE / 1895 REVIEW / 387 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -705,6 +705,33 @@ every shape SAFE when scanned alone, the vue dependency
 credited in Nuxt packages only, and the auto-imported server
 util still SAFE (name credit is step 2, deliberately not an
 entry directory). The web analyzer has no Nuxt pack (pinned in
+test/web-batch15.test.js, not ported).
+Batch 115: the same fixture gains the auto-import shapes
+(composables/utils/server-utils candidates referenced from
+app.vue script and template expressions, a default export
+under its camelCase filename, an index re-export, a */index
+composable, MyButton/BaseCard/DeadWidget components, a JS
+StatBadge component, unused/shadowed/cross-scope/member-only/
+dead-referrer controls, and a Nuxt 3 root composable); it
+reports 65 findings standalone, 49 SAFE / 9 REVIEW / 7 KEEP.
+In the whole-repo scan it contributes 63 findings (4 SAFE /
+52 REVIEW / 7 KEEP; 2313 -> 2340): the same 4 standalone SAFEs
+stay SAFE (their names are never string-mentioned), the rest
+read REVIEW through the test file's string mentions, and the
+dead-ref pair vanishes there — the test file's mentions make
+dead-referrer a live importer in that scan, so the cascade
+does not fire (the batch-72 helper.js shape). The sharp proofs
+are the credited names with no finding (formatServer from
+parsed server code; useCounter/useFlag/useTheme/formatPrice/
+slugify/baseCardLabel/useRoot from live .vue files; StatBadge
+by tag) and the controls staying SAFE or REVIEW-without-credit
+(unused candidates, dead exports in credited files, the
+nested composable and the unrendered component's util REVIEW
+through the string net, shadowed/cross-scope/member-only
+names SAFE, dead-ref SAFE standalone through the cascade).
+Name credit is an import-shaped edge in src/graph.js, never an
+entry directory, so unused candidates keep surfacing. The web
+analyzer has no name credit (pinned in
 test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with

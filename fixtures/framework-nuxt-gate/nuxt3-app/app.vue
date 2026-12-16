@@ -1,3 +1,7 @@
+<script setup lang="ts">
+const root = useRoot()
+</script>
+
 <template>
-  <div>Root layout app</div>
+  <div>{{ root }}</div>
 </template>
