@@ -1902,3 +1902,45 @@ test('batch107+109+111 gap (web): function-handler entries are CLI-only', () => 
       undefined, `CLI: ${file} live handler entry, no file finding`);
   }
 });
+
+test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
+  // Batch 114 is CLI-only: the web analyzer has no Nuxt pack and
+  // no per-package gate, so on fixtures/framework-nuxt-gate/ the
+  // live Nitro server files grade file SAFE there (a false SAFE),
+  // the api entry's imported util cascades to SAFE, and the vue
+  // dependency reports REVIEW. In the other direction the web's
+  // ungated app/ pattern keeps the Nuxt 4 app's planted dead code
+  // KEEP. Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  const web = webFindings('framework-nuxt-gate');
+  const cli = cliFindings('framework-nuxt-gate');
+  assert.equal(web.length, 39, 'web: exactly 39 findings');
+  assert.equal(cli.length, 36, 'CLI: 36 findings');
+  for (const file of [
+    'nuxt4-app/server/api/hello.ts', 'nuxt4-app/server/api/nested/deep.ts',
+    'nuxt4-app/server/middleware/log.ts',
+    'nuxt4-app/server/plugins/nitro-setup.ts', 'nuxt4-app/server/tasks/db/seed.ts',
+    'nuxt4-app/server/utils/db.ts', 'nuxt3-app/plugins/boot.ts',
+    'nuxt3-app/server/api/hi.ts', 'config-only-app/server/api/x.ts',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no Nuxt pack)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} live Nuxt entry, no file finding`);
+  }
+  // server/routes/sitemap.ts has no web finding at all: the
+  // web's ungated routes/ pattern saves it, for the wrong reason
+  // (any routes/ directory, Nuxt or not).
+  assert.equal(web.find((f) => f.file === 'nuxt4-app/server/routes/sitemap.ts'), undefined,
+    'web: sitemap saved by the ungated routes/ pattern');
+  assert.ok(bySymbol(web, 'nuxt4-app/server/utils/db.ts', 'dbPing', 'SAFE'),
+    'web: dbPing cascades SAFE behind the dead-graded api entry');
+  assert.equal(bySymbol(cli, 'nuxt4-app/server/utils/db.ts', 'dbPing'), undefined,
+    'CLI: dbPing live through the api entry');
+  assert.ok(web.find((f) => f.category === 'dependency' && f.symbol === 'vue' && f.grade === 'REVIEW'),
+    'web: vue dependency REVIEW (no framework-consumed credit)');
+  assert.ok(bySymbol(web, 'nuxt4-app/app/lib/plain-dead.ts', 'plainDead', 'KEEP'),
+    'web: planted dead code under app/ kept by the ungated app/ pattern');
+  assert.ok(bySymbol(cli, 'nuxt4-app/app/lib/plain-dead.ts', 'plainDead', 'SAFE'),
+    'CLI: the same dead code surfaces SAFE');
+});

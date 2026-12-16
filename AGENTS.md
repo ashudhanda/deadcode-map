@@ -685,6 +685,27 @@ mode), and the config-relative experimental entrypoint
 winning over the root copy (svc/main.py REVIEW). The web
 analyzer reads none of these (pinned in
 test/web-batch15.test.js, not ported).
+Batch 114: the framework-nuxt-gate fixture
+(`fixtures/framework-nuxt-gate/`, a Nuxt 4 app with app/ srcDir,
+a Nuxt 3 root-layout app, a config-only app with no nuxt
+dependency, and a plain app with the same directory shapes)
+reports 36 findings standalone, 22 SAFE / 7 REVIEW / 7 KEEP.
+In the whole-repo scan it adds +4 SAFE / +25 REVIEW / +7 KEEP
+(2277 -> 2313): most standalone SAFEs read REVIEW through the
+test file's string mentions, but 4 stay SAFE — the plain app's
+router.options file and the Nuxt 4 nested middleware, nested
+plugin and nested module files, whose names the test never
+string-mentions in a code/config string. The sharp proofs are
+the framework files with no file finding (middleware, plugins,
+router.options, modules, the five Nitro server directories,
+components/global — file SAFE before this batch), the cascades
+they rescue (auth-check, server/utils/db), the nested
+non-index controls staying SAFE, the plain package surfacing
+every shape SAFE when scanned alone, the vue dependency
+credited in Nuxt packages only, and the auto-imported server
+util still SAFE (name credit is step 2, deliberately not an
+entry directory). The web analyzer has no Nuxt pack (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

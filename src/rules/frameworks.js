@@ -57,6 +57,11 @@ function loadFrameworks(dir, configEntryDirs, root, configEntryFiles) {
           keepFiles: compilePatterns(pack.keepFiles),
           keepExports: new Set(pack.keepExports || []),
           keepNames: new Set(pack.keepNames || []),
+          // Dependencies the framework itself consumes (batch 114):
+          // Nuxt requires vue but app code never imports it — the
+          // SFC compiler and the framework runtime do — so the
+          // dead-dependency check credits it when the pack applies.
+          keepDependencies: new Set(pack.keepDependencies || []),
           keepDecorators: pack.keepDecorators || [],
           keepClassAnnotations: new Set(pack.keepClassAnnotations || []),
           // Constructor -> role for decorator-receiver resolution
@@ -135,7 +140,7 @@ function configEntryFilePattern(relFile) {
 // static pattern at all and keeps only what the discovery names.
 function applyConfigEntryPatterns(packs, configEntryDirs, root, configEntryFiles) {
   if (!root) return;
-  const byFile = { 'netlify.json': 'netlify', 'netlify-server.json': 'netlify-server', 'netlify-included.json': 'netlify-included', 'netlify-plugin.json': 'netlify-plugin', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro', 'function-handlers.json': 'function-handler' };
+  const byFile = { 'netlify.json': 'netlify', 'netlify-server.json': 'netlify-server', 'netlify-included.json': 'netlify-included', 'netlify-plugin.json': 'netlify-plugin', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro', 'function-handlers.json': 'function-handler', 'nuxt.json': 'nuxt' };
   for (const pack of packs || []) {
     const kind = byFile[pack && pack._file];
     if (!kind) continue;
@@ -502,8 +507,23 @@ function frameworkAppObjectReason(definitions, receiverAssignments, packs) {
   return null;
 }
 
+// A dependency an active pack declares framework-consumed (batch
+// 114): the framework runtime or its compiler imports it, so app
+// code never names it and the dead-dependency check must not report
+// it. Returns the pack file that credits it, or null. The caller
+// passes the packs active for the manifest's own package, so the
+// credit never leaks into a package without the framework.
+function frameworkKeepsDependency(packs, dep) {
+  for (const pack of packs || []) {
+    const kept = pack._compiled ? pack._compiled.keepDependencies : new Set(pack.keepDependencies || []);
+    if (kept && kept.has(dep)) return pack._file || 'framework pack';
+  }
+  return null;
+}
+
 module.exports = {
   loadFrameworks,
+  frameworkKeepsDependency,
   configEntryPattern,
   configEntryNestedPatterns,
   configEntryFilePattern,

@@ -6463,6 +6463,38 @@ const EMBER_ADDON_KEYWORD = 'ember-addon';
 const EMBER_ADDON_DIR_PATTERN = /(^|\/)addon\//;
 const EMBER_ADDON_TEST_SUPPORT_PATTERN = /(^|\/)addon-test-support\//;
 
+// Nuxt framework-resolved files (batch 114): Nuxt loads route
+// middleware and plugins by filename (top-level and */index files
+// only — a nested non-index file is never registered), local
+// modules from modules/ (modules/*.ts and modules/*/index.ts
+// auto-register), router.options by path, global components from
+// components/global/, and the Nitro server directories
+// (server/api, server/routes, server/middleware, server/plugins,
+// server/tasks, recursive) — so nothing in the repo imports them.
+// Measured before gating (research 2026-12-16, probe at
+// hidden_files/nuxt-measure-2026-12-16/): 15 live files graded
+// file SAFE across a Nuxt 4 (app/ srcDir) and a Nuxt 3 (root
+// srcDir) package, plus 2 import cascades from dead-graded entry
+// files; a --fix would delete live middleware, plugins and API
+// routes. The gate is per package (nuxtDirs, same walk as batches
+// 55/56/59/60/63): a nuxt / nuxt-nightly dependency or a
+// nuxt.config.* file. The same directory shapes in a plain
+// package are ordinary code and surface as SAFE. Registration
+// goes through configEntryFiles / configEntryDirs under the
+// nuxt kind (not a path pattern in looksLikeEntry), because the
+// directories depend on the package's srcDir: app/ when it holds
+// srcDir markers (Nuxt 4), the package root otherwise (Nuxt 3,
+// whose app/ holds only router.options). The frameworks/nuxt.json
+// pack receives the same registrations as entry patterns, so a
+// file and its symbols never split. Auto-imported
+// composables/utils names are deliberately NOT registered here:
+// Nuxt credits them by name, so an unused candidate must still
+// surface — that is a name-credit mechanism, measured separately.
+const NUXT_DEPS = new Set(['nuxt', 'nuxt-nightly']);
+const NUXT_JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs']);
+const NUXT_SRCDIR_MARKER_DIRS = ['pages', 'components', 'composables', 'middleware', 'plugins', 'layouts', 'utils', 'assets'];
+const NUXT_SERVER_ENTRY_DIRS = ['api', 'routes', 'middleware', 'plugins', 'tasks'];
+
 function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon, configEntryReason) {
   if (pkgEntries.has(abs)) return { entry: true, reason: pkgEntries.get(abs) };
   const posixRel = toPosix(rel);
@@ -7693,6 +7725,7 @@ function discover(root, opts) {
   const sveltekitDirs = new Set(); // dirs that are SvelteKit apps (batch 60)
   const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
   const emberAddonDirs = new Set(); // dirs that declare the ember-addon keyword (batch 65)
+  const nuxtDirs = new Set(); // dirs that are Nuxt apps (batch 114)
   // Config-directory entries (batch 79): { kind, dir (absolute),
   // recursive, nested, reason } — a config file names a directory
   // whose code files the framework loads by path (Netlify functions,
@@ -7763,6 +7796,7 @@ function discover(root, opts) {
     const base = path.basename(f);
     const dir = path.dirname(f);
     if (/^next\.config\./.test(base)) nextDirs.add(dir);
+    if (/^nuxt\.config\./.test(base)) nuxtDirs.add(dir);
     if (base === 'package.json') {
       const manifest = readJson(f);
       if (!manifest) continue;
@@ -7783,6 +7817,7 @@ function discover(root, opts) {
       if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
       if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
       if ([...EMBER_DEPS].some((d) => d in deps)) emberDirs.add(dir);
+      if ([...NUXT_DEPS].some((d) => d in deps)) nuxtDirs.add(dir);
       if ('@netlify/server' in deps) registerNetlifyServer(dir, '@netlify/server dependency');
       if (Array.isArray(manifest.keywords) && manifest.keywords.includes(EMBER_ADDON_KEYWORD)) emberAddonDirs.add(dir);
       jsManifests.set(dir, {
@@ -8484,6 +8519,89 @@ function discover(root, opts) {
     const entryDir = path.join(dir, 'netlify', 'server');
     registerIncluded(entryDir, included, (pat) => `Netlify included file (server entry config: includedFiles = "${pat}")`);
   }
+  // Nuxt framework-resolved entries (batch 114): registered after
+  // the walk, when every nuxtDirs signal is known. The srcDir is
+  // app/ when it holds a srcDir marker (a pages/components/
+  // composables/middleware/plugins/layouts/utils/assets directory,
+  // or an app.vue / error.vue / app.config.* file — the Nuxt 4
+  // layout); a Nuxt 3 app/ holds only router.options, so it is
+  // not a srcDir and the package root is. Everything registers as
+  // exact files: middleware, plugins and modules at top-level and
+  // */index only; the Nitro server directories and
+  // components/global recursively. Only JS/TS files register:
+  // Nuxt loads no other language from these paths.
+  const nuxtSrcDir = (dir) => {
+    const appDir = path.join(dir, 'app');
+    try {
+      if (!fs.statSync(appDir).isDirectory()) return dir;
+    } catch (_) { return dir; }
+    for (const name of NUXT_SRCDIR_MARKER_DIRS) {
+      try {
+        if (fs.statSync(path.join(appDir, name)).isDirectory()) return appDir;
+      } catch (_) { /* marker absent — keep looking */ }
+    }
+    let names = [];
+    try { names = fs.readdirSync(appDir); } catch (_) { return dir; }
+    for (const name of names) {
+      if (name === 'app.vue' || name === 'error.vue' || /^app\.config\./.test(name)) return appDir;
+    }
+    return dir;
+  };
+  const isNuxtTopOrIndex = (abs, baseDir) => {
+    const rel = path.relative(baseDir, abs);
+    if (!rel || rel.startsWith('..')) return false;
+    const parts = rel.split(path.sep);
+    if (parts.length === 1) return true;
+    return parts.length === 2 && path.basename(abs, path.extname(abs)) === 'index';
+  };
+  for (const dir of nuxtDirs) {
+    const srcDir = nuxtSrcDir(dir);
+    const registerNuxtFile = (abs, label) => {
+      if (!NUXT_JS_EXTS.has(path.extname(abs).toLowerCase())) return;
+      if (configEntryFiles.some((e) => e.file === abs)) return;
+      const rel = toPosix(path.relative(dir, abs));
+      configEntryFiles.push({
+        kind: 'nuxt',
+        file: abs,
+        reason: `Nuxt ${label} (${rel} is loaded by path)`,
+      });
+    };
+    for (const [sub, label] of [['middleware', 'route middleware'], ['plugins', 'plugin']]) {
+      const baseDir = path.join(srcDir, sub);
+      for (const f of codeFiles) {
+        if (isNuxtTopOrIndex(f, baseDir)) registerNuxtFile(f, label);
+      }
+    }
+    const modulesDir = path.join(dir, 'modules');
+    for (const f of codeFiles) {
+      if (isNuxtTopOrIndex(f, modulesDir)) registerNuxtFile(f, 'local module');
+    }
+    for (const f of codeFiles) {
+      const parent = path.dirname(f);
+      if ((parent === srcDir || parent === path.join(dir, 'app'))
+        && /^router\.options\.[^.]+$/.test(path.basename(f))) {
+        registerNuxtFile(f, 'router options');
+      }
+    }
+    // The recursive directories register as exact files, not
+    // configEntryDirs: the directory mechanism matches every code
+    // language, but Nitro loads only JS/TS from server/ — a .py
+    // file under server/api/ is ordinary dead code and must
+    // surface. Enumerating the walked code files keeps the
+    // JS/TS filter exact, the same shape Netlify included files
+    // use.
+    for (const sub of NUXT_SERVER_ENTRY_DIRS) {
+      const baseDir = path.join(dir, 'server', sub);
+      for (const f of codeFiles) {
+        if (f.startsWith(baseDir + path.sep)) registerNuxtFile(f, `server/${sub} file`);
+      }
+    }
+    const globalDir = path.join(srcDir, 'components', 'global');
+    for (const f of codeFiles) {
+      if (f.startsWith(globalDir + path.sep)) registerNuxtFile(f, 'global component');
+    }
+  }
+
   const isLibrary = Boolean(pkg && pkg.exports);
 
   // Package-boundary directories: every directory holding a package

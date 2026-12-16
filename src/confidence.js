@@ -22,7 +22,7 @@ const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
-const { loadFrameworks, buildPackageSignalIndex, activePacksForFile, frameworkKeepFile, frameworkKeepSymbol, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
+const { loadFrameworks, buildPackageSignalIndex, activePacksForFile, frameworkKeepFile, frameworkKeepSymbol, frameworkKeepsDependency, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
 
 /**
@@ -2386,7 +2386,15 @@ function gradeFindings(ctx) {
     // README mention counted as usage, and a scoped name (@scope/pkg)
     // could never match at all (\b fails before '@').
     const pkgJsons = new Set(discovery.textFiles.filter((f) => path.basename(f) === 'package.json'));
+    // Framework-consumed dependencies (batch 114): a pack active
+    // for the root package may declare a dependency the framework
+    // itself imports (Nuxt consumes vue through its runtime and
+    // the SFC compiler), so app code never names it. Credited
+    // before the import scan, per root package only — a plain
+    // package's vue still reports.
+    const rootPacks = packsForFile(path.join(discovery.root, 'package.json'));
     for (const [dep] of Object.entries(discovery.pkg.dependencies)) {
+      if (frameworkKeepsDependency(rootPacks, dep)) continue;
       let found = false;
       for (const [, info] of graph.files) {
         if (info.language !== 'js' || !info.parsed) continue;
