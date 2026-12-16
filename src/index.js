@@ -12,6 +12,7 @@ const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
 const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
+const { parseVue } = require('./parse-vue');
 const { gradeFindings, loadFrameworks } = require('./confidence');
 const { BASELINE_FILE } = require('./baseline');
 const { gitInfo } = require('./git');
@@ -118,6 +119,7 @@ function buildCachedParsers(cacheCtx) {
     parseJava: (file, src) => cacheCtx.parseJava(file, src, parseJava),
     parseSvelte: (file, src) => cacheCtx.parseSvelte(file, src, parseSvelte),
     parseGjs: (file, src) => cacheCtx.parseGjs(file, src, parseGjs),
+    parseVue: (file, src) => cacheCtx.parseVue(file, src, parseVue),
   };
 }
 

@@ -12,7 +12,9 @@ and carries its evidence (importers, callers, string mentions, git age, coverage
 `--fix` / `--prove` act on SAFE only. The map is a single self-contained HTML file.
 
 - `src/discover.js` — file walk + entry-point detection.
-- `src/parse-js.js`, `src/parse-py.js` — tree-sitter parsers.
+- `src/parse-js.js`, `src/parse-py.js` — tree-sitter parsers;
+  `src/parse-vue.js` / `src/parse-svelte.js` / `src/parse-gjs.js` —
+  single-file-component parsers over them.
 - `src/graph.js` — import resolution + reachability from entry points.
 - `src/confidence.js` — SAFE / REVIEW / KEEP grading with evidence.
 - `src/git.js`, `src/coverage.js` — git age/churn and Cobertura coverage evidence.
@@ -49,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2340 findings,
-58 SAFE / 1895 REVIEW / 387 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2349 findings,
+61 SAFE / 1900 REVIEW / 388 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -733,6 +735,35 @@ Name credit is an import-shaped edge in src/graph.js, never an
 entry directory, so unused candidates keep surfacing. The web
 analyzer has no name credit (pinned in
 test/web-batch15.test.js, not ported).
+Batch 116: the same fixture gains the config-driven and .vue
+shapes (a nuxt.config naming a nested plugin, a nested module
+and a server handler; imports.dirs extra scan dirs; shared
+utils/types credited in both contexts; explicit #imports; a
+config-app package with a custom srcDir, dir.pages and a
+custom alias; a noauto-app package with
+imports.autoImport: false; and a plain Vue package with an
+imported component, a dead component and dead imports in .vue
+script blocks); it reports 76 findings standalone, 61 SAFE /
+7 REVIEW / 8 KEEP. In the whole-repo scan it contributes 72
+findings (7 SAFE / 57 REVIEW / 8 KEEP; 2340 -> 2349): the 4
+batch-114 SAFEs stay SAFE, joined by the two .vue dead imports
+and the plain-Vue dead component (import findings do not
+demote through the string net, and the dead component's path
+is never string-mentioned in a code/config string). The sharp
+proofs are the config-named files with no file finding
+(only-config plugin, config-mod, custom-handler), the
+imports.dirs and shared credits with no finding, the explicit
+.vue import and ~/ alias edges (pageHelper, aliasUtil live),
+DeadWidget.vue grading file SAFE with its util cascading SAFE
+(both REVIEW through the raw-text net before .vue parsing),
+and the noauto controls (a bare useThing() SAFE with
+autoImport off, an explicit #imports credit live, component
+tags unaffected). .vue files are parsed by src/parse-vue.js
+(script blocks + template tags/expressions; definitions
+dropped, so a component contributes no symbol findings, but
+its file grades like any code file); cache FORMAT_VERSION 17.
+The web analyzer reads no nuxt.config and parses no .vue
+(pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

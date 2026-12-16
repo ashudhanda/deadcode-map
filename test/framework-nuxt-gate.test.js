@@ -43,6 +43,27 @@
  * still surface — the credit is an edge, not an entry
  * directory, so the dead-file cascade decides.
  *
+ * Batch 116: nuxt.config reading + .vue SFC parsing (step 3).
+ * discover.js reads the exported config object (srcDir /
+ * serverDir / dir.* overrides, imports.dirs and
+ * nitro.imports.dirs scan directories, imports.autoImport and
+ * imports.scan switches, components.dirs, local modules,
+ * plugins, serverHandlers, custom aliases,
+ * future.compatibilityVersion) and registers the .vue files
+ * Nuxt loads by path (app.vue, error.vue, pages, layouts,
+ * global components) as entries. graph.js resolves the Nuxt
+ * aliases (~/, @/, ~~/, @@/, #shared, #server, config aliases)
+ * in import specifiers, registers shared/utils + shared/types
+ * and the types/ directories into the name maps, and credits
+ * explicit '#imports' / '#imports/server' / '#components'
+ * imports through the same registry. src/parse-vue.js parses
+ * .vue files (script blocks + template tags and expressions),
+ * so explicit .vue imports edge like JS imports, a rendered
+ * component is reachable through its renderer's tag edge, and
+ * an unrendered component surfaces as a dead file whose imports
+ * cascade with it. The .vue raw-text string net is gone: a
+ * parsed SFC is searched inside its string literals only.
+ *
  * Measured before gating (research 2026-12-16, probe at
  * hidden_files/nuxt-measure-2026-12-16/): 75 findings, 52 SAFE —
  * 15 live files false-SAFE at file level across a Nuxt 4 and a
@@ -53,9 +74,14 @@
  * 114: 55 findings, 36 SAFE. After batch 115: 45 findings,
  * 34 SAFE — `formatServer`, `useCounter`, `formatPrice`,
  * `slugify` and `useRoot` credited with no finding, every
- * control unchanged, the plain package byte-identical. The web
- * analyzer has no Nuxt pack — the CLI/web divergence on this
- * fixture is pinned in test/web-batch15.test.js, not ported.
+ * control unchanged, the plain package byte-identical. After
+ * batch 116: 38 findings, 33 SAFE — the config-named plugin,
+ * server handler and nested composable live without the string
+ * net, the explicit .vue import edges, the shared util is
+ * credited, and the planted DeadWidget.vue surfaces SAFE; the
+ * plain package stays byte-identical. The web analyzer has no
+ * Nuxt pack — the CLI/web divergence on this fixture is pinned
+ * in test/web-batch15.test.js, not ported.
  *
  * The fixture `fixtures/framework-nuxt-gate/` holds a Nuxt 4 app
  * (app/ srcDir), a Nuxt 3 app (root srcDir, app/router.options),
@@ -76,6 +102,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { scan } = require('../src/index');
+const { nuxtConfigValues } = require('../src/discover');
 const { loadFrameworks, packApplies, frameworkKeepsDependency } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -131,8 +158,28 @@ test('batch114: nuxt.json credits the vue dependency, and only vue', () => {
 // --- End to end: the gate fixture ---------------------------------------
 
 const EXPECTED_SAFE = new Set([
+  'SAFE|file|config-app/src/lib/plain-dead.ts|',
+  'SAFE|function|config-app/src/lib/plain-dead.ts|plainDead',
+  // Batch 116: imports.autoImport: false — a bare useThing()
+  // call in app.vue credits nothing.
+  'SAFE|file|noauto-app/app/composables/useThing.ts|',
+  'SAFE|function|noauto-app/app/composables/useThing.ts|useThing',
   'SAFE|file|nuxt3-app/lib/plain-dead.ts|',
   'SAFE|function|nuxt3-app/lib/plain-dead.ts|plainDead',
+  // Batch 116: an unrendered .vue component is a dead file, and
+  // the util only it uses cascades with it (both read REVIEW
+  // through the raw-text net before .vue parsing).
+  'SAFE|file|nuxt4-app/app/components/DeadWidget.vue|',
+  'SAFE|file|nuxt4-app/app/utils/dead-widget-util.ts|',
+  'SAFE|function|nuxt4-app/app/utils/dead-widget-util.ts|deadWidgetUtil',
+  // A nested non-index composable is never registered, even
+  // when app.vue calls it (REVIEW through the raw-text net
+  // before batch 116; the parsed SFC names it in code, not in a
+  // string, so SAFE is the sharper proof).
+  'SAFE|file|nuxt4-app/app/composables/nested/useNested.ts|',
+  'SAFE|function|nuxt4-app/app/composables/nested/useNested.ts|useNested',
+  // Dead imports inside .vue script blocks surface like JS ones.
+  'SAFE|import|nuxt4-app/app/pages/index.vue|unusedPageImport',
   'SAFE|function|nuxt4-app/app/composables/useCounter.ts|deadComposableHelper',
   'SAFE|file|nuxt4-app/app/lib/plain-dead.ts|',
   'SAFE|function|nuxt4-app/app/lib/plain-dead.ts|plainDead',
@@ -189,22 +236,16 @@ const EXPECTED_SAFE = new Set([
   'SAFE|file|plain-app/plugins/p.ts|',
   'SAFE|function|plain-app/plugins/p.ts|plugin',
   'SAFE|file|plain-app/router.options.ts|',
-  'SAFE|file|plain-app/server/api/hello.ts|',
-  'SAFE|function|plain-app/server/api/hello.ts|handler',
+  // Batch 116 plain Vue package (vue dependency, no Nuxt): an
+  // unimported component is a dead file and its util cascades;
+  // a dead import in App.vue surfaces.
+  'SAFE|file|plain-vue-app/src/components/DeadComp.vue|',
+  'SAFE|file|plain-vue-app/src/lib/dead-only.ts|',
+  'SAFE|function|plain-vue-app/src/lib/dead-only.ts|deadOnlyHelper',
+  'SAFE|import|plain-vue-app/src/App.vue|deadImport',
 ]);
 
 const EXPECTED_REVIEW = new Set([
-  // Batch 115 no-credit proofs that read REVIEW through the .vue
-  // raw-text string net: credit would remove the finding
-  // entirely, so REVIEW here proves the name was NOT credited.
-  // A nested non-index composable is never registered, even
-  // when app.vue calls it.
-  'REVIEW|file|nuxt4-app/app/composables/nested/useNested.ts|',
-  'REVIEW|function|nuxt4-app/app/composables/nested/useNested.ts|useNested',
-  // Used only inside DeadWidget.vue, which nothing renders: the
-  // component is not a live referrer.
-  'REVIEW|file|nuxt4-app/app/utils/dead-widget-util.ts|',
-  'REVIEW|function|nuxt4-app/app/utils/dead-widget-util.ts|deadWidgetUtil',
   // The nested module's setup method is named by the live
   // modules' setup methods through the string net; its file is
   // SAFE (above), which is the sharp proof.
@@ -217,6 +258,12 @@ const EXPECTED_REVIEW = new Set([
   'REVIEW|function|plain-app/middleware/auth.ts|auth',
   'REVIEW|function|plain-app/modules/mod/index.ts|mod',
   'REVIEW|method|plain-app/router.options.ts|scrollBehavior',
+  // The plain app's handler symbol is named by the
+  // './server/custom-handler.ts' string in the Nuxt 4 config
+  // (the name-based string net cannot tell the two handlers
+  // apart); scanned as its own root below it is SAFE.
+  'REVIEW|file|plain-app/server/api/hello.ts|',
+  'REVIEW|function|plain-app/server/api/hello.ts|handler',
 ]);
 
 const EXPECTED_KEEP = new Set([
@@ -228,15 +275,19 @@ const EXPECTED_KEEP = new Set([
   'KEEP|function|nuxt4-app/app/middleware/auth.ts|deadMiddlewareHelper',
   'KEEP|method|nuxt4-app/app/router.options.ts|scrollBehavior',
   'KEEP|method|nuxt4-app/modules/local-mod/index.ts|setup',
+  // Batch 116: a nested module named only by the config's
+  // modules list is an entry (its unlisted nested sibling
+  // modules/nested/deep.ts stays SAFE above).
+  'KEEP|method|nuxt4-app/modules/nested/config-mod.ts|setup',
   'KEEP|method|nuxt4-app/modules/top-mod.ts|setup',
   'KEEP|method|nuxt4-app/server/tasks/db/seed.ts|run',
 ]);
 
-test('batch115: the nuxt gate fixture grades exactly (65 findings)', () => {
+test('batch116: the nuxt gate fixture grades exactly (76 findings)', () => {
   const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate'), {});
   const keys = keysOf(result);
-  assert.equal(result.findings.length, 65,
-    `exactly 65 findings, got: ${JSON.stringify([...keys].sort())}`);
+  assert.equal(result.findings.length, 76,
+    `exactly 76 findings, got: ${JSON.stringify([...keys].sort())}`);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('SAFE|'))), EXPECTED_SAFE);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('REVIEW|'))), EXPECTED_REVIEW);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('KEEP|'))), EXPECTED_KEEP);
@@ -254,6 +305,16 @@ test('batch115: auto-imported names referenced from live code have no finding', 
     'nuxt4-app/app/components/StatBadge.ts': 'StatBadge', // JS component credited by its template tag
     'nuxt4-app/server/utils/format.ts': 'formatServer', // called from parsed server code
     'nuxt3-app/composables/useRoot.ts': 'useRoot', // root-layout srcDir, called from app.vue
+    // Batch 116: config-named and .vue-edge credits.
+    'nuxt4-app/app/extra/useExtra.ts': 'useExtra', // imports.dirs '~/extra/**'
+    'nuxt4-app/shared/utils/shared-format.ts': 'sharedFormat', // shared auto-import, called from server code
+    'nuxt4-app/shared/types/api-types.ts': 'ApiResult', // shared type, used as an annotation in server code
+    'nuxt4-app/app/lib/page-helper.ts': 'pageHelper', // explicit import from a .vue page (a real edge now)
+    'nuxt4-app/app/lib/alias-util.ts': 'aliasUtil', // '~/' alias import from a .vue page
+    'nuxt4-app/app/utils/explicit-only.ts': 'explicitOnly', // explicit '#imports' import in middleware
+    'config-app/src/composables/nested/useDeep.ts': 'useDeep', // custom srcDir + imports.dirs '~/composables/**'
+    'config-app/src/lib/alias-helper.ts': 'aliasHelper', // custom `lib` alias from nuxt.config
+    'noauto-app/app/utils/use-explicit.ts': 'useExplicit', // '#imports' with autoImport: false
   };
   for (const [file, symbol] of Object.entries(credited)) {
     assert.equal(result.findings.some((f) => f.file === file && f.category === 'file'), false,
@@ -292,6 +353,20 @@ test('batch114: framework files have no file finding in any Nuxt package', () =>
     'nuxt3-app/server/api/hi.ts',
     'config-only-app/middleware/auth.ts',
     'config-only-app/server/api/x.ts',
+    // Batch 116: config-named entries and .vue entries.
+    'nuxt4-app/app/plugins/nested/only-config.ts',
+    'nuxt4-app/modules/nested/config-mod.ts',
+    'nuxt4-app/server/custom-handler.ts',
+    'nuxt4-app/app/app.vue',
+    'nuxt4-app/app/pages/index.vue',
+    'nuxt4-app/app/components/MyButton.vue', // rendered by app.vue's tag edge
+    'nuxt4-app/app/components/base/BaseCard.vue',
+    'config-app/src/app.vue',
+    'config-app/src/views/home.vue', // dir.pages override
+    'config-app/src/plugins/only-config.ts', // { src } plugin form
+    'noauto-app/app/components/TagBadge.vue', // component registration survives autoImport: false
+    'plain-vue-app/src/App.vue', // imported by the main.ts entry
+    'plain-vue-app/src/components/LiveComp.vue',
   ]) {
     assert.equal(fileFindings.has(file), false, `${file} must be a framework entry (no file finding)`);
   }
@@ -410,13 +485,13 @@ test('batch115: an import of the same name shadows the auto-import', () => {
     'app/utils/slugify.ts': 'export function slugify(t: string) { return t.toLowerCase() }\n',
   });
   const keys = keysOf(scan(dir, {}));
-  // REVIEW, not no finding: the .vue raw-text string net names
-  // slugify, but name credit would remove the finding entirely —
-  // so REVIEW is the proof the shadowed candidate earned none.
-  assert.ok(keys.has('REVIEW|function|app/utils/slugify.ts|slugify'),
+  // SAFE is the proof the shadowed candidate earned no credit:
+  // the parsed page names slugify in code (its import local),
+  // not in a string, so no string net holds the candidate up.
+  assert.ok(keys.has('SAFE|function|app/utils/slugify.ts|slugify'),
     'the page imports its own slugify, so the auto-import candidate earns no credit');
-  assert.equal(keys.has('SAFE|function|app/lib/slugify-impl.ts|slugify'), false,
-    'the explicitly imported implementation is not dead (path mention in the page; a real .vue import edge is step 3)');
+  assert.equal([...keys].some((k) => k.includes('slugify-impl')), false,
+    'batch 116: the explicitly imported implementation is live through the real .vue import edge');
 });
 
 test('batch115: a component imported explicitly by alias lends its references', () => {
@@ -471,4 +546,188 @@ test('batch115: nuxt.config is not an auto-import referrer', () => {
   const keys = keysOf(scan(dir, {}));
   assert.ok(keys.has('SAFE|function|app/utils/config-only.ts|configOnlyUtil'),
     'the config loads before the auto-import transform exists, so its bare call credits nothing');
+});
+
+// --- Batch 116: nuxt.config reading + .vue parsing ------------------------
+
+test('batch116: nuxtConfigValues reads the exported config object only', () => {
+  const values = nuxtConfigValues(`
+    const decoy = { plugins: ['./decoy.ts'], srcDir: 'decoy/' }
+    // plugins: ['./commented.ts']
+    export default defineNuxtConfig({
+      srcDir: 'src/',
+      serverDir: 'api-server/',
+      dir: { pages: 'views' },
+      imports: { dirs: ['~/composables/**'], autoImport: false },
+      nitro: { imports: { dirs: ['#server/extra/**'] } },
+      components: { dirs: [{ path: '~/widgets', prefix: 'W', pathPrefix: false }] },
+      modules: ['./modules/local', ['@nuxtjs/tailwindcss', {}], '~~/modules/nested/mod'],
+      plugins: ['~/plugins/a.ts', { src: '~/plugins/b.ts', mode: 'client' }],
+      serverHandlers: [{ route: '/x', handler: './server/x.ts' }],
+      alias: { lib: './src/lib', img: fileURLToPath(new URL('./assets/img', import.meta.url)) },
+      future: { compatibilityVersion: 4 },
+      env: { plugins: ['./env-decoy.ts'] },
+    })
+  `, '/repo');
+  assert.equal(values.srcDir, 'src/');
+  assert.equal(values.serverDir, 'api-server/');
+  assert.equal(values.dir.pages, 'views');
+  assert.deepEqual(values.importsDirs, ['~/composables/**']);
+  assert.equal(values.autoImport, false);
+  assert.deepEqual(values.nitroImportsDirs, ['#server/extra/**']);
+  assert.deepEqual(values.componentsDirs, [{ path: '~/widgets', prefix: 'W', pathPrefix: false, global: false }]);
+  assert.deepEqual(values.modules, ['./modules/local', '@nuxtjs/tailwindcss', '~~/modules/nested/mod']);
+  assert.deepEqual(values.plugins, ['~/plugins/a.ts', '~/plugins/b.ts']);
+  assert.deepEqual(values.serverHandlers, ['./server/x.ts']);
+  assert.equal(values.aliases.get('lib'), './src/lib');
+  assert.equal(values.aliases.get('img'), './assets/img');
+  assert.equal(values.compatVersion, 4);
+});
+
+test('batch116: nuxtConfigValues reads plain and identifier config shapes', () => {
+  const plain = nuxtConfigValues(`export default { plugins: ['./p.ts'] }\n`, '/repo');
+  assert.deepEqual(plain.plugins, ['./p.ts']);
+  const ident = nuxtConfigValues(`
+    const config = { serverHandlers: [{ handler: './h.ts' }] }
+    export default defineNuxtConfig(config)
+  `, '/repo');
+  assert.deepEqual(ident.serverHandlers, ['./h.ts']);
+  const empty = nuxtConfigValues(`export default defineNuxtConfig({})\n`, '/repo');
+  assert.equal(empty.componentsDirs, null, 'no components key keeps the default components dir');
+  assert.equal(empty.autoImport, true);
+});
+
+test('batch116: a custom srcDir and serverDir move the gate', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': `export default defineNuxtConfig({ srcDir: 'src/', serverDir: 'backend/' })\n`,
+    'src/app.vue': '<template><div>Home</div></template>\n',
+    'src/middleware/auth.ts': 'export default defineNuxtRouteMiddleware(() => undefined)\n',
+    'app/middleware/root.ts': 'export default defineNuxtRouteMiddleware(() => undefined)\n',
+    'backend/api/hello.ts': 'export default defineEventHandler(() => ({}))\n',
+    'server/api/old.ts': 'export default defineEventHandler(() => ({}))\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal(keys.has('SAFE|file|src/middleware/auth.ts|'), false,
+    'middleware resolves under the configured srcDir');
+  assert.ok(keys.has('SAFE|file|app/middleware/root.ts|'),
+    'the conventional app/ directory is not scanned once srcDir moves');
+  assert.equal(keys.has('SAFE|file|backend/api/hello.ts|'), false,
+    'server routes resolve under the configured serverDir');
+  assert.ok(keys.has('SAFE|file|server/api/old.ts|'),
+    'the conventional server/ directory is not scanned once serverDir moves');
+});
+
+test('batch116: components.dirs [] disables component registration; a custom dir registers with its prefix', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': `export default defineNuxtConfig({
+      components: { dirs: [{ path: '~/widgets', prefix: 'W' }] },
+    })\n`,
+    'app/app.vue': '<template><div><WPanel /><PlainBadge /></div></template>\n',
+    'app/widgets/Panel.vue': '<script setup lang="ts">\nconst a = panelLabel()\n</script>\n<template><div>{{ a }}</div></template>\n',
+    'app/components/PlainBadge.vue': '<script setup lang="ts">\nconst b = badgeLabel()\n</script>\n<template><div>{{ b }}</div></template>\n',
+    'app/utils/panel-label.ts': 'export function panelLabel() { return 1 }\n',
+    'app/utils/badge-label.ts': 'export function badgeLabel() { return 1 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal([...keys].some((k) => k.includes('panel-label')), false,
+    'the prefixed custom-dir component is live under its WPanel tag');
+  assert.ok(keys.has('SAFE|file|app/components/PlainBadge.vue|'),
+    'a provided components.dirs list replaces the default ~/components dir');
+  assert.ok(keys.has('SAFE|function|app/utils/badge-label.ts|badgeLabel'),
+    'the unregistered component cascades to its util');
+});
+
+test('batch116: imports.scan false registers nothing, not even for #imports', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': `export default defineNuxtConfig({ imports: { scan: false } })\n`,
+    'app/pages/index.vue': `<script setup lang="ts">\nimport { useThing } from '#imports'\nconst t = useThing()\n</script>\n<template><div>{{ t }}</div></template>\n`,
+    'app/composables/useThing.ts': 'export function useThing() { return 1 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.ok(keys.has('SAFE|function|app/composables/useThing.ts|useThing'),
+    'with the project scan off, #imports does not export the project composable');
+});
+
+test('batch116: Nuxt 3 shared auto-imports need compatibilityVersion 4', () => {
+  const files = {
+    'package.json': JSON.stringify({
+      name: 'n3', private: true, type: 'module',
+      dependencies: { nuxt: '^3.17.0', vue: '^3.5.0' },
+    }),
+    'server/api/hello.ts': 'export default defineEventHandler(() => sharedFormat())\n',
+    'shared/utils/shared-format.ts': 'export function sharedFormat() { return 1 }\n',
+  };
+  const noCompat = keysOf(scan(mkRepo({
+    ...files,
+    'nuxt.config.ts': 'export default defineNuxtConfig({})\n',
+  }), {}));
+  assert.ok(noCompat.has('SAFE|function|shared/utils/shared-format.ts|sharedFormat'),
+    'Nuxt 3 without the compat flag does not auto-import shared utils');
+  const compat = keysOf(scan(mkRepo({
+    ...files,
+    'nuxt.config.ts': 'export default defineNuxtConfig({ future: { compatibilityVersion: 4 } })\n',
+  }), {}));
+  assert.equal(compat.has('SAFE|function|shared/utils/shared-format.ts|sharedFormat'), false,
+    'compatibilityVersion 4 turns the shared auto-imports on');
+});
+
+test('batch116: a plain Vue app grades .vue files through real import edges', () => {
+  const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate/plain-vue-app'), {});
+  const keys = keysOf(result);
+  assert.ok(keys.has('SAFE|file|src/components/DeadComp.vue|'),
+    'an unimported component in a plain Vue app is a dead file');
+  assert.ok(keys.has('SAFE|function|src/lib/dead-only.ts|deadOnlyHelper'),
+    'its util cascades with it');
+  assert.ok(keys.has('SAFE|import|src/App.vue|deadImport'),
+    'a dead import inside a .vue script block surfaces');
+  assert.equal([...keys].some((k) => k.includes('LiveComp')), false,
+    'the imported component is live');
+  assert.equal(result.findings.some((f) => f.category === 'dependency'), false,
+    'vue is imported by main.ts, so no dependency finding');
+});
+
+test('batch116: a .vue template expression is parsed, not identifier-scanned', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({
+      name: 'vue-app', private: true, type: 'module',
+      dependencies: { vue: '^3.5.0' },
+    }),
+    'src/main.ts': `import { createApp } from 'vue'\nimport App from './App.vue'\ncreateApp(App).mount('#app')\n`,
+    'src/App.vue': `<script setup lang="ts">\nconst counter = { count: 1 }\n</script>\n<template><div :class="{ count: isOn }">{{ counter.count }}</div></template>\n`,
+    'src/lib/count.ts': 'export function count() { return 1 }\n',
+    'src/lib/is-on.ts': 'export function isOn() { return true }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  // `count` appears only as an object key and a member name in
+  // the template: no bare reference, no string mention (the
+  // parsed SFC is searched inside string literals only), so the
+  // dead util grades SAFE — an identifier scan would have held
+  // it at REVIEW.
+  assert.ok(keys.has('SAFE|function|src/lib/count.ts|count'),
+    'a member/object-key name in a template expression is not a reference');
+});
+
+test('batch116: --fix removes a dead import from a .vue script block and deletes the dead component', () => {
+  const { applyFix } = require('../src/fix');
+  const dir = mkRepo({
+    'package.json': JSON.stringify({
+      name: 'vue-app', private: true, type: 'module',
+      dependencies: { vue: '^3.5.0' },
+    }),
+    'src/main.ts': `import { createApp } from 'vue'\nimport App from './App.vue'\ncreateApp(App).mount('#app')\n`,
+    'src/App.vue': `<script setup lang="ts">\nimport { liveHelper, deadImport } from './lib/helpers'\nconst label = liveHelper()\n</script>\n<template><main>{{ label }}</main></template>\n`,
+    'src/lib/helpers.ts': 'export function liveHelper() { return 1 }\nexport function deadImport() { return 2 }\n',
+    'src/components/DeadComp.vue': '<template><aside>dead</aside></template>\n',
+  });
+  const result = scan(dir, {});
+  const fixed = applyFix(dir, result.graph, result.findings.filter((f) => f.grade === 'SAFE'));
+  assert.ok(fixed.appliedCount >= 2, `fix removes the dead import and file, got ${JSON.stringify(fixed)}`);
+  const appVue = fs.readFileSync(path.join(dir, 'src/App.vue'), 'utf8');
+  assert.ok(appVue.includes(`import { liveHelper } from './lib/helpers'`),
+    'the live specifier survives; the rebased range removed only the dead one');
+  assert.equal(fs.existsSync(path.join(dir, 'src/components/DeadComp.vue')), false,
+    'the dead component file is deleted');
 });

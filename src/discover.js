@@ -31,8 +31,8 @@ const SKIP_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'])
 // parsed with the TypeScript grammar like .ts. Before this they were
 // invisible — a live module imported only from a .mts file false-SAFEd
 // and a dead .mts file produced no finding at all.
-const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts']);
-const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.vue', '.xml', '.properties']);
+const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts', '.vue']);
+const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.xml', '.properties']);
 
 /** Normalize OS-specific path separators to POSIX forward slashes. */
 function toPosix(p) {
@@ -6497,6 +6497,242 @@ const NUXT_JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mj
 const NUXT_SRCDIR_MARKER_DIRS = ['pages', 'components', 'composables', 'middleware', 'plugins', 'layouts', 'utils', 'assets'];
 const NUXT_SERVER_ENTRY_DIRS = ['api', 'routes', 'middleware', 'plugins', 'tasks'];
 
+// Nuxt config reading (batch 116, step 3 of the 2026-12-16 Nuxt
+// measurement): batches 114/115 used only the conventional
+// directories, so a file named only by nuxt.config — a nested
+// plugin in `plugins`, a local module in `modules`, a
+// `serverHandlers` handler outside server/api/, a nested
+// composable under an `imports.dirs` glob, a page under a custom
+// `dir.pages` — graded REVIEW through the string net instead of
+// live (probe d-nuxt-config + a-nuxt4's only-config plugin). The
+// config object is read through the same composed-object reader
+// as vercel.ts (jsConfigContext + resolveObjectEntries: same-file
+// and one-hop imported objects, spreads, constants), in the
+// documented shapes: `export default defineNuxtConfig({...})`,
+// `export default {...}`, an identifier bound to a same-file
+// object, and the CommonJS forms. Only the exported config
+// object is read — a `plugins` key in some other object, an env
+// value or a comment registers nothing. Values that are not
+// statically readable (function calls, process.env arithmetic)
+// are left unread, never guessed.
+//
+// Read keys: srcDir, serverDir, dir.{app,pages,layouts,
+// middleware,plugins,modules}, imports.{autoImport,scan,dirs},
+// nitro.imports.{autoImport,scan,dirs}, components (array form
+// or { dirs }), modules (local paths only), plugins (strings
+// and { src }), serverHandlers[].handler, alias, and
+// future.compatibilityVersion (it gates the shared/ auto-imports
+// on Nuxt 3). Path resolution lives in the registration block
+// below, next to the srcDir rule it shares.
+function nuxtConfigObject(text, dir) {
+  const ctx = jsConfigContext(text, dir);
+  const clean = ctx.clean;
+  let expr = null;
+  const call = clean.match(/\bdefineNuxtConfig\s*\(\s*([{\w$])/);
+  if (call) {
+    if (call[1] === '{') {
+      const open = call.index + call[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) expr = clean.slice(open, close + 1);
+    } else {
+      const ident = clean.slice(call.index + call[0].length - 1).match(/^[A-Za-z_$][\w$]*/);
+      if (ident) expr = ident[0];
+    }
+  }
+  if (!expr) {
+    const def = clean.match(/\bexport\s+default\s*\{/);
+    if (def) {
+      const open = def.index + def[0].length - 1;
+      const close = matchingBrace(clean, open);
+      if (close >= 0) expr = clean.slice(open, close + 1);
+    }
+  }
+  if (!expr) {
+    const named = clean.match(/\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;/);
+    if (named && ctx.objects.has(named[1])) expr = named[1];
+  }
+  if (!expr) {
+    const cjs = clean.match(/\bmodule\.exports\s*=\s*([{\w$])/);
+    if (cjs) {
+      if (cjs[1] === '{') {
+        const open = cjs.index + cjs[0].length - 1;
+        const close = matchingBrace(clean, open);
+        if (close >= 0) expr = clean.slice(open, close + 1);
+      } else {
+        const ident = clean.slice(cjs.index + cjs[0].length - 1).match(/^[A-Za-z_$][\w$]*/);
+        if (ident) expr = ident[0];
+      }
+    }
+  }
+  if (!expr) return null;
+  return resolveObjectEntries(expr, ctx, 0);
+}
+
+function nuxtStringValue(entry) {
+  if (!entry) return '';
+  return vercelCommandValues(entry.expr, entry.ctx.constants, 0, entry.ctx)[0] || '';
+}
+
+function nuxtBoolValue(entry) {
+  if (!entry) return null;
+  const e = String(entry.expr || '').trim();
+  if (e === 'true') return true;
+  if (e === 'false') return false;
+  return null;
+}
+
+// The items of an array expression, each as { expr, ctx } in the
+// entry shape resolveObjectEntries returns. Null when the
+// expression is not a readable array literal.
+function nuxtArrayItems(entry) {
+  if (!entry) return null;
+  let e = String(entry.expr || '').trim().replace(/;$/, '').trim();
+  if (!e.startsWith('[') || !e.endsWith(']')) return null;
+  const inner = e.slice(1, -1);
+  if (!inner.trim()) return [];
+  return splitTopLevelExpr(inner, [','])
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => ({ expr: part, ctx: entry.ctx }));
+}
+
+// A string spec from an array item: a string literal / constant,
+// or the first element of a [spec, options] pair (the modules
+// shape). '' when the item names no static string.
+function nuxtSpecValue(item) {
+  const direct = nuxtStringValue(item);
+  if (direct) return direct;
+  const pair = nuxtArrayItems(item);
+  if (pair && pair.length) return nuxtStringValue(pair[0]);
+  return '';
+}
+
+function nuxtConfigValues(text, dir) {
+  const out = {
+    srcDir: '', serverDir: '',
+    dir: {},
+    importsDirs: [], nitroImportsDirs: [],
+    autoImport: true, scan: true,
+    serverAutoImport: null, serverScan: null,
+    componentsDirs: null,
+    modules: [], plugins: [], serverHandlers: [],
+    aliases: new Map(),
+    compatVersion: null,
+  };
+  const entries = nuxtConfigObject(text, dir);
+  if (!entries) return out;
+  out.srcDir = nuxtStringValue(entries.get('srcDir')).trim();
+  out.serverDir = nuxtStringValue(entries.get('serverDir')).trim();
+  const dirEntry = entries.get('dir');
+  const dirMap = dirEntry ? resolveObjectEntries(dirEntry.expr, dirEntry.ctx, 0) : null;
+  if (dirMap) {
+    for (const key of ['app', 'pages', 'layouts', 'middleware', 'plugins', 'modules', 'assets', 'public']) {
+      const value = nuxtStringValue(dirMap.get(key)).trim();
+      if (value) out.dir[key] = value;
+    }
+  }
+  const readImports = (holder, isServer) => {
+    if (!holder) return;
+    const auto = nuxtBoolValue(holder.get('autoImport'));
+    const scan = nuxtBoolValue(holder.get('scan'));
+    if (isServer) {
+      if (auto !== null) out.serverAutoImport = auto;
+      if (scan !== null) out.serverScan = scan;
+    } else {
+      if (auto !== null) out.autoImport = auto;
+      if (scan !== null) out.scan = scan;
+    }
+    const dirs = nuxtArrayItems(holder.get('dirs'));
+    if (dirs) {
+      for (const item of dirs) {
+        const spec = nuxtStringValue(item).trim();
+        if (spec) (isServer ? out.nitroImportsDirs : out.importsDirs).push(spec);
+      }
+    }
+  };
+  const importsEntry = entries.get('imports');
+  readImports(importsEntry ? resolveObjectEntries(importsEntry.expr, importsEntry.ctx, 0) : null, false);
+  const nitroEntry = entries.get('nitro');
+  const nitroMap = nitroEntry ? resolveObjectEntries(nitroEntry.expr, nitroEntry.ctx, 0) : null;
+  const nitroImports = nitroMap ? nitroMap.get('imports') : null;
+  readImports(nitroImports ? resolveObjectEntries(nitroImports.expr, nitroImports.ctx, 0) : null, true);
+  const componentsEntry = entries.get('components');
+  if (componentsEntry) {
+    let dirsItems = nuxtArrayItems(componentsEntry);
+    if (!dirsItems) {
+      const map = resolveObjectEntries(componentsEntry.expr, componentsEntry.ctx, 0);
+      dirsItems = map ? nuxtArrayItems(map.get('dirs')) : null;
+    }
+    if (dirsItems) {
+      out.componentsDirs = [];
+      for (const item of dirsItems) {
+        const spec = nuxtStringValue(item).trim();
+        if (spec) {
+          out.componentsDirs.push({ path: spec, prefix: '', pathPrefix: true, global: false });
+          continue;
+        }
+        const map = resolveObjectEntries(item.expr, item.ctx, 0);
+        if (!map) continue;
+        const p = nuxtStringValue(map.get('path')).trim();
+        if (!p) continue;
+        out.componentsDirs.push({
+          path: p,
+          prefix: nuxtStringValue(map.get('prefix')).trim(),
+          pathPrefix: nuxtBoolValue(map.get('pathPrefix')) !== false,
+          global: nuxtBoolValue(map.get('global')) === true,
+        });
+      }
+    }
+  }
+  const moduleItems = nuxtArrayItems(entries.get('modules'));
+  if (moduleItems) {
+    for (const item of moduleItems) {
+      const spec = nuxtSpecValue(item).trim();
+      if (spec) out.modules.push(spec);
+    }
+  }
+  const pluginItems = nuxtArrayItems(entries.get('plugins'));
+  if (pluginItems) {
+    for (const item of pluginItems) {
+      const spec = nuxtStringValue(item).trim();
+      if (spec) { out.plugins.push(spec); continue; }
+      const map = resolveObjectEntries(item.expr, item.ctx, 0);
+      const src = map ? nuxtStringValue(map.get('src')).trim() : '';
+      if (src) out.plugins.push(src);
+    }
+  }
+  const handlerItems = nuxtArrayItems(entries.get('serverHandlers'));
+  if (handlerItems) {
+    for (const item of handlerItems) {
+      const map = resolveObjectEntries(item.expr, item.ctx, 0);
+      const handler = map ? nuxtStringValue(map.get('handler')).trim() : '';
+      if (handler) out.serverHandlers.push(handler);
+    }
+  }
+  const aliasEntry = entries.get('alias');
+  const aliasMap = aliasEntry ? resolveObjectEntries(aliasEntry.expr, aliasEntry.ctx, 0) : null;
+  if (aliasMap) {
+    for (const [key, value] of aliasMap) {
+      let spec = nuxtStringValue(value).trim();
+      if (!spec) {
+        // The documented computed form:
+        // fileURLToPath(new URL('./assets/images', import.meta.url))
+        const url = String(value.expr || '').match(/new\s+URL\(\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1/);
+        if (url) spec = url[2];
+      }
+      if (spec && key) out.aliases.set(key, spec);
+    }
+  }
+  const futureEntry = entries.get('future');
+  const futureMap = futureEntry ? resolveObjectEntries(futureEntry.expr, futureEntry.ctx, 0) : null;
+  const compat = futureMap ? futureMap.get('compatibilityVersion') : null;
+  if (compat) {
+    const n = parseInt(String(compat.expr || '').trim(), 10);
+    if (Number.isFinite(n)) out.compatVersion = n;
+  }
+  return out;
+}
+
 function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon, configEntryReason) {
   if (pkgEntries.has(abs)) return { entry: true, reason: pkgEntries.get(abs) };
   const posixRel = toPosix(rel);
@@ -8556,16 +8792,137 @@ function discover(root, opts) {
     if (parts.length === 1) return true;
     return parts.length === 2 && path.basename(abs, path.extname(abs)) === 'index';
   };
-  // The packages and their resolved srcDirs, for the auto-import
-  // name credit in src/graph.js (batch 115): the name map is built
-  // from parsed exports there, but the package gate and the srcDir
-  // rule live here, next to the entry registration they share.
+  // The packages and their resolved directories, for the
+  // auto-import name credit in src/graph.js (batch 115): the name
+  // map is built from parsed exports there, but the package gate,
+  // the srcDir rule and the nuxt.config reading (batch 116) live
+  // here, next to the entry registration they share.
   const nuxtPackages = [];
   for (const dir of nuxtDirs) {
-    const srcDir = nuxtSrcDir(dir);
-    nuxtPackages.push({ dir, srcDir, serverDir: path.join(dir, 'server') });
-    const registerNuxtFile = (abs, label) => {
-      if (!NUXT_JS_EXTS.has(path.extname(abs).toLowerCase())) return;
+    // Batch 116: the package's nuxt.config.* (when one exists) is
+    // read before any directory resolves — srcDir / serverDir /
+    // dir.* overrides move the conventional directories, and the
+    // config names entry files of its own (modules, plugins,
+    // serverHandlers). A package gated by its nuxt dependency
+    // alone reads as the conventional defaults.
+    const configFile = codeFiles.find((f) => path.dirname(f) === dir
+      && /^nuxt\.config\./.test(path.basename(f))
+      && NUXT_JS_EXTS.has(path.extname(f).toLowerCase())) || null;
+    const cfg = configFile
+      ? nuxtConfigValues(readText(configFile) || '', dir)
+      : nuxtConfigValues('', dir);
+    const srcDir = cfg.srcDir ? path.resolve(dir, cfg.srcDir) : nuxtSrcDir(dir);
+    const serverDir = cfg.serverDir ? path.resolve(dir, cfg.serverDir) : path.join(dir, 'server');
+    const sharedDir = path.join(dir, 'shared');
+    const dirOf = (key, fallback) => (cfg.dir[key] ? path.resolve(srcDir, cfg.dir[key]) : fallback);
+    const pagesDir = dirOf('pages', path.join(srcDir, 'pages'));
+    const layoutsDir = dirOf('layouts', path.join(srcDir, 'layouts'));
+    const middlewareDir = dirOf('middleware', path.join(srcDir, 'middleware'));
+    const pluginsDir = dirOf('plugins', path.join(srcDir, 'plugins'));
+    const appDir = dirOf('app', srcDir);
+    // dir.modules is root-relative in the Nuxt 4 layout (modules/
+    // sits beside server/); a Nuxt 3 app whose srcDir is a custom
+    // directory keeps it under the srcDir. The root form wins
+    // when both exist.
+    let modulesDir = path.join(dir, 'modules');
+    if (cfg.dir.modules) {
+      const atRoot = path.resolve(dir, cfg.dir.modules);
+      const atSrc = path.resolve(srcDir, cfg.dir.modules);
+      let rootExists = false;
+      try { rootExists = fs.statSync(atRoot).isDirectory(); } catch (_) { /* absent */ }
+      modulesDir = rootExists ? atRoot : atSrc;
+    }
+    // Aliases (nuxt.com/docs/api/nuxt-config, alias): ~ and @ name
+    // the srcDir, ~~ and @@ the rootDir, #shared and #server
+    // their directories. Config `alias` entries override or
+    // extend the defaults; their values resolve from the rootDir.
+    const aliases = new Map([
+      ['~~', dir], ['@@', dir], ['~', srcDir], ['@', srcDir],
+      ['#shared', sharedDir], ['#server', serverDir],
+    ]);
+    for (const [key, spec] of cfg.aliases) {
+      aliases.set(key, path.isAbsolute(spec) ? spec : path.resolve(dir, spec));
+    }
+    const aliasBase = (spec) => {
+      // Longest alias key first, so ~~ wins over ~ and a custom
+      // `images` key never eats a `~` specifier.
+      const keys = [...aliases.keys()].sort((a, b) => b.length - a.length);
+      for (const key of keys) {
+        if (spec === key) return aliases.get(key);
+        if (spec.startsWith(`${key}/`)) return path.join(aliases.get(key), spec.slice(key.length + 1));
+      }
+      return null;
+    };
+    const resolveNuxtFile = (spec, bases) => {
+      if (!spec || /[\s${}]/.test(spec)) return null;
+      const candidates = [];
+      const aliased = aliasBase(spec);
+      if (aliased) candidates.push(aliased);
+      if (path.isAbsolute(spec)) candidates.push(spec);
+      for (const base of bases) candidates.push(path.resolve(base, spec));
+      for (const cand of candidates) {
+        if (isCodeFile(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+        for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) {
+          const file = cand + ext;
+          if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+        }
+        for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) {
+          const file = path.join(cand, `index${ext}`);
+          if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+        }
+      }
+      return null;
+    };
+    // An imports.dirs spec is a directory or a glob over one:
+    // '~/composables/**' scans recursively, a plain directory
+    // scans its top level (the composables rule). The resolved
+    // form is { dir, recursive } for the name credit in graph.js.
+    const resolveScanDir = (spec) => {
+      let recursive = false;
+      let cleaned = String(spec || '').trim();
+      if (cleaned.endsWith('/**')) { recursive = true; cleaned = cleaned.slice(0, -3); }
+      else if (cleaned.endsWith('/*')) cleaned = cleaned.slice(0, -2);
+      if (!cleaned || cleaned.includes('*')) return null;
+      const aliased = aliasBase(cleaned);
+      const abs = aliased || (path.isAbsolute(cleaned) ? cleaned : path.resolve(srcDir, cleaned));
+      return { dir: abs, recursive };
+    };
+    const componentsDirs = cfg.componentsDirs === null
+      ? [{ dir: path.join(srcDir, 'components'), prefix: '', pathPrefix: true, global: false }]
+      : cfg.componentsDirs
+        .map((entry) => {
+          const resolved = resolveScanDir(entry.path);
+          return resolved
+            ? { dir: resolved.dir, prefix: entry.prefix, pathPrefix: entry.pathPrefix, global: entry.global }
+            : null;
+        })
+        .filter(Boolean);
+    // shared/utils + shared/types auto-import in both contexts
+    // (nuxt.com/docs/directory-structure/shared) — on Nuxt 3 only
+    // with future.compatibilityVersion: 4. The major comes from
+    // the package's own nuxt dependency spec; a config-only
+    // package has no spec and reads as current.
+    let nuxtMajor = null;
+    try {
+      const pkgJson = JSON.parse(readText(path.join(dir, 'package.json')) || '{}');
+      const spec = (pkgJson.dependencies && pkgJson.dependencies.nuxt)
+        || (pkgJson.devDependencies && pkgJson.devDependencies.nuxt) || '';
+      const major = String(spec).match(/(\d+)\s*\./);
+      if (major) nuxtMajor = parseInt(major[1], 10);
+    } catch (_) { /* no readable package.json — current */ }
+    const sharedAutoImport = !(nuxtMajor === 3 && cfg.compatVersion !== 4);
+    nuxtPackages.push({
+      dir, srcDir, serverDir, sharedDir,
+      pagesDir, layoutsDir, componentsDirs,
+      importsDirs: cfg.importsDirs.map(resolveScanDir).filter(Boolean),
+      nitroImportsDirs: cfg.nitroImportsDirs.map(resolveScanDir).filter(Boolean),
+      autoImport: cfg.autoImport, scan: cfg.scan,
+      serverAutoImport: cfg.serverAutoImport, serverScan: cfg.serverScan,
+      aliases, sharedAutoImport,
+    });
+    const registerNuxtFile = (abs, label, allowVue) => {
+      const ext = path.extname(abs).toLowerCase();
+      if (!NUXT_JS_EXTS.has(ext) && !(allowVue && ext === '.vue')) return;
       if (configEntryFiles.some((e) => e.file === abs)) return;
       const rel = toPosix(path.relative(dir, abs));
       configEntryFiles.push({
@@ -8574,19 +8931,17 @@ function discover(root, opts) {
         reason: `Nuxt ${label} (${rel} is loaded by path)`,
       });
     };
-    for (const [sub, label] of [['middleware', 'route middleware'], ['plugins', 'plugin']]) {
-      const baseDir = path.join(srcDir, sub);
+    for (const [baseDir, label] of [[middlewareDir, 'route middleware'], [pluginsDir, 'plugin']]) {
       for (const f of codeFiles) {
         if (isNuxtTopOrIndex(f, baseDir)) registerNuxtFile(f, label);
       }
     }
-    const modulesDir = path.join(dir, 'modules');
     for (const f of codeFiles) {
       if (isNuxtTopOrIndex(f, modulesDir)) registerNuxtFile(f, 'local module');
     }
     for (const f of codeFiles) {
       const parent = path.dirname(f);
-      if ((parent === srcDir || parent === path.join(dir, 'app'))
+      if ((parent === appDir || parent === srcDir || parent === path.join(dir, 'app'))
         && /^router\.options\.[^.]+$/.test(path.basename(f))) {
         registerNuxtFile(f, 'router options');
       }
@@ -8599,14 +8954,52 @@ function discover(root, opts) {
     // JS/TS filter exact, the same shape Netlify included files
     // use.
     for (const sub of NUXT_SERVER_ENTRY_DIRS) {
-      const baseDir = path.join(dir, 'server', sub);
+      const baseDir = path.join(serverDir, sub);
       for (const f of codeFiles) {
         if (f.startsWith(baseDir + path.sep)) registerNuxtFile(f, `server/${sub} file`);
       }
     }
-    const globalDir = path.join(srcDir, 'components', 'global');
+    // Batch 116: the .vue files Nuxt loads by path are entries
+    // too — app.vue / error.vue at the srcDir, every page and
+    // layout (dir.pages / dir.layouts resolved above), and
+    // global components (components/global/ recursively, or a
+    // whole components dir declared global). A component nobody
+    // tags is not an entry: it surfaces as a dead file (the
+    // .vue parse in src/parse-vue.js makes that provable).
     for (const f of codeFiles) {
-      if (f.startsWith(globalDir + path.sep)) registerNuxtFile(f, 'global component');
+      if (path.extname(f).toLowerCase() !== '.vue') continue;
+      const parent = path.dirname(f);
+      if (parent === srcDir && (path.basename(f) === 'app.vue' || path.basename(f) === 'error.vue')) {
+        registerNuxtFile(f, 'app shell', true);
+      } else if (f.startsWith(pagesDir + path.sep)) {
+        registerNuxtFile(f, 'page', true);
+      } else if (f.startsWith(layoutsDir + path.sep)) {
+        registerNuxtFile(f, 'layout', true);
+      }
+    }
+    for (const entry of componentsDirs) {
+      const globalDir = entry.global ? entry.dir : path.join(entry.dir, 'global');
+      for (const f of codeFiles) {
+        if (f.startsWith(globalDir + path.sep)) registerNuxtFile(f, 'global component', true);
+      }
+    }
+    // Batch 116: files the config names. A local module path
+    // resolves from the rootDir (a bare package name names no
+    // local file and registers nothing); a plugin src resolves
+    // through the aliases, then the srcDir, then the rootDir; a
+    // serverHandlers handler resolves from the rootDir.
+    for (const spec of cfg.modules) {
+      if (!/^(?:\.|~|@|#|\/)/.test(spec)) continue;
+      const file = resolveNuxtFile(spec, [dir]);
+      if (file) registerNuxtFile(file, 'config module');
+    }
+    for (const spec of cfg.plugins) {
+      const file = resolveNuxtFile(spec, [srcDir, dir]);
+      if (file) registerNuxtFile(file, 'config plugin');
+    }
+    for (const spec of cfg.serverHandlers) {
+      const file = resolveNuxtFile(spec, [dir]);
+      if (file) registerNuxtFile(file, 'server handler');
     }
   }
 
@@ -8765,4 +9158,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues };

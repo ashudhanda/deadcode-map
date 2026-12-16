@@ -1,7 +1,9 @@
 import { checkAuth } from '../lib/auth-check'
+import { explicitOnly } from '#imports'
 
 export default defineNuxtRouteMiddleware(() => {
   if (!checkAuth()) return navigateTo('/login')
+  return explicitOnly()
 })
 
 export function deadMiddlewareHelper() {

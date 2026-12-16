@@ -13,6 +13,7 @@ const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
 const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
+const { parseVue } = require('./parse-vue');
 const { serializeParsed, computeContentHash } = require('./cache');
 
 const JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs']);
@@ -33,7 +34,9 @@ function parseOne(file) {
   try {
     parsed = ext === '.svelte'
       ? parseSvelte(file, src)
-      : GJS_EXTS.has(ext)
+      : ext === '.vue'
+        ? parseVue(file, src)
+        : GJS_EXTS.has(ext)
         ? parseGjs(file, src)
         : JS_EXTS.has(ext)
           ? parseJsTs(file, src, ext)

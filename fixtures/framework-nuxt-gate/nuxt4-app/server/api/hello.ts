@@ -7,5 +7,6 @@ const helpers = {
 }
 
 export default defineEventHandler(() => {
-  return { msg: formatServer(), db: dbPing(), member: helpers.memberOnly(), app: appOnlyUtil() }
+  const result: ApiResult = { ok: true }
+  return { msg: formatServer(), db: dbPing(), member: helpers.memberOnly(), app: appOnlyUtil(), shared: sharedFormat(), ok: result.ok }
 })

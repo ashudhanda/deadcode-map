@@ -3,6 +3,7 @@ const counter = useCounter()
 const flag = useFlag()
 const theme = useTheme()
 const nested = useNested()
+const extra = useExtra()
 </script>
 
 <template>
@@ -10,7 +11,7 @@ const nested = useNested()
     <my-button />
     <LazyBaseCard />
     <StatBadge />
-    <p>{{ counter.count }} {{ flag }} {{ theme }} {{ nested }} {{ formatPrice(5) }}</p>
+    <p>{{ counter.count }} {{ flag }} {{ theme }} {{ nested }} {{ extra }} {{ formatPrice(5) }}</p>
     <NuxtPage />
   </div>
 </template>

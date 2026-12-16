@@ -1904,30 +1904,42 @@ test('batch107+109+111 gap (web): function-handler entries are CLI-only', () => 
 });
 
 test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
-  // Batches 114-115 are CLI-only: the web analyzer has no Nuxt
-  // pack, no per-package gate and no auto-import name credit, so
-  // on fixtures/framework-nuxt-gate/ the live Nitro server files
-  // grade file SAFE there (a false SAFE), the api entry's
-  // imported util cascades to SAFE, the auto-imported server
-  // util grades SAFE (batch 115 credits it in the CLI), and the
-  // vue dependency reports REVIEW. In the other direction the
+  // Batches 114-116 are CLI-only: the web analyzer has no Nuxt
+  // pack, no per-package gate, no nuxt.config reader, no .vue
+  // parser and no auto-import name credit, so on
+  // fixtures/framework-nuxt-gate/ the live Nitro server files
+  // grade file SAFE there (a false SAFE; hello.ts reads REVIEW
+  // through a string mention, which also saves its imported
+  // util by accident), the auto-imported server util grades
+  // SAFE (batch 115 credits it in the CLI), and the
+  // vue dependency is saved only by the plain Vue package's
+  // import. In the other direction the
   // web's ungated app/ pattern keeps the Nuxt 4 app's planted
   // dead code KEEP, and keeps the auto-imported composables for
   // the wrong reason (the pattern, not a name reference).
   // Pinned, not ported — web work is deprioritized (1 Dec 2026).
   const web = webFindings('framework-nuxt-gate');
   const cli = cliFindings('framework-nuxt-gate');
-  assert.equal(web.length, 68, 'web: exactly 68 findings');
-  assert.equal(cli.length, 65, 'CLI: 65 findings');
+  assert.equal(web.length, 90, 'web: exactly 90 findings');
+  assert.equal(cli.length, 76, 'CLI: 76 findings');
   for (const file of [
-    'nuxt4-app/server/api/hello.ts', 'nuxt4-app/server/api/nested/deep.ts',
     'nuxt4-app/server/middleware/log.ts',
     'nuxt4-app/server/plugins/nitro-setup.ts', 'nuxt4-app/server/tasks/db/seed.ts',
-    'nuxt4-app/server/utils/db.ts', 'nuxt3-app/plugins/boot.ts',
+    'nuxt3-app/plugins/boot.ts',
     'nuxt3-app/server/api/hi.ts', 'config-only-app/server/api/x.ts',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
       `web: ${file} file SAFE (no Nuxt pack)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} live Nuxt entry, no file finding`);
+  }
+  // hello.ts and deep.ts read REVIEW in the web scan (a string
+  // mention holds each up), and hello's imported db util is
+  // saved by that accident — the CLI keeps all three as
+  // framework entries and a live import, for the real reason.
+  for (const file of ['nuxt4-app/server/api/hello.ts', 'nuxt4-app/server/api/nested/deep.ts']) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'),
+      `web: ${file} file REVIEW (string net, no Nuxt pack)`);
     assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
       undefined, `CLI: ${file} live Nuxt entry, no file finding`);
   }
@@ -1936,12 +1948,14 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
   // (any routes/ directory, Nuxt or not).
   assert.equal(web.find((f) => f.file === 'nuxt4-app/server/routes/sitemap.ts'), undefined,
     'web: sitemap saved by the ungated routes/ pattern');
-  assert.ok(bySymbol(web, 'nuxt4-app/server/utils/db.ts', 'dbPing', 'SAFE'),
-    'web: dbPing cascades SAFE behind the dead-graded api entry');
+  assert.equal(bySymbol(web, 'nuxt4-app/server/utils/db.ts', 'dbPing'), undefined,
+    'web: dbPing saved only because the string net holds hello.ts up');
   assert.equal(bySymbol(cli, 'nuxt4-app/server/utils/db.ts', 'dbPing'), undefined,
     'CLI: dbPing live through the api entry');
-  assert.ok(web.find((f) => f.category === 'dependency' && f.symbol === 'vue' && f.grade === 'REVIEW'),
-    'web: vue dependency REVIEW (no framework-consumed credit)');
+  assert.equal(web.find((f) => f.category === 'dependency' && f.symbol === 'vue'), undefined,
+    'web: vue saved only by the plain Vue package importing it');
+  assert.equal(cli.find((f) => f.category === 'dependency' && f.symbol === 'vue'), undefined,
+    'CLI: vue framework-consumed, no dependency finding');
   assert.ok(bySymbol(web, 'nuxt4-app/app/lib/plain-dead.ts', 'plainDead', 'KEEP'),
     'web: planted dead code under app/ kept by the ungated app/ pattern');
   assert.ok(bySymbol(cli, 'nuxt4-app/app/lib/plain-dead.ts', 'plainDead', 'SAFE'),
@@ -1955,4 +1969,26 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
     'web: useCounter kept by the ungated app/ pattern, not by its app.vue reference');
   assert.equal(bySymbol(cli, 'nuxt4-app/app/composables/useCounter.ts', 'useCounter'), undefined,
     'CLI: useCounter credited by name from app.vue');
+  // Batch 116: nuxt.config reading + .vue parsing are CLI-only.
+  assert.ok(bySymbol(web, 'config-app/src/composables/nested/useDeep.ts', 'useDeep', 'REVIEW'),
+    'web: the imports.dirs composable reads REVIEW (no config reader)');
+  assert.equal(bySymbol(cli, 'config-app/src/composables/nested/useDeep.ts', 'useDeep'), undefined,
+    'CLI: useDeep credited through imports.dirs');
+  assert.ok(bySymbol(web, 'nuxt4-app/shared/utils/shared-format.ts', 'sharedFormat', 'SAFE'),
+    'web: the shared auto-import grades SAFE (no name credit)');
+  assert.equal(bySymbol(cli, 'nuxt4-app/shared/utils/shared-format.ts', 'sharedFormat'), undefined,
+    'CLI: sharedFormat credited in server code');
+  for (const file of [
+    'nuxt4-app/modules/nested/config-mod.ts', 'nuxt4-app/server/custom-handler.ts',
+    'config-app/src/plugins/only-config.ts',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'),
+      `web: ${file} file REVIEW (no config reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} config-named entry, no file finding`);
+  }
+  assert.equal(web.find((f) => f.file === 'nuxt4-app/app/components/DeadWidget.vue'), undefined,
+    'web: a dead .vue component produces no finding (no SFC parsing)');
+  assert.ok(cli.find((f) => f.file === 'nuxt4-app/app/components/DeadWidget.vue' && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: the unrendered component surfaces SAFE');
 });
