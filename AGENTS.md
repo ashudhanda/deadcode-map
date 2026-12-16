@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2349 findings,
-61 SAFE / 1900 REVIEW / 388 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2386 findings,
+63 SAFE / 1929 REVIEW / 394 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -764,6 +764,40 @@ dropped, so a component contributes no symbol findings, but
 its file grades like any code file); cache FORMAT_VERSION 17.
 The web analyzer reads no nuxt.config and parses no .vue
 (pinned in test/web-batch15.test.js, not ported).
+Batch 117: the same fixture gains the layer and module shapes
+(layers-app with an auto-registered layers/theme layer, a
+config-less layers/noconfig control, a local module using
+every @nuxt/kit registration form and a fake module with no
+kit import; shared-layer as the extends target, itself
+extending a nested layer; modpkg, a module package consumed
+by bare name; plain-layers, the same shapes with no Nuxt
+signal); it reports 116 findings standalone, 89 SAFE /
+13 REVIEW / 14 KEEP. In the whole-repo scan it contributes
+109 findings (9 SAFE / 86 REVIEW / 14 KEEP; 2349 -> 2386):
+most standalone SAFEs read REVIEW through the test file's
+string mentions, 9 stay SAFE (files whose names the tests
+never string-mention in a code/config string, plus the two
+.vue dead imports). The sharp proofs are the layer names
+credited from app code with no finding (useTheme,
+formatTheme, serverTheme, useShared, useNestedLayer), the
+app names credited from layer code (useAppThing, and appUtil
+through the layer's ~/ import resolving to the consumer),
+the #layers/theme import edge, the module registrations
+(useModAlias through addImports `as`, useModDir through
+addImportsDir, modServerUtil in server scope, ModWidget /
+ModCard by tag, plugin/handler/middleware entries), the
+module package's registered runtime grading KEEP as public
+surface, and the controls staying SAFE (config-less layer
+pair, unused layer/module candidates, commented-out
+addPlugin, the fake module's runtime file REVIEW through
+the string net only, every plain-layers shape). Layer
+stacks resolve in discover.js (layers/* with a config +
+extends local paths and workspace names, transitive,
+cycle-guarded); credit merges over the stack in graph.js;
+@nuxt/kit registrations read through nuxtModuleRegistrations
+(kit-import gate, createResolver paths). The web analyzer
+reads none of this (pinned in test/web-batch15.test.js, not
+ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

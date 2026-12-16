@@ -83,6 +83,28 @@
  * Nuxt pack — the CLI/web divergence on this fixture is pinned
  * in test/web-batch15.test.js, not ported.
  *
+ * Batch 117: layers + module runtime (measured in
+ * hidden_files/nuxt-layers-modules-measure-2026-12-17/: 75
+ * findings, 55 SAFE at batch-116 HEAD — 15 live files
+ * false-SAFE: layer composables/components/server utils used
+ * by the app, a #layers import, the app util a layer imports
+ * through ~/, module imports-dir/components-dir/server-import
+ * registrations; 8 more live files REVIEW through the string
+ * net only). discover.js resolves layer stacks (layers/*
+ * auto-registration with a config, extends local paths and
+ * workspace package names, transitive and cycle-guarded;
+ * config-less extends targets are layer roots) and reads
+ * @nuxt/kit registrations in module files (kit-import gate,
+ * createResolver paths): entry forms register exact files,
+ * name forms register into consuming packages — a local
+ * module credits by name, a separate module package's
+ * registered files are its public runtime surface. graph.js
+ * credits names over the merged stack in both directions,
+ * resolves ~/ in layer files to the top consumer and
+ * #layers/<name> to the layer srcDir, and runs server scope
+ * over the stack's registered server directories. After:
+ * 40 findings, 30 SAFE, every remaining SAFE a control.
+ *
  * The fixture `fixtures/framework-nuxt-gate/` holds a Nuxt 4 app
  * (app/ srcDir), a Nuxt 3 app (root srcDir, app/router.options),
  * a config-only app (nuxt.config.ts, no nuxt dependency) and a
@@ -102,7 +124,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { scan } = require('../src/index');
-const { nuxtConfigValues } = require('../src/discover');
+const { nuxtConfigValues, nuxtModuleRegistrations } = require('../src/discover');
 const { loadFrameworks, packApplies, frameworkKeepsDependency } = require('../src/rules/frameworks');
 
 const ROOT = path.join(__dirname, '..');
@@ -146,6 +168,8 @@ test('batch114: nuxt.json applies on a nuxt dependency, nuxt-nightly, or a nuxt.
     'a nuxt.config.* file alone identifies the app (the config-only control)');
   assert.equal(packApplies(NUXT_PACK, { deps: new Set(['vue']), keywords: new Set(), configFiles: new Set() }), false,
     'vue alone is not Nuxt — a plain Vue package must not inherit the gate');
+  assert.equal(packApplies(NUXT_PACK, { deps: new Set(['@nuxt/kit']), keywords: new Set(), configFiles: new Set() }), true,
+    'batch 117: a module package (@nuxt/kit) is a Nuxt package — its registered runtime files keep their symbols');
 });
 
 test('batch114: nuxt.json credits the vue dependency, and only vue', () => {
@@ -233,8 +257,6 @@ const EXPECTED_SAFE = new Set([
   'SAFE|function|plain-app/lib/plain-dead.ts|plainDead',
   'SAFE|file|plain-app/lib/use-thing-user.ts|',
   'SAFE|function|plain-app/lib/use-thing-user.ts|useThingUser',
-  'SAFE|file|plain-app/plugins/p.ts|',
-  'SAFE|function|plain-app/plugins/p.ts|plugin',
   'SAFE|file|plain-app/router.options.ts|',
   // Batch 116 plain Vue package (vue dependency, no Nuxt): an
   // unimported component is a dead file and its util cascades;
@@ -243,6 +265,48 @@ const EXPECTED_SAFE = new Set([
   'SAFE|file|plain-vue-app/src/lib/dead-only.ts|',
   'SAFE|function|plain-vue-app/src/lib/dead-only.ts|deadOnlyHelper',
   'SAFE|import|plain-vue-app/src/App.vue|deadImport',
+  // Batch 117 layers-app controls: the app's own dead util,
+  // the config-less layers/noconfig pair (no nuxt.config, so
+  // not a layer — the bare useNoconfig() call in app.vue
+  // credits nothing), and the theme layer's unused candidates
+  // (unrendered component, nested composable, dead export in
+  // a credited file, unused composable and server util).
+  'SAFE|file|layers-app/app/utils/plain-dead.ts|',
+  'SAFE|function|layers-app/app/utils/plain-dead.ts|plainDead',
+  'SAFE|file|layers-app/layers/noconfig/app/composables/use-noconfig.ts|',
+  'SAFE|function|layers-app/layers/noconfig/app/composables/use-noconfig.ts|useNoconfig',
+  'SAFE|file|layers-app/layers/noconfig/app/middleware/noconfig-auth.ts|',
+  'SAFE|file|layers-app/layers/theme/app/components/UnusedCard.vue|',
+  'SAFE|file|layers-app/layers/theme/app/composables/nested/use-nested.ts|',
+  'SAFE|function|layers-app/layers/theme/app/composables/nested/use-nested.ts|useNested',
+  'SAFE|function|layers-app/layers/theme/app/composables/use-theme.ts|deadThemeHelper',
+  'SAFE|file|layers-app/layers/theme/app/composables/use-unused-theme.ts|',
+  'SAFE|function|layers-app/layers/theme/app/composables/use-unused-theme.ts|useUnusedTheme',
+  'SAFE|file|layers-app/layers/theme/server/utils/unused-server.ts|',
+  'SAFE|function|layers-app/layers/theme/server/utils/unused-server.ts|unusedServer',
+  // Batch 117 module controls: a commented-out addPlugin, an
+  // unused imports-dir candidate, an unregistered runtime
+  // file, and an unrendered components-dir component.
+  'SAFE|file|layers-app/modules/runtime/comment-only.ts|',
+  'SAFE|function|layers-app/modules/runtime/comment-only.ts|commentOnly',
+  'SAFE|file|layers-app/modules/runtime/composables/useModUnused.ts|',
+  'SAFE|function|layers-app/modules/runtime/composables/useModUnused.ts|useModUnused',
+  'SAFE|file|layers-app/modules/runtime/unregistered.ts|',
+  'SAFE|function|layers-app/modules/runtime/unregistered.ts|unregistered',
+  'SAFE|file|layers-app/modules/runtime/widgets/UnusedModCard.vue|',
+  // Batch 117 module package: the unregistered runtime file.
+  'SAFE|file|modpkg/src/runtime/dead-runtime.ts|',
+  // Batch 117 plain control: layer and module shapes with no
+  // Nuxt signal anywhere surface whole.
+  'SAFE|file|plain-layers/layers/base/composables/use-plain.ts|',
+  'SAFE|function|plain-layers/layers/base/composables/use-plain.ts|usePlain',
+  'SAFE|file|plain-layers/layers/base/middleware/plain-auth.ts|',
+  'SAFE|function|plain-layers/layers/base/middleware/plain-auth.ts|plainAuth',
+  'SAFE|file|plain-layers/modules/plain-mod.ts|',
+  'SAFE|function|plain-layers/modules/plain-mod.ts|addPlugin',
+  'SAFE|function|plain-layers/modules/plain-mod.ts|plainMod',
+  'SAFE|file|plain-layers/modules/runtime/plain-fake.ts|',
+  'SAFE|function|plain-layers/modules/runtime/plain-fake.ts|plainFake',
 ]);
 
 const EXPECTED_REVIEW = new Set([
@@ -264,6 +328,21 @@ const EXPECTED_REVIEW = new Set([
   // apart); scanned as its own root below it is SAFE.
   'REVIEW|file|plain-app/server/api/hello.ts|',
   'REVIEW|function|plain-app/server/api/hello.ts|handler',
+  // Batch 117: the plain app's plugin symbol is named by the
+  // './runtime/plugin' strings in the layers-app modules (the
+  // same whole-fixture string-net effect); scanned as its own
+  // root below it is SAFE.
+  'REVIEW|file|plain-app/plugins/p.ts|',
+  'REVIEW|function|plain-app/plugins/p.ts|plugin',
+  // Batch 117 module controls: the fake module's runtime file
+  // is named only by a string in a module with no @nuxt/kit
+  // import, so it reads REVIEW through the net, unregistered;
+  // the module package's dead runtime symbol is named by the
+  // registered symbols' strings the same way, its file SAFE.
+  'REVIEW|file|layers-app/modules/runtime/fake.ts|',
+  'REVIEW|function|layers-app/modules/runtime/fake.ts|fake',
+  'REVIEW|function|modpkg/src/runtime/dead-runtime.ts|deadRuntime',
+  'REVIEW|method|modpkg/src/module.ts|setup',
 ]);
 
 const EXPECTED_KEEP = new Set([
@@ -281,13 +360,25 @@ const EXPECTED_KEEP = new Set([
   'KEEP|method|nuxt4-app/modules/nested/config-mod.ts|setup',
   'KEEP|method|nuxt4-app/modules/top-mod.ts|setup',
   'KEEP|method|nuxt4-app/server/tasks/db/seed.ts|run',
+  // Batch 117: module entry files keep their symbols through
+  // the pack — the fake module is a modules/ entry like any
+  // local module (its addPlugin call registers nothing, the
+  // kit gate is what the fake.ts REVIEW above proves), and
+  // the module package's name-registered runtime files are
+  // its public surface.
+  'KEEP|function|layers-app/modules/fake-mod.ts|addPlugin',
+  'KEEP|function|layers-app/modules/fake-mod.ts|fakeMod',
+  'KEEP|method|layers-app/modules/my-mod.ts|setup',
+  'KEEP|function|modpkg/src/runtime/composables/usePkgThing.ts|usePkgThing',
+  'KEEP|function|modpkg/src/runtime/composables/usePkgUnused.ts|usePkgUnused',
+  'KEEP|function|modpkg/src/runtime/server/utils/pkg-server-util.ts|pkgServerUtil',
 ]);
 
-test('batch116: the nuxt gate fixture grades exactly (76 findings)', () => {
+test('batch117: the nuxt gate fixture grades exactly (116 findings)', () => {
   const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate'), {});
   const keys = keysOf(result);
-  assert.equal(result.findings.length, 76,
-    `exactly 76 findings, got: ${JSON.stringify([...keys].sort())}`);
+  assert.equal(result.findings.length, 116,
+    `exactly 116 findings, got: ${JSON.stringify([...keys].sort())}`);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('SAFE|'))), EXPECTED_SAFE);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('REVIEW|'))), EXPECTED_REVIEW);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('KEEP|'))), EXPECTED_KEEP);
@@ -730,4 +821,211 @@ test('batch116: --fix removes a dead import from a .vue script block and deletes
     'the live specifier survives; the rebased range removed only the dead one');
   assert.equal(fs.existsSync(path.join(dir, 'src/components/DeadComp.vue')), false,
     'the dead component file is deleted');
+});
+
+// --- Batch 117: layers + module runtime --------------------------------
+
+test('batch117: layer names credit across the merged stack, both directions', () => {
+  const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate'), {});
+  const credited = {
+    // App code credits layer registrations (auto layers/ layer,
+    // extends layer, and the layer the extends target extends).
+    'layers-app/layers/theme/app/composables/use-theme.ts': 'useTheme',
+    'layers-app/layers/theme/app/utils/format-theme.ts': 'formatTheme',
+    'layers-app/layers/theme/server/utils/server-theme.ts': 'serverTheme',
+    'shared-layer/composables/use-shared.ts': 'useShared',
+    'shared-layer/nested-layer/composables/use-nested-layer.ts': 'useNestedLayer',
+    // Layer code credits app registrations (the merged registry
+    // runs both ways) and the app util its ~/ import names
+    // (global aliases resolve to the consumer project).
+    'layers-app/app/composables/use-app-thing.ts': 'useAppThing',
+    'layers-app/app/utils/app-util.ts': 'appUtil',
+    // Explicit imports: #layers/theme/... and a relative import
+    // into the extends layer.
+    'layers-app/layers/theme/app/utils/theme-util.ts': 'themeUtil',
+    'shared-layer/utils/shared-util.ts': 'sharedUtil',
+    // Module registrations credited by name in the app.
+    'layers-app/modules/runtime/composables/useModThing.ts': 'useModThing', // addImports `as: useModAlias`
+    'layers-app/modules/runtime/composables/useModDir.ts': 'useModDir', // addImportsDir
+    'layers-app/modules/runtime/server/utils/mod-server-util.ts': 'modServerUtil', // addServerImportsDir
+    'layers-app/modules/runtime/lib/plugin-util.ts': 'pluginUtil', // imported by the addPlugin entry
+  };
+  for (const [file, symbol] of Object.entries(credited)) {
+    assert.equal(result.findings.some((f) => f.file === file && f.symbol === symbol), false,
+      `${symbol} in ${file} is credited across the stack — no finding`);
+    assert.equal(result.findings.some((f) => f.file === file && f.category === 'file'), false,
+      `${file} is live through the merged registry — no file finding`);
+  }
+  const entryFiles = [
+    // Layer framework files (auto layer + extends layer).
+    'layers-app/layers/theme/app/middleware/theme-auth.ts',
+    'layers-app/layers/theme/app/plugins/theme-plugin.ts',
+    'layers-app/layers/theme/app/pages/theme-page.vue',
+    'layers-app/layers/theme/app/layouts/theme-layout.vue',
+    'layers-app/layers/theme/server/api/theme-api.ts',
+    'layers-app/layers/theme/app/components/ThemeCard.vue', // tagged by the app
+    'shared-layer/middleware/shared-auth.ts',
+    'shared-layer/server/api/shared-api.ts',
+    'shared-layer/components/SharedBadge.vue', // tagged by the app
+    // Module entry forms.
+    'layers-app/modules/runtime/plugin.ts',
+    'layers-app/modules/runtime/server/api/mod-hello.ts',
+    'layers-app/modules/runtime/middleware/mod-auth.ts',
+    'layers-app/modules/runtime/components/ModWidget.vue', // addComponent, tagged by the app
+    'layers-app/modules/runtime/widgets/ModCard.vue', // addComponentsDir, tagged by the app
+    // Module package runtime (public surface).
+    'modpkg/src/runtime/plugin.ts',
+    'modpkg/src/runtime/components/PkgCard.vue',
+    'modpkg/src/runtime/components/PkgDirCard.vue',
+  ];
+  const fileFindings = new Set(result.findings.filter((f) => f.category === 'file').map((f) => f.file));
+  for (const file of entryFiles) {
+    assert.equal(fileFindings.has(file), false, `${file} must be an entry (no file finding)`);
+  }
+});
+
+test('batch117: nuxtConfigValues reads extends and $meta.name', () => {
+  const values = nuxtConfigValues(`export default defineNuxtConfig({
+    extends: [['../base', {}], '@scope/layer', 'github:team/layer#v1'],
+    $meta: { name: 'base' },
+  })`, '/repo');
+  assert.deepEqual(values.extends, ['../base', '@scope/layer', 'github:team/layer#v1']);
+  assert.equal(values.metaName, 'base');
+  const single = nuxtConfigValues(`export default defineNuxtConfig({ extends: './base' })`, '/repo');
+  assert.deepEqual(single.extends, ['./base']);
+});
+
+test('batch117: nuxtModuleRegistrations reads kit calls through the resolver', () => {
+  const regs = nuxtModuleRegistrations(`
+    import { addImports, addPlugin, addServerHandler, createResolver, defineNuxtModule } from '@nuxt/kit'
+    export default defineNuxtModule({
+      setup() {
+        const resolver = createResolver(import.meta.url)
+        addPlugin(resolver.resolve('./runtime/plugin'))
+        addServerHandler({ route: '/api/x', handler: resolver.resolve('./runtime/server/x') })
+        addImports([{ name: 'useThing', as: 'useAlias', from: resolver.resolve('./runtime/useThing') }])
+        // addPlugin(resolver.resolve('./runtime/commented'))
+      },
+    })`, '/repo/modules/mod.ts');
+  assert.deepEqual(regs.entries.map((e) => e.resolved.abs), ['/repo/modules/runtime/plugin', '/repo/modules/runtime/server/x']);
+  assert.deepEqual(regs.imports, [{ name: 'useAlias', local: 'useThing', resolved: { abs: '/repo/modules/runtime/useThing' } }]);
+  // No kit import: a same-named local function is not a module.
+  assert.equal(nuxtModuleRegistrations(`
+    function addPlugin(p) {}
+    addPlugin('./runtime/fake')
+  `, '/repo/modules/fake.ts'), null);
+  // Destructured resolve + fileURLToPath forms.
+  const regs2 = nuxtModuleRegistrations(`
+    import { addPlugin, createResolver } from 'nuxt/kit'
+    import { fileURLToPath } from 'node:url'
+    const { resolve } = createResolver(import.meta.url)
+    addPlugin(resolve('./runtime/a'))
+    addPlugin(fileURLToPath(new URL('./runtime/b', import.meta.url)))
+  `, '/repo/src/module.ts');
+  assert.deepEqual(regs2.entries.map((e) => e.resolved.abs), ['/repo/src/runtime/a', '/repo/src/runtime/b']);
+});
+
+test('batch117: an extends target with no config still registers its framework files', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': `export default defineNuxtConfig({ extends: ['./base'] })\n`,
+    'app/app.vue': '<script setup>const x = useBase()</script><template><main>app</main></template>\n',
+    // No nuxt.config in base/: c12 loads it with an empty
+    // config, so its middleware is still framework-loaded.
+    'base/middleware/base-auth.ts': 'export default defineNuxtRouteMiddleware(() => {})\n',
+    'base/composables/use-base.ts': 'export function useBase() { return 1 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal(keys.has('SAFE|file|base/middleware/base-auth.ts|'), false,
+    'a config-less extends target is a layer root');
+  assert.equal([...keys].some((k) => k.includes('use-base')), false,
+    'its composable credits from app code');
+});
+
+test('batch117: a scoped workspace package name in extends resolves as a layer', () => {
+  const dir = mkRepo({
+    'app/package.json': NUXT_PKG,
+    'app/nuxt.config.ts': `export default defineNuxtConfig({ extends: ['@scope/base-layer'] })\n`,
+    'app/app/app.vue': '<script setup>const x = useScoped()</script><template><main>x</main></template>\n',
+    'packages/base-layer/package.json': JSON.stringify({ name: '@scope/base-layer', private: true }),
+    'packages/base-layer/nuxt.config.ts': 'export default defineNuxtConfig({})\n',
+    'packages/base-layer/composables/use-scoped.ts': 'export function useScoped() { return 1 }\n',
+    'packages/base-layer/middleware/scoped-auth.ts': 'export default defineNuxtRouteMiddleware(() => {})\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal([...keys].some((k) => k.includes('use-scoped')), false,
+    'the scoped-name layer composable credits from app code');
+  assert.equal(keys.has('SAFE|file|packages/base-layer/middleware/scoped-auth.ts|'), false,
+    'its middleware is a framework entry');
+});
+
+test('batch117: cyclic extends terminate and still credit', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': `export default defineNuxtConfig({ extends: ['./a'] })\n`,
+    'app/app.vue': '<script setup>const x = useB()</script><template><main>x</main></template>\n',
+    'a/nuxt.config.ts': `export default defineNuxtConfig({ extends: ['./b'] })\n`,
+    'a/b/nuxt.config.ts': `export default defineNuxtConfig({ extends: ['..'] })\n`,
+    'a/b/composables/use-b.ts': 'export function useB() { return 1 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal([...keys].some((k) => k.includes('use-b')), false,
+    'the cycle a -> b -> a resolves once and credits');
+});
+
+test('batch117: addServerScanDir registers server entries and utils', () => {
+  const dir = mkRepo({
+    'package.json': NUXT_PKG,
+    'nuxt.config.ts': 'export default defineNuxtConfig({})\n',
+    'app/app.vue': '<template><main>app</main></template>\n',
+    'server/api/ping.ts': 'export default defineEventHandler(() => scanUtil())\n',
+    'modules/scan-mod.ts': `
+      import { addServerScanDir, createResolver, defineNuxtModule } from '@nuxt/kit'
+      export default defineNuxtModule({
+        setup() {
+          const resolver = createResolver(import.meta.url)
+          addServerScanDir(resolver.resolve('./runtime/server'))
+        },
+      })
+    `,
+    'modules/runtime/server/api/mod-ping.ts': 'export default defineEventHandler(() => scanUtil())\n',
+    'modules/runtime/server/utils/scan-util.ts': 'export function scanUtil() { return 1 }\n',
+    'modules/runtime/server/utils/scan-unused.ts': 'export function scanUnused() { return 2 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal(keys.has('SAFE|file|modules/runtime/server/api/mod-ping.ts|'), false,
+    'a scanned server api file is an entry');
+  assert.equal([...keys].some((k) => k.includes('scan-util')), false,
+    'a scanned server util credits from server code');
+  assert.ok(keys.has('SAFE|function|modules/runtime/server/utils/scan-unused.ts|scanUnused'),
+    'an unused scanned server util still surfaces (same-package module: name credit, not entry)');
+});
+
+test('batch117: a module package with no consuming app keeps its registered runtime', () => {
+  const dir = mkRepo({
+    'package.json': JSON.stringify({
+      name: 'solo-mod', main: './src/module.ts',
+      devDependencies: { '@nuxt/kit': '^4.0.0' },
+    }),
+    'src/module.ts': `
+      import { addImports, addPlugin, createResolver, defineNuxtModule } from '@nuxt/kit'
+      export default defineNuxtModule({
+        setup() {
+          const resolver = createResolver(import.meta.url)
+          addPlugin(resolver.resolve('./runtime/plugin'))
+          addImports({ name: 'useSolo', from: resolver.resolve('./runtime/useSolo') })
+        },
+      })
+    `,
+    'src/runtime/plugin.ts': 'export default defineNuxtPlugin(() => {})\n',
+    'src/runtime/useSolo.ts': 'export function useSolo() { return 1 }\n',
+    'src/runtime/dead.ts': 'export function dead() { return 2 }\n',
+  });
+  const keys = keysOf(scan(dir, {}));
+  assert.equal(keys.has('SAFE|file|src/runtime/plugin.ts|'), false,
+    'the registered plugin is an entry even with no app in the scan');
+  assert.equal(keys.has('SAFE|function|src/runtime/useSolo.ts|useSolo'), false,
+    'the registered composable is public runtime surface');
+  assert.ok(keys.has('SAFE|file|src/runtime/dead.ts|'),
+    'an unregistered runtime file still surfaces');
 });

@@ -705,12 +705,22 @@ function analyze(root, discovery, opts) {
   // resolution below is what makes `~/lib/x` an edge.
   const nuxtPackages = discovery.nuxtPackages || [];
   const nuxtPkgByDir = new Map(nuxtPackages.map((p) => [p.dir, p]));
+  // Batch 117: a module package's runtime files run inside
+  // the consuming app, so their Nuxt package is the consumer
+  // — ~/ aliases and auto-import credit resolve in the app's
+  // merged registry, exactly as Nuxt executes them.
+  const nuxtModulePkgByDir = new Map((discovery.nuxtModulePackages || []).map((p) => [p.dir, p]));
   const nuxtManifestDirs = discovery.manifestDirs || new Set();
   const nuxtScanRoot = discovery.root || root;
   const nuxtPackageFor = (abs) => {
     let dir = path.dirname(abs);
     for (;;) {
       if (nuxtPkgByDir.has(dir)) return nuxtPkgByDir.get(dir);
+      const modulePkg = nuxtModulePkgByDir.get(dir);
+      if (modulePkg && modulePkg.consumers.length) {
+        const consumer = nuxtPkgByDir.get(modulePkg.consumers[0]);
+        if (consumer) return consumer;
+      }
       if (nuxtManifestDirs.has(dir)) return null;
       if (dir === nuxtScanRoot || path.dirname(dir) === dir) return null;
       dir = path.dirname(dir);
@@ -1024,6 +1034,33 @@ function analyze(root, discovery, opts) {
     for (const pkg of nuxtPackages) {
       pkgMaps.set(pkg, { app: new Map(), server: new Map(), components: new Map() });
     }
+    // Batch 117: credit runs over the merged layer stack. A
+    // referrer credits names registered by its own package,
+    // by every layer in its package's stack, and by every
+    // stack its package belongs to (a layer component calling
+    // an app composable credits it — Nuxt merges the registry
+    // both ways). The top consumer's config switches govern
+    // the merged behaviour (c12/defu: the project's scalar
+    // wins), so scan / autoImport read from the top record.
+    const topOf = (pkg) => nuxtPkgByDir.get(pkg.topDir) || pkg;
+    const creditPkgsOf = new Map();
+    for (const pkg of nuxtPackages) {
+      const dirs = new Set(pkg.stack || [pkg.dir]);
+      for (const other of nuxtPackages) {
+        if ((other.stack || []).includes(pkg.dir)) {
+          for (const d of other.stack) dirs.add(d);
+        }
+      }
+      creditPkgsOf.set(pkg, [...dirs].map((d) => nuxtPkgByDir.get(d)).filter(Boolean));
+    }
+    const mergedTargets = (pkg, mapKey, name) => {
+      const out = [];
+      for (const p of creditPkgsOf.get(pkg) || [pkg]) {
+        const targets = pkgMaps.get(p)[mapKey].get(name);
+        if (targets) out.push(...targets);
+      }
+      return out.length ? out : null;
+    };
     const registerComponent = (pkg, entry, abs) => {
       const rel = path.relative(entry.dir, abs);
       if (!rel || rel.startsWith('..')) return;
@@ -1084,26 +1121,35 @@ function analyze(root, discovery, opts) {
             }
           }
         };
-        if (pkg.scan !== false) {
+        const top = topOf(pkg);
+        if (top.scan !== false) {
           if (isTopOrIndex(f, path.join(pkg.srcDir, 'composables'))
             || isTopOrIndex(f, path.join(pkg.srcDir, 'utils'))
             || isTopOrIndex(f, path.join(pkg.srcDir, 'types'))) {
             registerCandidate(f, maps.app);
           }
           scanDirs(pkg.importsDirs || [], maps.app);
-          if (pkg.sharedAutoImport !== false
+          if (top.sharedAutoImport !== false
             && (isTopOrIndex(f, path.join(pkg.sharedDir, 'utils'))
               || isTopOrIndex(f, path.join(pkg.sharedDir, 'types')))) {
             registerCandidate(f, maps.app);
           }
         }
-        if (pkg.serverScan !== false) {
+        if (top.serverScan !== false) {
           if (isTopOrIndex(f, path.join(pkg.serverDir, 'utils'))
             || isTopOrIndex(f, path.join(pkg.serverDir, 'types'))) {
             registerCandidate(f, maps.server);
           }
           scanDirs(pkg.nitroImportsDirs || [], maps.server);
-          if (pkg.sharedAutoImport !== false
+          // Batch 117: a module's addServerScanDir registers
+          // its server utils/types like the app's own.
+          for (const scanDir of pkg.serverScanDirs || []) {
+            if (isTopOrIndex(f, path.join(scanDir, 'utils'))
+              || isTopOrIndex(f, path.join(scanDir, 'types'))) {
+              registerCandidate(f, maps.server);
+            }
+          }
+          if (top.sharedAutoImport !== false
             && (isTopOrIndex(f, path.join(pkg.sharedDir, 'utils'))
               || isTopOrIndex(f, path.join(pkg.sharedDir, 'types')))) {
             registerCandidate(f, maps.server);
@@ -1114,10 +1160,36 @@ function analyze(root, discovery, opts) {
         if (isUnderDir(f, entry.dir)) registerComponent(pkg, entry, f);
       }
     }
-    const componentTargetsFor = (pkg, name) => {
+    // Batch 117: explicit module registrations (addImports /
+    // addServerImports / addComponent in a local module)
+    // register their names directly — the name may be an
+    // alias (`as`) or differ from the filename, which no
+    // directory scan can express. A 'default' local registers
+    // under the camelCase filename, as unimport derives it.
+    for (const pkg of nuxtPackages) {
       const maps = pkgMaps.get(pkg);
-      if (maps.components.has(name)) return maps.components.get(name);
-      if (name.startsWith('Lazy') && maps.components.has(name.slice(4))) return maps.components.get(name.slice(4));
+      for (const imp of pkg.moduleImports || []) {
+        const regName = imp.name === 'default' ? camelCaseStem(imp.file) : imp.name;
+        registerInto(maps.app, regName, resolveExportLocal(imp.file, imp.local) || { file: imp.file, local: null });
+      }
+      for (const imp of pkg.moduleServerImports || []) {
+        const regName = imp.name === 'default' ? camelCaseStem(imp.file) : imp.name;
+        registerInto(maps.server, regName, resolveExportLocal(imp.file, imp.local) || { file: imp.file, local: null });
+      }
+      for (const comp of pkg.moduleComponents || []) {
+        const isVue = path.extname(comp.file).toLowerCase() === '.vue';
+        const resolved = resolveExportLocal(comp.file, comp.exportName);
+        registerInto(maps.components, comp.name, {
+          file: comp.file,
+          isVue,
+          local: isVue ? null : (resolved ? resolved.local : null),
+        });
+      }
+    }
+    const componentTargetsFor = (pkg, name) => {
+      const direct = mergedTargets(pkg, 'components', name);
+      if (direct) return direct;
+      if (name.startsWith('Lazy')) return mergedTargets(pkg, 'components', name.slice(4));
       return null;
     };
     // --- credit edges ---
@@ -1154,7 +1226,6 @@ function analyze(root, discovery, opts) {
       if (/^nuxt\.config\./.test(path.basename(f))) continue;
       const pkg = nuxtPackageFor(f);
       if (!pkg) continue;
-      const maps = pkgMaps.get(pkg);
       const bound = new Set();
       for (const imp of info.parsed.imports || []) for (const n of imp.names || []) bound.add(n.local);
       if (info.ext === '.vue') {
@@ -1169,35 +1240,41 @@ function analyze(root, discovery, opts) {
           if (!d.local && d.kind !== 'method' && !d.className) bound.add(d.name);
         }
       }
-      const inServer = isUnderDir(f, pkg.serverDir);
+      // Server scope (batch 117): the package's own server
+      // directory, plus every server scope its merged stack
+      // and its modules registered — a layer's server file
+      // and a module's runtime server handler run in Nitro,
+      // where server names auto-import and app names do not.
+      const inServer = (creditPkgsOf.get(pkg) || [pkg]).some((p) => (p.serverScopeFiles || []).includes(f)
+        || (p.serverScopeDirs || [p.serverDir]).some((d) => isUnderDir(f, d)));
       // Explicit registry imports credit their names even when
       // the implicit transform is off: `import { useCounter }
       // from '#imports'` is the documented explicit form.
       for (const imp of info.parsed.imports || []) {
-        const map = imp.source === '#imports' ? maps.app
-          : imp.source === '#imports/server' ? maps.server
-            : imp.source === '#components' ? maps.components
+        const mapKey = imp.source === '#imports' ? 'app'
+          : imp.source === '#imports/server' ? 'server'
+            : imp.source === '#components' ? 'components'
               : null;
-        if (!map) continue;
+        if (!mapKey) continue;
         for (const n of imp.names || []) {
-          const targets = map.get(n.imported);
+          const targets = mergedTargets(pkg, mapKey, n.imported);
           if (targets) {
             for (const t of targets) {
-              if (map === maps.components) addComponentEdge(f, t, n.imported);
+              if (mapKey === 'components') addComponentEdge(f, t, n.imported);
               else addAutoEdge(f, t.file, t.local, n.imported);
             }
           }
         }
       }
+      const top = topOf(pkg);
       const implicit = inServer
-        ? (pkg.serverAutoImport === null || pkg.serverAutoImport === undefined ? pkg.autoImport : pkg.serverAutoImport)
-        : pkg.autoImport;
+        ? (top.serverAutoImport === null || top.serverAutoImport === undefined ? top.autoImport : top.serverAutoImport)
+        : top.autoImport;
       if (implicit !== false) {
-        const nameMap = inServer ? maps.server : maps.app;
         const bare = Array.isArray(info.parsed.bareReferences) ? info.parsed.bareReferences : [...(info.parsed.references || [])];
         for (const name of bare) {
           if (bound.has(name)) continue;
-          const targets = nameMap.get(name);
+          const targets = mergedTargets(pkg, inServer ? 'server' : 'app', name);
           if (targets) for (const t of targets) addAutoEdge(f, t.file, t.local, name);
           if (!inServer) {
             const compTargets = componentTargetsFor(pkg, name);

@@ -1,0 +1,1 @@
+{"name": "fixture-nuxt-mod", "main": "./src/module.ts", "devDependencies": {"@nuxt/kit": "^4.0.0"}}

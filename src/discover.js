@@ -6520,10 +6520,14 @@ const NUXT_SERVER_ENTRY_DIRS = ['api', 'routes', 'middleware', 'plugins', 'tasks
 // middleware,plugins,modules}, imports.{autoImport,scan,dirs},
 // nitro.imports.{autoImport,scan,dirs}, components (array form
 // or { dirs }), modules (local paths only), plugins (strings
-// and { src }), serverHandlers[].handler, alias, and
+// and { src }), serverHandlers[].handler, alias,
 // future.compatibilityVersion (it gates the shared/ auto-imports
-// on Nuxt 3). Path resolution lives in the registration block
-// below, next to the srcDir rule it shares.
+// on Nuxt 3), extends (batch 117: layer sources — local paths,
+// [spec, options] pairs and workspace package names; remote
+// schemes name no local directory and resolve to nothing), and
+// $meta.name (batch 117: the layer's #layers/<name> alias).
+// Path resolution lives in the registration block below, next
+// to the srcDir rule it shares.
 function nuxtConfigObject(text, dir) {
   const ctx = jsConfigContext(text, dir);
   const clean = ctx.clean;
@@ -6618,6 +6622,8 @@ function nuxtConfigValues(text, dir) {
     modules: [], plugins: [], serverHandlers: [],
     aliases: new Map(),
     compatVersion: null,
+    extends: [],
+    metaName: '',
   };
   const entries = nuxtConfigObject(text, dir);
   if (!entries) return out;
@@ -6730,7 +6736,244 @@ function nuxtConfigValues(text, dir) {
     const n = parseInt(String(compat.expr || '').trim(), 10);
     if (Number.isFinite(n)) out.compatVersion = n;
   }
+  // Layer sources (batch 117): a single string, or an array of
+  // strings and [spec, options] pairs — the c12 extends shapes.
+  const extendsEntry = entries.get('extends');
+  if (extendsEntry) {
+    const single = nuxtStringValue(extendsEntry).trim();
+    if (single) {
+      out.extends.push(single);
+    } else {
+      const items = nuxtArrayItems(extendsEntry);
+      if (items) {
+        for (const item of items) {
+          const spec = nuxtSpecValue(item).trim();
+          if (spec) out.extends.push(spec);
+        }
+      }
+    }
+  }
+  const metaEntry = entries.get('$meta');
+  const metaMap = metaEntry ? resolveObjectEntries(metaEntry.expr, metaEntry.ctx, 0) : null;
+  if (metaMap) out.metaName = nuxtStringValue(metaMap.get('name')).trim();
   return out;
+}
+
+// Nuxt module runtime registrations (batch 117, measured in
+// hidden_files/nuxt-layers-modules-measure-2026-12-17/): a
+// module registers runtime files by calling @nuxt/kit
+// utilities in its setup — addPlugin, addServerHandler,
+// addServerPlugin, addRouteMiddleware, addComponent,
+// addComponentsDir, addImports, addImportsDir,
+// addServerImports, addServerImportsDir, addServerScanDir,
+// addTemplate / addPluginTemplate (nuxt.com module recipes).
+// Paths resolve through createResolver(import.meta.url), so
+// they anchor at the module file, never at the app. Before
+// this batch the entry forms graded REVIEW through the
+// string net at best and the name forms (imports dirs,
+// components dirs, server imports) graded SAFE. The gate is
+// the kit import: only names imported from '@nuxt/kit' or
+// 'nuxt/kit' count, so a same-named local function registers
+// nothing, and a commented-out call registers nothing (the
+// config context blanks comments). Path expressions read:
+// resolver.resolve('...') and a destructured resolve('...'),
+// createResolver(import.meta.url).resolve('...'),
+// fileURLToPath(new URL('...', import.meta.url)), a plain
+// string or same-file constant (relative paths anchor at the
+// module file; ~/ @/ # forms return as specs for the caller
+// to resolve through the consuming package's aliases), and
+// join(dirVar, ...) over a dirname(fileURLToPath(...))
+// binding. Anything else is left unread, never guessed.
+// Returns null when the file imports no kit registration
+// name; otherwise { entries, imports, serverImports,
+// components, componentsDirs, importsDirs,
+// serverImportsDirs, serverScanDirs } with unresolved
+// { abs } / { spec } path forms — resolution to real files
+// and consumer assignment live in the registration block.
+const NUXT_KIT_NAMES = new Set([
+  'addPlugin', 'addServerHandler', 'addServerPlugin', 'addRouteMiddleware',
+  'addComponent', 'addComponentsDir', 'addImports', 'addImportsDir',
+  'addServerImports', 'addServerImportsDir', 'addServerScanDir',
+  'addTemplate', 'addPluginTemplate',
+]);
+
+function nuxtModuleRegistrations(text, file) {
+  const ctx = jsConfigContext(text, path.dirname(file));
+  const kitLocals = new Map();
+  let kitNamespace = null;
+  for (const [local, binding] of ctx.imports) {
+    if (binding.spec !== '@nuxt/kit' && binding.spec !== 'nuxt/kit') continue;
+    if (binding.name === '*') kitNamespace = local;
+    else if (NUXT_KIT_NAMES.has(binding.name)) kitLocals.set(local, binding.name);
+  }
+  if (!kitLocals.size && !kitNamespace) return null;
+  const clean = ctx.clean;
+  const moduleDir = path.dirname(file);
+  const resolverVars = new Set();
+  const resolveFns = new Set();
+  const dirVars = new Set();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*createResolver\s*\(\s*import\.meta\.url\s*\)/g)) {
+    resolverVars.add(m[1]);
+  }
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*createResolver\s*\(\s*import\.meta\.url\s*\)/g)) {
+    for (const part of m[1].split(',')) {
+      const pair = part.trim().match(/^resolve(?:\s*:\s*([A-Za-z_$][\w$]*))?$/);
+      if (pair) resolveFns.add(pair[1] || 'resolve');
+    }
+  }
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*dirname\s*\(\s*fileURLToPath\s*\(\s*import\.meta\.url\s*\)\s*\)/g)) {
+    dirVars.add(m[1]);
+  }
+  const resolvePathExpr = (expr) => {
+    const e = String(expr || '').trim().replace(/;$/, '').trim();
+    if (!e) return null;
+    let m = e.match(/^(?:createResolver\s*\(\s*import\.meta\.url\s*\)|([A-Za-z_$][\w$]*))\.resolve\s*\(([\s\S]*)\)$/);
+    if (m && (!m[1] || resolverVars.has(m[1]))) {
+      const inner = nuxtStringValue({ expr: m[2], ctx }).trim();
+      return inner ? { abs: path.resolve(moduleDir, inner) } : null;
+    }
+    m = e.match(/^([A-Za-z_$][\w$]*)\s*\(([\s\S]*)\)$/);
+    if (m && resolveFns.has(m[1])) {
+      const inner = nuxtStringValue({ expr: m[2], ctx }).trim();
+      return inner ? { abs: path.resolve(moduleDir, inner) } : null;
+    }
+    m = e.match(/new\s+URL\(\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1\s*,\s*import\.meta\.url\s*\)/);
+    if (m) return { abs: path.resolve(moduleDir, m[2]) };
+    m = e.match(/^(?:path\s*\.\s*)?join\s*\(([\s\S]*)\)$/);
+    if (m) {
+      const parts = splitTopLevelExpr(m[1], [',']).map((s) => s.trim()).filter(Boolean);
+      if (parts.length && dirVars.has(parts[0])) {
+        const segs = [];
+        for (const part of parts.slice(1)) {
+          const value = nuxtStringValue({ expr: part, ctx }).trim();
+          if (!value) return null;
+          segs.push(value);
+        }
+        return { abs: path.join(moduleDir, ...segs) };
+      }
+      return null;
+    }
+    const str = nuxtStringValue({ expr: e, ctx }).trim();
+    if (!str) return null;
+    if (/^(?:~|@|#)/.test(str)) return { spec: str };
+    return { abs: path.resolve(moduleDir, str) };
+  };
+  const calls = [];
+  const collect = (kitName, argText) => {
+    calls.push({
+      kitName,
+      args: splitTopLevelExpr(argText, [',']).map((s) => s.trim()).filter(Boolean),
+    });
+  };
+  for (const [local, kitName] of kitLocals) {
+    const re = new RegExp(`\\b${local}\\s*\\(`, 'g');
+    let m;
+    while ((m = re.exec(clean))) {
+      if (m.index > 0 && clean[m.index - 1] === '.') continue;
+      const open = m.index + m[0].length - 1;
+      const close = matchingParen(clean, open);
+      if (close < 0) continue;
+      collect(kitName, clean.slice(open + 1, close));
+      re.lastIndex = close + 1;
+    }
+  }
+  if (kitNamespace) {
+    const re = new RegExp(`\\b${kitNamespace}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\s*\\(`, 'g');
+    let m;
+    while ((m = re.exec(clean))) {
+      if (!NUXT_KIT_NAMES.has(m[1])) continue;
+      const open = m.index + m[0].length - 1;
+      const close = matchingParen(clean, open);
+      if (close < 0) continue;
+      collect(m[1], clean.slice(open + 1, close));
+      re.lastIndex = close + 1;
+    }
+  }
+  const regs = {
+    entries: [], imports: [], serverImports: [], components: [],
+    componentsDirs: [], importsDirs: [], serverImportsDirs: [], serverScanDirs: [],
+  };
+  const objOf = (arg) => (arg ? resolveObjectEntries(arg, ctx, 0) : null);
+  const pathField = (map, key) => {
+    const entry = map && map.get(key);
+    return entry ? resolvePathExpr(entry.expr) : null;
+  };
+  const strField = (map, key) => {
+    const entry = map && map.get(key);
+    return entry ? nuxtStringValue(entry).trim() : '';
+  };
+  const objectItems = (arg) => {
+    if (!arg) return [];
+    const items = nuxtArrayItems({ expr: arg, ctx });
+    if (items) return items.map((item) => objOf(item.expr)).filter(Boolean);
+    const single = objOf(arg);
+    return single ? [single] : [];
+  };
+  for (const call of calls) {
+    const [a0, a1] = call.args;
+    if (call.kitName === 'addPlugin' || call.kitName === 'addServerPlugin') {
+      const map = objOf(a0);
+      const resolved = map ? pathField(map, 'src') : resolvePathExpr(a0);
+      if (resolved) {
+        regs.entries.push({
+          resolved,
+          label: call.kitName === 'addPlugin' ? 'plugin' : 'server plugin',
+          server: call.kitName === 'addServerPlugin',
+        });
+      }
+    } else if (call.kitName === 'addServerHandler') {
+      const resolved = pathField(objOf(a0), 'handler');
+      if (resolved) regs.entries.push({ resolved, label: 'server handler', server: true });
+    } else if (call.kitName === 'addRouteMiddleware') {
+      const map = objOf(a0);
+      const resolved = map ? pathField(map, 'path') : resolvePathExpr(a1 || a0);
+      if (resolved) regs.entries.push({ resolved, label: 'route middleware' });
+    } else if (call.kitName === 'addTemplate' || call.kitName === 'addPluginTemplate') {
+      const resolved = pathField(objOf(a0), 'src');
+      if (resolved) regs.entries.push({ resolved, label: 'template' });
+    } else if (call.kitName === 'addComponent') {
+      for (const map of objectItems(a0)) {
+        const name = strField(map, 'name');
+        const resolved = pathField(map, 'filePath');
+        if (name && resolved) {
+          regs.components.push({ name, exportName: strField(map, 'export') || 'default', resolved });
+        }
+      }
+    } else if (call.kitName === 'addComponentsDir') {
+      const map = objOf(a0);
+      if (map) {
+        const resolved = pathField(map, 'path');
+        if (resolved) {
+          regs.componentsDirs.push({
+            resolved,
+            prefix: strField(map, 'prefix'),
+            pathPrefix: nuxtBoolValue(map.get('pathPrefix')) !== false,
+            global: nuxtBoolValue(map.get('global')) === true,
+          });
+        }
+      } else {
+        const resolved = resolvePathExpr(a0);
+        if (resolved) regs.componentsDirs.push({ resolved, prefix: '', pathPrefix: true, global: false });
+      }
+    } else if (call.kitName === 'addImports' || call.kitName === 'addServerImports') {
+      const target = call.kitName === 'addImports' ? regs.imports : regs.serverImports;
+      for (const map of objectItems(a0)) {
+        const name = strField(map, 'name');
+        const resolved = pathField(map, 'from');
+        if (name && resolved) target.push({ name: strField(map, 'as') || name, local: name, resolved });
+      }
+    } else if (call.kitName === 'addImportsDir') {
+      const resolved = resolvePathExpr(a0);
+      if (resolved) regs.importsDirs.push(resolved);
+    } else if (call.kitName === 'addServerImportsDir') {
+      const resolved = resolvePathExpr(a0);
+      if (resolved) regs.serverImportsDirs.push(resolved);
+    } else if (call.kitName === 'addServerScanDir') {
+      const resolved = resolvePathExpr(a0);
+      if (resolved) regs.serverScanDirs.push(resolved);
+    }
+  }
+  return regs;
 }
 
 function looksLikeEntry(rel, abs, pkgEntries, isNextJs, isRouteFramework, isRemix, isSvelteKit, isEmber, isEmberAddon, configEntryReason) {
@@ -7663,6 +7906,29 @@ function matchingBrace(text, open) {
   return -1;
 }
 
+// The paren twin of matchingBrace (batch 117): index of the ')'
+// matching the '(' at `open`, skipping string literals.
+function matchingParen(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === '(') {
+      depth++;
+    } else if (c === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 // Span of the object literal following `key:` in `text`, starting
 // the search at `from`. Returns { start, end } (indexes of the
 // braces) or null when the key has no object value there.
@@ -7964,6 +8230,7 @@ function discover(root, opts) {
   const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
   const emberAddonDirs = new Set(); // dirs that declare the ember-addon keyword (batch 65)
   const nuxtDirs = new Set(); // dirs that are Nuxt apps (batch 114)
+  const kitDepDirs = new Set(); // dirs depending on @nuxt/kit (batch 117: module packages)
   // Config-directory entries (batch 79): { kind, dir (absolute),
   // recursive, nested, reason } — a config file names a directory
   // whose code files the framework loads by path (Netlify functions,
@@ -8056,9 +8323,11 @@ function discover(root, opts) {
       if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
       if ([...EMBER_DEPS].some((d) => d in deps)) emberDirs.add(dir);
       if ([...NUXT_DEPS].some((d) => d in deps)) nuxtDirs.add(dir);
+      if ('@nuxt/kit' in deps) kitDepDirs.add(dir);
       if ('@netlify/server' in deps) registerNetlifyServer(dir, '@netlify/server dependency');
       if (Array.isArray(manifest.keywords) && manifest.keywords.includes(EMBER_ADDON_KEYWORD)) emberAddonDirs.add(dir);
       jsManifests.set(dir, {
+        name: typeof manifest.name === 'string' ? manifest.name : '',
         hasExports: Boolean(manifest.exports),
         isPrivate: manifest.private === true,
         hasMain: typeof manifest.main === 'string' || typeof manifest.module === 'string',
@@ -8798,7 +9067,13 @@ function discover(root, opts) {
   // the srcDir rule and the nuxt.config reading (batch 116) live
   // here, next to the entry registration they share.
   const nuxtPackages = [];
-  for (const dir of nuxtDirs) {
+  const nuxtRecordByDir = new Map();
+  // Batch 117: record building is a function, because a layer
+  // root is a package record too — an extends target with no
+  // nuxt.config and no nuxt dependency never enters nuxtDirs,
+  // yet Nuxt loads its framework files exactly like an app's.
+  const buildNuxtRecord = (dir) => {
+    if (nuxtRecordByDir.has(dir)) return nuxtRecordByDir.get(dir);
     // Batch 116: the package's nuxt.config.* (when one exists) is
     // read before any directory resolves — srcDir / serverDir /
     // dir.* overrides move the conventional directories, and the
@@ -8911,15 +9186,179 @@ function discover(root, opts) {
       if (major) nuxtMajor = parseInt(major[1], 10);
     } catch (_) { /* no readable package.json — current */ }
     const sharedAutoImport = !(nuxtMajor === 3 && cfg.compatVersion !== 4);
-    nuxtPackages.push({
+    const record = {
       dir, srcDir, serverDir, sharedDir,
-      pagesDir, layoutsDir, componentsDirs,
+      pagesDir, layoutsDir, middlewareDir, pluginsDir, appDir, modulesDir,
+      componentsDirs,
       importsDirs: cfg.importsDirs.map(resolveScanDir).filter(Boolean),
       nitroImportsDirs: cfg.nitroImportsDirs.map(resolveScanDir).filter(Boolean),
       autoImport: cfg.autoImport, scan: cfg.scan,
       serverAutoImport: cfg.serverAutoImport, serverScan: cfg.serverScan,
       aliases, sharedAutoImport,
-    });
+      cfg, resolveNuxtFile, aliasBase,
+      stack: [dir], layerDirs: [], topDir: dir,
+      layerName: cfg.metaName || null,
+      moduleImports: [], moduleServerImports: [], moduleComponents: [],
+      serverScanDirs: [], serverScopeDirs: [serverDir], serverScopeFiles: [],
+    };
+    nuxtRecordByDir.set(dir, record);
+    nuxtPackages.push(record);
+    return record;
+  };
+  for (const dir of nuxtDirs) buildNuxtRecord(dir);
+  // Nuxt layers (batch 117, measured in
+  // hidden_files/nuxt-layers-modules-measure-2026-12-17/): a
+  // layer is a partial Nuxt app whose framework files and
+  // auto-import registries merge into the project extending it
+  // (nuxt.com/docs/3.x/guide/going-further/layers). Layers
+  // arrive two ways: auto-registered from the project's
+  // layers/ directory (each subdirectory with a nuxt.config —
+  // the config is what makes it a layer, so a config-less
+  // layers/* directory registers nothing), and named in the
+  // config's extends (local paths, [spec, options] pairs, and
+  // workspace package names; a remote scheme like github:
+  // names no local directory). An extends target needs no
+  // config of its own to be a layer root — c12 loads it with
+  // an empty config — so it becomes a record here even when
+  // nuxtDirs never saw it. Layers extend layers: resolution
+  // is transitive and cycle-guarded. The stack order is
+  // project, auto layers, extends entries (Nuxt's priority
+  // order); priority decides which same-name file Nuxt loads,
+  // but credit goes to every same-name candidate (batch 115's
+  // ruling — crediting both never deletes live code, and an
+  // overridden layer file is still the layer package's live
+  // code for its other consumers).
+  const workspacePkgByName = new Map();
+  for (const [d, m] of jsManifests) {
+    if (m.name && !workspacePkgByName.has(m.name)) workspacePkgByName.set(m.name, d);
+  }
+  const statKind = (p) => {
+    try { return fs.statSync(p).isDirectory() ? 'dir' : 'file'; } catch (_) { return null; }
+  };
+  const resolveLayerDir = (spec, fromRecord) => {
+    const s = String(spec || '').trim();
+    if (!s || /[\s${}]/.test(s)) return null;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return null; // remote scheme (github:, https:, ...)
+    // Local forms: ./ ../ / ~/ ~~/ @/ @@/ #... — a scoped
+    // package name (@scope/layer) is NOT local: its second
+    // character is not '/', so it falls to the workspace
+    // branch below.
+    if (/^(?:\.\.?\/|\/|~~?\/|@@?\/|#)/.test(s)) {
+      const candidates = [];
+      const aliased = fromRecord.aliasBase(s);
+      if (aliased) candidates.push(aliased);
+      if (path.isAbsolute(s)) candidates.push(s);
+      candidates.push(path.resolve(fromRecord.dir, s));
+      for (const cand of candidates) {
+        const kind = statKind(cand);
+        if (kind === 'dir') return cand;
+        if (kind === 'file') return path.dirname(cand);
+        for (const ext of ['.ts', '.js', '.mjs', '.cjs', '.mts', '.cts']) {
+          if (statKind(cand + ext) === 'file') return path.dirname(cand);
+        }
+      }
+      return null;
+    }
+    // A bare package name resolves through the workspace
+    // manifests the walk saw (node_modules layers are not
+    // walked, so they name no scannable directory).
+    const parts = s.split('/');
+    const nameLen = s.startsWith('@') ? 2 : 1;
+    const pkgDir = workspacePkgByName.get(parts.slice(0, nameLen).join('/'));
+    if (!pkgDir) return null;
+    const sub = parts.slice(nameLen).join('/');
+    if (sub) {
+      const joined = path.join(pkgDir, sub);
+      const kind = statKind(joined);
+      if (kind === 'dir') return joined;
+      if (kind === 'file') return path.dirname(joined);
+    }
+    return pkgDir;
+  };
+  const layerDirsOf = (record) => {
+    const out = [];
+    let names = [];
+    try { names = fs.readdirSync(path.join(record.dir, 'layers')).sort(); } catch (_) { /* no layers/ */ }
+    for (const name of names) {
+      const layerDir = path.join(record.dir, 'layers', name);
+      if (statKind(layerDir) !== 'dir') continue;
+      let files = [];
+      try { files = fs.readdirSync(layerDir); } catch (_) { continue; }
+      if (!files.some((n) => /^nuxt\.config\./.test(n))) continue;
+      out.push(layerDir);
+      const layerRecord = buildNuxtRecord(layerDir);
+      if (!layerRecord.layerName) layerRecord.layerName = name;
+    }
+    for (const spec of record.cfg.extends) {
+      const layerDir = resolveLayerDir(spec, record);
+      if (layerDir && layerDir !== record.dir && !out.includes(layerDir)) out.push(layerDir);
+    }
+    return out;
+  };
+  const layerQueue = [...nuxtPackages];
+  const layersProcessed = new Set();
+  while (layerQueue.length) {
+    const record = layerQueue.shift();
+    if (layersProcessed.has(record.dir)) continue;
+    layersProcessed.add(record.dir);
+    record.layerDirs = layerDirsOf(record);
+    for (const layerDir of record.layerDirs) {
+      const layerRecord = buildNuxtRecord(layerDir);
+      if (!layersProcessed.has(layerDir)) layerQueue.push(layerRecord);
+    }
+  }
+  for (const record of nuxtPackages) {
+    const seen = new Set();
+    const stack = [];
+    const visit = (rec) => {
+      if (seen.has(rec.dir)) return;
+      seen.add(rec.dir);
+      stack.push(rec.dir);
+      for (const layerDir of rec.layerDirs) {
+        const layerRecord = nuxtRecordByDir.get(layerDir);
+        if (layerRecord) visit(layerRecord);
+      }
+    };
+    visit(record);
+    record.stack = stack;
+  }
+  // The merged alias map a record's files resolve imports
+  // through: ~/ and @/ name the TOP consumer's srcDir (global
+  // aliases in layer code resolve relative to the user's
+  // project — the layers guide's explicit warning), #shared
+  // and #server keep the record's own directories, config
+  // aliases merge across the stack with the higher-priority
+  // layer winning, and #layers/<name> names each named
+  // layer's srcDir. The build-time map above stays for the
+  // record's own config resolutions.
+  for (const record of nuxtPackages) {
+    const consumers = nuxtPackages.filter((p) => p !== record
+      && p.stack.includes(record.dir) && !record.stack.includes(p.dir));
+    consumers.sort((a, b) => (a.dir < b.dir ? -1 : 1));
+    const top = consumers.length ? consumers[0] : record;
+    record.topDir = top.dir;
+    const aliases = new Map([
+      ['~~', top.dir], ['@@', top.dir], ['~', top.srcDir], ['@', top.srcDir],
+      ['#shared', record.sharedDir], ['#server', record.serverDir],
+    ]);
+    for (const memberDir of [...top.stack].reverse()) {
+      const member = nuxtRecordByDir.get(memberDir);
+      if (!member) continue;
+      for (const [key, spec] of member.cfg.aliases) {
+        aliases.set(key, path.isAbsolute(spec) ? spec : path.resolve(member.dir, spec));
+      }
+    }
+    for (const memberDir of top.stack) {
+      const member = nuxtRecordByDir.get(memberDir);
+      if (member && member.layerName) aliases.set(`#layers/${member.layerName}`, member.srcDir);
+    }
+    record.aliases = aliases;
+  }
+  const registerNuxtRecord = (record) => {
+    const {
+      dir, srcDir, serverDir, pagesDir, layoutsDir, middlewareDir,
+      pluginsDir, appDir, modulesDir, componentsDirs, cfg, resolveNuxtFile,
+    } = record;
     const registerNuxtFile = (abs, label, allowVue) => {
       const ext = path.extname(abs).toLowerCase();
       if (!NUXT_JS_EXTS.has(ext) && !(allowVue && ext === '.vue')) return;
@@ -9000,6 +9439,203 @@ function discover(root, opts) {
     for (const spec of cfg.serverHandlers) {
       const file = resolveNuxtFile(spec, [dir]);
       if (file) registerNuxtFile(file, 'server handler');
+    }
+  };
+  for (const record of nuxtPackages) registerNuxtRecord(record);
+
+  // Module runtime registrations applied (batch 117): entry
+  // forms register exact files; name forms register into the
+  // consuming packages. A consumer is a package whose
+  // modules/ directory holds the module file, whose config
+  // modules name it by local path, or whose config modules
+  // name its package. A local module in the consumer's own
+  // package credits by name, so an unused registration still
+  // surfaces; a separate module package's registered files
+  // are its public runtime surface (the Ember-addon ruling,
+  // batch 65) and register as entries, as do a module's when
+  // no consuming app is in the scan.
+  const nuxtModulePackages = [];
+  if (nuxtPackages.length > 0 || kitDepDirs.size > 0) {
+    const manifestDirOf = (abs) => {
+      let dir = path.dirname(abs);
+      for (;;) {
+        if (jsManifests.has(dir)) return dir;
+        if (dir === absRoot || path.dirname(dir) === dir) return null;
+        dir = path.dirname(dir);
+      }
+    };
+    const resolveModuleFile = (resolved, consumer) => {
+      if (!resolved) return null;
+      const candidates = [];
+      if (resolved.abs) candidates.push(resolved.abs);
+      if (resolved.spec && consumer) {
+        const aliased = consumer.aliasBase(resolved.spec);
+        if (aliased) candidates.push(aliased);
+      }
+      for (const cand of candidates) {
+        if (statKind(cand) === 'file') return cand;
+        for (const ext of [...NUXT_JS_EXTS, '.vue']) {
+          if (statKind(cand + ext) === 'file') return cand + ext;
+        }
+        for (const ext of [...NUXT_JS_EXTS, '.vue']) {
+          const file = path.join(cand, `index${ext}`);
+          if (statKind(file) === 'file') return file;
+        }
+      }
+      return null;
+    };
+    const resolveModuleDir = (resolved, consumer) => {
+      if (!resolved) return null;
+      const candidates = [];
+      if (resolved.abs) candidates.push(resolved.abs);
+      if (resolved.spec && consumer) {
+        const aliased = consumer.aliasBase(resolved.spec);
+        if (aliased) candidates.push(aliased);
+      }
+      for (const cand of candidates) if (statKind(cand) === 'dir') return cand;
+      return null;
+    };
+    const registerModuleEntry = (abs, label, moduleFile) => {
+      const ext = path.extname(abs).toLowerCase();
+      if (!NUXT_JS_EXTS.has(ext) && ext !== '.vue') return;
+      if (configEntryFiles.some((e) => e.file === abs)) return;
+      const rel = toPosix(path.relative(absRoot, abs));
+      const moduleRel = toPosix(path.relative(absRoot, moduleFile));
+      configEntryFiles.push({
+        kind: 'nuxt',
+        file: abs,
+        reason: `Nuxt module ${label} (${rel} is registered by ${moduleRel})`,
+      });
+    };
+    const registerModuleSurfaceDir = (dirAbs, recursive, label, moduleFile) => {
+      for (const f of codeFiles) {
+        const inside = recursive ? f.startsWith(dirAbs + path.sep) : isNuxtTopOrIndex(f, dirAbs);
+        if (inside) registerModuleEntry(f, label, moduleFile);
+      }
+    };
+    const serverRootOf = (p) => {
+      let dir = statKind(p) === 'dir' ? p : path.dirname(p);
+      for (;;) {
+        if (path.basename(dir) === 'server') return dir;
+        if (dir === absRoot || path.dirname(dir) === dir) break;
+        dir = path.dirname(dir);
+      }
+      return statKind(p) === 'dir' ? p : path.dirname(p);
+    };
+    for (const f of codeFiles) {
+      if (!NUXT_JS_EXTS.has(path.extname(f).toLowerCase())) continue;
+      const text = readText(f);
+      if (!text || (!text.includes('@nuxt/kit') && !text.includes('nuxt/kit'))) continue;
+      const regs = nuxtModuleRegistrations(text, f);
+      if (!regs) continue;
+      let pm = manifestDirOf(f);
+      if (!pm) {
+        const containing = nuxtPackages
+          .filter((p) => f.startsWith(p.dir + path.sep))
+          .sort((a, b) => b.dir.length - a.dir.length)[0];
+        pm = containing ? containing.dir : null;
+      }
+      const pmName = pm && jsManifests.get(pm) ? jsManifests.get(pm).name : '';
+      const consumers = [];
+      for (const record of nuxtPackages) {
+        let consumer = f.startsWith(record.modulesDir + path.sep);
+        if (!consumer) {
+          for (const spec of record.cfg.modules) {
+            if (/^(?:\.|~|@|#|\/)/.test(spec)) {
+              const target = record.resolveNuxtFile(spec, [record.dir]);
+              if (target && (target === f || (pm && manifestDirOf(target) === pm))) { consumer = true; break; }
+            } else if (pmName && spec === pmName) { consumer = true; break; }
+          }
+        }
+        if (consumer) consumers.push(record);
+      }
+      if (pm && consumers.length) {
+        const existing = nuxtModulePackages.find((p) => p.dir === pm);
+        if (existing) {
+          for (const c of consumers) if (!existing.consumers.includes(c.dir)) existing.consumers.push(c.dir);
+        } else {
+          nuxtModulePackages.push({ dir: pm, consumers: consumers.map((c) => c.dir) });
+        }
+      }
+      const creditConsumers = consumers.filter((c) => pm && c.dir === pm);
+      const surface = consumers.length === 0 || consumers.some((c) => !pm || c.dir !== pm);
+      const firstConsumer = consumers[0] || null;
+      for (const entry of regs.entries) {
+        const file = resolveModuleFile(entry.resolved, firstConsumer);
+        if (!file) continue;
+        registerModuleEntry(file, entry.label, f);
+        if (entry.server) {
+          for (const c of consumers) {
+            c.serverScopeFiles.push(file);
+            const root = serverRootOf(file);
+            if (root && !c.serverScopeDirs.includes(root)) c.serverScopeDirs.push(root);
+          }
+        }
+      }
+      for (const imp of regs.imports) {
+        const file = resolveModuleFile(imp.resolved, firstConsumer);
+        if (!file) continue;
+        if (surface) registerModuleEntry(file, 'runtime import', f);
+        for (const c of creditConsumers) c.moduleImports.push({ name: imp.name, local: imp.local, file });
+      }
+      for (const imp of regs.serverImports) {
+        const file = resolveModuleFile(imp.resolved, firstConsumer);
+        if (!file) continue;
+        if (surface) registerModuleEntry(file, 'runtime server import', f);
+        for (const c of creditConsumers) c.moduleServerImports.push({ name: imp.name, local: imp.local, file });
+        for (const c of consumers) {
+          const root = serverRootOf(file);
+          if (root && !c.serverScopeDirs.includes(root)) c.serverScopeDirs.push(root);
+        }
+      }
+      for (const comp of regs.components) {
+        const file = resolveModuleFile(comp.resolved, firstConsumer);
+        if (!file) continue;
+        if (surface) registerModuleEntry(file, 'runtime component', f);
+        for (const c of creditConsumers) c.moduleComponents.push({ name: comp.name, exportName: comp.exportName, file });
+      }
+      for (const entry of regs.componentsDirs) {
+        const dirAbs = resolveModuleDir(entry.resolved, firstConsumer);
+        if (!dirAbs) continue;
+        if (surface) registerModuleSurfaceDir(dirAbs, true, 'runtime component', f);
+        for (const c of creditConsumers) {
+          c.componentsDirs.push({ dir: dirAbs, prefix: entry.prefix, pathPrefix: entry.pathPrefix, global: entry.global });
+        }
+      }
+      for (const resolved of regs.importsDirs) {
+        const dirAbs = resolveModuleDir(resolved, firstConsumer);
+        if (!dirAbs) continue;
+        if (surface) registerModuleSurfaceDir(dirAbs, false, 'runtime import', f);
+        for (const c of creditConsumers) c.importsDirs.push({ dir: dirAbs, recursive: false });
+      }
+      for (const resolved of regs.serverImportsDirs) {
+        const dirAbs = resolveModuleDir(resolved, firstConsumer);
+        if (!dirAbs) continue;
+        if (surface) registerModuleSurfaceDir(dirAbs, false, 'runtime server import', f);
+        for (const c of creditConsumers) c.nitroImportsDirs.push({ dir: dirAbs, recursive: false });
+        for (const c of consumers) {
+          const root = serverRootOf(dirAbs);
+          if (root && !c.serverScopeDirs.includes(root)) c.serverScopeDirs.push(root);
+        }
+      }
+      for (const resolved of regs.serverScanDirs) {
+        const dirAbs = resolveModuleDir(resolved, firstConsumer);
+        if (!dirAbs) continue;
+        for (const sub of NUXT_SERVER_ENTRY_DIRS) {
+          const baseDir = path.join(dirAbs, sub);
+          for (const cf of codeFiles) {
+            if (cf.startsWith(baseDir + path.sep)) registerModuleEntry(cf, `server/${sub} file`, f);
+          }
+        }
+        if (surface) {
+          registerModuleSurfaceDir(path.join(dirAbs, 'utils'), false, 'runtime server import', f);
+          registerModuleSurfaceDir(path.join(dirAbs, 'types'), false, 'runtime server import', f);
+        }
+        for (const c of creditConsumers) c.serverScanDirs.push(dirAbs);
+        for (const c of consumers) {
+          if (!c.serverScopeDirs.includes(dirAbs)) c.serverScopeDirs.push(dirAbs);
+        }
+      }
     }
   }
 
@@ -9128,7 +9764,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -9158,4 +9794,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations };

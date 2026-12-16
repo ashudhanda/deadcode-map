@@ -1920,8 +1920,8 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
   // Pinned, not ported — web work is deprioritized (1 Dec 2026).
   const web = webFindings('framework-nuxt-gate');
   const cli = cliFindings('framework-nuxt-gate');
-  assert.equal(web.length, 90, 'web: exactly 90 findings');
-  assert.equal(cli.length, 76, 'CLI: 76 findings');
+  assert.equal(web.length, 156, 'web: exactly 156 findings');
+  assert.equal(cli.length, 116, 'CLI: 116 findings');
   for (const file of [
     'nuxt4-app/server/middleware/log.ts',
     'nuxt4-app/server/plugins/nitro-setup.ts', 'nuxt4-app/server/tasks/db/seed.ts',
@@ -1991,4 +1991,41 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
     'web: a dead .vue component produces no finding (no SFC parsing)');
   assert.ok(cli.find((f) => f.file === 'nuxt4-app/app/components/DeadWidget.vue' && f.category === 'file' && f.grade === 'SAFE'),
     'CLI: the unrendered component surfaces SAFE');
+  // Batch 117: layers + module runtime are CLI-only.
+  assert.ok(bySymbol(web, 'layers-app/layers/theme/server/utils/server-theme.ts', 'serverTheme', 'SAFE'),
+    'web: the layer server util grades SAFE (no merged-stack credit)');
+  assert.equal(bySymbol(cli, 'layers-app/layers/theme/server/utils/server-theme.ts', 'serverTheme'), undefined,
+    'CLI: serverTheme credited from the app server entry across the stack');
+  assert.ok(bySymbol(web, 'layers-app/layers/theme/app/composables/use-theme.ts', 'useTheme', 'KEEP'),
+    'web: the layer composable kept by the ungated app/ pattern, not by its app reference');
+  assert.equal(bySymbol(cli, 'layers-app/layers/theme/app/composables/use-theme.ts', 'useTheme'), undefined,
+    'CLI: useTheme credited by name from app.vue');
+  assert.ok(bySymbol(web, 'shared-layer/composables/use-shared.ts', 'useShared', 'REVIEW'),
+    'web: the extends-layer composable reads REVIEW (raw-text mention, no stack)');
+  assert.equal(bySymbol(cli, 'shared-layer/composables/use-shared.ts', 'useShared'), undefined,
+    'CLI: useShared credited through the extends stack');
+  assert.ok(bySymbol(web, 'layers-app/modules/runtime/composables/useModThing.ts', 'useModThing', 'SAFE'),
+    'web: the addImports alias target grades SAFE (no kit reader)');
+  assert.equal(bySymbol(cli, 'layers-app/modules/runtime/composables/useModThing.ts', 'useModThing'), undefined,
+    'CLI: useModThing credited under its registered alias useModAlias');
+  assert.ok(bySymbol(web, 'layers-app/modules/runtime/server/utils/mod-server-util.ts', 'modServerUtil', 'SAFE'),
+    'web: the addServerImportsDir util grades SAFE');
+  assert.equal(bySymbol(cli, 'layers-app/modules/runtime/server/utils/mod-server-util.ts', 'modServerUtil'), undefined,
+    'CLI: modServerUtil credited in server scope');
+  for (const file of [
+    'layers-app/modules/runtime/server/api/mod-hello.ts',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no kit reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} module-registered entry, no file finding`);
+  }
+  for (const file of [
+    'layers-app/modules/runtime/plugin.ts', 'modpkg/src/runtime/plugin.ts',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'REVIEW'),
+      `web: ${file} file REVIEW (string net, no kit reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} module-registered entry, no file finding`);
+  }
 });
