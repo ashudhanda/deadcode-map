@@ -1,0 +1,8 @@
+[services.worker]
+root = "apps/worker"
+runtime = "container"
+command = ["node", "worker.js"]
+
+[services.plain]
+root = "apps/plain"
+command = "node ignored.js"

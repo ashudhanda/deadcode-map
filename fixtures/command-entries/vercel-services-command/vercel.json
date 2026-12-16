@@ -1,0 +1,35 @@
+{
+  "services": {
+    "worker": {
+      "root": "apps/worker",
+      "runtime": "container",
+      "command": "node worker.js"
+    },
+    "runner": {
+      "root": "apps/runner",
+      "runtime": "container",
+      "command": [
+        "node",
+        "runner.js"
+      ]
+    },
+    "docker": {
+      "root": "apps/docker",
+      "entrypoint": "Dockerfile",
+      "command": "node docker-main.js"
+    },
+    "plain": {
+      "root": "apps/plain",
+      "command": "node ignored.js"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "worker"
+      }
+    }
+  ],
+  "buildCommand": "node top-build.js"
+}

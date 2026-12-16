@@ -660,6 +660,31 @@ dynamic-import destructuring in repl.ts, `App.Locals` qualified
 types), gained ones were over-kept by object-key/interface-name
 inference. The web analyzer credits none of this (pinned in
 test/web-batch14.test.js, not ported).
+Batch 113: the command-entries fixture gains Vercel
+experimentalServices (vercel-exp-json/ directory + Python-file
++ JS-file + rooted entrypoints with env/dead-sibling controls,
+vercel-exp-ts/, vercel-exp-toml/), container service commands
+(vercel-services-command/ string + array + Dockerfile-entrypoint
+forms with plain-service and top-level-command controls,
+vercel-services-command-ts/, vercel-services-command-toml/)
+and the unofficial defineConfig control (vercel-defineconfig/ —
+no such export in @vercel/config, verified against the
+registry exports map and the vercel.ts docs; dc-build.js stays
+SAFE by design); standalone the fixture reports 600 findings,
+444 SAFE / 122 REVIEW / 34 KEEP. In the whole-repo scan it
+adds +38 REVIEW / +8 KEEP with SAFE unchanged at 54 (the new
+standalone SAFEs read REVIEW through the test file's string
+mentions). The sharp proofs are the experimental entrypoint
+symbols grading KEEP (file + symbol SAFE / REVIEW before this
+batch; a directory entrypoint resolves to its conventional
+entry file, so the dead sibling still surfaces SAFE), the
+container command files kept while a plain service's command
+and a top-level command beside a services block stay SAFE
+(Vercel ignores the first and rejects the second in services
+mode), and the config-relative experimental entrypoint
+winning over the root copy (svc/main.py REVIEW). The web
+analyzer reads none of these (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

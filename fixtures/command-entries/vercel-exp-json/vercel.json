@@ -1,0 +1,28 @@
+{
+  "experimentalServices": {
+    "web": {
+      "entrypoint": "apps/web",
+      "routePrefix": "/"
+    },
+    "api": {
+      "entrypoint": "backend/main.py",
+      "routePrefix": "/server"
+    },
+    "node": {
+      "entrypoint": "services/node/server.js",
+      "routePrefix": "/node"
+    },
+    "rooted": {
+      "root": "svc",
+      "entrypoint": "main.py",
+      "routePrefix": "/rooted"
+    },
+    "pycolon": {
+      "entrypoint": "pyapp/main:app",
+      "routePrefix": "/py"
+    }
+  },
+  "env": {
+    "NAMED": "node env-named.js"
+  }
+}

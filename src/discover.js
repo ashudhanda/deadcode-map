@@ -1445,6 +1445,39 @@ function vercelServiceRoot(service) {
   return root && !path.isAbsolute(root) ? root : '';
 }
 
+// Batch 113: two more Vercel surfaces, verified against the
+// primary docs this run (vercel.com/docs/services,
+// /docs/services/config-reference, /docs/services/experimental).
+// (1) A service `command` (string or string array) overrides the
+// container image's CMD, but only for container services —
+// runtime "container" or a Dockerfile / Containerfile
+// entrypoint; Vercel ignores it for other services, so a plain
+// service's command registers nothing. (2) In services mode the
+// top-level build/runtime keys (the four commands, functions)
+// are not valid — their owner would be ambiguous across
+// services — so a top-level command beside a services block
+// names no executed file. Measured first (probe at
+// hidden_files/vercel-experimental-measure-2026-12-16/): the
+// container worker/runner scripts graded file + symbol SAFE.
+function vercelServiceIsContainer(service) {
+  if (!service || typeof service !== 'object') return false;
+  if (service.runtime === 'container') return true;
+  const entrypoint = typeof service.entrypoint === 'string'
+    ? service.entrypoint.trim() : '';
+  const base = entrypoint.split('/').pop() || '';
+  return /^(?:Dockerfile|Containerfile)(?:\..+)?$/.test(base)
+    || /\.(?:dockerfile|containerfile)$/i.test(base);
+}
+
+function vercelCommandText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && value.length
+    && value.every((part) => typeof part === 'string')) {
+    return value.join(' ');
+  }
+  return '';
+}
+
 function vercelObjectCommands(config, label) {
   const out = [];
   if (!config || typeof config !== 'object') return out;
@@ -1469,32 +1502,53 @@ function vercelObjectCommands(config, label) {
       }
     }
   };
-  addCommands(config, label, '');
   const services = config.services;
-  if (services && typeof services === 'object') {
+  const hasServices = Boolean(services && typeof services === 'object'
+    && Object.keys(services).length);
+  if (!hasServices) addCommands(config, label, '');
+  if (hasServices) {
     for (const [name, service] of Object.entries(services)) {
-      addCommands(service, `${label} services.${name}`, vercelServiceRoot(service));
+      const root = vercelServiceRoot(service);
+      addCommands(service, `${label} services.${name}`, root);
+      if (vercelServiceIsContainer(service)) {
+        const command = vercelCommandText(service.command);
+        if (command) {
+          out.push({ command, source: `${label} services.${name} command`, root });
+        }
+      }
     }
   }
   return out;
 }
 
+// Batch 113: experimentalServices is the earlier Services model
+// (vercel.com/docs/services/experimental — still live for
+// projects created before 6 Jul 2026): each service's
+// entrypoint is a path from the config file (a file or a
+// directory), unlike the services model where it is relative
+// to the service root. Measured first (same probe): the JS
+// entrypoint symbols graded SAFE and the Python entrypoints
+// only reached REVIEW through the string net. A --fix would
+// delete a deployed service.
 function vercelObjectServices(config, label) {
   const out = [];
   if (!config || typeof config !== 'object') return out;
-  const services = config.services;
-  if (!services || typeof services !== 'object') return out;
-  for (const [name, service] of Object.entries(services)) {
-    if (!service || typeof service !== 'object') continue;
-    const entrypoint = typeof service.entrypoint === 'string'
-      ? service.entrypoint.trim() : '';
-    if (!entrypoint) continue;
-    out.push({
-      name,
-      root: vercelServiceRoot(service),
-      entrypoint,
-      source: `${label} services.${name}`,
-    });
+  for (const [key, experimental] of [['services', false], ['experimentalServices', true]]) {
+    const services = config[key];
+    if (!services || typeof services !== 'object') continue;
+    for (const [name, service] of Object.entries(services)) {
+      if (!service || typeof service !== 'object') continue;
+      const entrypoint = typeof service.entrypoint === 'string'
+        ? service.entrypoint.trim() : '';
+      if (!entrypoint) continue;
+      out.push({
+        name,
+        root: vercelServiceRoot(service),
+        entrypoint,
+        experimental,
+        source: `${label} ${key}.${name}`,
+      });
+    }
   }
   return out;
 }
@@ -1562,6 +1616,12 @@ function tomlValue(text) {
       if (keys.length) target[keys[keys.length - 1]] = tomlValue(part.slice(eq + 1));
     }
     return out;
+  }
+  if (v.startsWith('[') && v.endsWith(']')) {
+    const parts = splitTopLevelExpr(v.slice(1, -1), [','])
+      .map((part) => part.trim()).filter(Boolean);
+    const strings = parts.map((part) => tomlStringValue(part));
+    return strings.every((s) => s != null) ? strings : [];
   }
   if (v.startsWith('[')) return [];
   return v;
@@ -1643,15 +1703,21 @@ function vercelTomlServices(text) {
 // The exact file a service entrypoint names: a JS/TS path as-is
 // (extension added when omitted), or a Python `module:app`
 // resolved like a handler. Only an existing code file registers.
-function resolveVercelEntrypoint(dir, service) {
-  const root = path.resolve(dir, service.root || '.');
-  const entrypoint = String(service.entrypoint || '').trim();
-  if (!entrypoint || path.isAbsolute(entrypoint) || /[\s${}]/.test(entrypoint)) return null;
+// Batch 113: an entrypoint that names a directory (the
+// experimentalServices "apps/web" shape) resolves to the
+// directory's conventional entry file — index, then main,
+// server, app (the Node service conventions), __init__ / main /
+// app for Python — first existing wins, so a dead sibling file
+// in the directory still surfaces. An experimental entrypoint
+// resolves from the config directory first (its documented
+// base); only when nothing exists there does a declared root
+// supply the base.
+function resolveEntrypointAt(baseDir, entrypoint) {
   const colon = entrypoint.indexOf(':');
   if (colon > 0 && !entrypoint.slice(0, colon).includes('/')) {
-    return resolveHandlerFile(root, entrypoint.replace(':', '.'), 'python');
+    return resolveHandlerFile(baseDir, entrypoint.replace(':', '.'), 'python');
   }
-  const direct = path.resolve(root, entrypoint);
+  const direct = path.resolve(baseDir, entrypoint);
   if (isCodeFile(direct) && fs.existsSync(direct) && fs.statSync(direct).isFile()) {
     return direct;
   }
@@ -1659,13 +1725,29 @@ function resolveVercelEntrypoint(dir, service) {
     const file = direct + ext;
     if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
   }
-  for (const name of ['index', '__init__']) {
-    for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.py']) {
+  for (const name of ['index', 'main', 'server', 'app']) {
+    for (const ext of ['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.cjs']) {
       const file = path.join(direct, name + ext);
       if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
     }
   }
+  for (const name of ['__init__', 'main', 'app']) {
+    const file = path.join(direct, `${name}.py`);
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+  }
   return null;
+}
+
+function resolveVercelEntrypoint(dir, service) {
+  const entrypoint = String(service.entrypoint || '').trim();
+  if (!entrypoint || path.isAbsolute(entrypoint) || /[\s${}]/.test(entrypoint)) return null;
+  if (service.experimental) {
+    const atConfig = resolveEntrypointAt(dir, entrypoint);
+    if (atConfig) return atConfig;
+    if (service.root) return resolveEntrypointAt(path.resolve(dir, service.root), entrypoint);
+    return null;
+  }
+  return resolveEntrypointAt(path.resolve(dir, service.root || '.'), entrypoint);
 }
 
 // Vercel config-as-code commands (batch 102): vercel.ts (or
@@ -2096,20 +2178,46 @@ function vercelConfigCommands(text, fileName, dir) {
       }
     }
   };
-  addFrom(entries, name, '');
   const services = entries.get('services');
-  if (services) {
-    const byName = resolveObjectEntries(services.expr, services.ctx, 0);
-    if (byName) {
-      for (const [serviceName, serviceExpr] of byName) {
-        const service = resolveObjectEntries(serviceExpr.expr, serviceExpr.ctx, 0);
-        if (!service) continue;
-        const rootValue = service.get('root');
-        const root = rootValue
-          ? vercelCommandValues(rootValue.expr, rootValue.ctx.constants, 0, rootValue.ctx)[0] || ''
+  const byName = services ? resolveObjectEntries(services.expr, services.ctx, 0) : null;
+  // Batch 113: in services mode the top-level build/runtime
+  // keys are not valid (see vercelObjectCommands), so they
+  // register nothing beside a services block.
+  if (!byName || !byName.size) addFrom(entries, name, '');
+  if (byName) {
+    for (const [serviceName, serviceExpr] of byName) {
+      const service = resolveObjectEntries(serviceExpr.expr, serviceExpr.ctx, 0);
+      if (!service) continue;
+      const stringValue = (key) => {
+        const value = service.get(key);
+        return value
+          ? vercelCommandValues(value.expr, value.ctx.constants, 0, value.ctx)[0] || ''
           : '';
-        addFrom(service, `${name} services.${serviceName}`,
-          root && !path.isAbsolute(root) ? root : '');
+      };
+      const root = stringValue('root');
+      const serviceRoot = root && !path.isAbsolute(root) ? root : '';
+      addFrom(service, `${name} services.${serviceName}`, serviceRoot);
+      // Batch 113: a container service's command (string or
+      // string array) overrides the image CMD; a plain
+      // service's command is ignored by Vercel.
+      if (vercelServiceIsContainer({
+        runtime: stringValue('runtime'),
+        entrypoint: stringValue('entrypoint'),
+      })) {
+        const commandValue = service.get('command');
+        if (commandValue) {
+          const expr = String(commandValue.expr || '').trim();
+          let commands = vercelCommandValues(expr, commandValue.ctx.constants, 0, commandValue.ctx);
+          if (!commands.length && expr.startsWith('[') && expr.endsWith(']')) {
+            const parts = splitTopLevelExpr(expr.slice(1, -1), [','])
+              .map((part) => part.trim()).filter(Boolean)
+              .map((part) => vercelCommandValues(part, commandValue.ctx.constants, 0, commandValue.ctx)[0]);
+            if (parts.length && parts.every(Boolean)) commands = [parts.join(' ')];
+          }
+          for (const command of commands) {
+            add(command, `${name} services.${serviceName} command`, serviceRoot);
+          }
+        }
       }
     }
   }
@@ -2121,27 +2229,32 @@ function vercelConfigServices(text, fileName, dir) {
   const entries = vercelConfigObject(text, dir);
   if (!entries) return out;
   const name = fileName || 'vercel.ts';
-  const services = entries.get('services');
-  if (!services) return out;
-  const byName = resolveObjectEntries(services.expr, services.ctx, 0);
-  if (!byName) return out;
   const stringValue = (holder, key) => {
     const value = holder && holder.get(key);
     if (!value) return '';
     return vercelCommandValues(value.expr, value.ctx.constants, 0, value.ctx)[0] || '';
   };
-  for (const [serviceName, serviceExpr] of byName) {
-    const service = resolveObjectEntries(serviceExpr.expr, serviceExpr.ctx, 0);
-    if (!service) continue;
-    const entrypoint = stringValue(service, 'entrypoint').trim();
-    if (!entrypoint) continue;
-    const root = stringValue(service, 'root').trim();
-    out.push({
-      name: serviceName,
-      root: root && !path.isAbsolute(root) ? root : '',
-      entrypoint,
-      source: `${name} services.${serviceName}`,
-    });
+  // Batch 113: experimentalServices resolves through the same
+  // composed-object reader as services.
+  for (const [key, experimental] of [['services', false], ['experimentalServices', true]]) {
+    const services = entries.get(key);
+    if (!services) continue;
+    const byName = resolveObjectEntries(services.expr, services.ctx, 0);
+    if (!byName) continue;
+    for (const [serviceName, serviceExpr] of byName) {
+      const service = resolveObjectEntries(serviceExpr.expr, serviceExpr.ctx, 0);
+      if (!service) continue;
+      const entrypoint = stringValue(service, 'entrypoint').trim();
+      if (!entrypoint) continue;
+      const root = stringValue(service, 'root').trim();
+      out.push({
+        name: serviceName,
+        root: root && !path.isAbsolute(root) ? root : '',
+        entrypoint,
+        experimental,
+        source: `${name} ${key}.${serviceName}`,
+      });
+    }
   }
   return out;
 }
