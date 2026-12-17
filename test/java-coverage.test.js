@@ -24,6 +24,7 @@ const path = require('path');
 const { scan } = require('../src/index');
 const {
   parseCoverageXml, parseJacocoXml, parseCoverage, mergeCoverage,
+  findModuleCoverageFiles,
   coverageForFunction, coverageCorroboratesDead,
 } = require('../src/coverage');
 
@@ -227,6 +228,98 @@ test('java coverage: auto-discovery finds the Maven and Gradle JaCoCo locations'
   const root = workerDir();
   write(root, 'jacoco.xml', jacocoXml());
   assert.equal(parseCoverage(root).get(path.join(root, 'src/main/java/com/example/Worker.java')).source, 'jacoco');
+});
+
+test('java coverage: auto-discovery finds per-module reports in a multi-module build', () => {
+  // Batch 122, measured on gson: its real report sits at
+  // gson/target/site/jacoco/jacoco.xml (one per Maven module), and
+  // root-only auto-discovery attached coverage to 0 of 3,736
+  // findings where the explicit path attached it to 664.
+  const dir = tmpDir();
+  write(dir, 'mod-a/src/main/java/com/example/Worker.java', WORKER_JAVA);
+  write(dir, 'mod-a/target/site/jacoco/jacoco.xml', jacocoXml());
+  write(dir, 'modules/core/target/site/jacoco-aggregate/jacoco.xml', jacocoXml());
+  write(dir, 'mod-b/build/reports/jacoco/test/jacocoTestReport.xml', jacocoXml());
+  write(dir, 'mod-b/build/reports/jacoco/integrationTest/jacocoIntegrationTestReport.xml', jacocoXml());
+  write(dir, 'mod-c/target/site/cobertura/coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name="com.example"><classes>
+<class name="com.example.Worker" filename="com/example/Worker.java" line-rate="0.5"><lines>
+<line number="9" hits="1"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  // Controls: a fixture's planted report, a node_modules copy, a
+  // non-jacoco XML in a jacoco report dir, and a build dir deeper
+  // than the walk bound register nothing.
+  write(dir, 'fixtures/x/target/site/jacoco/jacoco.xml', jacocoXml());
+  write(dir, 'node_modules/x/target/site/jacoco/jacoco.xml', jacocoXml());
+  write(dir, 'mod-b/build/reports/jacoco/test/other.xml', jacocoXml());
+  write(dir, 'a/b/c/d/e/f/target/site/jacoco/jacoco.xml', jacocoXml());
+  const found = findModuleCoverageFiles(dir).map((f) => path.relative(dir, f));
+  assert.deepEqual(found, [
+    'mod-a/target/site/jacoco/jacoco.xml',
+    'mod-b/build/reports/jacoco/integrationTest/jacocoIntegrationTestReport.xml',
+    'mod-b/build/reports/jacoco/test/jacocoTestReport.xml',
+    'mod-c/target/site/cobertura/coverage.xml',
+    'modules/core/target/site/jacoco-aggregate/jacoco.xml',
+  ]);
+  const cov = parseCoverage(dir);
+  const worker = path.join(dir, 'mod-a/src/main/java/com/example/Worker.java');
+  assert.ok(cov.get(worker), 'module report resolves onto the module source tree');
+  // End to end, no --coverage flag: the executed private method
+  // demotes to REVIEW, the dead one stays SAFE and corroborated.
+  const findings = scan(dir, { javaSafe: true }).findings;
+  const bySym = (s) => findings.find((f) => f.symbol === s);
+  assert.equal(bySym('executedPrivate').grade, 'REVIEW');
+  assert.match(bySym('executedPrivate').reason, /coverage/);
+  assert.equal(bySym('deadPrivate').grade, 'SAFE');
+  assert.match(bySym('deadPrivate').reason, /coverage corroborates/);
+});
+
+test('java coverage: self-closing sourcefile elements do not swallow following files', () => {
+  // Batch 122, measured on gson's real report: 17 self-closing
+  // <sourcefile name="X.java"/> elements (interfaces, annotations)
+  // made the parser regex consume the following sourcefiles, so 11
+  // files kept their function records but lost every covered line
+  // (executed methods reported 0% coverage).
+  const dir = workerDir();
+  write(dir, 'jacoco.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<report name="probe">
+  <package name="com/example">
+    <sourcefile name="Marker.java"/>
+    <sourcefile name="Worker.java">
+      <line nr="9" mi="0" ci="2" mb="0" cb="0"/>
+      <line nr="14" mi="3" ci="0" mb="0" cb="0"/>
+    </sourcefile>
+    <sourcefile name="Empty.java"/>
+    <sourcefile name="Other.java">
+      <line nr="3" mi="0" ci="1" mb="0" cb="0"/>
+    </sourcefile>
+  </package>
+</report>
+`);
+  const cov = parseJacocoXml(dir);
+  const worker = cov.get(path.join(dir, 'src/main/java/com/example/Worker.java'));
+  assert.deepEqual([...worker.coveredLines].sort((a, b) => a - b), [9]);
+  assert.deepEqual([...worker.allLines].sort((a, b) => a - b), [9, 14]);
+  const other = cov.get(path.join(dir, 'com/example/Other.java'));
+  assert.deepEqual([...other.coveredLines], [3]);
+  // The Cobertura parser has the same shape: a self-closing class
+  // must not eat the class after it.
+  const cdir = workerDir();
+  write(cdir, 'coverage.xml', `<?xml version="1.0" ?>
+<coverage><packages><package name="com.example"><classes>
+<class name="com.example.Marker" filename="com/example/Marker.java" line-rate="0"/>
+<class name="com.example.Worker" filename="com/example/Worker.java" line-rate="0.5"><lines>
+<line number="9" hits="1"/>
+<line number="14" hits="0"/>
+</lines></class>
+</classes></package></packages></coverage>
+`);
+  const ccov = parseCoverageXml(cdir);
+  const cworker = ccov.get(path.join(cdir, 'src/main/java/com/example/Worker.java'));
+  assert.deepEqual([...cworker.coveredLines], [9]);
+  assert.deepEqual([...cworker.allLines].sort((a, b) => a - b), [9, 14]);
 });
 
 test('java coverage: a coverage directory merges jacocoTestReport.xml', () => {

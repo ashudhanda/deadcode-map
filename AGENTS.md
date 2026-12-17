@@ -915,6 +915,27 @@ grading is directory-independent (measured — src-gen and
 src/it findings identical with and without build files).
 The web analyzer reads no build files (pinned in
 test/web-batch15.test.js, not ported).
+Batch 122: coverage auto-discovery finds per-module reports
+(`findModuleCoverageFiles` in src/coverage.js — a bounded walk
+for target/build dirs a few levels down, checking the Maven
+site/jacoco + jacoco-aggregate + cobertura and Gradle
+reports/jacoco/<task> layouts, skipping node_modules/.git/
+hidden/fixture dirs) and merges them with the root locations;
+self-closing XML elements (`<sourcefile name="X.java"/>` for
+interfaces/annotations, and the Cobertura class/method shapes)
+no longer swallow following siblings in the coverage parsers.
+Measured on gson's real JaCoCo report (4,716 tests run offline
+under the JaCoCo agent; hidden_files/gson-jacoco-measure-2026-12-17/):
+auto-discovery attached coverage to 0 of 3,736 findings before
+(664 explicit), 631 after both fixes, with 11 files regaining
+line data the swallow had eaten (executed methods had reported
+0%); function identity agreed 418/418 across 113 overload
+groups. No new fixture — two tests in test/java-coverage.test.js
+(multi-module discovery end to end, self-closing swallow);
+whole-repo --include-fixtures unchanged at 2736 (66/2208/462):
+the walk skips fixtures/, so the java-jacoco fixture's planted
+report registers only when that fixture is the scan root. The
+web analyzer has no coverage input (pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

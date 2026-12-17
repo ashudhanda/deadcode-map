@@ -164,11 +164,17 @@ function parseCoverageXml(root, explicitPath) {
   const byFile = new Map();
   // <class name="..." filename="src/foo.js" line-rate="0.5" ...> ... <line number="12" hits="0"/>
   // (\s before filename so a JaCoCo sourcefilename= never matches here)
-  const classRe = /<class\b[^>]*\sfilename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/g;
+  // The (?:\/>|>...<\/class>) alternative matters: a self-closing
+  // element (a class/method/sourcefile with nothing to report)
+  // otherwise swallows every following sibling up to the next
+  // closing tag — measured on gson's real JaCoCo report, where 17
+  // self-closing <sourcefile/> elements (interfaces, annotations)
+  // ate the line data of 11 following files.
+  const classRe = /<class\b[^>]*\sfilename="([^"]+)"[^>]*?(?:\/>|>([\s\S]*?)<\/class>)/g;
   let m;
   while ((m = classRe.exec(xml)) !== null) {
     const filename = m[1];
-    const body = m[2];
+    const body = m[2] || '';
     // Per-function records first: <method name="foo"> with its own
     // <line> elements. The line is the method's `line` attribute
     // when the producer gives one (JaCoCo), else the first line the
@@ -183,7 +189,7 @@ function parseCoverageXml(root, explicitPath) {
     // method, once at class level), and counting both would inflate
     // linesTotal / linesCovered.
     const parsedMethods = [];
-    const methodRe = /<method\b([^>]*)>([\s\S]*?)<\/method>/g;
+    const methodRe = /<method\b([^>]*?)(?:\/>|>([\s\S]*?)<\/method>)/g;
     let mm;
     while ((mm = methodRe.exec(body)) !== null) {
       const nameMatch = /name="([^"]+)"/.exec(mm[1]);
@@ -191,7 +197,7 @@ function parseCoverageXml(root, explicitPath) {
       const name = coverageMethodName(nameMatch[1]);
       const sigMatch = /signature="([^"]+)"/.exec(mm[1]);
       const arity = sigMatch ? descriptorArity(decodeXmlEntities(sigMatch[1])) : null;
-      const methodBody = mm[2];
+      const methodBody = mm[2] || '';
       const lineAttr = /line="(\d+)"/.exec(mm[1]);
       const lines = new Map();
       const mLineRe = /<line\b[^>]*number="(\d+)"[^>]*hits="(\d+)"[^>]*\/?>/g;
@@ -326,20 +332,23 @@ function parseJacocoXml(root, explicitPath, xmlText) {
     return entry;
   };
 
-  const packageRe = /<package\b[^>]*name="([^"]*)"[^>]*>([\s\S]*?)<\/package>/g;
+  const packageRe = /<package\b[^>]*name="([^"]*)"[^>]*?(?:\/>|>([\s\S]*?)<\/package>)/g;
   let pm;
   while ((pm = packageRe.exec(xml)) !== null) {
     const pkg = decodeXmlEntities(pm[1]);
-    const body = pm[2];
+    const body = pm[2] || '';
     const relFor = (sourceName) => (pkg ? `${pkg}/${sourceName}` : sourceName);
 
-    const sourceRe = /<sourcefile\b[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/sourcefile>/g;
+    // Self-closing <sourcefile name="X.java"/> elements (interfaces
+    // and annotations carry no lines) must not swallow the
+    // sourcefiles after them — see the Cobertura classRe note.
+    const sourceRe = /<sourcefile\b[^>]*name="([^"]+)"[^>]*?(?:\/>|>([\s\S]*?)<\/sourcefile>)/g;
     let sm;
     while ((sm = sourceRe.exec(body)) !== null) {
       const entry = entryFor(relFor(decodeXmlEntities(sm[1])));
       const lineRe = /<line\b[^>]*nr="(\d+)"[^>]*\/?>/g;
       let lm;
-      while ((lm = lineRe.exec(sm[2])) !== null) {
+      while ((lm = lineRe.exec(sm[2] || '')) !== null) {
         const tag = lm[0];
         const nr = parseInt(lm[1], 10);
         const ciMatch = /ci="(\d+)"/.exec(tag);
@@ -349,7 +358,7 @@ function parseJacocoXml(root, explicitPath, xmlText) {
       }
     }
 
-    const classRe = /<class\b([^>]*)>([\s\S]*?)<\/class>/g;
+    const classRe = /<class\b([^>]*?)(?:\/>|>([\s\S]*?)<\/class>)/g;
     let cm;
     while ((cm = classRe.exec(body)) !== null) {
       const attrs = cm[1];
@@ -363,9 +372,9 @@ function parseJacocoXml(root, explicitPath, xmlText) {
       }
       if (!sourceName) continue;
       const entry = entryFor(relFor(sourceName));
-      const methodRe = /<method\b([^>]*)>([\s\S]*?)<\/method>/g;
+      const methodRe = /<method\b([^>]*?)(?:\/>|>([\s\S]*?)<\/method>)/g;
       let mm;
-      while ((mm = methodRe.exec(cm[2])) !== null) {
+      while ((mm = methodRe.exec(cm[2] || '')) !== null) {
         const nameMatch = /name="([^"]+)"/.exec(mm[1]);
         const lineMatch = /line="(\d+)"/.exec(mm[1]);
         if (!nameMatch || !lineMatch) continue;
@@ -376,8 +385,8 @@ function parseJacocoXml(root, explicitPath, xmlText) {
         const arity = descMatch ? descriptorArity(decodeXmlEntities(descMatch[1])) : null;
         const line = parseInt(lineMatch[1], 10);
         let hits = 0;
-        const methodCounter = /<counter\b[^>]*type="METHOD"[^>]*covered="(\d+)"/.exec(mm[2]);
-        const insnCounter = /<counter\b[^>]*type="INSTRUCTION"[^>]*covered="(\d+)"/.exec(mm[2]);
+        const methodCounter = /<counter\b[^>]*type="METHOD"[^>]*covered="(\d+)"/.exec(mm[2] || '');
+        const insnCounter = /<counter\b[^>]*type="INSTRUCTION"[^>]*covered="(\d+)"/.exec(mm[2] || '');
         if (methodCounter) hits = parseInt(methodCounter[1], 10) > 0 ? 1 : 0;
         else if (insnCounter) hits = parseInt(insnCounter[1], 10) > 0 ? 1 : 0;
         const key = `${line}:${name}`;
@@ -646,12 +655,79 @@ function parseCoverageInput(root, input) {
  * report it finds among the standard locations (coverage.xml,
  * coverage/coverage.xml, lcov.info, coverage/lcov.info, jacoco.xml,
  * the Maven target/site/jacoco/jacoco.xml, and the Gradle
- * build/reports/jacoco/test/jacocoTestReport.xml) — a repo whose
+ * build/reports/jacoco/test/jacocoTestReport.xml) plus the same
+ * Maven/Gradle layouts under every module of a multi-module build
+ * (see findModuleCoverageFiles) — a repo whose
  * unit tests write coverage.xml and whose e2e tests write lcov.info
  * gets the union of both runs, not just the first file found. A
  * lone auto-discovered report keeps its own source; two or more
  * merge, exactly like an explicit list.
  */
+/**
+ * Coverage reports a multi-module build writes per module: Maven
+ * puts one JaCoCo (or Cobertura) report under each module's
+ * target/site/, Gradle one under each project's
+ * build/reports/jacoco/. A root-only search finds none of them —
+ * measured on gson (2026-12-17): the real report at
+ * gson/target/site/jacoco/jacoco.xml attached coverage to 664
+ * findings when passed explicitly and to none when auto-discovered.
+ * The walk looks for target/build directories a few levels down
+ * (module layouts nest: modules/core/target, apps/api/build) and
+ * checks the standard report layouts under each. It never descends
+ * into a build directory, node_modules, .git, hidden directories,
+ * or fixture/test-data directories (a fixture's planted report is
+ * test data, not this repo's coverage), and it is bounded so a
+ * pathological tree cannot stall a scan. Sorted for a deterministic
+ * merge order.
+ */
+function findModuleCoverageFiles(root) {
+  const out = [];
+  const SKIP = new Set(['node_modules', 'fixtures', 'test-fixtures', 'testdata']);
+  const MAX_DEPTH = 5;
+  const MAX_DIRS = 5000;
+  let visited = 0;
+  const addIf = (file) => { if (fs.existsSync(file)) out.push(file); };
+  const checkBuildDir = (dir, name) => {
+    if (name === 'target') {
+      addIf(path.join(dir, 'site', 'jacoco', 'jacoco.xml'));
+      addIf(path.join(dir, 'site', 'jacoco-aggregate', 'jacoco.xml'));
+      addIf(path.join(dir, 'site', 'cobertura', 'coverage.xml'));
+      return;
+    }
+    // Gradle: build/reports/jacoco/<task>/jacoco<Task>Report.xml,
+    // with the test task's report at test/jacocoTestReport.xml.
+    addIf(path.join(dir, 'reports', 'cobertura', 'coverage.xml'));
+    const jacocoDir = path.join(dir, 'reports', 'jacoco');
+    let subs;
+    try { subs = fs.readdirSync(jacocoDir, { withFileTypes: true }); } catch (_) { return; }
+    for (const sub of subs) {
+      if (!sub.isDirectory()) continue;
+      let files;
+      try { files = fs.readdirSync(path.join(jacocoDir, sub.name)); } catch (_) { continue; }
+      for (const f of files) {
+        if (f.toLowerCase().startsWith('jacoco') && f.toLowerCase().endsWith('.xml')) {
+          out.push(path.join(jacocoDir, sub.name, f));
+        }
+      }
+    }
+  };
+  const walk = (dir, depth) => {
+    if (depth > MAX_DEPTH || visited >= MAX_DIRS) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (e.name.startsWith('.') || SKIP.has(e.name)) continue;
+      visited += 1;
+      const full = path.join(dir, e.name);
+      if (e.name === 'target' || e.name === 'build') { checkBuildDir(full, e.name); continue; }
+      walk(full, depth + 1);
+    }
+  };
+  walk(root, 1);
+  return out.sort();
+}
+
 function parseCoverage(root, explicitPath) {
   if (explicitPath) {
     if (Array.isArray(explicitPath)) {
@@ -663,7 +739,7 @@ function parseCoverage(root, explicitPath) {
     }
     return parseCoverageInput(root, explicitPath);
   }
-  const autoFiles = [
+  const autoFiles = [...new Set([
     path.join(root, 'coverage.xml'),
     path.join(root, 'coverage', 'coverage.xml'),
     path.join(root, 'lcov.info'),
@@ -671,7 +747,8 @@ function parseCoverage(root, explicitPath) {
     path.join(root, 'jacoco.xml'),
     path.join(root, 'target', 'site', 'jacoco', 'jacoco.xml'),
     path.join(root, 'build', 'reports', 'jacoco', 'test', 'jacocoTestReport.xml'),
-  ].filter((f) => fs.existsSync(f));
+    ...findModuleCoverageFiles(root),
+  ])].filter((f) => fs.existsSync(f));
   const maps = autoFiles.map((f) => parseSingleCoverageFile(root, f)).filter(Boolean);
   if (maps.length === 0) return null;
   if (maps.length === 1) return maps[0];
@@ -797,4 +874,4 @@ function coverageCorroboratesDead(coverage, file, name, startLine, endLine, arit
   return reported > 0;
 }
 
-module.exports = { parseCoverageXml, parseJacocoXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead };
+module.exports = { parseCoverageXml, parseJacocoXml, parseLcov, parseCoverage, mergeCoverage, findModuleCoverageFiles, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead };
