@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2386 findings,
-63 SAFE / 1929 REVIEW / 394 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2437 findings,
+65 SAFE / 1959 REVIEW / 413 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -798,6 +798,36 @@ cycle-guarded); credit merges over the stack in graph.js;
 (kit-import gate, createResolver paths). The web analyzer
 reads none of this (pinned in test/web-batch15.test.js, not
 ported).
+Batch 118: the framework-angular-gate fixture
+(`fixtures/framework-angular-gate/`, an application-builder app
+with SSR + a unit-test target, a legacy browser+Karma app, an
+ng-packagr library with an explicit entryFile, a library on the
+default entryFile, an Nx workspace with a non-Angular executor
+control, a plain package with the same file shapes, and a
+config-only app whose build options omit the browser entry)
+reports 51 findings standalone, 17 SAFE / 15 REVIEW / 19 KEEP.
+In the whole-repo scan it contributes 51 findings (2 SAFE /
+30 REVIEW / 19 KEEP; 2386 -> 2437): most standalone SAFEs read
+REVIEW through the test file's string mentions, 2 stay SAFE
+(the two dead library files, whose paths the tests never
+string-mention in a code/config string). The sharp proofs are
+the config-named entries grading KEEP (SSR server exports,
+test setup/providers exports, global-script exports,
+fileReplacements targets in both spellings, asset scripts,
+the application builder's default sourceRoot/main.ts entry),
+the default-entryFile library's public_api.ts and its
+component producing no finding (file + cascade SAFE before
+this batch), and the controls staying SAFE (dead component/
+service — decorators earn no blanket keep — plain dead files,
+dead exports in live entry files, the custom-builder main,
+the non-Angular Nx executor main, every plain-package shape
+when scanned alone). Targets register only on an Angular
+builder package; paths resolve from the workspace root (Nx:
+nearest nx.json ancestor, {workspaceRoot}/{projectRoot}
+tokens expanded); a whole copied assets directory registers
+recursively, so its planted dead asset grades KEEP — the
+batch-98 trade-off, pinned. The web analyzer reads no Angular
+config (pinned in test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

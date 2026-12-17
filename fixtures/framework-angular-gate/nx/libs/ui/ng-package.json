@@ -1,0 +1,6 @@
+{
+  "dest": "../../dist/libs/ui",
+  "lib": {
+    "entryFile": "src/public-api.ts"
+  }
+}

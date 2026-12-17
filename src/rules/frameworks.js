@@ -140,7 +140,7 @@ function configEntryFilePattern(relFile) {
 // static pattern at all and keeps only what the discovery names.
 function applyConfigEntryPatterns(packs, configEntryDirs, root, configEntryFiles) {
   if (!root) return;
-  const byFile = { 'netlify.json': 'netlify', 'netlify-server.json': 'netlify-server', 'netlify-included.json': 'netlify-included', 'netlify-plugin.json': 'netlify-plugin', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro', 'function-handlers.json': 'function-handler', 'nuxt.json': 'nuxt' };
+  const byFile = { 'netlify.json': 'netlify', 'netlify-server.json': 'netlify-server', 'netlify-included.json': 'netlify-included', 'netlify-plugin.json': 'netlify-plugin', 'wrangler.json': 'wrangler', 'drizzle.json': 'drizzle', 'astro.json': 'astro', 'function-handlers.json': 'function-handler', 'nuxt.json': 'nuxt', 'angular.json': 'angular' };
   for (const pack of packs || []) {
     const kind = byFile[pack && pack._file];
     if (!kind) continue;

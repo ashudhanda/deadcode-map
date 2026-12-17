@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "outDir": "./out-tsc/spec"
+  },
+  "include": [
+    "src/**/*.spec.ts",
+    "src/**/*.d.ts"
+  ]
+}

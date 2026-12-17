@@ -8126,6 +8126,299 @@ function resolveAstroEntrypoint(dir, value) {
   return null;
 }
 
+// Angular workspace entries (batch 118): an Angular app's entry
+// files are named by workspace config, never imported — the build
+// target's browser/main entry, the SSR server entries, polyfills,
+// global scripts, fileReplacements targets (environment.prod.ts is
+// swapped in at build time and imported by nobody), unit-test
+// setupFiles/providersFile, the Karma test main and karmaConfig,
+// and the assets folders whose files are copied and served as-is.
+// Measured before gating (probe at
+// hidden_files/angular-measure-2026-12-17/, 80 findings / 37 SAFE):
+// a served asset script, the SSR server exports, the test
+// setup/providers exports, global-script exports and a
+// default-entryFile library's public_api.ts (cascading to its
+// component) all graded SAFE — a --fix deletes live code — while
+// environment replacements and polyfills survived only through the
+// string net. Knip's angular plugin reads the same option set
+// (main, browser, server, ssr.entry, polyfills, scripts, assets,
+// fileReplacements, providersFile, setupFiles, karma include +
+// karmaConfig) from angular.json targets, and its Nx plugin feeds
+// project.json targets through the same reader gated on the
+// Angular executor packages. This reader follows that shape:
+// targets whose builder/executor package is an Angular builder
+// package, options plus every configuration, paths resolved from
+// the workspace root (the angular.json directory; for Nx the
+// nearest nx.json ancestor). A target on any other builder
+// registers nothing, however Angular-shaped its options look.
+// The application builder defaults its browser entry to
+// <sourceRoot>/main.ts when no browser/main option is given
+// (normalizeEntryPoints in @angular/build), so that file registers
+// too; the legacy browser builder requires main and gets no
+// default. ng-packagr libraries name their public API through
+// ng-package.json lib.entryFile (default src/public_api.ts) —
+// nothing in the library imports it, so it and its assets register
+// the same way. Every registration goes through
+// configEntryFiles / configEntryDirs under the 'angular' kind, and
+// frameworks/angular.json receives the same registrations as
+// computed entry patterns, so a file and its symbols never split.
+// Decorated classes get no blanket keep: an unreferenced
+// @Component / @Injectable is genuinely dead (Angular loads
+// components through imports and route configs, which the graph
+// already sees), and the probe's dead component/service controls
+// stay SAFE.
+const ANGULAR_BUILDER_PACKAGES = new Set([
+  '@angular-devkit/build-angular', '@angular/build', '@nx/angular', '@nrwl/angular',
+]);
+
+// angular.json / project.json / ng-package.json are JSON, but real
+// workspaces carry comments and trailing commas (the CLI's own
+// parser tolerates both), so a strict parse failure falls back to
+// the comment-blanked text with trailing commas removed. A config
+// that still does not parse registers nothing.
+function parseAngularJson(text) {
+  if (!text) return null;
+  try { return JSON.parse(text); } catch (_) { /* fall through */ }
+  try { return JSON.parse(blankComments(text).replace(/,(\s*[}\]])/g, '$1')); } catch (_) { return null; }
+}
+
+// One config-named Angular file value -> an existing code file, or
+// null. Nx {workspaceRoot} / {projectRoot} tokens expand first
+// (projectRootRel is the project's workspace-relative root, '' for
+// a root project). A bare module specifier (a polyfills entry like
+// "zone.js" or "@angular/localize/init") resolves to no file in
+// the workspace and registers nothing — the dependency check sees
+// the name in the config text already. A node_modules path is a
+// dependency's file, not workspace code, and registers nothing.
+function angularEntryFile(workspaceRoot, projectRootRel, value) {
+  if (typeof value !== 'string' || !value) return null;
+  let v = value.split('{workspaceRoot}').join('').split('{projectRoot}').join(projectRootRel || '');
+  v = v.replace(/^\/+/, '');
+  if (!v || /(^|\/)node_modules(\/|$)/.test(v)) return null;
+  return resolveAstroEntrypoint(workspaceRoot, v);
+}
+
+// Angular assets (batch 118): a string names a file or a directory
+// copied to the output as-is; an object names an input directory
+// plus a glob (and optional ignore globs) selecting what is
+// copied. A copied code file is served by path, so it registers
+// like a Wrangler assets file: an exact-file entry for a named
+// file or a glob match, a recursive directory entry for a whole
+// directory. A planted dead file inside a copied directory is
+// hidden by the directory form — the same accepted trade-off as
+// Wrangler assets (batch 98); the glob form stays precise.
+function angularAssetEntries(workspaceRoot, projectRootRel, value, codeFiles, out, sourceLabel) {
+  const addFile = (abs, shown) => {
+    out.files.push({ file: abs, reason: `Angular asset file (${sourceLabel}: assets = "${shown}")` });
+  };
+  const addDir = (abs, shown) => {
+    out.dirs.push({ dir: abs, reason: `Angular assets directory (${sourceLabel}: assets = "${shown}")` });
+  };
+  if (typeof value === 'string') {
+    const v = value.split('{workspaceRoot}').join('').split('{projectRoot}').join(projectRootRel || '').replace(/^\/+/, '');
+    if (!v || /(^|\/)node_modules(\/|$)/.test(v)) return;
+    const abs = path.resolve(workspaceRoot, v);
+    if (!fs.existsSync(abs)) return;
+    if (fs.statSync(abs).isFile()) { if (isCodeFile(abs)) addFile(abs, value); }
+    else if (fs.statSync(abs).isDirectory()) addDir(abs, value);
+    return;
+  }
+  if (!value || typeof value !== 'object' || typeof value.input !== 'string') return;
+  const input = value.input.split('{workspaceRoot}').join('').split('{projectRoot}').join(projectRootRel || '').replace(/^\/+/, '');
+  if (!input || /(^|\/)node_modules(\/|$)/.test(input)) return;
+  const abs = path.resolve(workspaceRoot, input);
+  if (!fs.existsSync(abs)) return;
+  if (fs.statSync(abs).isFile()) { if (isCodeFile(abs)) addFile(abs, value.input); return; }
+  if (!fs.statSync(abs).isDirectory()) return;
+  const glob = typeof value.glob === 'string' && value.glob ? value.glob : null;
+  if (!glob) { addDir(abs, value.input); return; }
+  const ignores = Array.isArray(value.ignore) ? value.ignore.filter((g) => typeof g === 'string') : [];
+  for (const codeFile of codeFiles || []) {
+    const rel = toPosix(path.relative(abs, codeFile));
+    if (!rel || rel.startsWith('../')) continue;
+    if (!netlifyGlobMatch(glob, rel)) continue;
+    if (ignores.some((g) => netlifyGlobMatch(g, rel))) continue;
+    addFile(codeFile, `${value.input}/${glob}`);
+  }
+}
+
+// ng-packagr entries (batch 118): lib.entryFile is the library's
+// public API surface — consumers import it through the package
+// name, nothing inside the library imports it — and assets are
+// copied into the package as-is. The entryFile default is
+// src/public_api.ts (ng-packagr's schema default; note the
+// underscore, which no string mention covers when the config
+// omits it — the probe's sharpest cascade). Paths resolve from
+// the ng-package.json directory.
+function ngPackageEntries(dir, config, sourceLabel, codeFiles) {
+  const out = { files: [], dirs: [] };
+  if (!config || typeof config !== 'object') return out;
+  const lib = config.lib && typeof config.lib === 'object' ? config.lib : {};
+  const entryFile = typeof lib.entryFile === 'string' && lib.entryFile ? lib.entryFile : 'src/public_api.ts';
+  const resolved = resolveAstroEntrypoint(dir, entryFile);
+  if (resolved) {
+    out.files.push({ file: resolved, reason: `Angular library public API entry (${sourceLabel}: lib.entryFile = "${entryFile}")` });
+  }
+  if (Array.isArray(config.assets)) {
+    for (const value of config.assets) {
+      if (typeof value !== 'string' || !value) continue;
+      if (/[*?{]/.test(value)) {
+        const pattern = value.replace(/^\.\//, '');
+        for (const codeFile of codeFiles || []) {
+          const rel = toPosix(path.relative(dir, codeFile));
+          if (!rel || rel.startsWith('../') || !netlifyGlobMatch(pattern, rel)) continue;
+          out.files.push({ file: codeFile, reason: `Angular library asset file (${sourceLabel}: assets = "${value}")` });
+        }
+        continue;
+      }
+      const abs = path.resolve(dir, value);
+      if (!fs.existsSync(abs)) continue;
+      if (fs.statSync(abs).isFile()) {
+        if (isCodeFile(abs)) out.files.push({ file: abs, reason: `Angular library asset file (${sourceLabel}: assets = "${value}")` });
+      } else if (fs.statSync(abs).isDirectory()) {
+        out.dirs.push({ dir: abs, reason: `Angular library assets directory (${sourceLabel}: assets = "${value}")` });
+      }
+    }
+  }
+  return out;
+}
+
+// One Angular target (angular.json architect entry or Nx
+// project.json target): the entry files and asset directories its
+// options and configurations name. The builder/executor package
+// gates the whole target — the same option names on a custom
+// builder are that builder's vocabulary, not Angular's. The
+// ng-packagr builders name their ng-package.json through the
+// `project` option, which may carry a nonstandard filename, so it
+// is read here as well as by the ng-package.json dispatch.
+function angularTargetEntries(workspaceRoot, projectRootRel, sourceRootAbs, targetName, target, sourceLabel, codeFiles) {
+  const out = { files: [], dirs: [] };
+  if (!target || typeof target !== 'object') return out;
+  const ref = typeof target.builder === 'string' ? target.builder
+    : (typeof target.executor === 'string' ? target.executor : '');
+  const [pkg, builderName] = ref.split(':');
+  if (!ANGULAR_BUILDER_PACKAGES.has(pkg)) return out;
+  const optionSets = [];
+  if (target.options && typeof target.options === 'object') optionSets.push(target.options);
+  if (target.configurations && typeof target.configurations === 'object') {
+    for (const cfg of Object.values(target.configurations)) {
+      if (cfg && typeof cfg === 'object') optionSets.push(cfg);
+    }
+  }
+  const addOpt = (opts, key, value) => {
+    const file = angularEntryFile(workspaceRoot, projectRootRel, value);
+    if (file) out.files.push({ file, reason: `Angular workspace entry (${sourceLabel}: ${targetName} ${key} = "${value}")` });
+  };
+  for (const opts of optionSets) {
+    for (const key of ['main', 'browser', 'server', 'providersFile', 'karmaConfig', 'protractorConfig']) {
+      addOpt(opts, key, opts[key]);
+    }
+    if (opts.ssr && typeof opts.ssr === 'object') addOpt(opts, 'ssr.entry', opts.ssr.entry);
+    if (typeof opts.runnerConfig === 'string') addOpt(opts, 'runnerConfig', opts.runnerConfig);
+    const polyfills = Array.isArray(opts.polyfills) ? opts.polyfills : (typeof opts.polyfills === 'string' ? [opts.polyfills] : []);
+    for (const value of polyfills) addOpt(opts, 'polyfills', value);
+    if (Array.isArray(opts.scripts)) {
+      for (const script of opts.scripts) {
+        addOpt(opts, 'scripts', typeof script === 'string' ? script : (script && typeof script === 'object' ? script.input : null));
+      }
+    }
+    if (Array.isArray(opts.setupFiles)) {
+      for (const value of opts.setupFiles) addOpt(opts, 'setupFiles', value);
+    }
+    if (Array.isArray(opts.fileReplacements)) {
+      for (const replacement of opts.fileReplacements) {
+        if (!replacement || typeof replacement !== 'object') continue;
+        const withValue = typeof replacement.with === 'string' ? replacement.with : replacement.replaceWith;
+        addOpt(opts, 'fileReplacements', withValue);
+      }
+    }
+    if (Array.isArray(opts.assets)) {
+      for (const value of opts.assets) angularAssetEntries(workspaceRoot, projectRootRel, value, codeFiles, out, sourceLabel);
+    }
+    if (typeof builderName === 'string' && builderName.includes('ng-packagr') && typeof opts.project === 'string') {
+      const pkgFile = path.resolve(workspaceRoot, opts.project.split('{workspaceRoot}').join('').split('{projectRoot}').join(projectRootRel || '').replace(/^\/+/, ''));
+      const pkgConfig = parseAngularJson(readText(pkgFile));
+      if (pkgConfig) {
+        const sub = ngPackageEntries(path.dirname(pkgFile), pkgConfig, path.basename(pkgFile), codeFiles);
+        out.files.push(...sub.files);
+        out.dirs.push(...sub.dirs);
+      }
+    }
+  }
+  // Application-builder default browser entry: with no browser or
+  // main in the base options, @angular/build loads
+  // <sourceRoot>/main.ts (normalizeEntryPoints). A configuration
+  // naming its own browser does not cancel the default build's
+  // entry, so the default registers on the base options alone.
+  if (builderName === 'application' && sourceRootAbs) {
+    const base = target.options && typeof target.options === 'object' ? target.options : {};
+    if (!base.browser && !base.main) {
+      const file = resolveAstroEntrypoint(sourceRootAbs, 'main.ts');
+      if (file) {
+        out.files.push({ file, reason: `Angular default browser entry (${sourceLabel}: ${targetName} application builder, no browser option)` });
+      }
+    }
+  }
+  return out;
+}
+
+// Every project in an angular.json workspace: architect (or the
+// newer targets spelling) entries per project, paths resolved
+// from the workspace root. sourceRoot defaults to <root>/src
+// (the workspace schema's project layout) when a project omits it.
+function angularWorkspaceEntries(workspaceRoot, config, sourceLabel, codeFiles) {
+  const out = { files: [], dirs: [] };
+  if (!config || typeof config !== 'object' || !config.projects || typeof config.projects !== 'object') return out;
+  for (const project of Object.values(config.projects)) {
+    if (!project || typeof project !== 'object') continue;
+    const targets = project.architect && typeof project.architect === 'object' ? project.architect
+      : (project.targets && typeof project.targets === 'object' ? project.targets : null);
+    if (!targets) continue;
+    const projectRootRel = typeof project.root === 'string' ? project.root.replace(/\/+$/, '') : '';
+    const sourceRootAbs = typeof project.sourceRoot === 'string' && project.sourceRoot
+      ? path.resolve(workspaceRoot, project.sourceRoot)
+      : path.resolve(workspaceRoot, projectRootRel, 'src');
+    for (const [targetName, target] of Object.entries(targets)) {
+      const sub = angularTargetEntries(workspaceRoot, projectRootRel, sourceRootAbs, targetName, target, sourceLabel, codeFiles);
+      out.files.push(...sub.files);
+      out.dirs.push(...sub.dirs);
+    }
+  }
+  return out;
+}
+
+// One Nx project (project.json, or a package.json nx.targets
+// block): the same target reading, with the workspace root at the
+// nearest nx.json ancestor and the project root at the config's
+// own directory. sourceRoot is workspace-relative in Nx configs.
+function nxProjectEntries(workspaceRoot, projectDir, config, sourceLabel, codeFiles) {
+  const out = { files: [], dirs: [] };
+  if (!config || typeof config !== 'object' || !config.targets || typeof config.targets !== 'object') return out;
+  const projectRootRel = toPosix(path.relative(workspaceRoot, projectDir));
+  const sourceRootAbs = typeof config.sourceRoot === 'string' && config.sourceRoot
+    ? path.resolve(workspaceRoot, config.sourceRoot)
+    : path.join(projectDir, 'src');
+  for (const [targetName, target] of Object.entries(config.targets)) {
+    const sub = angularTargetEntries(workspaceRoot, projectRootRel, sourceRootAbs, targetName, target, sourceLabel, codeFiles);
+    out.files.push(...sub.files);
+    out.dirs.push(...sub.dirs);
+  }
+  return out;
+}
+
+// The Nx workspace root for a project config: the nearest ancestor
+// (up to the scan root) holding nx.json, else the scan root —
+// executor option paths are workspace-relative, and the scan root
+// is the workspace root in the common single-workspace scan.
+function angularWorkspaceRootFor(dir, absRoot) {
+  let current = dir;
+  for (;;) {
+    if (fs.existsSync(path.join(current, 'nx.json'))) return current;
+    if (current === absRoot || path.dirname(current) === current) return absRoot;
+    current = path.dirname(current);
+  }
+}
+
 /**
  * Cross-package Python imports (batch 68): the workspace-package
  * index — top-level package name -> absolute package directory — for
@@ -8268,6 +8561,24 @@ function discover(root, opts) {
   const registerNetlifyServer = (dir, trigger) => {
     if (!netlifyServerTriggers.has(dir)) netlifyServerTriggers.set(dir, trigger);
   };
+  // Angular workspace entries (batch 118): register one reader
+  // result's files and directories under the 'angular' kind,
+  // deduped — a file named by two targets (a build and a test
+  // polyfills, say) registers once. The frameworks/angular.json
+  // pack receives the same list as computed entry patterns, so a
+  // file and its symbols never split.
+  const registerAngularEntries = (result) => {
+    for (const e of result.files) {
+      if (!configEntryFiles.some((x) => x.file === e.file)) {
+        configEntryFiles.push({ kind: 'angular', file: e.file, reason: e.reason });
+      }
+    }
+    for (const e of result.dirs) {
+      if (!configEntryDirs.some((x) => x.kind === 'angular' && x.dir === e.dir)) {
+        configEntryDirs.push({ kind: 'angular', dir: e.dir, recursive: true, reason: e.reason });
+      }
+    }
+  };
   const netlifyTomlIncluded = []; // { dir, groups } per netlify.toml
   const netlifyFunctionDirs = []; // { dir, fnsDir } per netlify.toml (batch 89)
   // Subpath-import targets (package.json `imports`), target -> Set<'#name'>.
@@ -8326,6 +8637,13 @@ function discover(root, opts) {
       if ('@nuxt/kit' in deps) kitDepDirs.add(dir);
       if ('@netlify/server' in deps) registerNetlifyServer(dir, '@netlify/server dependency');
       if (Array.isArray(manifest.keywords) && manifest.keywords.includes(EMBER_ADDON_KEYWORD)) emberAddonDirs.add(dir);
+      // Nx targets declared in package.json (batch 118): Nx also
+      // reads targets from a package.json `nx` block — the same
+      // Angular-executor-gated reading as project.json, with this
+      // directory as the project root.
+      if (manifest.nx && typeof manifest.nx === 'object' && manifest.nx.targets) {
+        registerAngularEntries(nxProjectEntries(angularWorkspaceRootFor(dir, absRoot), dir, manifest.nx, 'package.json nx.targets', codeFiles));
+      }
       jsManifests.set(dir, {
         name: typeof manifest.name === 'string' ? manifest.name : '',
         hasExports: Boolean(manifest.exports),
@@ -8334,6 +8652,31 @@ function discover(root, opts) {
         isAppFramework: [...APP_FRAMEWORK_DEPS].some((d) => d in deps),
         hasAppDir: fs.existsSync(path.join(dir, 'app')) || fs.existsSync(path.join(dir, 'src', 'app')),
       });
+    } else if (base === 'angular.json') {
+      // Angular workspace entries (batch 118): the files the
+      // workspace's build/test targets name (browser/main, server,
+      // polyfills, scripts, fileReplacements, setupFiles,
+      // providersFile, karmaConfig, assets) are loaded by the
+      // builders by path, never imported — every existing code
+      // file they name is an entry. Paths resolve from this
+      // directory, the workspace root. See angularWorkspaceEntries.
+      const config = parseAngularJson(readText(f));
+      if (config) registerAngularEntries(angularWorkspaceEntries(dir, config, 'angular.json', codeFiles));
+    } else if (base === 'project.json') {
+      // Nx project entries (batch 118): the same target reading
+      // over project.json targets, gated on the Angular executor
+      // packages inside angularTargetEntries — a project.json
+      // whose targets run other executors registers nothing.
+      const config = parseAngularJson(readText(f));
+      if (config && config.targets) {
+        registerAngularEntries(nxProjectEntries(angularWorkspaceRootFor(dir, absRoot), dir, config, 'project.json', codeFiles));
+      }
+    } else if (base === 'ng-package.json') {
+      // ng-packagr library entries (batch 118): lib.entryFile is
+      // the public API surface and assets are copied into the
+      // package — both load by path, never by in-repo imports.
+      const config = parseAngularJson(readText(f));
+      if (config) registerAngularEntries(ngPackageEntries(dir, config, 'ng-package.json', codeFiles));
     } else if (base === 'pyproject.toml') {
       const text = readText(f);
       pyManifests.set(dir, { isLibrary: pyprojectHasProjectName(text) });
@@ -9794,4 +10137,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries };

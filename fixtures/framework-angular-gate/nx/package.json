@@ -1,0 +1,14 @@
+{
+  "name": "e-nx",
+  "version": "0.0.0",
+  "dependencies": {
+    "@angular/common": "^19.0.0",
+    "@angular/core": "^19.0.0",
+    "zone.js": "~0.15.0"
+  },
+  "devDependencies": {
+    "@angular-devkit/build-angular": "^19.0.0",
+    "@nx/angular": "^20.0.0",
+    "nx": "^20.0.0"
+  }
+}

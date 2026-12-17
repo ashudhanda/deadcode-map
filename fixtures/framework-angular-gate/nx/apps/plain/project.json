@@ -1,0 +1,12 @@
+{
+  "name": "plain",
+  "sourceRoot": "apps/plain/src",
+  "targets": {
+    "build": {
+      "executor": "@nx/js:tsc",
+      "options": {
+        "main": "apps/plain/src/main.ts"
+      }
+    }
+  }
+}

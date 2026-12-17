@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "projects": {
+    "g-app": {
+      "projectType": "application",
+      "root": "",
+      "sourceRoot": "src",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:application",
+          "options": {
+            "tsConfig": "tsconfig.app.json",
+            "index": "src/index.html"
+          }
+        }
+      }
+    }
+  }
+}

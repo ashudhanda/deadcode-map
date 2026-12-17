@@ -2029,3 +2029,57 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
       undefined, `CLI: ${file} module-registered entry, no file finding`);
   }
 });
+
+test('batch118 gap (web): Angular workspace entries are CLI-only', () => {
+  // Batch 118 is CLI-only: the web analyzer reads no angular.json,
+  // project.json or ng-package.json, so on
+  // fixtures/framework-angular-gate/ the live asset scripts and
+  // the default-entryFile library's public_api.ts (cascading to
+  // its component) grade file SAFE there, and the global-script
+  // exports grade SAFE. In the other direction the web's ungated
+  // app/ pattern keeps the app package's planted dead code KEEP —
+  // the dead component and service, the custom-builder main, the
+  // dead polyfill helper and the unused environment file. Pinned,
+  // not ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('framework-angular-gate');
+  const cli = cliFindings('framework-angular-gate');
+  assert.equal(web.length, 64, 'web: exactly 64 findings');
+  assert.equal(cli.length, 51, 'CLI: 51 findings');
+  for (const file of [
+    'legacy/src/assets/legacy-widget.js',
+    'nx/apps/web/src/assets/nx-widget.js',
+    'lib-default/src/public_api.ts',
+    'lib-default/src/lib/badge.component.ts',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no Angular config reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} live Angular entry, no file finding`);
+  }
+  for (const [file, symbol] of [
+    ['legacy/src/legacy-global.js', 'legacyGlobalVersion'],
+    ['nx/apps/web/src/nx-global.js', 'nxGlobalVersion'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'),
+      `web: ${symbol} grades SAFE (global scripts unread)`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP'),
+      `CLI: ${symbol} KEEP (scripts entry)`);
+  }
+  for (const [file, symbol] of [
+    ['app/src/app/dead.component.ts', 'DeadComponent'],
+    ['app/src/custom-main.ts', 'customMain'],
+    ['app/src/polyfill-impl.ts', 'deadPolyfillHelper'],
+    ['app/src/environments/environment.unused.ts', 'environment'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'KEEP'),
+      `web: ${symbol} kept by the ungated app/ pattern`);
+  }
+  assert.ok(bySymbol(cli, 'app/src/app/dead.component.ts', 'DeadComponent', 'SAFE'),
+    'CLI: the unreferenced component surfaces SAFE (decorators earn no blanket keep)');
+  assert.ok(bySymbol(cli, 'app/src/custom-main.ts', 'customMain', 'SAFE'),
+    'CLI: the custom-builder main surfaces SAFE (builder-package gate)');
+  assert.ok(bySymbol(cli, 'app/src/polyfill-impl.ts', 'deadPolyfillHelper', 'SAFE'),
+    'CLI: the dead export in a live entry file surfaces SAFE');
+  assert.ok(bySymbol(cli, 'app/src/environments/environment.unused.ts', 'environment', 'REVIEW'),
+    'CLI: the unreplaced environment file reads REVIEW through the string net, never KEEP');
+});

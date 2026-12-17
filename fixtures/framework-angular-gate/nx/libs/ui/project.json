@@ -1,0 +1,12 @@
+{
+  "name": "ui",
+  "sourceRoot": "libs/ui/src",
+  "targets": {
+    "build": {
+      "executor": "@nx/angular:ng-packagr-lite",
+      "options": {
+        "project": "libs/ui/ng-package.json"
+      }
+    }
+  }
+}
