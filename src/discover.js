@@ -31,7 +31,7 @@ const SKIP_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'])
 // parsed with the TypeScript grammar like .ts. Before this they were
 // invisible — a live module imported only from a .mts file false-SAFEd
 // and a dead .mts file produced no finding at all.
-const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts', '.vue']);
+const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts', '.vue', '.mdx']);
 const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.xml', '.properties']);
 
 /** Normalize OS-specific path separators to POSIX forward slashes. */
@@ -8126,6 +8126,279 @@ function resolveAstroEntrypoint(dir, value) {
   return null;
 }
 
+// Gatsby framework entries (batch 119): Gatsby loads its root
+// gatsby-* files, src/pages routes, src/api Functions, src/html,
+// createPage/createSlice component templates and registered
+// plugins' gatsby-* files by path, never by in-repo imports.
+// Measured before gating (probe at
+// hidden_files/gatsby-measure-2026-12-17/, 4 packages scanned as
+// separate roots): 119 findings, 109 SAFE — 25 live files in the
+// Gatsby package graded file SAFE (the four root files, five
+// pages, two Functions, two templates, src/html, a theme shadow,
+// five local-plugin files and five cascades), the index page's
+// IndexPage/Head/query exports SAFE, and .mdx invisible (an MDX
+// page's import created no edge). Knip's Gatsby plugin is the
+// reference shape (enablers gatsby/gatsby-cli; config
+// gatsby-{config,node} + plugins/**/gatsby-node; entry
+// gatsby-{browser,ssr}, src/api/**, src/pages/**,
+// src/templates/**, src/html, plugins/**/gatsby-{browser,ssr}),
+// but its two blanket patterns hide genuinely dead files the
+// probe proved dead — an unreferenced template and an
+// unregistered plugin (Gatsby has no local-plugin
+// auto-detection) — so this reader resolves precisely instead:
+// templates only through createPage/createSlice component:
+// values, plugins only through the exported gatsby-config
+// plugins array. The gate is per package: a gatsby/gatsby-cli
+// dependency or a gatsby-config.* file; a gatsby-node file alone
+// is not a signal. Registrations go through configEntryFiles
+// under the 'gatsby' kind with a registration kind recorded per
+// file, and frameworks/gatsby.json keeps only the exports the
+// framework resolves in that kind — a dead export inside a
+// live page or gatsby-node file still surfaces, unlike the
+// entryPatterns packs where a file and its symbols never split.
+const GATSBY_CONFIG_FILE = /^gatsby-config\.(js|mjs|cjs|jsx|ts|tsx)$/;
+const GATSBY_ROOT_FILES = [
+  { base: 'gatsby-config', kind: 'gatsby-config', exts: ['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx'] },
+  { base: 'gatsby-node', kind: 'gatsby-node', exts: ['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx'] },
+  { base: 'gatsby-browser', kind: 'gatsby-browser', exts: ['.js', '.jsx', '.ts', '.tsx'] },
+  { base: 'gatsby-ssr', kind: 'gatsby-ssr', exts: ['.js', '.jsx', '.ts', '.tsx'] },
+];
+const GATSBY_PAGE_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts'];
+const GATSBY_API_EXTS = ['.js', '.ts', '.mjs', '.cjs'];
+const GATSBY_COMPONENT_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mdx'];
+
+// The exported gatsby-config object as ordered entries, through
+// the same composed-object reader as nuxt.config
+// (jsConfigContext + resolveObjectEntries): `export default
+// {...}` / identifier, `module.exports = {...}` / identifier.
+// A function-form config (`module.exports = () => ({...})`) is
+// not read — its plugins register nothing, the recorded limit.
+// Only the exported object is read: a `plugins` key in some
+// other object or a comment registers nothing.
+function gatsbyConfigObject(text, dir) {
+  const ctx = jsConfigContext(text, dir);
+  const clean = ctx.clean;
+  let expr = null;
+  const def = clean.match(/\bexport\s+default\s*\{/);
+  if (def) {
+    const open = def.index + def[0].length - 1;
+    const close = matchingBrace(clean, open);
+    if (close >= 0) expr = clean.slice(open, close + 1);
+  }
+  if (!expr) {
+    const named = clean.match(/\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;/);
+    if (named && ctx.objects.has(named[1])) expr = named[1];
+  }
+  if (!expr) {
+    const cjs = clean.match(/\bmodule\.exports\s*=\s*([{\w$])/);
+    if (cjs) {
+      if (cjs[1] === '{') {
+        const open = cjs.index + cjs[0].length - 1;
+        const close = matchingBrace(clean, open);
+        if (close >= 0) expr = clean.slice(open, close + 1);
+      } else {
+        const ident = clean.slice(cjs.index + cjs[0].length - 1).match(/^[A-Za-z_$][\w$]*/);
+        if (ident) expr = ident[0];
+      }
+    }
+  }
+  if (!expr) return null;
+  return resolveObjectEntries(expr, ctx, 0);
+}
+
+// One plugins-array item's resolve value: a name string
+// ('gatsby-plugin-local'), a path string ('./plugins/x'), a
+// require.resolve(...) call, or a `${__dirname}/...` template.
+// Returns { form: 'name'|'path'|'requireResolve', value } or
+// null when the expression names nothing static.
+function gatsbyResolveValue(entry, dir) {
+  if (!entry) return null;
+  const e = String(entry.expr || '').trim();
+  const rr = e.match(/^require\.resolve\s*\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1\s*\)$/);
+  if (rr) return { form: 'requireResolve', value: rr[2] };
+  const str = nuxtStringValue(entry);
+  if (str) {
+    if (str.startsWith('./') || str.startsWith('../') || str.startsWith('/')) return { form: 'path', value: str };
+    return { form: 'name', value: str };
+  }
+  if (e.startsWith('`') && e.includes('${__dirname}')) {
+    const inner = e.slice(1, e.lastIndexOf('`'));
+    return { form: 'path', value: inner.replace('${__dirname}', dir) };
+  }
+  return null;
+}
+
+// The plugins a gatsby-config registers: [{ resolve, options }]
+// in array order. Items are name strings or { resolve, options }
+// objects; options is the options object's ordered entries (or
+// null). A plugins value that is not a readable array literal
+// registers nothing.
+function gatsbyConfigPlugins(text, dir) {
+  const obj = gatsbyConfigObject(text, dir);
+  if (!obj || !obj.has('plugins')) return [];
+  const items = nuxtArrayItems(obj.get('plugins'));
+  if (!items) return [];
+  const out = [];
+  for (const item of items) {
+    const direct = gatsbyResolveValue(item, dir);
+    if (direct) {
+      out.push({ resolve: direct, options: null });
+      continue;
+    }
+    const entries = resolveObjectEntries(item.expr, item.ctx, 0);
+    if (!entries || !entries.has('resolve')) continue;
+    const resolve = gatsbyResolveValue(entries.get('resolve'), dir);
+    if (!resolve) continue;
+    const options = entries.has('options') ? resolveObjectEntries(entries.get('options').expr, entries.get('options').ctx, 0) : null;
+    out.push({ resolve, options });
+  }
+  return out;
+}
+
+// A path-valued option: a string literal / constant, or a
+// `${__dirname}/...` template resolved against the config
+// directory. '' when the option names nothing static.
+function gatsbyPathValue(entry, dir) {
+  if (!entry) return '';
+  const str = nuxtStringValue(entry);
+  if (str) return str;
+  const e = String(entry.expr || '').trim();
+  if (e.startsWith('`') && e.includes('${__dirname}')) {
+    return e.slice(1, e.lastIndexOf('`')).replace('${__dirname}', dir);
+  }
+  return '';
+}
+
+// An array-of-strings option (page-creator ignore globs, MDX
+// extensions). [] when unreadable.
+function gatsbyStringArray(entry) {
+  const items = nuxtArrayItems(entry);
+  if (!items) return [];
+  return items.map((it) => nuxtStringValue(it)).filter(Boolean);
+}
+
+// Resolve a component path candidate to an existing code file:
+// the exact path, an extension completion, or an index file.
+// Null when nothing on disk matches — a component value naming
+// a missing file registers nothing.
+function resolveGatsbyComponent(abs) {
+  const candidates = [abs];
+  for (const ext of GATSBY_COMPONENT_EXTS) candidates.push(abs + ext, path.join(abs, `index${ext}`));
+  for (const cand of candidates) {
+    try {
+      if (fs.statSync(cand).isFile() && isCodeFile(cand)) return cand;
+    } catch (_) { /* not on disk — next candidate */ }
+  }
+  return null;
+}
+
+// The files a gatsby-node file's createPage / createSlice calls
+// name through component:. Value forms: require.resolve(arg)
+// (relative to the gatsby-node file; a bare arg through
+// resolveBare), path.resolve(...) (relative to the site root —
+// Gatsby runs with the site as cwd — or to the file when the
+// first argument is __dirname), path.join(__dirname, ...), a
+// string literal, a template literal (plain, or ${__dirname}-
+// prefixed), and an identifier bound to one of those in the
+// same file. Comments are blanked first, so a commented-out
+// createPage registers nothing; a component value in any other
+// call registers nothing either. Every result exists on disk.
+function gatsbyNodeComponentFiles(text, fileDir, siteRoot, resolveBare) {
+  const clean = blankComments(String(text || ''));
+  const bindings = new Map();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*/g)) {
+    const rest = clean.slice(m.index + m[0].length);
+    const semi = rest.indexOf(';');
+    if (semi >= 0) bindings.set(m[1], rest.slice(0, semi).trim());
+  }
+  const stringArg = (expr) => {
+    const e = String(expr || '').trim();
+    const lit = e.match(/^(['"])((?:\\.|(?!\1)[\s\S])*)\1$/);
+    if (lit) return lit[2];
+    if (e.startsWith('`')) {
+      const inner = e.slice(1, e.lastIndexOf('`'));
+      if (!inner.includes('${')) return inner;
+      if (inner.startsWith('${__dirname}')) return inner.replace('${__dirname}', fileDir);
+    }
+    return null;
+  };
+  const evalComponent = (expr, depth) => {
+    const e = String(expr || '').trim().replace(/;$/, '').trim();
+    if (!e || depth > 2) return null;
+    const rr = e.match(/^require\.resolve\s*\(/);
+    if (rr) {
+      const open = e.indexOf('(');
+      const close = matchingParen(e, open);
+      if (close < 0) return null;
+      const arg = stringArg(e.slice(open + 1, close));
+      if (!arg) return null;
+      if (arg.startsWith('.') || path.isAbsolute(arg)) return resolveGatsbyComponent(path.resolve(fileDir, arg));
+      return resolveBare ? resolveBare(arg) : null;
+    }
+    const call = e.match(/^path\.(resolve|join)\s*\(/);
+    if (call) {
+      const open = e.indexOf('(');
+      const close = matchingParen(e, open);
+      if (close < 0) return null;
+      const args = splitTopLevelExpr(e.slice(open + 1, close), [',']).map((a) => a.trim()).filter(Boolean);
+      if (!args.length) return null;
+      let base = call[1] === 'resolve' ? siteRoot : fileDir;
+      const parts = [];
+      for (const a of args) {
+        if (a === '__dirname') { base = fileDir; continue; }
+        const s = stringArg(a);
+        if (s == null) return null;
+        parts.push(s);
+      }
+      if (!parts.length) return null;
+      return resolveGatsbyComponent(path.resolve(base, ...parts));
+    }
+    const lit = stringArg(e);
+    if (lit != null) {
+      if (path.isAbsolute(lit)) return resolveGatsbyComponent(lit);
+      return resolveGatsbyComponent(path.resolve(siteRoot, lit)) || resolveGatsbyComponent(path.resolve(fileDir, lit));
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(e) && bindings.has(e)) return evalComponent(bindings.get(e), depth + 1);
+    return null;
+  };
+  const out = [];
+  for (const m of clean.matchAll(/\b(?:createPage|createSlice)\s*\(/g)) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingParen(clean, open);
+    if (close < 0) continue;
+    const argText = clean.slice(open + 1, close).trim();
+    if (!argText.startsWith('{')) continue;
+    const braceClose = matchingBrace(argText, 0);
+    if (braceClose < 0) continue;
+    const entries = resolveObjectEntries(argText.slice(0, braceClose + 1), jsConfigContext(clean, fileDir), 0);
+    if (!entries || !entries.has('component')) continue;
+    const file = evalComponent(entries.get('component').expr, 0);
+    if (file && !out.includes(file)) out.push(file);
+  }
+  return out;
+}
+
+// The export names a file declares, read by pattern (discovery
+// does not parse): ESM declarations and export lists, CJS
+// exports.* assignments, and 'default' for a default export.
+// Used only to scope a theme shadow file's keeps to the names
+// its counterpart exports.
+function gatsbyExportNames(text) {
+  const clean = blankComments(String(text || ''));
+  const names = new Set();
+  for (const m of clean.matchAll(/\bexport\s+default\b/g)) names.add('default');
+  for (const m of clean.matchAll(/\bexport\s+(?:async\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g)) names.add(m[1]);
+  for (const m of clean.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+    for (const part of m[1].split(',')) {
+      const pair = part.trim().match(/^(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+      if (pair) names.add(pair[2] || pair[1]);
+    }
+  }
+  for (const m of clean.matchAll(/\bexports\.([A-Za-z_$][\w$]*)\s*=/g)) names.add(m[1]);
+  if (/\bmodule\.exports\s*=/.test(clean)) names.add('default');
+  return names;
+}
+
 // Angular workspace entries (batch 118): an Angular app's entry
 // files are named by workspace config, never imported — the build
 // target's browser/main entry, the SSR server entries, polyfills,
@@ -8523,6 +8796,9 @@ function discover(root, opts) {
   const emberDirs = new Set(); // dirs that are Ember apps / addons (batch 63)
   const emberAddonDirs = new Set(); // dirs that declare the ember-addon keyword (batch 65)
   const nuxtDirs = new Set(); // dirs that are Nuxt apps (batch 114)
+  const gatsbyDirs = new Set(); // dirs that are Gatsby packages (batch 119)
+  const gatsbyConfigByDir = new Map(); // gatsby dir -> its gatsby-config file
+  const gatsbyDepsByDir = new Map(); // dir -> dependency names (the MDX-plugin signal)
   const kitDepDirs = new Set(); // dirs depending on @nuxt/kit (batch 117: module packages)
   // Config-directory entries (batch 79): { kind, dir (absolute),
   // recursive, nested, reason } — a config file names a directory
@@ -8613,6 +8889,10 @@ function discover(root, opts) {
     const dir = path.dirname(f);
     if (/^next\.config\./.test(base)) nextDirs.add(dir);
     if (/^nuxt\.config\./.test(base)) nuxtDirs.add(dir);
+    if (GATSBY_CONFIG_FILE.test(base)) {
+      gatsbyDirs.add(dir);
+      if (!gatsbyConfigByDir.has(dir)) gatsbyConfigByDir.set(dir, f);
+    }
     if (base === 'package.json') {
       const manifest = readJson(f);
       if (!manifest) continue;
@@ -8634,6 +8914,8 @@ function discover(root, opts) {
       if ('@sveltejs/kit' in deps) sveltekitDirs.add(dir);
       if ([...EMBER_DEPS].some((d) => d in deps)) emberDirs.add(dir);
       if ([...NUXT_DEPS].some((d) => d in deps)) nuxtDirs.add(dir);
+      if ('gatsby' in deps || 'gatsby-cli' in deps) gatsbyDirs.add(dir);
+      gatsbyDepsByDir.set(dir, new Set(Object.keys(deps)));
       if ('@nuxt/kit' in deps) kitDepDirs.add(dir);
       if ('@netlify/server' in deps) registerNetlifyServer(dir, '@netlify/server dependency');
       if (Array.isArray(manifest.keywords) && manifest.keywords.includes(EMBER_ADDON_KEYWORD)) emberAddonDirs.add(dir);
@@ -10047,6 +10329,203 @@ function discover(root, opts) {
       dir = path.dirname(dir);
     }
   };
+  // Gatsby registrations (batch 119): every file Gatsby loads by
+  // path in a Gatsby package registers as an exact config-entry
+  // file under the 'gatsby' kind, with its registration kind
+  // recorded in gatsbyEntryKinds so frameworks/gatsby.json can
+  // keep only the exports the framework resolves in that kind.
+  // The composition is read from each package's exported
+  // gatsby-config: plugins resolve by name to plugins/<name> or
+  // a workspace package, by path or require.resolve to that
+  // directory, and recurse into their own configs (themes
+  // compose the same way). A package under another Gatsby
+  // package's plugins/ directory that no config names gets no
+  // base registrations — Gatsby has no local-plugin
+  // auto-detection, so an unregistered plugin is dead code.
+  const gatsbyEntryKinds = new Map(); // file -> registration kind
+  const gatsbyShadowExports = new Map(); // shadow file -> Set of kept export names, or 'all'
+  if (gatsbyDirs.size > 0) {
+    const codeFileSet = new Set(codeFiles);
+    const registerGatsbyFile = (abs, kind, reason) => {
+      if (!codeFileSet.has(abs)) return;
+      if (!configEntryFiles.some((x) => x.file === abs)) {
+        configEntryFiles.push({ kind: 'gatsby', file: abs, reason });
+      }
+      if (!gatsbyEntryKinds.has(abs)) gatsbyEntryKinds.set(abs, kind);
+    };
+    const filesUnder = (dirAbs) => codeFiles.filter((f) => f.startsWith(dirAbs + path.sep));
+    const isGatsbyPageFile = (abs, pageExts) => {
+      const base = path.basename(abs);
+      if (base.startsWith('.')) return false;
+      if (/\.(test|spec)\.[^.]+$/.test(base)) return false;
+      return pageExts.includes(path.extname(abs).toLowerCase());
+    };
+    const resolveBareComponent = (arg) => {
+      const parts = arg.split('/');
+      const nameLen = arg.startsWith('@') ? 2 : 1;
+      const pkgDir = workspacePkgByName.get(parts.slice(0, nameLen).join('/'));
+      if (pkgDir) {
+        const hit = resolveGatsbyComponent(path.join(pkgDir, ...parts.slice(nameLen)));
+        if (hit) return hit;
+      }
+      return resolveGatsbyComponent(path.join(absRoot, 'node_modules', arg));
+    };
+    const gatsbyConfigFileOf = (dir) => {
+      if (gatsbyConfigByDir.has(dir)) return gatsbyConfigByDir.get(dir);
+      for (const f of codeFiles) {
+        if (path.dirname(f) === dir && GATSBY_CONFIG_FILE.test(path.basename(f))) return f;
+      }
+      return null;
+    };
+    const resolveGatsbyPlugin = (resolve, configDir) => {
+      // Returns { dir|null, name }: dir null for an external
+      // plugin whose source is not on disk (its name still
+      // drives theme shadowing).
+      if (resolve.form === 'name') {
+        const local = path.join(configDir, 'plugins', resolve.value);
+        if (statKind(local) === 'dir') return { dir: local, name: resolve.value };
+        const ws = workspacePkgByName.get(resolve.value);
+        if (ws) return { dir: ws, name: resolve.value };
+        return { dir: null, name: resolve.value };
+      }
+      const raw = resolve.form === 'requireResolve' && !resolve.value.startsWith('.') && !path.isAbsolute(resolve.value)
+        ? null
+        : path.resolve(configDir, resolve.value);
+      if (!raw) return resolveGatsbyPlugin({ form: 'name', value: resolve.value }, configDir);
+      if (statKind(raw) === 'file') {
+        const dir = path.dirname(raw);
+        const manifest = jsManifests.get(dir);
+        return { dir, name: (manifest && manifest.name) || path.basename(dir) };
+      }
+      if (statKind(raw) === 'dir') {
+        const manifest = jsManifests.get(raw);
+        return { dir: raw, name: (manifest && manifest.name) || path.basename(raw) };
+      }
+      return { dir: null, name: path.basename(raw) };
+    };
+    const listedPluginDirs = new Set();
+    const processedNodes = new Set();
+    const processedDirs = new Set();
+    const processGatsbyNode = (dir, siteRoot, isSite) => {
+      const nodeKey = `${dir}|${siteRoot}|${isSite ? 'site' : 'plugin'}`;
+      if (processedNodes.has(nodeKey)) return [];
+      processedNodes.add(nodeKey);
+      processedDirs.add(dir);
+      const nodeFiles = [];
+      for (const spec of GATSBY_ROOT_FILES) {
+        for (const ext of spec.exts) {
+          const abs = path.join(dir, spec.base + ext);
+          if (codeFileSet.has(abs)) {
+            registerGatsbyFile(abs, spec.kind, `Gatsby ${spec.base} file — loaded by name, never imported`);
+            if (spec.kind === 'gatsby-node') nodeFiles.push(abs);
+          }
+        }
+      }
+      for (const ext of ['.js', '.jsx', '.ts', '.tsx']) {
+        registerGatsbyFile(path.join(dir, 'src', `html${ext}`), 'gatsby-html', 'Gatsby src/html — replaces the default HTML shell');
+      }
+      const configFile = gatsbyConfigFileOf(dir);
+      const plugins = configFile ? gatsbyConfigPlugins(readText(configFile) || '', dir) : [];
+      const resolvedPlugins = plugins.map((p) => ({ ...p, ...resolveGatsbyPlugin(p.resolve, dir) }));
+      const deps = gatsbyDepsByDir.get(dir) || new Set();
+      const mdxPlugin = resolvedPlugins.find((p) => p.name === 'gatsby-plugin-mdx');
+      const mdxEnabled = deps.has('gatsby-plugin-mdx') || Boolean(mdxPlugin);
+      const pageExts = [...GATSBY_PAGE_EXTS];
+      if (mdxEnabled) {
+        pageExts.push('.mdx');
+        if (mdxPlugin && mdxPlugin.options && mdxPlugin.options.has('extensions')) {
+          for (const ext of gatsbyStringArray(mdxPlugin.options.get('extensions'))) {
+            const e = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
+            if (!pageExts.includes(e)) pageExts.push(e);
+          }
+        }
+      }
+      const pageDirs = [{ dir: path.join(dir, 'src', 'pages'), ignore: [], label: 'src/pages' }];
+      for (const p of resolvedPlugins) {
+        if (p.name !== 'gatsby-plugin-page-creator' || !p.options || !p.options.has('path')) continue;
+        const raw = gatsbyPathValue(p.options.get('path'), dir);
+        if (!raw) continue;
+        const ignore = p.options.has('ignore') ? gatsbyStringArray(p.options.get('ignore')) : [];
+        pageDirs.push({ dir: path.resolve(dir, raw), ignore, label: 'gatsby-plugin-page-creator path' });
+      }
+      for (const pd of pageDirs) {
+        for (const f of filesUnder(pd.dir)) {
+          if (!isGatsbyPageFile(f, pageExts)) continue;
+          const rel = toPosix(path.relative(pd.dir, f));
+          if (pd.ignore.some((g) => netlifyGlobMatch(g, rel) || netlifyGlobMatch(g, path.basename(f)))) continue;
+          registerGatsbyFile(f, 'gatsby-page', `Gatsby page (${pd.label}) — every page file becomes a route`);
+        }
+      }
+      if (isSite) {
+        for (const f of filesUnder(path.join(dir, 'src', 'api'))) {
+          const base = path.basename(f);
+          if (base.startsWith('.') || /\.(test|spec)\.[^.]+$/.test(base)) continue;
+          if (!GATSBY_API_EXTS.includes(path.extname(f).toLowerCase())) continue;
+          registerGatsbyFile(f, 'gatsby-api', 'Gatsby Function (src/api) — every file becomes an /api route');
+        }
+      }
+      for (const nodeFile of nodeFiles) {
+        for (const comp of gatsbyNodeComponentFiles(readText(nodeFile) || '', path.dirname(nodeFile), siteRoot, resolveBareComponent)) {
+          registerGatsbyFile(comp, 'gatsby-template', 'Gatsby createPage/createSlice component — named by gatsby-node, never imported');
+        }
+      }
+      const themes = [];
+      for (const p of resolvedPlugins) {
+        if (p.dir) listedPluginDirs.add(p.dir);
+        const isTheme = p.name.startsWith('gatsby-theme-') || (p.dir && gatsbyConfigFileOf(p.dir));
+        if (isTheme) themes.push({ name: p.name, dir: p.dir });
+        if (!p.dir) continue;
+        const subThemes = processGatsbyNode(p.dir, siteRoot, false);
+        themes.push(...subThemes);
+        for (const f of filesUnder(path.join(p.dir, 'src', 'api', ...p.name.split('/')))) {
+          const base = path.basename(f);
+          if (base.startsWith('.') || /\.(test|spec)\.[^.]+$/.test(base)) continue;
+          if (!GATSBY_API_EXTS.includes(path.extname(f).toLowerCase())) continue;
+          registerGatsbyFile(f, 'gatsby-api', `Gatsby plugin Function (src/api/${p.name}) — routed under the plugin namespace`);
+        }
+      }
+      // Theme shadowing: src/<theme-name>/** replaces the
+      // theme's src/ file of the same relative path. With the
+      // theme source on disk the counterpart must exist — a
+      // shadow with no counterpart shadows nothing and still
+      // surfaces, and the counterpart registers too (theme
+      // importers resolve to the shadow, so the original is
+      // live surface). Without the theme source every shadow
+      // file registers and its exports keep ('all') — the
+      // documented over-keep.
+      for (const theme of themes) {
+        const shadowRoot = path.join(dir, 'src', ...theme.name.split('/'));
+        for (const f of filesUnder(shadowRoot)) {
+          const rel = path.relative(shadowRoot, f);
+          if (!theme.dir) {
+            registerGatsbyFile(f, 'gatsby-shadow', `Gatsby theme shadow (src/${theme.name}) — replaces the theme file at build time`);
+            gatsbyShadowExports.set(f, 'all');
+            continue;
+          }
+          const counterpart = path.join(theme.dir, 'src', rel);
+          if (!codeFileSet.has(counterpart)) continue;
+          registerGatsbyFile(f, 'gatsby-shadow', `Gatsby theme shadow (src/${theme.name}) — replaces the theme file at build time`);
+          gatsbyShadowExports.set(f, gatsbyExportNames(readText(counterpart) || ''));
+          registerGatsbyFile(counterpart, 'gatsby-theme-file', 'Gatsby theme file shadowed by the site — theme importers resolve to the shadow');
+        }
+      }
+      return themes;
+    };
+    const isUnderPluginsDir = (dir) => {
+      for (const g of gatsbyDirs) {
+        if (dir.startsWith(path.join(g, 'plugins') + path.sep)) return true;
+      }
+      return false;
+    };
+    for (const dir of gatsbyDirs) {
+      if (!isUnderPluginsDir(dir)) processGatsbyNode(dir, dir, true);
+    }
+    for (const dir of gatsbyDirs) {
+      if (processedDirs.has(dir)) continue;
+      if (isUnderPluginsDir(dir) && !listedPluginDirs.has(dir)) continue;
+      processGatsbyNode(dir, dir, true);
+    }
+  }
   const isNextJsForFile = (abs) => isFrameworkDirForFile(abs, nextDirs);
   const isRouteFrameworkForFile = (abs) => isFrameworkDirForFile(abs, routeDirs);
   const isRemixForFile = (abs) => isFrameworkDirForFile(abs, remixDirs);
@@ -10107,7 +10586,7 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -10137,4 +10616,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames };

@@ -22,7 +22,7 @@ const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
-const { loadFrameworks, buildPackageSignalIndex, activePacksForFile, frameworkKeepFile, frameworkKeepSymbol, frameworkKeepsDependency, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
+const { loadFrameworks, buildPackageSignalIndex, activePacksForFile, frameworkKeepFile, frameworkKeepSymbol, frameworkEntryKindKeep, frameworkKeepsDependency, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
 
 /**
@@ -654,6 +654,7 @@ function gradeFindings(ctx) {
     if (!info || info.parseError || !info.parsed) return false;
     if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
     if (info.parsed.isSvelteFile) return false; // batch 64: a component file is never a dead-file candidate
+    if (info.parsed.isMdxFile) return false; // batch 119: MDX content renders through GraphQL/templates that never import it — never a dead-cycle seed
     if (f.endsWith('.pyi')) return false; // batch 75: a type stub describes a compiled module — never a dead-cycle seed
     // Batch 72: only the import-only salvage (a file the transform
     // could not handle — see parse-gjs.js) is exempt here. A
@@ -838,6 +839,14 @@ function gradeFindings(ctx) {
     const covFile = covOf(file);
     const isEntry = discovery.entries.has(file);
     const entryReason = discovery.entries.get(file) || '';
+    // Batch 119: the Gatsby registration kind for this file (a
+    // page, a gatsby-node file, a theme shadow, ...) and, for a
+    // shadow, the export names its counterpart declares. The
+    // pack keeps only the exports the framework resolves in
+    // that kind, so a dead export inside a live Gatsby entry
+    // file still surfaces.
+    const gatsbyKind = discovery.gatsbyEntryKinds ? discovery.gatsbyEntryKinds.get(file) : undefined;
+    const gatsbyShadow = discovery.gatsbyShadowExports ? discovery.gatsbyShadowExports.get(file) : undefined;
     const isTest = TEST_FILE.test(rel) || TEST_DIR.test(rel);
     const isConfig = CONFIG_FILE.test(rel);
     const isManualScript = isManualScriptPath(rel);
@@ -918,6 +927,13 @@ function gradeFindings(ctx) {
     // `.gts` file is fully parsed and graded like plain JS/TS (see
     // parse-gjs.js).
     const isSvelteFile = info.parsed && info.parsed.isSvelteFile === true;
+    // Batch 119: an `.mdx` file never gets a file finding (the
+    // `.svelte` ruling): MDX content is rendered through GraphQL
+    // by templates that never import it, so an unimported `.mdx`
+    // file cannot be proven dead from the import graph. Its
+    // imports still edge (src/parse-mdx.js), so a component only
+    // an MDX page imports stays live.
+    const isMdxFile = info.parsed && info.parsed.isMdxFile === true;
     const gjsImportOnly = info.parsed && info.parsed.gjsImportOnly === true;
     // `isGjsFile` is still needed below: the dead-import skip applies
     // to every template-bearing file, transformed or salvaged, since
@@ -929,7 +945,7 @@ function gradeFindings(ctx) {
     // the public API surface of shipped compiled code. Its symbols
     // still grade below, floored at REVIEW.
     const isPyiFile = file.endsWith('.pyi');
-    if (!isJavaFile && !isSvelteFile && !gjsImportOnly && !isPyiFile && !reachable.has(file) && importerCount === 0) {
+    if (!isJavaFile && !isSvelteFile && !isMdxFile && !gjsImportOnly && !isPyiFile && !reachable.has(file) && importerCount === 0) {
       if (keepFile) {
         // KEEP findings are recorded but hidden by default.
         add({
@@ -1254,6 +1270,7 @@ function gradeFindings(ctx) {
       // interface dispatch, never by name — all three are conduits.
       const baseKeepDef = (d) => keepSymbols
         || fwSymCached(file, rel, d.name, d.decorators, parsed.receiverAssignments).length > 0
+        || frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -1618,6 +1635,22 @@ function gradeFindings(ctx) {
       const fwSym = fwSymCached(file, rel, def.name, def.decorators, parsed.receiverAssignments);
       if (fwSym.length > 0) {
         add({ ...common, grade: 'KEEP', reason: fwSym[0] });
+        continue;
+      }
+      // Batch 119: an export the framework resolves in this
+      // file's Gatsby registration kind (a page's Head, a
+      // gatsby-node API, a graphql-tagged page query, a theme
+      // shadow's counterpart export) is KEEP; every other
+      // export in the same entry file grades normally.
+      // The kind itself is the gate: discovery records it only
+      // for a file a Gatsby composition registered, so the
+      // pack's name sets are read unfiltered — a registered
+      // plugin's own package shows no Gatsby signal for the
+      // per-package pack gate (its gatsby-browser APIs are
+      // still framework-resolved).
+      const kindKeep = frameworkEntryKindKeep(gatsbyKind, def, allPacks, gatsbyShadow);
+      if (kindKeep) {
+        add({ ...common, grade: 'KEEP', reason: kindKeep });
         continue;
       }
       // Django template-tag render functions: `@register.tag(name="x")`

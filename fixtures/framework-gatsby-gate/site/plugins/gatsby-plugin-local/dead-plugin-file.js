@@ -1,0 +1,1 @@
+exports.deadPluginFile = () => 1;

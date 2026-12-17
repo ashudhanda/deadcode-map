@@ -2083,3 +2083,62 @@ test('batch118 gap (web): Angular workspace entries are CLI-only', () => {
   assert.ok(bySymbol(cli, 'app/src/environments/environment.unused.ts', 'environment', 'REVIEW'),
     'CLI: the unreplaced environment file reads REVIEW through the string net, never KEEP');
 });
+
+test('batch119 gap (web): Gatsby entries and MDX parsing are CLI-only', () => {
+  // Batch 119 is CLI-only: the web analyzer reads no
+  // gatsby-config, resolves no createPage components, and
+  // parses no .mdx, so on fixtures/framework-gatsby-gate/ the
+  // live root gatsby-* files, Functions, templates, plugin
+  // files, theme shadows and MDX-imported components grade
+  // file SAFE there. In the other direction the web's ungated
+  // pages pattern keeps dead exports in page files KEEP, and
+  // keeps the plain package's page symbols KEEP. Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('framework-gatsby-gate');
+  const cli = cliFindings('framework-gatsby-gate');
+  assert.equal(web.length, 151, 'web: exactly 151 findings');
+  assert.equal(cli.length, 104, 'CLI: 104 findings');
+  for (const file of [
+    'site/gatsby-browser.js',
+    'site/gatsby-node.js',
+    'site/gatsby-ssr.js',
+    'site/src/api/users/[id].js',
+    'site/src/templates/tag-page.js',
+    'site/src/templates/join-page.js',
+    'site/src/components/slice-header.js',
+    'site/src/gatsby-theme-blog/components/bio.js',
+    'site/src/components/mdx-only.js',
+    'site/plugins/gatsby-plugin-local/gatsby-node.js',
+    'site/src/admin-pages/dashboard.js',
+    'mdx-site/src/components/widget.js',
+    'mdx-site/src/components/note-only.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no Gatsby reader, no MDX parse)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} live Gatsby entry or MDX-reached file, no file finding`);
+  }
+  for (const [file, symbol] of [
+    ['site/gatsby-browser.js', 'wrapRootElement'],
+    ['site/src/api/hello.js', 'handler'],
+    ['site/src/templates/blog-post.js', 'BlogPost'],
+    ['mdx-site/src/components/widget.js', 'Widget'],
+  ]) {
+    assert.ok(bySymbol(web, file, symbol, 'SAFE'),
+      `web: ${symbol} grades SAFE (framework resolution unread)`);
+    assert.ok(bySymbol(cli, file, symbol, 'KEEP') || !bySymbol(cli, file, symbol),
+      `CLI: ${symbol} KEEP or live through the graph`);
+  }
+  assert.ok(bySymbol(web, 'site/src/pages/index.js', 'deadPageExport', 'KEEP'),
+    'web: the dead page export is kept by the ungated pages pattern');
+  assert.ok(bySymbol(cli, 'site/src/pages/index.js', 'deadPageExport', 'SAFE'),
+    'CLI: the dead export in a live page surfaces SAFE (entry-kind-scoped keeps)');
+  assert.ok(bySymbol(web, 'plain/src/pages/index.js', 'PlainIndex', 'KEEP'),
+    'web: the plain package page symbol is kept by the ungated pages pattern');
+  assert.ok(bySymbol(cli, 'plain/src/pages/index.js', 'PlainIndex', 'SAFE'),
+    'CLI: without a Gatsby signal the plain page is ordinary dead code');
+  assert.ok(bySymbol(cli, 'site/src/templates/unused-template.js', 'UnusedTemplate', 'SAFE'),
+    'CLI: the unreferenced template surfaces SAFE (no blanket templates pattern)');
+  assert.ok(bySymbol(cli, 'site/plugins/unused-plugin/gatsby-node.js', undefined, 'SAFE') || cli.find((f) => f.file === 'site/plugins/unused-plugin/gatsby-node.js' && f.grade === 'SAFE'),
+    'CLI: the unregistered plugin surfaces SAFE (no blanket plugin pattern)');
+});

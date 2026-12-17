@@ -62,6 +62,23 @@ function loadFrameworks(dir, configEntryDirs, root, configEntryFiles) {
           // SFC compiler and the framework runtime do — so the
           // dead-dependency check credits it when the pack applies.
           keepDependencies: new Set(pack.keepDependencies || []),
+          // Entry-kind-scoped export keeps (batch 119): kind ->
+          // Set of export names the framework resolves in a file
+          // discovery registered under that kind (Gatsby Node /
+          // browser / SSR APIs, page Head / getServerData /
+          // config, ...). Scoped by kind, never pack-global:
+          // `config` and `query` are generic names, and a global
+          // keep would hide dead exports package-wide. The kind
+          // comes from discovery's registration, so the keep
+          // fires only in a file the framework actually loads.
+          entryKindExports: new Map(
+            Object.entries(pack.entryKindExports || {})
+              .filter(([, v]) => Array.isArray(v))
+              .map(([k, v]) => [k, new Set(v.filter((n) => typeof n === 'string'))])),
+          // Kinds whose `graphql`-tagged exports the framework
+          // extracts whatever their name (batch 119: a Gatsby
+          // page query's export name is arbitrary).
+          graphqlTagKinds: new Set(pack.graphqlTagKinds || []),
           keepDecorators: pack.keepDecorators || [],
           keepClassAnnotations: new Set(pack.keepClassAnnotations || []),
           // Constructor -> role for decorator-receiver resolution
@@ -455,6 +472,47 @@ function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) 
   return reasons;
 }
 
+// Entry-kind-scoped export keep (batch 119): discovery registers
+// a framework-loaded file under a kind (a Gatsby page, a
+// gatsby-node file, a theme shadow); the pack names the exports
+// the framework resolves in that kind. Only an exported
+// definition can match — a local sharing an API name is a
+// coincidence. `default` in the set matches a default export
+// whatever its local name. A `graphql`-tagged export keeps in
+// the pack's graphqlTagKinds (the page-query name is arbitrary).
+// Shadow files (kind 'gatsby-shadow') keep by the shadowed
+// theme file's export names, which discovery computes:
+// shadowExports is 'all' when the theme source is not on disk
+// (the names cannot be distinguished, so every export keeps —
+// the documented over-keep), a Set of names when the
+// counterpart file is on disk, or undefined for other kinds.
+// Returns a reason string, or null.
+function frameworkEntryKindKeep(kind, def, packs, shadowExports) {
+  if (!kind || !def || !def.exported) return null;
+  if (kind === 'gatsby-shadow') {
+    if (shadowExports === 'all') {
+      return 'framework pack gatsby.json: export of a theme shadow file — the theme source is not on disk, so its importers cannot be distinguished from dead exports';
+    }
+    if (shadowExports instanceof Set
+      && ((def.isDefault && shadowExports.has('default')) || shadowExports.has(def.name))) {
+      return 'framework pack gatsby.json: export of a theme shadow file — the shadowed theme file exports this name, so theme importers resolve to the shadow';
+    }
+    return null;
+  }
+  for (const pack of packs || []) {
+    const c = pack._compiled;
+    const names = c ? c.entryKindExports.get(kind) : null;
+    if (names && ((def.isDefault && names.has('default')) || names.has(def.name))) {
+      return `framework pack ${pack._file}: export "${def.isDefault ? 'default' : def.name}" is framework-resolved in a ${kind} file`;
+    }
+    const tagKinds = c ? c.graphqlTagKinds : new Set(pack.graphqlTagKinds || []);
+    if (def.graphqlTag && tagKinds.has(kind)) {
+      return `framework pack ${pack._file}: graphql-tagged export in a ${kind} file — the framework extracts it as the page query whatever its name`;
+    }
+  }
+  return null;
+}
+
 function collectFrameworkClassAnnotations(packs, fallbackSet) {
   const out = new Set(fallbackSet || []);
   for (const pack of packs || []) {
@@ -536,6 +594,7 @@ module.exports = {
   activePacksForFile,
   frameworkKeepFile,
   frameworkKeepSymbol,
+  frameworkEntryKindKeep,
   frameworkAppObject,
   frameworkAppObjectReason,
   collectFrameworkClassAnnotations,

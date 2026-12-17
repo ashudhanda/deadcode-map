@@ -762,6 +762,21 @@ function parseJsTs(filePath, src, ext) {
           // candidate (see hasTypeParameters).
           const extra = {};
           if (initHasEffect(valueNode)) extra.callInit = true;
+          // A `graphql`-tagged template initializer (batch 119): in
+          // a Gatsby page or template the export name is arbitrary
+          // — Gatsby extracts every exported graphql tag as the
+          // page query — so the grader keeps such a definition by
+          // its initializer, not its name. Recorded here; only
+          // the Gatsby entry-kind keep reads it.
+          // The bundled grammars parse a tagged template as a
+          // call_expression whose second child is the
+          // template_string; newer grammars use
+          // tagged_template_expression. Accept both shapes.
+          if (((vtype === 'tagged_template_expression')
+            || (vtype === 'call_expression' && valueNode.namedChildCount > 1 && valueNode.namedChild(1).type === 'template_string'))
+            && valueNode.namedChildCount > 0
+            && valueNode.namedChild(0).type === 'identifier'
+            && text(valueNode.namedChild(0), src) === 'graphql') extra.graphqlTag = true;
           if (isFnValue && hasTypeParameters(valueNode)) extra.typeParams = true;
           // An explicit type annotation (`const x: boolean = expr`,
           // batch 81) is a type assertion: deleting the declaration

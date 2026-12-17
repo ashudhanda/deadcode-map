@@ -17,6 +17,7 @@ const { parseJava } = require('./parse-java');
 const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
 const { parseVue } = require('./parse-vue');
+const { parseMdx } = require('./parse-mdx');
 const { toPosix } = require('./discover');
 
 const JS_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs'];
@@ -49,7 +50,12 @@ const GJS_EXTS = ['.gjs', '.gts'];
 // resolution appends `.vue` only through the explicit candidate
 // list in resolveFromBase, after the plain JS/TS ones (a
 // same-stem `.ts` file wins, the flat-wins rule from batch 69).
-const isParsedCodeExt = (ext) => JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext) || ext === '.svelte' || ext === '.vue' || GJS_EXTS.includes(ext);
+// An `.mdx` file is a parsed code file too (batch 119): its ESM
+// imports are real edges and its JSX tags/expressions are
+// references (see parse-mdx.js). It is NOT in JS_EXTS: import
+// resolution appends `.mdx` only through the explicit candidate
+// list in resolveFromBase, after the plain JS/TS ones.
+const isParsedCodeExt = (ext) => JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext) || ext === '.svelte' || ext === '.vue' || ext === '.mdx' || GJS_EXTS.includes(ext);
 
 const WORD_CHAR = 'A-Za-z0-9_';
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -101,8 +107,8 @@ function resolveFromBase(base, existingFiles) {
   // `./x.mjs` is x.mts on disk, `./x.cjs` is x.cts.
   if (base.endsWith('.mjs')) candidates.push(base.slice(0, -4) + '.mts');
   if (base.endsWith('.cjs')) candidates.push(base.slice(0, -4) + '.cts');
-  for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', ...PY_EXTS]) candidates.push(base + ext);
-  for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', ...PY_EXTS]) candidates.push(path.join(base, 'index' + ext));
+  for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', '.mdx', ...PY_EXTS]) candidates.push(base + ext);
+  for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', '.mdx', ...PY_EXTS]) candidates.push(path.join(base, 'index' + ext));
   candidates.push(path.join(base, '__init__.py'));
   candidates.push(path.join(base, '__init__.pyi'));
   for (const c of candidates) if (existingFiles.has(c)) return c;
@@ -616,6 +622,7 @@ function analyze(root, discovery, opts) {
   const parseSvelteFn = parsers.parseSvelte || parseSvelte;
   const parseGjsFn = parsers.parseGjs || parseGjs;
   const parseVueFn = parsers.parseVue || parseVue;
+  const parseMdxFn = parsers.parseMdx || parseMdx;
   const preparsed = options.preparsed || null; // optional Map<absPath, { parsed, src, parseError }>
 
   const existingFiles = new Set(discovery.codeFiles);
@@ -647,7 +654,7 @@ function analyze(root, discovery, opts) {
       // unparsed (parse-java.js sets hasErrors and returns no
       // definitions): its own findings are skipped, but its string
       // literals still protect the same names elsewhere.
-      parsed = ext === '.svelte' ? parseSvelteFn(f, src) : ext === '.vue' ? parseVueFn(f, src) : GJS_EXTS.includes(ext) ? parseGjsFn(f, src) : JS_EXTS.includes(ext) ? parseJsFn(f, src, ext) : JAVA_EXTS.includes(ext) ? parseJavaFn(f, src) : parsePyFn(f, src);
+      parsed = ext === '.svelte' ? parseSvelteFn(f, src) : ext === '.vue' ? parseVueFn(f, src) : ext === '.mdx' ? parseMdxFn(f, src) : GJS_EXTS.includes(ext) ? parseGjsFn(f, src) : JS_EXTS.includes(ext) ? parseJsFn(f, src, ext) : JAVA_EXTS.includes(ext) ? parseJavaFn(f, src) : parsePyFn(f, src);
     } catch (e) {
       // A parse failure must never kill the whole run; the file is skipped
       // with a warning and treated as live (never flagged).

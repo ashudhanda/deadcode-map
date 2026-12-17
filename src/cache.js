@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 17; // v17: .vue files are parsed (batch 116) — v16 caches hold no .vue parse, and a .vue file served from one would grade as unparsed text; v16: JS/TS parses record memberRefs (batch 112) — v15 caches miss it, so the graph falls back to the references-minus-bare inference that graded live member reads SAFE; v15: JS/TS parses record an explicit type annotation on variable declarators (batch 81) — v14 caches miss typeAnnotation so annotated variables look flaggable; v14: Python parses count augmented-assignment targets as references and record full dotted class bases (batch 81) — v13 caches miss the `+=` read and flag `+=`-used imports unused, and miss fullBases so TestCase imports look unguarded
+const FORMAT_VERSION = 18; // v18: .mdx files are parsed and JS/TS variable definitions record a graphql-tag initializer (batch 119) — v17 caches hold no .mdx parse and no graphqlTag flag, so a Gatsby page query served from one would grade as an ordinary dead export; v17: .vue files are parsed (batch 116) — v16 caches hold no .vue parse, and a .vue file served from one would grade as unparsed text; v16: JS/TS parses record memberRefs (batch 112) — v15 caches miss it, so the graph falls back to the references-minus-bare inference that graded live member reads SAFE; v15: JS/TS parses record an explicit type annotation on variable declarators (batch 81) — v14 caches miss typeAnnotation so annotated variables look flaggable; v14: Python parses count augmented-assignment targets as references and record full dotted class bases (batch 81) — v13 caches miss the `+=` read and flag `+=`-used imports unused, and miss fullBases so TestCase imports look unguarded
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 
@@ -333,6 +333,10 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
     parseVue(file, src, origParseVue) {
       const rel = path.relative(path.resolve(root), file);
       return wrapParse(rel, src, () => origParseVue(file, src));
+    },
+    parseMdx(file, src, origParseMdx) {
+      const rel = path.relative(path.resolve(root), file);
+      return wrapParse(rel, src, () => origParseMdx(file, src));
     },
     /**
      * Non-counting cache read for the parallel parser pool's pre-pass:

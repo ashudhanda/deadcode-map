@@ -1,0 +1,1 @@
+exports.pluginHelper = () => 1;

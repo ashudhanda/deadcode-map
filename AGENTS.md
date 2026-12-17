@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2437 findings,
-65 SAFE / 1959 REVIEW / 413 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2541 findings,
+66 SAFE / 2015 REVIEW / 460 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -828,6 +828,37 @@ tokens expanded); a whole copied assets directory registers
 recursively, so its planted dead asset grades KEEP — the
 batch-98 trade-off, pinned. The web analyzer reads no Angular
 config (pinned in test/web-batch15.test.js, not ported).
+Batch 119: the framework-gatsby-gate fixture
+(`fixtures/framework-gatsby-gate/`, a full Gatsby site, a plain
+package with the same shapes, a config-only package, a
+TypeScript package, a theme site with its workspace theme, and
+an MDX site) reports 104 findings standalone, 55 SAFE /
+2 REVIEW / 47 KEEP. In the whole-repo scan it contributes 104
+findings (1 SAFE / 56 REVIEW / 47 KEEP; 2437 -> 2541): most
+standalone SAFEs read REVIEW through the test file's string
+mentions, 1 stays SAFE (the dead plugin file, whose path the
+tests never string-mention in a code/config string). The sharp
+proofs are the framework-resolved exports grading KEEP (the
+four root files' APIs, page/template default + Head +
+getServerData + config, graphql-tagged page queries whatever
+their name, Function handlers), the cascades they rescue
+(config/node/browser/plugin helpers, the MDX-imported
+components), and the controls staying SAFE (dead exports in
+live entry files — the entry-kind-scoped keeps, unlike the
+entryPatterns packs — the unreferenced and commented-out
+templates, the unregistered and decoy-object plugins, the
+page-creator draft behind its ignore glob, the plugin
+Function outside its namespace, the counterpart-less theme
+shadows, every plain-package shape when scanned alone).
+Templates register only through createPage/createSlice
+component: values and plugins only through the exported
+gatsby-config plugins array (Knip's blanket patterns hide both
+controls); theme shadows keep only the on-disk counterpart's
+export names. `.mdx` files parse (src/parse-mdx.js, cache
+FORMAT_VERSION 18): imports edge and credit their targets, a
+`.mdx` file never gets a file finding. The web analyzer reads
+no Gatsby config and parses no MDX (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2
