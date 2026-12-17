@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2736 findings,
-66 SAFE / 2208 REVIEW / 462 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2756 findings,
+66 SAFE / 2225 REVIEW / 465 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -936,6 +936,34 @@ whole-repo --include-fixtures unchanged at 2736 (66/2208/462):
 the walk skips fixtures/, so the java-jacoco fixture's planted
 report registers only when that fixture is the scan root. The
 web analyzer has no coverage input (pinned, not ported).
+Batch 123: Kover XML coverage. Kover writes JaCoCo-shaped XML
+through the IntelliJ coverage engine, but its <method> elements
+carry no `line` attribute and no METHOD counter (verified in the
+writer's bytecode and on a real engine-generated report;
+hidden_files/kover-measure-2026-12-18/). Before: auto-discovery
+found no Kover report at any standard location (12 SAFE where an
+explicit path gave 9), an explicit report parsed to 0 function
+records so two executed one-line methods stayed SAFE with 100%
+coverage evidence, and a root report.xml string-mentioned every
+method it listed (dead ones included). Now: discovery covers
+build/reports/kover/report*.xml (incl. the 0.6-era xml/
+directory), target/site/kover/report.xml, per-module variants,
+root report.xml (content-sniffed) and --coverage directories;
+line-less methods parse into records keyed by class + name +
+full descriptor with hits from the INSTRUCTION/LINE counters,
+and match a definition only when (name, arity) is unique among
+the file's line-less records — same-arity overloads fall back
+to body lines, a lined JaCoCo record always wins; coverage
+files are excluded from the string index by content as well as
+by name; the source labels 'kover' (report name or kover/ path
+segment); parseCoverage absolutizes its root once (a relative
+root double-resolved auto-discovered paths and attached
+nothing). The java-kover fixture carries the real generated
+report: 19 findings standalone (7 SAFE / 9 REVIEW / 3 KEEP),
+20 in the whole-repo scan (17 REVIEW / 3 KEEP, SAFE unchanged
+at 66; whole-repo total 2736 -> 2756). Bench findings
+byte-identical on all 7 repos. The web analyzer has no coverage
+input (pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

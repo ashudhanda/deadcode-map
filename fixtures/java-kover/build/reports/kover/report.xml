@@ -1,0 +1,151 @@
+<?xml version="1.0" ?>
+<report name="Intellij Coverage Report">
+<package name="com/example">
+<class name="com/example/Main" sourcefilename="Main.java">
+<method name="main" desc="([Ljava/lang/String;)V">
+<counter type="INSTRUCTION" missed="0" covered="74"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="12"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="invoke" desc="(Lcom/example/Worker;Ljava/lang/String;)V">
+<counter type="INSTRUCTION" missed="0" covered="16"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="3"/>
+</method>
+<counter type="INSTRUCTION" missed="2" covered="90"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="15"/>
+<counter type="METHOD" missed="1" covered="2"/>
+</class>
+<class name="com/example/Worker" sourcefilename="Worker.java">
+<method name="process" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="reflectiveMulti" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="5"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="pick" desc="(Ljava/lang/String;I)I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;init&gt;" desc="(I)V">
+<counter type="INSTRUCTION" missed="5" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<method name="computeInit" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="process" desc="(I)I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="deadMulti" desc="()I">
+<counter type="INSTRUCTION" missed="3" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<method name="run" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="reflectiveOneLine" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="deadOneLine" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;clinit&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="pick" desc="(I)I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="13"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="3"/>
+</method>
+<counter type="INSTRUCTION" missed="12" covered="28"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="7" covered="11"/>
+<counter type="METHOD" missed="5" covered="8"/>
+</class>
+<sourcefile name="Main.java">
+<line nr="6" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="8" mi="0" ci="5" mb="0" cb="0"/>
+<line nr="9" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="10" mi="0" ci="6" mb="0" cb="0"/>
+<line nr="11" mi="0" ci="4" mb="0" cb="0"/>
+<line nr="12" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="13" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="14" mi="0" ci="10" mb="0" cb="0"/>
+<line nr="15" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="16" mi="0" ci="12" mb="0" cb="0"/>
+<line nr="17" mi="0" ci="10" mb="0" cb="0"/>
+<line nr="18" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="19" mi="0" ci="12" mb="0" cb="0"/>
+<line nr="23" mi="0" ci="6" mb="0" cb="0"/>
+<line nr="24" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="25" mi="0" ci="7" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="2" covered="90"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="15"/>
+</sourcefile>
+<sourcefile name="Worker.java">
+<line nr="4" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="6" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="8" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="9" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="12" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="13" mi="3" ci="0" mb="0" cb="0"/>
+<line nr="17" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="21" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="25" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="26" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="29" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="32" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="33" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="36" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="39" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="43" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="46" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="48" mi="1" ci="0" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="12" covered="28"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="7" covered="11"/>
+</sourcefile>
+<counter type="INSTRUCTION" missed="14" covered="118"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="8" covered="26"/>
+<counter type="METHOD" missed="6" covered="10"/>
+<counter type="CLASS" missed="0" covered="2"/>
+</package>
+<counter type="INSTRUCTION" missed="14" covered="118"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="8" covered="26"/>
+<counter type="METHOD" missed="6" covered="10"/>
+<counter type="CLASS" missed="0" covered="2"/>
+</report>

@@ -133,12 +133,15 @@ test('java coverage: JaCoCo XML parses lines (ci>0 covered, partial counts) and 
   // Inner-class methods merge into the outer sourcefile; descriptor
   // arity counts primitives, object types, and arrays.
   assert.deepEqual(entry.functions.get('9:innerRun'), { name: 'innerRun', line: 9, hits: 1, arity: 3 });
-  // <clinit> names no definition; a method without a line carries no
-  // identity. Neither is recorded.
+  // <clinit> names no definition and is not recorded. A method
+  // without a line (Kover's shape, batch 123) is recorded line-less,
+  // keyed by class + name + full descriptor.
   for (const rec of entry.functions.values()) {
     assert.notEqual(rec.name, '<clinit>');
-    assert.notEqual(rec.name, 'noLine');
   }
+  assert.deepEqual(entry.functions.get('~com/example/Worker:noLine:()V'), {
+    name: 'noLine', line: null, hits: 1, arity: 0, className: 'com/example/Worker',
+  });
 });
 
 test('java coverage: JaCoCo falls back to the INSTRUCTION counter when no METHOD counter exists', () => {
@@ -467,4 +470,451 @@ test('java coverage: a root jacoco.xml never string-mentions the methods it list
   const executed = result.findings.find((f) => f.symbol === 'executedPrivate');
   assert.equal(executed.grade, 'REVIEW');
   assert.match(executed.reason, /coverage records show this function was executed/);
+});
+
+// ---- Batch 123: Kover XML (measured 2026-12-18,
+// hidden_files/kover-measure-2026-12-18/) ----
+//
+// Kover writes JaCoCo-shaped XML through the IntelliJ coverage
+// engine, with two differences: <method> elements carry no `line`
+// attribute and no METHOD counter. Before this batch,
+// auto-discovery found no Kover report at any standard location
+// (12 SAFE where the explicit path gave 9), and an explicit report
+// parsed to 0 function records, so two executed one-line methods
+// stayed SAFE with 100% coverage evidence. A root report.xml also
+// string-mentioned every method it listed.
+
+const KOVER_WORKER_JAVA = `package com.example;
+
+public class Worker {
+    private int bareField;
+
+    private Worker() {
+        bareField = 42;
+    }
+
+    private Worker(int seed) {
+        bareField = seed;
+    }
+
+    public int run() {
+        return bareField;
+    }
+
+    private int reflectiveMulti() {
+        int x = 1;
+        return x + 1;
+    }
+
+    private int reflectiveOneLine() { return 5; }
+
+    private int deadMulti() {
+        int y = 2;
+        return y;
+    }
+
+    private int deadOneLine() { return 9; }
+
+    private int process(int value) {
+        return value * 2;
+    }
+
+    private int process(String text) {
+        return text.length();
+    }
+
+    private int pick(int value) { return value; }
+
+    private int pick(String text, int value) { return value; }
+}
+`;
+
+// Line map for KOVER_WORKER_JAVA: ctor() body 8, ctor(int) body 12,
+// reflectiveMulti 20-21, reflectiveOneLine 24, deadMulti 27-28,
+// deadOneLine 31, process(int) 34, process(String) 38, pick(int)
+// 41, pick(String,int) 43. Executed: ctor(), reflectiveMulti,
+// reflectiveOneLine, process(int), pick(int). Shaped exactly like
+// the IntelliJ writer's output: no method `line` attribute, method
+// counters INSTRUCTION/BRANCH/LINE only.
+function koverXml() {
+  return `<?xml version="1.0" ?>
+<report name="Intellij Coverage Report">
+<package name="com/example">
+<class name="com/example/Worker" sourcefilename="Worker.java">
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="5"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="&lt;init&gt;" desc="(I)V">
+<counter type="INSTRUCTION" missed="5" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<method name="run" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="reflectiveMulti" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="5"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="reflectiveOneLine" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="deadMulti" desc="()I">
+<counter type="INSTRUCTION" missed="3" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<method name="deadOneLine" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="process" desc="(I)I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="process" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="pick" desc="(I)I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="pick" desc="(Ljava/lang/String;I)I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;clinit&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<counter type="INSTRUCTION" missed="12" covered="20"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="7" covered="9"/>
+<counter type="METHOD" missed="5" covered="7"/>
+</class>
+<sourcefile name="Worker.java">
+<line nr="8" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="12" mi="3" ci="0" mb="0" cb="0"/>
+<line nr="16" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="20" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="21" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="24" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="27" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="28" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="31" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="34" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="38" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="41" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="43" mi="1" ci="0" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="12" covered="20"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="7" covered="9"/>
+</sourcefile>
+<counter type="INSTRUCTION" missed="12" covered="20"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="7" covered="9"/>
+<counter type="METHOD" missed="5" covered="7"/>
+<counter type="CLASS" missed="0" covered="1"/>
+</package>
+<counter type="INSTRUCTION" missed="12" covered="20"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="7" covered="9"/>
+<counter type="METHOD" missed="5" covered="7"/>
+<counter type="CLASS" missed="0" covered="1"/>
+</report>
+`;
+}
+
+function koverWorkerDir() {
+  const dir = tmpDir();
+  write(dir, 'src/main/java/com/example/Worker.java', KOVER_WORKER_JAVA);
+  return dir;
+}
+
+test('java coverage: Kover XML parses line-less method records keyed by class + name + descriptor', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'build/reports/kover/report.xml', koverXml());
+  const cov = parseCoverage(dir);
+  const worker = path.join(dir, 'src/main/java/com/example/Worker.java');
+  const entry = cov.get(worker);
+  assert.ok(entry, 'Kover report auto-discovered at build/reports/kover/report.xml');
+  assert.equal(entry.source, 'kover');
+  assert.deepEqual([...entry.coveredLines].sort((a, b) => a - b), [8, 16, 20, 21, 24, 34, 41]);
+  // No `line` attribute and no METHOD counter: hits come from the
+  // INSTRUCTION counter, records are line-less.
+  assert.deepEqual(entry.functions.get('~com/example/Worker:reflectiveOneLine:()I'), {
+    name: 'reflectiveOneLine', line: null, hits: 1, arity: 0, className: 'com/example/Worker',
+  });
+  assert.deepEqual(entry.functions.get('~com/example/Worker:deadOneLine:()I'), {
+    name: 'deadOneLine', line: null, hits: 0, arity: 0, className: 'com/example/Worker',
+  });
+  // Same-arity overloads keep distinct records (full descriptor in
+  // the key): keying by arity alone merged them and attributed the
+  // executed one's hits to the dead one.
+  assert.equal(entry.functions.get('~com/example/Worker:process:(I)I').hits, 1);
+  assert.equal(entry.functions.get('~com/example/Worker:process:(Ljava/lang/String;)I').hits, 0);
+  // Constructors are stored under the parser's name, told apart by
+  // descriptor; <clinit> is not recorded.
+  assert.equal(entry.functions.get('~com/example/Worker:constructor:()V').hits, 1);
+  assert.equal(entry.functions.get('~com/example/Worker:constructor:(I)V').hits, 0);
+  for (const rec of entry.functions.values()) assert.notEqual(rec.name, '<clinit>');
+});
+
+test('java coverage: line-less records match by (name, arity) uniqueness, never by guessing', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'build/reports/kover/report.xml', koverXml());
+  const cov = parseCoverage(dir);
+  const worker = path.join(dir, 'src/main/java/com/example/Worker.java');
+  // Unique (name, arity): exact identity for a one-line definition.
+  assert.deepEqual(coverageForFunction(cov, worker, 'reflectiveOneLine', 24, 24, 0), { hits: 1, line: null, source: 'kover' });
+  assert.deepEqual(coverageForFunction(cov, worker, 'deadOneLine', 31, 31, 0), { hits: 0, line: null, source: 'kover' });
+  // Arity separates pick(int) from pick(String, int).
+  assert.deepEqual(coverageForFunction(cov, worker, 'pick', 41, 41, 1), { hits: 1, line: null, source: 'kover' });
+  assert.deepEqual(coverageForFunction(cov, worker, 'pick', 43, 43, 2), { hits: 0, line: null, source: 'kover' });
+  // Same-arity overloads (process int vs String, both arity 1):
+  // two records, ambiguous — null, so the body-line check decides.
+  assert.equal(coverageForFunction(cov, worker, 'process', 33, 35, 1), null);
+  assert.equal(coverageForFunction(cov, worker, 'process', 37, 39, 1), null);
+  // Constructors by arity.
+  assert.deepEqual(coverageForFunction(cov, worker, 'constructor', 7, 9, 0), { hits: 1, line: null, source: 'kover' });
+  assert.deepEqual(coverageForFunction(cov, worker, 'constructor', 11, 13, 1), { hits: 0, line: null, source: 'kover' });
+  // Corroboration reaches one-line definitions through the record.
+  assert.equal(coverageCorroboratesDead(cov, worker, 'deadOneLine', 31, 31, 0), true);
+  assert.equal(coverageCorroboratesDead(cov, worker, 'reflectiveOneLine', 24, 24, 0), false);
+  // The bare field has no line and no record: no signal either way.
+  assert.equal(coverageCorroboratesDead(cov, worker, 'bareField', 4, 4, undefined), false);
+});
+
+test('java coverage: the same (name, arity) in two classes of one file stays ambiguous', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'build/reports/kover/report.xml', `<?xml version="1.0" ?>
+<report name="Intellij Coverage Report">
+<package name="com/example">
+<class name="com/example/Worker" sourcefilename="Worker.java">
+<method name="reflectiveOneLine" desc="()I"><counter type="INSTRUCTION" missed="0" covered="1"/></method>
+</class>
+<class name="com/example/Worker$Inner" sourcefilename="Worker.java">
+<method name="reflectiveOneLine" desc="()I"><counter type="INSTRUCTION" missed="1" covered="0"/></method>
+</class>
+<sourcefile name="Worker.java">
+<line nr="24" mi="0" ci="1" mb="0" cb="0"/>
+</sourcefile>
+</package>
+</report>
+`);
+  const cov = parseCoverage(dir);
+  const worker = path.join(dir, 'src/main/java/com/example/Worker.java');
+  const entry = cov.get(worker);
+  // Both records survive (class name in the key)…
+  assert.equal(entry.functions.get('~com/example/Worker:reflectiveOneLine:()I').hits, 1);
+  assert.equal(entry.functions.get('~com/example/Worker$Inner:reflectiveOneLine:()I').hits, 0);
+  // …so identity is ambiguous and the body-line check decides.
+  assert.equal(coverageForFunction(cov, worker, 'reflectiveOneLine', 24, 24, 0), null);
+});
+
+test('java coverage: a lined JaCoCo record wins over a line-less Kover record for the same method', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'jacoco.xml', `<?xml version="1.0"?>
+<report><package name="com/example">
+<class name="com/example/Worker" sourcefilename="Worker.java">
+<method name="reflectiveOneLine" desc="()I" line="24"><counter type="METHOD" missed="1" covered="0"/></method>
+</class>
+<sourcefile name="Worker.java"><line nr="24" mi="1" ci="0" mb="0" cb="0"/></sourcefile>
+</package></report>
+`);
+  write(dir, 'build/reports/kover/report.xml', koverXml());
+  const cov = parseCoverage(dir);
+  const worker = path.join(dir, 'src/main/java/com/example/Worker.java');
+  // Merged sources disagree on the label, and the lined identity
+  // (hits 0) is the precise one — the line-less record (hits 1)
+  // must not override it.
+  assert.equal(cov.get(worker).source, 'merged');
+  assert.deepEqual(coverageForFunction(cov, worker, 'reflectiveOneLine', 24, 24, 0), { hits: 0, line: 24, source: 'merged' });
+});
+
+test('java coverage: auto-discovery finds every standard Kover location', () => {
+  const layouts = [
+    'build/reports/kover/report.xml',
+    'build/reports/kover/reportDebug.xml',
+    'build/reports/kover/xml/report.xml',
+    'target/site/kover/report.xml',
+    'report.xml',
+  ];
+  for (const layout of layouts) {
+    const dir = koverWorkerDir();
+    write(dir, layout, koverXml());
+    const entry = parseCoverage(dir).get(path.join(dir, 'src/main/java/com/example/Worker.java'));
+    assert.ok(entry, layout);
+    assert.equal(entry.source, 'kover', layout);
+  }
+  // Per-module: the report under a subproject's build directory.
+  const mod = tmpDir();
+  write(mod, 'app/src/main/java/com/example/Worker.java', KOVER_WORKER_JAVA);
+  write(mod, 'app/build/reports/kover/report.xml', koverXml());
+  const entry = parseCoverage(mod).get(path.join(mod, 'app/src/main/java/com/example/Worker.java'));
+  assert.ok(entry, 'per-module Kover report');
+  assert.equal(entry.source, 'kover');
+});
+
+test('java coverage: findModuleCoverageFiles lists Kover layouts and skips non-reports', () => {
+  const dir = tmpDir();
+  write(dir, 'mod-a/build/reports/kover/report.xml', koverXml());
+  write(dir, 'mod-a/build/reports/kover/reportRelease.xml', koverXml());
+  write(dir, 'mod-a/build/reports/kover/xml/report.xml', koverXml());
+  write(dir, 'mod-b/target/site/kover/report.xml', koverXml());
+  write(dir, 'mod-a/build/reports/kover/other.xml', koverXml());
+  write(dir, 'mod-a/build/reports/kover/report.ic', 'not xml');
+  write(dir, 'fixtures/x/build/reports/kover/report.xml', koverXml());
+  write(dir, 'node_modules/x/build/reports/kover/report.xml', koverXml());
+  const found = findModuleCoverageFiles(dir).map((f) => path.relative(dir, f).split(path.sep).join('/'));
+  assert.deepEqual(found.sort(), [
+    'mod-a/build/reports/kover/report.xml',
+    'mod-a/build/reports/kover/reportRelease.xml',
+    'mod-a/build/reports/kover/xml/report.xml',
+    'mod-b/target/site/kover/report.xml',
+  ]);
+});
+
+test('java coverage: a Kover directory input merges its variant reports', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'build/reports/kover/report.xml', koverXml());
+  write(dir, 'build/reports/kover/reportDebug.xml', koverXml());
+  write(dir, 'build/reports/kover/other.xml', koverXml());
+  const cov = parseCoverage(dir, 'build/reports/kover');
+  const entry = cov.get(path.join(dir, 'src/main/java/com/example/Worker.java'));
+  assert.ok(entry, 'report*.xml under a kover/ directory is collected');
+  assert.equal(entry.source, 'kover');
+  assert.equal(entry.functions.size, 11);
+});
+
+test('java coverage: Kover source label comes from the report name or a kover/ path', () => {
+  // Custom title, canonical path: the path carries the signal.
+  const byPath = koverWorkerDir();
+  write(byPath, 'build/reports/kover/report.xml', koverXml().replace('Intellij Coverage Report', 'my-project'));
+  assert.equal(parseCoverage(byPath).get(path.join(byPath, 'src/main/java/com/example/Worker.java')).source, 'kover');
+  // Default title, copied to the root: the name carries the signal.
+  const byName = koverWorkerDir();
+  write(byName, 'report.xml', koverXml());
+  assert.equal(parseCoverage(byName).get(path.join(byName, 'src/main/java/com/example/Worker.java')).source, 'kover');
+  // A JaCoCo report keeps its label.
+  const jacoco = workerDir();
+  write(jacoco, 'jacoco.xml', jacocoXml());
+  assert.equal(parseCoverage(jacoco).get(path.join(jacoco, 'src/main/java/com/example/Worker.java')).source, 'jacoco');
+});
+
+test('java coverage: a root Kover report.xml never string-mentions the methods it lists', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'report.xml', koverXml());
+  const result = scan(dir, { javaSafe: true });
+  const bySymbol = new Map();
+  for (const f of result.findings) {
+    if (!bySymbol.has(f.symbol)) bySymbol.set(f.symbol, []);
+    bySymbol.get(f.symbol).push(f);
+  }
+  // Dead methods stay SAFE (the report's own method names are not
+  // string references), corroborated where coverage shows 0%.
+  for (const name of ['deadMulti', 'deadOneLine']) {
+    const f = bySymbol.get(name)[0];
+    assert.equal(f.grade, 'SAFE', name);
+    assert.doesNotMatch(f.reason, /referenced by name as a string/);
+    assert.equal(f.evidence.coverageCorroborated, true, name);
+  }
+  // Executed one-liners demote through their line-less records —
+  // the false SAFE this batch closes.
+  for (const name of ['reflectiveOneLine', 'reflectiveMulti']) {
+    const f = bySymbol.get(name)[0];
+    assert.equal(f.grade, 'REVIEW', name);
+    assert.match(f.reason, /coverage records show this function was executed/);
+  }
+  // Same-arity overloads separate by body lines: process(int)
+  // executed, process(String) dead and corroborated.
+  const processes = bySymbol.get('process');
+  assert.deepEqual(processes.map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  assert.equal(processes.find((f) => f.grade === 'SAFE').evidence.coverageCorroborated, true);
+  // Arity separates pick(int) from pick(String, int) by record.
+  const picks = bySymbol.get('pick');
+  assert.deepEqual(picks.map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  assert.match(picks.find((f) => f.grade === 'REVIEW').reason, /coverage records show this function was executed/);
+  assert.equal(picks.find((f) => f.grade === 'SAFE').evidence.coverageCorroborated, true);
+  // The reflectively-constructed private constructor demotes; the
+  // dead one corroborates. bareField is read by run(), so it has
+  // no finding at all (the uncorroborated bare-field case is the
+  // fixture's, below).
+  const ctors = bySymbol.get('constructor');
+  assert.deepEqual(ctors.map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  assert.equal(bySymbol.has('bareField'), false);
+});
+
+test('java coverage: a renamed Kover-shaped XML is excluded from the string index by content', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'my-coverage-output.xml', koverXml());
+  const result = scan(dir, { javaSafe: true, coveragePath: 'my-coverage-output.xml' });
+  const dead = result.findings.find((f) => f.symbol === 'deadOneLine');
+  assert.equal(dead.grade, 'SAFE');
+  assert.doesNotMatch(dead.reason, /referenced by name as a string/);
+  assert.equal(dead.evidence.coverageCorroborated, true);
+});
+
+test('java coverage: Kover end-to-end on the java-kover fixture', () => {
+  const fixture = path.join(__dirname, '..', 'fixtures', 'java-kover');
+  const result = scan(fixture, { javaSafe: true });
+  assert.equal(result.findings.length, 19);
+  const byGrade = {};
+  for (const f of result.findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
+  assert.deepEqual(byGrade, { REVIEW: 9, SAFE: 7, KEEP: 3 });
+  const bySymbol = new Map();
+  for (const f of result.findings) {
+    if (!bySymbol.has(f.symbol)) bySymbol.set(f.symbol, []);
+    bySymbol.get(f.symbol).push(f);
+  }
+  const one = (name) => {
+    const list = bySymbol.get(name) || [];
+    assert.equal(list.length, 1, `${name}: expected exactly one finding`);
+    return list[0];
+  };
+  // The fixture report is a real IntelliJ-engine report (generated
+  // 2026-12-18 by running the fixture's Main under the coverage
+  // agent): executed members demote, dead members corroborate.
+  for (const name of ['reflectiveMulti', 'reflectiveOneLine']) {
+    const f = one(name);
+    assert.equal(f.grade, 'REVIEW', name);
+    assert.match(f.reason, /coverage records show this function was executed/);
+    assert.equal(f.evidence.coverageSource, 'kover', name);
+  }
+  for (const name of ['deadMulti', 'deadOneLine']) {
+    const f = one(name);
+    assert.equal(f.grade, 'SAFE', name);
+    assert.equal(f.evidence.coverageCorroborated, true, name);
+  }
+  assert.deepEqual(bySymbol.get('process').map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  assert.deepEqual(bySymbol.get('pick').map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  assert.deepEqual(bySymbol.get('constructor').map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  assert.equal(one('bareField').evidence.coverageCorroborated, undefined);
+  // Without coverage the executed members are SAFE: the demotion
+  // above is coverage doing the work, not static analysis.
+  const bareResult = scan(fixture, { javaSafe: true, noCoverage: true });
+  assert.equal(bareResult.findings.find((f) => f.symbol === 'reflectiveOneLine').grade, 'SAFE');
+});
+
+test('java coverage: a relative scan root still auto-discovers coverage', () => {
+  const dir = koverWorkerDir();
+  write(dir, 'build/reports/kover/report.xml', koverXml());
+  const rel = path.relative(process.cwd(), dir);
+  const entry = parseCoverage(rel).get(path.join(dir, 'src/main/java/com/example/Worker.java'));
+  assert.ok(entry, 'relative root resolves auto-discovered reports once, not twice');
+  assert.equal(entry.source, 'kover');
 });

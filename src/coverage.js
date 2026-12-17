@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * Coverage evidence from Cobertura coverage.xml, JaCoCo XML, or
- * lcov.info files, if any exist. Maps file -> { linesCovered,
+ * Coverage evidence from Cobertura coverage.xml, JaCoCo XML, Kover
+ * XML, or lcov.info files, if any exist. Maps file -> { linesCovered,
  * linesTotal, pct, coveredLines:Set<number>, allLines:Set<number>,
  * source, functions:Map<string, { name, line, hits, arity? }> }.
  * `allLines` is every line number a report mentions for the file
@@ -19,7 +19,13 @@
  * this one) and the line taken as the method's `line` attribute
  * when present, else its first reported line, and JaCoCo
  * `<method name="..." desc="..." line="...">` with hits 1 when its
- * METHOD (else INSTRUCTION) counter shows coverage. Java reports
+ * METHOD (else INSTRUCTION) counter shows coverage. Kover writes the
+ * same JaCoCo-shaped XML through the IntelliJ coverage engine, with
+ * two differences that matter here: its `<method>` elements carry
+ * no `line` attribute and no METHOD counter (INSTRUCTION / BRANCH /
+ * LINE only), so its records are line-less and are matched by
+ * (name, arity) uniqueness within the file instead of by line (see
+ * coverageForFunction). Java reports
  * name constructors `<init>`; records store them as `constructor`,
  * the name the Java parser gives constructor definitions, and carry
  * the parameter count parsed from the descriptor / signature so
@@ -279,7 +285,10 @@ function parseCoverageXml(root, explicitPath) {
 
 /**
  * JaCoCo XML (Maven `target/site/jacoco/jacoco.xml`, Gradle
- * `build/reports/jacoco/test/jacocoTestReport.xml`):
+ * `build/reports/jacoco/test/jacocoTestReport.xml`) and Kover XML
+ * (Gradle `build/reports/kover/report.xml`, per-variant
+ * `report<Variant>.xml`, the 0.6-era `build/reports/kover/xml/`
+ * layout, Maven `target/site/kover/report.xml`):
  *   <report><package name="com/example">
  *     <class name="com/example/Worker" sourcefilename="Worker.java">
  *       <method name="run" desc="()I" line="8">
@@ -302,12 +311,39 @@ function parseCoverageXml(root, explicitPath) {
  * skipped. A class compiled without debug info has no `line` on its
  * methods and no <sourcefile> lines — its methods carry no usable
  * identity and are skipped, the fail-open direction.
+ *
+ * Kover's writer (the IntelliJ coverage engine, measured
+ * 2026-12-18 against a report it generated) emits the same
+ * elements with the same attribute names, but its <method>
+ * elements have no `line` attribute at all and its method counters
+ * are INSTRUCTION / BRANCH / LINE (no METHOD counter). A method
+ * without a `line` is therefore not dropped: it becomes a line-less
+ * record (`line: null`, keyed by class + name + full descriptor so
+ * two classes in one file, and same-arity overloads in one class,
+ * keep distinct records), with hits from
+ * the INSTRUCTION counter (else LINE). coverageForFunction matches
+ * a line-less record only when it is the file's sole record for
+ * that (name, arity) — identity by elimination, never a guess
+ * among several. A JaCoCo class without debug info also produces
+ * line-less methods, but it has no <sourcefile> lines either, so
+ * its records can only corroborate/demote through that same
+ * uniqueness rule; the recorded JaCoCo limit (no-debug-info
+ * classes contribute nothing) narrows to "contribute only when
+ * the (name, arity) is unique in the file".
+ *
+ * Entries from a Kover report carry source 'kover' (the report
+ * name "Intellij Coverage Report", or a path under a kover/
+ * directory) so coverage evidence names the tool that measured
+ * it; a Kover report with a custom title copied outside a kover/
+ * directory still parses, labelled 'jacoco'.
  */
 function parseJacocoXml(root, explicitPath, xmlText) {
   const candidates = explicitPath ? [path.resolve(root, explicitPath)] : [
     path.join(root, 'jacoco.xml'),
     path.join(root, 'target', 'site', 'jacoco', 'jacoco.xml'),
     path.join(root, 'build', 'reports', 'jacoco', 'test', 'jacocoTestReport.xml'),
+    path.join(root, 'build', 'reports', 'kover', 'report.xml'),
+    path.join(root, 'target', 'site', 'kover', 'report.xml'),
   ];
   let xmlPath = null;
   for (const c of candidates) if (fs.existsSync(c)) { xmlPath = c; break; }
@@ -317,6 +353,9 @@ function parseJacocoXml(root, explicitPath, xmlText) {
     try { xml = fs.readFileSync(xmlPath, 'utf8'); } catch (_) { return null; }
   }
 
+  const reportNameMatch = /<report\b[^>]*\bname="([^"]*)"/.exec(xml);
+  const isKover = (reportNameMatch !== null && decodeXmlEntities(reportNameMatch[1]).includes('Intellij Coverage'))
+    || xmlPath.split(path.sep).some((s) => s.toLowerCase() === 'kover');
   const resolveCache = {};
   const byFile = new Map();
   const entryFor = (rel) => {
@@ -325,7 +364,7 @@ function parseJacocoXml(root, explicitPath, xmlText) {
       entry = {
         linesTotal: 0, linesCovered: 0, pct: 0,
         coveredLines: new Set(), allLines: new Set(),
-        source: 'jacoco', functions: new Map(),
+        source: isKover ? 'kover' : 'jacoco', functions: new Map(),
       };
       byFile.set(rel, entry);
     }
@@ -376,24 +415,40 @@ function parseJacocoXml(root, explicitPath, xmlText) {
       let mm;
       while ((mm = methodRe.exec(cm[2] || '')) !== null) {
         const nameMatch = /name="([^"]+)"/.exec(mm[1]);
-        const lineMatch = /line="(\d+)"/.exec(mm[1]);
-        if (!nameMatch || !lineMatch) continue;
+        if (!nameMatch) continue;
         const rawName = decodeXmlEntities(nameMatch[1]);
         if (rawName === '<clinit>') continue;
         const name = coverageMethodName(nameMatch[1]);
         const descMatch = /desc="([^"]+)"/.exec(mm[1]);
         const arity = descMatch ? descriptorArity(decodeXmlEntities(descMatch[1])) : null;
-        const line = parseInt(lineMatch[1], 10);
+        // Kover methods carry no `line` attribute: the record is
+        // line-less (line: null) and is matched by (name, arity)
+        // uniqueness instead (see coverageForFunction). Its key
+        // carries the class name and the full descriptor so two
+        // classes in one sourcefile — and two same-arity overloads
+        // in one class, process(int) vs process(String) — keep
+        // distinct records for the uniqueness check; keying by
+        // arity alone would merge those overloads into one record
+        // and attribute the executed one's hits to the dead one.
+        const lineMatch = /line="(\d+)"/.exec(mm[1]);
+        const line = lineMatch ? parseInt(lineMatch[1], 10) : null;
         let hits = 0;
         const methodCounter = /<counter\b[^>]*type="METHOD"[^>]*covered="(\d+)"/.exec(mm[2] || '');
         const insnCounter = /<counter\b[^>]*type="INSTRUCTION"[^>]*covered="(\d+)"/.exec(mm[2] || '');
+        const lineCounter = /<counter\b[^>]*type="LINE"[^>]*covered="(\d+)"/.exec(mm[2] || '');
         if (methodCounter) hits = parseInt(methodCounter[1], 10) > 0 ? 1 : 0;
         else if (insnCounter) hits = parseInt(insnCounter[1], 10) > 0 ? 1 : 0;
-        const key = `${line}:${name}`;
+        else if (lineCounter) hits = parseInt(lineCounter[1], 10) > 0 ? 1 : 0;
+        const className = classNameMatch ? decodeXmlEntities(classNameMatch[1]) : '';
+        const desc = descMatch ? decodeXmlEntities(descMatch[1]) : '';
+        const key = line !== null
+          ? `${line}:${name}`
+          : `~${className}:${name}:${desc || (arity === null ? '?' : arity)}`;
         const prev = entry.functions.get(key);
         const rec = { name, line, hits: prev ? Math.max(prev.hits, hits) : hits };
         if (arity !== null) rec.arity = arity;
         else if (prev && prev.arity !== undefined) rec.arity = prev.arity;
+        if (line === null) rec.className = className;
         entry.functions.set(key, rec);
       }
     }
@@ -594,7 +649,9 @@ function parseSingleCoverageFile(root, absPath) {
  * Coverage report files inside a directory, recursively: files named
  * coverage.xml / lcov.info / jacoco.xml, or any *.xml / *.info file
  * whose name starts with `coverage`, `lcov`, or `jacoco`
- * (coverage-run1.xml, lcov-e2e.info, jacocoTestReport.xml). Other
+ * (coverage-run1.xml, lcov-e2e.info, jacocoTestReport.xml), plus
+ * Kover's report*.xml under a kover/ directory (the name alone is
+ * too generic to collect anywhere). Other
  * files are ignored, so a directory of mixed run outputs merges
  * only its reports. Sorted by path for a deterministic merge order.
  */
@@ -608,9 +665,11 @@ function collectCoverageFiles(dir) {
       if (e.isDirectory()) { walk(full); continue; }
       if (!e.isFile()) continue;
       const base = e.name.toLowerCase();
+      const inKoverDir = full.split(path.sep).some((s) => s.toLowerCase() === 'kover');
       if (base === 'coverage.xml' || base === 'lcov.info' || base === 'jacoco.xml'
         || ((base.endsWith('.xml') || base.endsWith('.info'))
-          && (base.startsWith('coverage') || base.startsWith('lcov') || base.startsWith('jacoco')))) {
+          && (base.startsWith('coverage') || base.startsWith('lcov') || base.startsWith('jacoco')))
+        || (inKoverDir && /^report.*\.xml$/.test(base))) {
         out.push(full);
       }
     }
@@ -642,10 +701,11 @@ function parseCoverageInput(root, input) {
 }
 
 /**
- * Coverage evidence for a scan: Cobertura XML, JaCoCo XML, or lcov,
+ * Coverage evidence for a scan: Cobertura XML, JaCoCo XML, Kover
+ * XML, or lcov,
  * auto-discovered or explicit. Returns the same file map as
  * parseCoverageXml, with a `source` field ('cobertura' | 'jacoco' |
- * 'lcov' | 'merged') on each entry, or null when no coverage file
+ * 'kover' | 'lcov' | 'merged') on each entry, or null when no coverage file
  * exists or none parses.
  *
  * `explicitPath` is one file path, one directory path, or a list of
@@ -654,8 +714,10 @@ function parseCoverageInput(root, input) {
  * mergeCoverage). With no explicit path, auto-discovery merges every
  * report it finds among the standard locations (coverage.xml,
  * coverage/coverage.xml, lcov.info, coverage/lcov.info, jacoco.xml,
- * the Maven target/site/jacoco/jacoco.xml, and the Gradle
- * build/reports/jacoco/test/jacocoTestReport.xml) plus the same
+ * the Maven target/site/jacoco/jacoco.xml, the Gradle
+ * build/reports/jacoco/test/jacocoTestReport.xml, Kover's
+ * build/reports/kover/report.xml and target/site/kover/report.xml,
+ * and a root report.xml, content-sniffed) plus the same
  * Maven/Gradle layouts under every module of a multi-module build
  * (see findModuleCoverageFiles) — a repo whose
  * unit tests write coverage.xml and whose e2e tests write lcov.info
@@ -665,9 +727,9 @@ function parseCoverageInput(root, input) {
  */
 /**
  * Coverage reports a multi-module build writes per module: Maven
- * puts one JaCoCo (or Cobertura) report under each module's
+ * puts one JaCoCo (or Cobertura, or Kover) report under each module's
  * target/site/, Gradle one under each project's
- * build/reports/jacoco/. A root-only search finds none of them —
+ * build/reports/jacoco/ (or build/reports/kover/). A root-only search finds none of them —
  * measured on gson (2026-12-17): the real report at
  * gson/target/site/jacoco/jacoco.xml attached coverage to 664
  * findings when passed explicitly and to none when auto-discovered.
@@ -692,11 +754,25 @@ function findModuleCoverageFiles(root) {
       addIf(path.join(dir, 'site', 'jacoco', 'jacoco.xml'));
       addIf(path.join(dir, 'site', 'jacoco-aggregate', 'jacoco.xml'));
       addIf(path.join(dir, 'site', 'cobertura', 'coverage.xml'));
+      // Kover's Maven plugin writes under the reporting directory:
+      // target/site/kover/report.xml.
+      addIf(path.join(dir, 'site', 'kover', 'report.xml'));
       return;
     }
     // Gradle: build/reports/jacoco/<task>/jacoco<Task>Report.xml,
     // with the test task's report at test/jacocoTestReport.xml.
     addIf(path.join(dir, 'reports', 'cobertura', 'coverage.xml'));
+    // Kover: build/reports/kover/report.xml for the total variant,
+    // report<Variant>.xml per Android/custom variant, and the
+    // 0.6-era build/reports/kover/xml/report.xml layout.
+    for (const sub of ['', 'xml']) {
+      const koverDir = path.join(dir, 'reports', 'kover', sub);
+      let files;
+      try { files = fs.readdirSync(koverDir); } catch (_) { continue; }
+      for (const f of files) {
+        if (/^report.*\.xml$/i.test(f)) out.push(path.join(koverDir, f));
+      }
+    }
     const jacocoDir = path.join(dir, 'reports', 'jacoco');
     let subs;
     try { subs = fs.readdirSync(jacocoDir, { withFileTypes: true }); } catch (_) { return; }
@@ -729,27 +805,41 @@ function findModuleCoverageFiles(root) {
 }
 
 function parseCoverage(root, explicitPath) {
+  // Absolutize once: the per-format parsers resolve report paths
+  // against the root, and auto-discovered files are already
+  // root-joined — with a relative root the join would resolve
+  // twice (fixtures/x/fixtures/x/...) and auto-discovery would
+  // silently find nothing (measured 2026-12-18: a relative-root
+  // scan attached no coverage where the absolute root attached
+  // it). The CLI resolves its root first; API callers may not.
+  const absRoot = path.resolve(root);
   if (explicitPath) {
     if (Array.isArray(explicitPath)) {
       if (explicitPath.length === 0) return null;
-      const maps = explicitPath.map((p) => parseCoverageInput(root, p)).filter(Boolean);
+      const maps = explicitPath.map((p) => parseCoverageInput(absRoot, p)).filter(Boolean);
       if (maps.length === 0) return null;
       if (maps.length === 1) return maps[0];
       return mergeCoverage(maps);
     }
-    return parseCoverageInput(root, explicitPath);
+    return parseCoverageInput(absRoot, explicitPath);
   }
   const autoFiles = [...new Set([
-    path.join(root, 'coverage.xml'),
-    path.join(root, 'coverage', 'coverage.xml'),
-    path.join(root, 'lcov.info'),
-    path.join(root, 'coverage', 'lcov.info'),
-    path.join(root, 'jacoco.xml'),
-    path.join(root, 'target', 'site', 'jacoco', 'jacoco.xml'),
-    path.join(root, 'build', 'reports', 'jacoco', 'test', 'jacocoTestReport.xml'),
-    ...findModuleCoverageFiles(root),
+    path.join(absRoot, 'coverage.xml'),
+    path.join(absRoot, 'coverage', 'coverage.xml'),
+    path.join(absRoot, 'lcov.info'),
+    path.join(absRoot, 'coverage', 'lcov.info'),
+    path.join(absRoot, 'jacoco.xml'),
+    path.join(absRoot, 'target', 'site', 'jacoco', 'jacoco.xml'),
+    path.join(absRoot, 'build', 'reports', 'jacoco', 'test', 'jacocoTestReport.xml'),
+    path.join(absRoot, 'build', 'reports', 'kover', 'report.xml'),
+    path.join(absRoot, 'target', 'site', 'kover', 'report.xml'),
+    // A report copied to the root under its generic name: the
+    // parsers sniff the content, so a non-coverage report.xml
+    // parses to nothing and is ignored.
+    path.join(absRoot, 'report.xml'),
+    ...findModuleCoverageFiles(absRoot),
   ])].filter((f) => fs.existsSync(f));
-  const maps = autoFiles.map((f) => parseSingleCoverageFile(root, f)).filter(Boolean);
+  const maps = autoFiles.map((f) => parseSingleCoverageFile(absRoot, f)).filter(Boolean);
   if (maps.length === 0) return null;
   if (maps.length === 1) return maps[0];
   return mergeCoverage(maps);
@@ -806,7 +896,19 @@ function coverageForSymbolBody(coverage, file, startLine, endLine) {
  * definition's arity and the records' descriptor arities are both
  * known, by arity. Several records left in range after that is
  * ambiguous identity, never a guess: null, and callers fall back
- * to the body-line check. Returns { hits, line, source } or null
+ * to the body-line check.
+ *
+ * Line-less records (Kover methods, which carry no `line`
+ * attribute) match by elimination instead: when no lined record
+ * names this function in range, a line-less record is accepted
+ * only when it is the file's sole line-less record for this
+ * (name, arity) — two same-arity overloads, or the same
+ * (name, arity) in two classes of one file, stay ambiguous and
+ * fall back to the body-line check, which separates overloads by
+ * their disjoint ranges. A lined record in range always wins over
+ * a line-less one (a merged JaCoCo + Kover pair describes the
+ * same methods twice; the lined identity is the precise one).
+ * Returns { hits, line, source } or null
  * when the file has no coverage data or no record names this
  * function.
  */
@@ -821,6 +923,7 @@ function coverageForFunction(coverage, file, name, startLine, endLine, arity) {
   let candidates = [];
   for (const rec of entry.functions.values()) {
     if (rec.name !== name) continue;
+    if (rec.line === null || rec.line === undefined) continue;
     if (rec.line >= startLine - 2 && rec.line <= endLine) candidates.push(rec);
   }
   if (arity !== undefined && arity !== null) {
@@ -829,6 +932,21 @@ function coverageForFunction(coverage, file, name, startLine, endLine, arity) {
   }
   if (candidates.length === 1) {
     return { hits: candidates[0].hits, line: candidates[0].line, source: entry.source || null };
+  }
+  if (candidates.length > 1) return null;
+  // No lined record in range: a line-less record (Kover) matches
+  // only as the file's sole record for this (name, arity).
+  let lineLess = [];
+  for (const rec of entry.functions.values()) {
+    if (rec.name !== name) continue;
+    if (rec.line !== null && rec.line !== undefined) continue;
+    lineLess.push(rec);
+  }
+  if (arity !== undefined && arity !== null) {
+    lineLess = lineLess.filter((rec) => rec.arity === arity);
+  }
+  if (lineLess.length === 1) {
+    return { hits: lineLess[0].hits, line: lineLess[0].line, source: entry.source || null };
   }
   return null;
 }

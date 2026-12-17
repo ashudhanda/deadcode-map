@@ -1394,10 +1394,33 @@ function analyze(root, discovery, opts) {
   // demoted genuinely dead Java methods to REVIEW by string
   // mention). Same rule as src/coverage.js auto-discovery:
   // coverage*.xml / lcov*.info / jacoco*.xml (and the exact names
-  // coverage.xml / lcov.info / jacoco.xml).
+  // coverage.xml / lcov.info / jacoco.xml). Kover's report.xml is
+  // too generic a name for a name-only rule (batch 123: a root
+  // report.xml demoted 8 methods by string mention), so XML files
+  // are also excluded by content shape — a JaCoCo/Kover report
+  // (<sourcefile> + sourcefilename= + <counter type="...">) or a
+  // Cobertura report (<class filename="..."> + <line hits="...">)
+  // is tool output whatever it is named; a hand-written XML with
+  // that exact shape is a coverage report. Kover's canonical
+  // report*.xml under a kover/ directory is excluded by path too.
+  // The sniff reads each remaining .xml file once (cached); the
+  // index build reads it again for the tokens — XML files are few
+  // and small next to the code files.
+  const coverageSniffCache = new Map();
   const isCoverageReport = (f) => {
     const base = path.basename(f);
-    return (base.startsWith('coverage') || base.startsWith('lcov') || base.startsWith('jacoco')) && /\.(xml|info)$/.test(base);
+    if ((base.startsWith('coverage') || base.startsWith('lcov') || base.startsWith('jacoco')) && /\.(xml|info)$/.test(base)) return true;
+    if (/^report.*\.xml$/i.test(base) && f.split(path.sep).some((s) => s.toLowerCase() === 'kover')) return true;
+    if (!/\.xml$/i.test(base)) return false;
+    if (coverageSniffCache.has(f)) return coverageSniffCache.get(f);
+    let result = false;
+    try {
+      const text = fs.readFileSync(f, 'utf8');
+      result = (text.includes('<sourcefile') && text.includes('sourcefilename=') && text.includes('<counter type="'))
+        || (/<class\b[^>]*\sfilename="/.test(text) && /<line\b[^>]*\shits="/.test(text));
+    } catch (_) { result = false; }
+    coverageSniffCache.set(f, result);
+    return result;
   };
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
