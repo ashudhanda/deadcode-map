@@ -1,0 +1,49 @@
+plugins {
+    id 'java'
+    id 'com.github.node-gradle.node'
+}
+
+tasks.register('nodeTask', NodeTask) {
+    script = file('automation/nodetask.js')
+}
+
+tasks.create('createdTask', Exec) {
+    commandLine = ['node', 'automation/created.js']
+}
+
+tasks.register('appendTask', Exec) {
+    executable 'node'
+    args += 'automation/append.js'
+}
+
+tasks.register('setArgsTask', Exec) {
+    executable 'node'
+    setArgs(['automation/setargs.js'])
+}
+
+tasks.withType(Exec) {
+    args 'automation/withtype.js'
+}
+
+tasks.register('onlyIfTask', Exec) {
+    onlyIf { false }
+    commandLine 'node', 'automation/onlyif.js'
+}
+
+tasks.register('unknownVarTask', Exec) {
+    commandLine 'node', "${unknownVar}/automation/unknownvar.js"
+}
+
+ant.exec(executable: 'node', dir: 'automation') {
+    arg(value: 'ant.js')
+}
+
+ant.java(classname: 'com.example.Main')
+
+exec {
+    commandLine 'node', 'automation/toplevel.js'
+}
+
+tasks.register('runMain', JavaExec) {
+    getMainClass().set('com.example.Main')
+}

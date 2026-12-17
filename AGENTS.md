@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2565 findings,
-66 SAFE / 2037 REVIEW / 462 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2736 findings,
+66 SAFE / 2208 REVIEW / 462 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -883,6 +883,38 @@ function records match by line range + descriptor arity;
 `jacoco*.xml` is excluded from the string-reference index and
 auto-discovered at the Maven/Gradle locations. The web
 analyzer has no coverage input (pinned, not ported).
+Batch 121: the maven-gradle-entries fixture
+(`fixtures/maven-gradle-entries/`, six packages scanned as
+their own roots: a Maven build with exec/antrun/jar-manifest
+shapes, Groovy and Kotlin Gradle builds with Exec/JavaExec/
+manifest shapes, a no-build-files plain control, and two
+extra packages for commandlineArgs / frontend / profile /
+plugin-level / <skip> and NodeTask / ant / withType / args
+accumulation / onlyIf shapes) reports per package with
+`--java-safe`: a-maven 36 (11 SAFE / 25 REVIEW), b-gradle 35
+(11 / 24), c-gradle-kts 36 (12 / 24), d-plain 41 (16 / 25),
+e-maven-extra 10 (2 / 8), f-gradle-extra 15 (3 / 12). In the
+whole-repo scan it contributes 171 REVIEW with SAFE unchanged
+at 66 (2565 -> 2736): the build files register their entries
+there too (dispatch is by base name), and the standalone
+SAFEs read REVIEW through the test file's string mentions.
+The sharp proofs are the build-executed scripts and the util
+only one imports (no file finding per package; seed_db.py,
+sub/check.js, legacy.js and the asset-util cascade graded
+file SAFE before this batch), the dead export inside a live
+build script still surfacing, and the controls staying SAFE
+(pluginManagement-only and commented-out plugins, <skip>,
+echo, disabled and onlyIf-false tasks, same-named files
+outside the declared working directory, an unresolvable
+${var}). Main classes register by package-path suffix
+(jar/spring-boot/exec <mainClass>, application/JavaExec
+mainClass, jar Main-Class, antrun/ant java) — grade-inert
+for Java's visibility-based roots, recorded as entry
+evidence. Build source directories register nothing: Java
+grading is directory-independent (measured — src-gen and
+src/it findings identical with and without build files).
+The web analyzer reads no build files (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

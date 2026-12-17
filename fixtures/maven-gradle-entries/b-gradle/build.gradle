@@ -1,0 +1,70 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+application {
+    mainClass = 'com.example.Main'
+}
+
+def seedScript = 'automation/seed_db.py'
+
+tasks.register('genAssets', Exec) {
+    commandLine 'node', 'automation/gen-assets.js'
+}
+
+tasks.register('seedDb', Exec) {
+    executable 'python3'
+    args seedScript
+}
+
+tasks.register('checkSub', Exec) {
+    workingDir 'automation/sub'
+    commandLine 'node', 'check.js'
+}
+
+tasks.register('echoOnly', Exec) {
+    commandLine 'echo', 'automation/echo-only.js'
+}
+
+tasks.register('disabledGen', Exec) {
+    enabled = false
+    commandLine 'node', 'automation/comment-only.js'
+}
+
+// tasks.register('commented', Exec) { commandLine 'node', 'automation/comment-only.js' }
+
+task legacyGen(type: Exec) {
+    commandLine 'node', 'automation/legacy.js'
+}
+
+tasks.register('withDoLast') {
+    doLast {
+        exec {
+            commandLine 'python3', 'automation/seed_db.py'
+        }
+    }
+}
+
+tasks.register('runWorker', JavaExec) {
+    mainClass = 'com.example.Worker'
+}
+
+jar {
+    manifest {
+        attributes 'Main-Class': 'com.example.Main'
+    }
+}
+
+sourceSets {
+    main {
+        java.srcDirs 'src/main/java', 'src-gen'
+    }
+    test {
+        java.srcDirs 'src/it/java'
+    }
+}
+
+test {
+    include '**/*IT.class'
+}

@@ -8716,6 +8716,453 @@ function angularWorkspaceRootFor(dir, absRoot) {
  * resolvePyModule always wins over the index, so a nearer
  * manifest's same-named package is never shadowed by it.
  */
+// Maven / Gradle build entries (batch 121): files a build file
+// executes by path — an exec-plugin / antrun command, a Gradle Exec
+// task — are entry points, exactly like the CI and command-file
+// entries above: the build runs them and nothing imports them. A
+// build file's main class (jar manifest, spring-boot, exec:java,
+// application plugin, JavaExec, jar Main-Class) is an entry too:
+// the JVM launches it by name. Java grading is visibility- and
+// call-graph-based, so a main-class registration rarely moves a
+// grade (a public main is already a live root); it records the
+// entry evidence and covers the launch shapes the main()-signature
+// pattern misses (varargs, final parameters, instance mains).
+// Scripts resolve from the build file's directory (the module
+// basedir), or the working directory the build declares. Echo and
+// comment mentions register nothing; a plugin declared only in
+// <pluginManagement> never runs and registers nothing; a disabled
+// Gradle task registers nothing. See mavenEntries / gradleEntries.
+
+// Resolve a Java main-class FQCN to its source file(s) under the
+// build file's directory: the package path suffix-matches the
+// scanned tree (src/main/java layout and friends). An inner class
+// (Outer$Inner) resolves to the outer file. Several matches prefer
+// the src/main one; a tie registers every match — entry
+// registration is the safe direction.
+function resolveJavaMainClass(dir, fqcn, codeFiles) {
+  const name = String(fqcn || '').trim().split('$')[0];
+  if (!/^[\w]+(\.[\w]+)*$/.test(name)) return [];
+  const rel = `${name.replace(/\./g, '/')}.java`;
+  const prefix = `${dir}${path.sep}`;
+  const matches = (codeFiles || []).filter((f) => f.startsWith(prefix) && toPosix(f).endsWith(`/${rel}`));
+  if (matches.length <= 1) return matches;
+  const main = matches.filter((f) => toPosix(f).includes('/src/main/'));
+  return main.length === 1 ? main : matches;
+}
+
+// Depth-counted <tag>...</tag> blocks in an XML text (a <plugin>
+// contains <executions> but never a nested <plugin>, so counting
+// same-tag depth is enough). Returns { start, end, inner } spans.
+function xmlBlocks(xml, tag) {
+  const blocks = [];
+  const open = new RegExp(`<${tag}(\\s[^>]*)?>`, 'g');
+  let m;
+  while ((m = open.exec(xml))) {
+    if (m[0].endsWith('/>')) continue;
+    const innerRe = new RegExp(`</?${tag}(\\s[^>]*)?>`, 'g');
+    innerRe.lastIndex = open.lastIndex;
+    let depth = 1;
+    let n;
+    let closed = false;
+    while ((n = innerRe.exec(xml))) {
+      if (n[0].startsWith('</')) {
+        depth--;
+        if (depth === 0) {
+          blocks.push({ start: m.index, end: innerRe.lastIndex, inner: xml.slice(open.lastIndex, n.index) });
+          open.lastIndex = innerRe.lastIndex;
+          closed = true;
+          break;
+        }
+      } else if (!n[0].endsWith('/>')) depth++;
+    }
+    if (!closed) break;
+  }
+  return blocks;
+}
+
+function xmlTagText(xml, tag) {
+  const m = new RegExp(`<${tag}(\\s[^>]*)?>([\\s\\S]*?)</${tag}>`).exec(xml || '');
+  return m ? m[2].trim() : null;
+}
+
+function xmlTagTexts(xml, tag) {
+  const out = [];
+  const re = new RegExp(`<${tag}(\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'g');
+  let m;
+  while ((m = re.exec(xml || ''))) out.push(m[2].trim());
+  return out;
+}
+
+// Maven entries (batch 121): pom.xml. Plugins under
+// <build><plugins> (and profile builds) run; <pluginManagement>
+// only configures and registers nothing. Read per plugin:
+// exec-maven-plugin commands (executable + arguments /
+// commandlineArgs, workingDirectory, ${property} substitution
+// against <properties> and ${project.basedir}), antrun <exec> /
+// <java> tasks, frontend-maven-plugin goal arguments, and every
+// <mainClass> / <Main-Class> (jar manifest, spring-boot, exec:java,
+// shade transformer). An execution's configuration overrides the
+// plugin-level one element by element, as Maven merges them.
+function mavenEntries(dir, text, codeFiles) {
+  const out = [];
+  if (!text) return out;
+  const xml = text
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+  const props = new Map();
+  for (const block of xmlBlocks(xml, 'properties')) {
+    const re = /<([A-Za-z0-9_.-]+)>([^<]*)<\/\1>/g;
+    let m;
+    while ((m = re.exec(block.inner))) props.set(m[1], m[2].trim());
+  }
+  const substitute = (s) => {
+    let v = String(s || '');
+    for (let i = 0; i < 5; i++) {
+      const next = v.replace(/\$\{([^}]+)\}/g, (whole, name) => {
+        if (name === 'project.basedir' || name === 'basedir' || name === 'pom.basedir') return dir;
+        if (name === 'project.build.directory') return path.join(dir, 'target');
+        if (name === 'project.build.outputDirectory') return path.join(dir, 'target', 'classes');
+        return props.has(name) ? props.get(name) : whole;
+      });
+      if (next === v) break;
+      v = next;
+    }
+    return v;
+  };
+  const addMainClass = (fqcn, source) => {
+    for (const file of resolveJavaMainClass(dir, substitute(fqcn), codeFiles)) {
+      out.push({ file, reason: `Maven main class (${source})` });
+    }
+  };
+  const addCommand = (cwd, command, source) => {
+    const found = new Set();
+    shellScriptEntries(dir, cwd, substitute(command), found);
+    for (const file of found) out.push({ file, reason: `Maven build command (${source})` });
+  };
+  const managed = xmlBlocks(xml, 'pluginManagement').map((b) => [b.start, b.end]);
+  for (const plugin of xmlBlocks(xml, 'plugin')) {
+    if (managed.some(([a, b]) => plugin.start >= a && plugin.start < b)) continue;
+    const artifactId = xmlTagText(plugin.inner, 'artifactId') || '';
+    const executions = xmlBlocks(plugin.inner, 'execution');
+    const execSpans = executions.map((e) => [e.start, e.end]);
+    const pluginConfigBlock = xmlBlocks(plugin.inner, 'configuration')
+      .find((c) => !execSpans.some(([a, b]) => c.start >= a && c.start < b));
+    const pluginConfig = pluginConfigBlock ? pluginConfigBlock.inner : '';
+    const configs = executions.length
+      ? executions.map((e) => {
+        const own = xmlBlocks(e.inner, 'configuration')[0];
+        return { config: own ? own.inner : '', goals: xmlTagTexts(e.inner, 'goal') };
+      })
+      : [{ config: '', goals: [] }];
+    const effective = (cfg, tag) => {
+      const own = xmlTagText(cfg.config, tag);
+      return own !== null ? own : xmlTagText(pluginConfig, tag);
+    };
+    for (const cfg of configs) {
+      // A skipped execution never runs: <skip>true</skip> (the
+      // exec and frontend plugins' own switch) registers nothing.
+      if (effective(cfg, 'skip') === 'true') continue;
+      const mainClass = effective(cfg, 'mainClass');
+      if (mainClass) addMainClass(mainClass, `pom.xml <mainClass> in ${artifactId || 'plugin'}`);
+      const manifestMain = effective(cfg, 'Main-Class');
+      if (manifestMain) addMainClass(manifestMain, `pom.xml <Main-Class> in ${artifactId || 'plugin'}`);
+      if (artifactId === 'exec-maven-plugin') {
+        const executable = effective(cfg, 'executable');
+        const commandlineArgs = effective(cfg, 'commandlineArgs');
+        const argsBlock = xmlBlocks(cfg.config, 'arguments')[0] || xmlBlocks(pluginConfig, 'arguments')[0];
+        const args = argsBlock ? xmlTagTexts(argsBlock.inner, 'argument') : [];
+        const wd = effective(cfg, 'workingDirectory');
+        const cwd = wd ? path.resolve(dir, substitute(wd)) : dir;
+        if (commandlineArgs) {
+          addCommand(cwd, executable ? `${executable} ${commandlineArgs}` : commandlineArgs, 'exec-maven-plugin');
+        } else if (executable || args.length) {
+          const parts = [executable || '', ...args].filter(Boolean)
+            .map((a) => (/\s/.test(a) ? `'${a}'` : a));
+          addCommand(cwd, parts.join(' '), 'exec-maven-plugin');
+        }
+      } else if (artifactId === 'maven-antrun-plugin') {
+        const targetBlocks = [...xmlBlocks(cfg.config, 'target'), ...xmlBlocks(cfg.config, 'tasks'),
+          ...xmlBlocks(pluginConfig, 'target'), ...xmlBlocks(pluginConfig, 'tasks')];
+        for (const target of targetBlocks) {
+          const execRe = /<exec\s+([^>]*?)(?:\/>|>([\s\S]*?)<\/exec>)/g;
+          let em;
+          while ((em = execRe.exec(target.inner))) {
+            const attrs = em[1];
+            const body = em[2] || '';
+            const exe = /executable\s*=\s*"([^"]*)"/.exec(attrs);
+            if (!exe) continue;
+            const dirAttr = /\bdir\s*=\s*"([^"]*)"/.exec(attrs);
+            const cwd = dirAttr ? path.resolve(dir, substitute(dirAttr[1])) : dir;
+            const parts = [exe[1]];
+            const argRe = /<arg\s+[^>]*?(?:value|line)\s*=\s*"([^"]*)"/g;
+            let am;
+            while ((am = argRe.exec(body))) parts.push(am[1]);
+            addCommand(cwd, parts.map((a) => (/\s/.test(a) ? `'${a}'` : a)).join(' '), 'maven-antrun-plugin');
+          }
+          const javaRe = /<java\s+[^>]*?classname\s*=\s*"([^"]*)"/g;
+          let jm;
+          while ((jm = javaRe.exec(target.inner))) addMainClass(jm[1], 'maven-antrun-plugin <java>');
+        }
+      } else if (artifactId === 'frontend-maven-plugin') {
+        const argsText = effective(cfg, 'arguments');
+        const goal = cfg.goals.find((g) => ['node', 'npm', 'yarn', 'npx', 'pnpm', 'bun'].includes(g));
+        if (argsText && goal) addCommand(dir, `${goal} ${argsText}`, 'frontend-maven-plugin');
+      }
+    }
+  }
+  return out;
+}
+
+// Split a Gradle argument list ('a', "b", someVar, file('x')) into
+// argument strings, resolving string literals (with $var /
+// ${var} substitution), bare variables from the build's own
+// def/val/ext assignments, and file('...') wrappers. An item the
+// reader cannot resolve yields null and registers nothing — the
+// shell scan skips it like any unresolvable token.
+function gradleArgList(listText, vars, dir, absRoot) {
+  const items = [];
+  let depth = 0;
+  let cur = '';
+  const parts = [];
+  for (let i = 0; i < listText.length; i++) {
+    const c = listText[i];
+    if (c === "'" || c === '"') {
+      const q = c;
+      cur += c;
+      i++;
+      while (i < listText.length && listText[i] !== q) {
+        if (listText[i] === '\\') { cur += listText[i]; i++; }
+        if (i < listText.length) { cur += listText[i]; i++; }
+      }
+      if (i < listText.length) cur += listText[i];
+    } else if (c === '(' || c === '[' || c === '{') { depth++; cur += c; } else if (c === ')' || c === ']' || c === '}') { depth--; cur += c; } else if (c === ',' && depth === 0) {
+      parts.push(cur);
+      cur = '';
+    } else cur += c;
+  }
+  if (cur.trim()) parts.push(cur);
+  const substitute = (s) => s.replace(/\$\{([^}]+)\}|\$([A-Za-z_]\w*)/g, (whole, braced, bare) => {
+    const name = braced || bare;
+    if (name === 'projectDir') return dir;
+    if (name === 'rootDir') return absRoot || dir;
+    return vars.has(name) ? vars.get(name) : whole;
+  });
+  for (const raw of parts) {
+    const item = raw.trim();
+    if (!item) continue;
+    const str = /^'((?:\\.|[^'\\])*)'$/.exec(item) || /^"((?:\\.|[^"\\])*)"$/.exec(item);
+    if (str) { items.push(substitute(str[1])); continue; }
+    const fileWrap = /^(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1\s*\)$/.exec(item)
+      || /^File\s*\(\s*(['"])((?:\\.|[^\\])*?)\1\s*\)$/.exec(item);
+    if (fileWrap) { items.push(substitute(fileWrap[2])); continue; }
+    if (/^[A-Za-z_]\w*$/.test(item) && vars.has(item)) { items.push(substitute(vars.get(item))); continue; }
+    const listWrap = /^(?:listOf|arrayOf)\s*\(([\s\S]*)\)$/.exec(item) || /^\[([\s\S]*)\]$/.exec(item);
+    if (listWrap) { items.push(...gradleArgList(listWrap[1], vars, dir, absRoot)); continue; }
+    items.push(null);
+  }
+  return items;
+}
+
+// The argument text following a Gradle call keyword (commandLine,
+// args, ...): a parenthesised list, a = assignment to a list or
+// string, or the rest of the line (Groovy's parenthesis-free call).
+function gradleCallArgs(block, keyword) {
+  const re = new RegExp(`\\b${keyword}\\b`, 'g');
+  const found = [];
+  let m;
+  while ((m = re.exec(block))) {
+    let i = re.lastIndex;
+    while (i < block.length && (block[i] === ' ' || block[i] === '\t')) i++;
+    const assign = block[i] === '=' && block[i + 1] !== '=';
+    const append = block[i] === '+' && block[i + 1] === '=';
+    if (assign || append) i += append ? 2 : 1;
+    while (i < block.length && (block[i] === ' ' || block[i] === '\t')) i++;
+    if (block[i] === '(') {
+      const end = matchingParen(block, i);
+      if (end === -1) continue;
+      found.push({ text: block.slice(i + 1, end), replace: assign });
+      re.lastIndex = end + 1;
+    } else {
+      const lineEnd = block.indexOf('\n', i);
+      found.push({ text: block.slice(i, lineEnd === -1 ? block.length : lineEnd), replace: assign });
+    }
+  }
+  return found;
+}
+
+// Read one Gradle Exec-shaped block (an Exec task body or an
+// exec {} block): commandLine replaces, executable + args
+// accumulate (args = replaces, args += / args(...) append, as
+// Gradle applies them), workingDir moves the resolution base, and
+// enabled = false / onlyIf { false } registers nothing.
+function gradleExecCommand(block, vars, dir, absRoot) {
+  if (/\benabled\s*=\s*false\b/.test(block) || /\benabled\s+false\b/.test(block)) return null;
+  if (/\bonlyIf\s*\{\s*false\s*\}/.test(block)) return null;
+  let command = null;
+  for (const call of gradleCallArgs(block, 'commandLine')) {
+    command = gradleArgList(call.text, vars, dir, absRoot);
+  }
+  let executable = null;
+  const exeM = /\bexecutable\s*(?:=\s*)?(?:\(\s*)?(['"])((?:\\.|[^\\])*?)\1/.exec(block)
+    || /\bexecutable\s*=\s*([A-Za-z_]\w*)\b/.exec(block);
+  if (exeM) {
+    const v = exeM[2] !== undefined ? exeM[2] : exeM[1];
+    executable = vars.has(v) ? vars.get(v) : v;
+  }
+  let args = [];
+  for (const call of gradleCallArgs(block, 'args')) {
+    const list = gradleArgList(call.text, vars, dir, absRoot);
+    args = call.replace ? list : args.concat(list);
+  }
+  const setArgs = gradleCallArgs(block, 'setArgs');
+  if (setArgs.length) args = gradleArgList(setArgs[setArgs.length - 1].text, vars, dir, absRoot);
+  const parts = (command && command.length ? command : [executable, ...args])
+    .filter((a) => a !== null && a !== undefined && a !== '');
+  if (!parts.length) return null;
+  let cwd = dir;
+  const wdM = /\bworkingDir\s*(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1\s*\)/.exec(block)
+    || /\bworkingDir\s*(?:=\s*)?(['"])((?:\\.|[^\\])*?)\1/.exec(block)
+    || /\bworkingDir\s*=\s*([A-Za-z_]\w*)\b/.exec(block);
+  if (wdM) {
+    const v = wdM[2] !== undefined ? wdM[2] : wdM[1];
+    const resolved = vars.has(v) ? vars.get(v) : v;
+    cwd = path.resolve(dir, resolved.replace(/\$\{projectDir\}|\$projectDir/g, dir));
+  }
+  return { cwd, command: parts.map((a) => (/\s/.test(a) ? `'${a}'` : a)).join(' ') };
+}
+
+// Gradle entries (batch 121): build.gradle / build.gradle.kts.
+// Exec tasks in every definition form (register/create/named with
+// Exec, task name(type: Exec), withType), exec {} blocks (doLast
+// and friends), ant.exec / ant.java, NodeTask scripts, and every
+// main-class declaration (application mainClass, JavaExec
+// mainClass, jar manifest Main-Class). Variables come from the
+// build's own def/val/var/ext string assignments; $projectDir /
+// $rootDir substitute to the module / scan root. Comments are
+// blanked first, so a commented-out task registers nothing.
+function gradleEntries(dir, text, codeFiles, absRoot) {
+  const out = [];
+  if (!text) return out;
+  const src = blankComments(text);
+  const vars = new Map();
+  let vm;
+  const varRe = /\b(?:def|val|var)\s+([A-Za-z_]\w*)\s*=\s*(?:file\s*\(\s*)?(['"])((?:\\.|[^\\])*?)\2/g;
+  while ((vm = varRe.exec(src))) vars.set(vm[1], vm[3]);
+  const extRe = /\b(?:project\.)?ext\.([A-Za-z_]\w*)\s*=\s*(['"])((?:\\.|[^\\])*?)\2/g;
+  while ((vm = extRe.exec(src))) vars.set(vm[1], vm[3]);
+  const extBlock = /\bext\s*\{/g;
+  while ((vm = extBlock.exec(src))) {
+    const open = src.indexOf('{', vm.index);
+    const end = matchingBrace(src, open);
+    if (end === -1) continue;
+    const inner = src.slice(open + 1, end);
+    const assignRe = /\b([A-Za-z_]\w*)\s*=\s*(['"])((?:\\.|[^\\])*?)\2/g;
+    let am;
+    while ((am = assignRe.exec(inner))) vars.set(am[1], am[3]);
+  }
+  const addCommand = (cmd, source) => {
+    if (!cmd) return;
+    const found = new Set();
+    shellScriptEntries(dir, cmd.cwd, cmd.command, found);
+    for (const file of found) out.push({ file, reason: `Gradle build command (${source})` });
+  };
+  const addMainClass = (fqcn, source) => {
+    for (const file of resolveJavaMainClass(dir, fqcn, codeFiles)) {
+      out.push({ file, reason: `Gradle main class (${source})` });
+    }
+  };
+  const taskBlock = (openIdx) => {
+    const end = matchingBrace(src, openIdx);
+    return end === -1 ? null : src.slice(openIdx + 1, end);
+  };
+  const execSpans = [];
+  const taskPatterns = [
+    /\btasks\.(?:register|create|named)\s*<Exec>\s*\(\s*['"][^'"]*['"]\s*\)\s*\{/g,
+    /\btasks\.(?:register|create|named)\s*\(\s*['"][^'"]*['"]\s*,\s*Exec\s*\)\s*\{/g,
+    /\btask\s+[A-Za-z_]\w*\s*\(\s*type\s*:\s*Exec\s*\)\s*\{/g,
+    /\btask\s*\(\s*['"][^'"]*['"]\s*,\s*type\s*:\s*Exec\s*\)\s*\{/g,
+    /\btasks\.withType\s*(?:<Exec>|\(\s*Exec\s*\))\s*\{/g,
+  ];
+  for (const re of taskPatterns) {
+    let m;
+    while ((m = re.exec(src))) {
+      const open = src.indexOf('{', m.index);
+      const block = taskBlock(open);
+      if (block === null) continue;
+      execSpans.push([m.index, open + block.length]);
+      addCommand(gradleExecCommand(block, vars, dir, absRoot), 'Exec task');
+    }
+  }
+  const execBlockRe = /\bexec\s*\{/g;
+  let em;
+  while ((em = execBlockRe.exec(src))) {
+    if (execSpans.some(([a, b]) => em.index >= a && em.index < b)) continue;
+    const open = src.indexOf('{', em.index);
+    const block = taskBlock(open);
+    if (block === null) continue;
+    addCommand(gradleExecCommand(block, vars, dir, absRoot), 'exec block');
+  }
+  const antExecRe = /\bant\.exec\s*\(/g;
+  while ((em = antExecRe.exec(src))) {
+    const open = src.indexOf('(', em.index);
+    const close = matchingParen(src, open);
+    if (close === -1) continue;
+    const attrs = src.slice(open + 1, close);
+    const exe = /executable\s*:\s*(['"])((?:\\.|[^\\])*?)\1/.exec(attrs);
+    if (!exe) continue;
+    const parts = [exe[2]];
+    let cwd = dir;
+    const dirAttr = /\bdir\s*:\s*(['"])((?:\\.|[^\\])*?)\1/.exec(attrs);
+    if (dirAttr) cwd = path.resolve(dir, dirAttr[2]);
+    let j = close + 1;
+    while (j < src.length && /\s/.test(src[j])) j++;
+    if (src[j] === '{') {
+      const block = taskBlock(j);
+      if (block !== null) {
+        const argRe = /\barg\s*\(\s*(?:value|line)\s*:\s*(['"])((?:\\.|[^\\])*?)\1/g;
+        let am;
+        while ((am = argRe.exec(block))) parts.push(am[2]);
+      }
+    }
+    addCommand({ cwd, command: parts.map((a) => (/\s/.test(a) ? `'${a}'` : a)).join(' ') }, 'ant.exec');
+  }
+  const antJavaRe = /\bant\.java\s*\(\s*classname\s*:\s*(['"])([\w$.]+)\1/g;
+  while ((em = antJavaRe.exec(src))) addMainClass(em[2], 'ant.java');
+  const nodePatterns = [
+    /\btasks\.(?:register|create|named)\s*<NodeTask>\s*\(\s*['"][^'"]*['"]\s*\)\s*\{/g,
+    /\btasks\.(?:register|create|named)\s*\(\s*['"][^'"]*['"]\s*,\s*NodeTask\s*\)\s*\{/g,
+    /\btask\s+[A-Za-z_]\w*\s*\(\s*type\s*:\s*NodeTask\s*\)\s*\{/g,
+  ];
+  for (const re of nodePatterns) {
+    let m;
+    while ((m = re.exec(src))) {
+      const open = src.indexOf('{', m.index);
+      const block = taskBlock(open);
+      if (block === null) continue;
+      if (/\benabled\s*=\s*false\b/.test(block)) continue;
+      const scriptM = /\bscript\s*(?:\.set\s*\(\s*)?(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block)
+        || /\bscript\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block);
+      if (!scriptM) continue;
+      const v = scriptM[2] !== undefined ? scriptM[2] : scriptM[1];
+      const p = path.resolve(dir, vars.has(v) ? vars.get(v) : v);
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        out.push({ file: p, reason: 'Gradle build command (NodeTask script)' });
+      }
+    }
+  }
+  const mainClassRes = [
+    /\bmainClass\s*(?:=|\.set\s*\()\s*(['"])([\w$.]+)\1/g,
+    /\bgetMainClass\s*\(\s*\)\s*\.set\s*\(\s*(['"])([\w$.]+)\1/g,
+    /\bmain\s*=\s*(['"])([\w$]+(?:\.[\w$]+)+)\1/g,
+    /(['"])Main-Class\1\s*(?::|to|=)\s*(['"])([\w$.]+)\2/g,
+  ];
+  for (const re of mainClassRes) {
+    let m;
+    while ((m = re.exec(src))) addMainClass(m[m.length - 1], 'build.gradle mainClass');
+  }
+  return out;
+}
+
 function buildPyWorkspacePackages(allFiles, manifestDirs, pyPackageDirs) {
   const index = new Map();
   const initDirs = [...new Set(
@@ -8959,6 +9406,23 @@ function discover(root, opts) {
       // package — both load by path, never by in-repo imports.
       const config = parseAngularJson(readText(f));
       if (config) registerAngularEntries(ngPackageEntries(dir, config, 'ng-package.json', codeFiles));
+    } else if (base === 'pom.xml') {
+      // Maven entries (batch 121): files a pom.xml build executes
+      // (exec/antrun/frontend plugin commands) and its main classes
+      // (jar manifest, spring-boot, exec:java) are entry points —
+      // the build and the JVM load them by path and name, never by
+      // import. See mavenEntries.
+      for (const e of mavenEntries(dir, readText(f), codeFiles)) {
+        if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+      }
+    } else if (base === 'build.gradle' || base === 'build.gradle.kts') {
+      // Gradle entries (batch 121): files an Exec task, exec block,
+      // ant.exec or NodeTask executes, and the build's main classes
+      // (application / JavaExec mainClass, jar Main-Class), are
+      // entry points. See gradleEntries.
+      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot)) {
+        if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+      }
     } else if (base === 'pyproject.toml') {
       const text = readText(f);
       pyManifests.set(dir, { isLibrary: pyprojectHasProjectName(text) });
@@ -10616,4 +11080,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, gradleEntries, resolveJavaMainClass };

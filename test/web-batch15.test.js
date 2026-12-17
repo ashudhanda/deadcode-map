@@ -2142,3 +2142,49 @@ test('batch119 gap (web): Gatsby entries and MDX parsing are CLI-only', () => {
   assert.ok(bySymbol(cli, 'site/plugins/unused-plugin/gatsby-node.js', undefined, 'SAFE') || cli.find((f) => f.file === 'site/plugins/unused-plugin/gatsby-node.js' && f.grade === 'SAFE'),
     'CLI: the unregistered plugin surfaces SAFE (no blanket plugin pattern)');
 });
+
+test('batch121 gap (web): Maven/Gradle build entries are CLI-only', () => {
+  // Batch 121 is CLI-only: the web analyzer reads no pom.xml or
+  // build.gradle, so on fixtures/maven-gradle-entries/ the
+  // build-executed scripts grade file SAFE or REVIEW through
+  // its string net there, while the CLI registers them as
+  // entries from each build file (dispatch is by base name, so
+  // the whole-fixture scan registers them too). Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('maven-gradle-entries');
+  const cli = cliFindings('maven-gradle-entries');
+  assert.equal(web.length, 108, 'web: exactly 108 findings');
+  assert.equal(cli.length, 171, 'CLI: 171 findings');
+  for (const file of [
+    'f-gradle-extra/automation/nodetask.js',
+    'f-gradle-extra/automation/ant.js',
+    'f-gradle-extra/automation/append.js',
+    'f-gradle-extra/automation/setargs.js',
+    'f-gradle-extra/automation/created.js',
+    'f-gradle-extra/automation/toplevel.js',
+    'f-gradle-extra/automation/withtype.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no build-file reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} is a Gradle build entry, no file finding`);
+  }
+  for (const file of [
+    'a-maven/automation/gen-assets.js',
+    'a-maven/automation/seed_db.py',
+    'a-maven/automation/sub/check.js',
+    'b-gradle/automation/legacy.js',
+    'e-maven-extra/automation/profile.js',
+  ]) {
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} is a build entry, no file finding`);
+    assert.ok(web.find((f) => f.file === file && !f.symbol),
+      `web: ${file} still carries a file finding (string net at best)`);
+  }
+  assert.ok(cli.find((f) => f.file === 'e-maven-extra/automation/skipped.js' && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: the <skip>true</skip> execution registers nothing');
+  assert.ok(cli.find((f) => f.file === 'f-gradle-extra/automation/onlyif.js' && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: the onlyIf { false } task registers nothing');
+  assert.ok(bySymbol(cli, 'a-maven/automation/gen-assets.js', 'genAssetsDead', 'REVIEW'),
+    'CLI: the dead export in a live build script still surfaces');
+});
