@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<report name="probe">
+  <package name="com/example">
+    <class name="com/example/Worker" sourcefilename="Worker.java">
+      <method name="&lt;init&gt;" desc="()V" line="4">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="run" desc="()I" line="7">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="liveHelper" desc="()I" line="11">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="executedPrivate" desc="()I" line="15">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="deadPrivate" desc="()I" line="20">
+        <counter type="INSTRUCTION" missed="4" covered="0"/>
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <method name="oneLineExecuted" desc="()I" line="25">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="oneLineDead" desc="()I" line="27">
+        <counter type="INSTRUCTION" missed="4" covered="0"/>
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <method name="process" desc="(I)I" line="29">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="process" desc="(Ljava/lang/String;)I" line="35">
+        <counter type="INSTRUCTION" missed="4" covered="0"/>
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <method name="pick" desc="(I)I" line="38">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="pick" desc="(Ljava/lang/String;)I" line="40">
+        <counter type="INSTRUCTION" missed="4" covered="0"/>
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <counter type="LINE" missed="6" covered="9"/>
+    </class>
+    <class name="com/example/Ctor" sourcefilename="Ctor.java">
+      <method name="&lt;init&gt;" desc="()V" line="4">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="label" desc="()Ljava/lang/String;" line="6">
+        <counter type="INSTRUCTION" missed="4" covered="0"/>
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <counter type="LINE" missed="1" covered="1"/>
+    </class>
+    <class name="com/example/CtorMulti" sourcefilename="CtorMulti.java">
+      <method name="&lt;init&gt;" desc="()V" line="4">
+        <counter type="INSTRUCTION" missed="0" covered="4"/>
+        <counter type="LINE" missed="0" covered="1"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="label" desc="()Ljava/lang/String;" line="9">
+        <counter type="INSTRUCTION" missed="4" covered="0"/>
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <counter type="LINE" missed="1" covered="2"/>
+    </class>
+    <sourcefile name="Worker.java">
+      <line nr="4" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="8" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="12" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="16" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="17" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="21" mi="3" ci="0" mb="0" cb="0"/>
+      <line nr="22" mi="3" ci="0" mb="0" cb="0"/>
+      <line nr="25" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="27" mi="3" ci="0" mb="0" cb="0"/>
+      <line nr="30" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="35" mi="3" ci="0" mb="0" cb="0"/>
+      <line nr="38" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="40" mi="3" ci="0" mb="0" cb="0"/>
+      <line nr="46" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="47" mi="0" ci="3" mb="0" cb="0"/>
+      <counter type="LINE" missed="5" covered="10"/>
+    </sourcefile>
+    <sourcefile name="Ctor.java">
+      <line nr="4" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="7" mi="3" ci="0" mb="0" cb="0"/>
+      <counter type="LINE" missed="1" covered="1"/>
+    </sourcefile>
+    <sourcefile name="CtorMulti.java">
+      <line nr="5" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="6" mi="0" ci="3" mb="0" cb="0"/>
+      <line nr="10" mi="3" ci="0" mb="0" cb="0"/>
+      <counter type="LINE" missed="1" covered="2"/>
+    </sourcefile>
+    <counter type="LINE" missed="8" covered="12"/>
+  </package>
+  <counter type="LINE" missed="8" covered="12"/>
+</report>

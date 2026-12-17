@@ -1389,11 +1389,15 @@ function analyze(root, discovery, opts) {
   // coverage.xml lists every file it measured (filename="dead.py"),
   // so without this exclusion every covered file would look
   // string-referenced and the coverage demotion would never fire.
-  // Same rule as src/coverage.js auto-discovery: coverage*.xml /
-  // lcov*.info (and the exact names coverage.xml / lcov.info).
+  // A JaCoCo report names every method it measured, so the same
+  // exclusion covers jacoco*.xml (batch 120: a root jacoco.xml
+  // demoted genuinely dead Java methods to REVIEW by string
+  // mention). Same rule as src/coverage.js auto-discovery:
+  // coverage*.xml / lcov*.info / jacoco*.xml (and the exact names
+  // coverage.xml / lcov.info / jacoco.xml).
   const isCoverageReport = (f) => {
     const base = path.basename(f);
-    return (base.startsWith('coverage') || base.startsWith('lcov')) && /\.(xml|info)$/.test(base);
+    return (base.startsWith('coverage') || base.startsWith('lcov') || base.startsWith('jacoco')) && /\.(xml|info)$/.test(base);
   };
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper

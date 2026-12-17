@@ -1,10 +1,10 @@
 'use strict';
 
 /**
- * Coverage evidence from Cobertura coverage.xml or lcov.info files,
- * if any exist. Maps file -> { linesCovered, linesTotal, pct,
- * coveredLines:Set<number>, allLines:Set<number>, source,
- * functions:Map<string, { name, line, hits }> }.
+ * Coverage evidence from Cobertura coverage.xml, JaCoCo XML, or
+ * lcov.info files, if any exist. Maps file -> { linesCovered,
+ * linesTotal, pct, coveredLines:Set<number>, allLines:Set<number>,
+ * source, functions:Map<string, { name, line, hits, arity? }> }.
  * `allLines` is every line number a report mentions for the file
  * (covered or not); it exists so several runs can be merged exactly —
  * the merged total is the size of the union of reported lines, not a
@@ -13,17 +13,34 @@
  *
  * `functions` is the report's own per-function record, keyed
  * "<line>:<name>": lcov `FN:<line>,<name>` paired with
- * `FNDA:<hits>,<name>`, and Cobertura `<method name="...">` with the
+ * `FNDA:<hits>,<name>`, Cobertura `<method name="...">` with the
  * hits summed over its own `<line>` elements (lines of a nested
  * definition inside the method belong to the nested method, not
  * this one) and the line taken as the method's `line` attribute
- * when present, else its first reported line. A function record is
- * exact identity where line ranges are approximate: it demotes a
- * one-line definition the body-line check cannot see, and it is
+ * when present, else its first reported line, and JaCoCo
+ * `<method name="..." desc="..." line="...">` with hits 1 when its
+ * METHOD (else INSTRUCTION) counter shows coverage. Java reports
+ * name constructors `<init>`; records store them as `constructor`,
+ * the name the Java parser gives constructor definitions, and carry
+ * the parameter count parsed from the descriptor / signature so
+ * overloads can be told apart. A function record is exact identity
+ * where line ranges are approximate: it demotes a one-line
+ * definition the body-line check cannot see, and it is
  * authoritative when present — a nested definition or decorator
  * sharing the line range can no longer demote the outer definition.
  * Merging takes the max hits per function, like the union of covered
  * lines.
+ *
+ * Report paths are not always repo-relative: Cobertura for Java
+ * writes `filename="com/example/Foo.java"` (relative to the source
+ * root) and JaCoCo names files by package + sourcefile. A path that
+ * does not resolve directly under the scanned root is matched by
+ * path suffix against the files on disk (src/main/java/...), so a
+ * Maven / Gradle layout resolves; when several files share the
+ * suffix the entry registers under each — coverage only ever
+ * demotes, so the extra registrations can add REVIEWs, never a
+ * false SAFE. No suffix match keeps the direct resolution, which
+ * simply never matches a scanned file (fail-open).
  *
  * Merging: `parseCoverage` accepts one file, one directory, or a list
  * of either. Several runs merge by union of covered lines per file
@@ -38,6 +55,90 @@
 const fs = require('fs');
 const path = require('path');
 
+/** Decode the XML entities an attribute value can carry (JaCoCo and Cobertura write `<init>` as `&lt;init&gt;`). */
+function decodeXmlEntities(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(parseInt(n, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&amp;/g, '&');
+}
+
+/**
+ * Parameter count from a JVM method descriptor / signature
+ * (`(ILjava/lang/String;[I)V` -> 3), or null when the text is not a
+ * descriptor. Primitive letters count one each, `L...;` counts one,
+ * `[` prefixes belong to the type after them.
+ */
+function descriptorArity(desc) {
+  if (!desc || desc[0] !== '(') return null;
+  let arity = 0;
+  let i = 1;
+  while (i < desc.length && desc[i] !== ')') {
+    const c = desc[i];
+    if (c === '[') { i += 1; continue; }
+    if (c === 'L') {
+      const semi = desc.indexOf(';', i);
+      if (semi === -1) return null;
+      arity += 1;
+      i = semi + 1;
+      continue;
+    }
+    if ('BCDFIJSZ'.includes(c)) { arity += 1; i += 1; continue; }
+    return null;
+  }
+  return desc[i] === ')' ? arity : null;
+}
+
+/** Function-record name for a report method name: Java constructors arrive as `<init>`, the parser calls them `constructor`. */
+function coverageMethodName(rawName) {
+  const name = decodeXmlEntities(rawName);
+  return name === '<init>' ? 'constructor' : name;
+}
+
+const RESOLVE_SKIP_DIRS = new Set([
+  'node_modules', '.git', '.hg', '.svn', 'dist', 'build', 'out', '.next',
+  '.nuxt', '.svelte-kit', '.output', '.astro', '.parcel-cache',
+  'coverage', '.coverage', '__pycache__', '.venv', 'venv', '.tox',
+  '.pytest_cache', '.mypy_cache', '.turbo', 'vendor', 'target',
+]);
+
+/**
+ * Resolve a report path (posix-style, possibly source-root-relative)
+ * to the scanned file(s) it names. Direct resolution wins when the
+ * file exists; otherwise the tree is walked once (cached in `cache`)
+ * for files whose path ends with `/` + the report path — the Maven
+ * `src/main/java/com/example/Foo.java` shape. Several matches
+ * register the entry under each (demotion-only, so safe); no match
+ * falls back to the direct path, which never matches a scanned
+ * file. Returns an array of absolute paths, never empty.
+ */
+function resolveCoverageFiles(root, relPosix, cache) {
+  const direct = path.resolve(root, relPosix);
+  if (fs.existsSync(direct)) return [direct];
+  if (!cache.files) {
+    cache.files = [];
+    const walk = (dir) => {
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+      for (const e of entries) {
+        if (e.isDirectory()) {
+          if (!RESOLVE_SKIP_DIRS.has(e.name)) walk(path.join(dir, e.name));
+        } else if (e.isFile()) {
+          cache.files.push(path.join(dir, e.name));
+        }
+      }
+    };
+    walk(root);
+  }
+  const suffix = `/${relPosix}`;
+  const matches = cache.files.filter((f) => f.split(path.sep).join('/').endsWith(suffix));
+  return matches.length ? matches : [direct];
+}
+
 function parseCoverageXml(root, explicitPath) {
   const candidates = explicitPath ? [path.resolve(root, explicitPath)] : [
     path.join(root, 'coverage.xml'),
@@ -49,9 +150,21 @@ function parseCoverageXml(root, explicitPath) {
   let xml;
   try { xml = fs.readFileSync(xmlPath, 'utf8'); } catch (_) { return null; }
 
+  // JaCoCo XML is a different schema (`<report>` / `<package>` /
+  // `<sourcefile>`, no Cobertura `<class filename=...>`): hand it to
+  // its own parser. Sniffed by shape, not by file name, so an
+  // explicit `--coverage report.xml` works either way. The filename
+  // test requires a whitespace before the attribute name — JaCoCo's
+  // `sourcefilename=` contains `filename=` and must not match.
+  if (/<report[\s>]/.test(xml) && !/<class\b[^>]*\sfilename="/.test(xml)) {
+    return parseJacocoXml(root, xmlPath, xml);
+  }
+
+  const resolveCache = {};
   const byFile = new Map();
   // <class name="..." filename="src/foo.js" line-rate="0.5" ...> ... <line number="12" hits="0"/>
-  const classRe = /<class\b[^>]*filename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/g;
+  // (\s before filename so a JaCoCo sourcefilename= never matches here)
+  const classRe = /<class\b[^>]*\sfilename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/g;
   let m;
   while ((m = classRe.exec(xml)) !== null) {
     const filename = m[1];
@@ -75,7 +188,9 @@ function parseCoverageXml(root, explicitPath) {
     while ((mm = methodRe.exec(body)) !== null) {
       const nameMatch = /name="([^"]+)"/.exec(mm[1]);
       if (!nameMatch) continue;
-      const name = nameMatch[1];
+      const name = coverageMethodName(nameMatch[1]);
+      const sigMatch = /signature="([^"]+)"/.exec(mm[1]);
+      const arity = sigMatch ? descriptorArity(decodeXmlEntities(sigMatch[1])) : null;
       const methodBody = mm[2];
       const lineAttr = /line="(\d+)"/.exec(mm[1]);
       const lines = new Map();
@@ -88,6 +203,7 @@ function parseCoverageXml(root, explicitPath) {
       const sorted = [...lines.keys()].sort((a, b) => a - b);
       parsedMethods.push({
         name,
+        arity,
         line: lineAttr ? parseInt(lineAttr[1], 10) : sorted[0],
         lastLine: sorted[sorted.length - 1],
         lines,
@@ -108,7 +224,9 @@ function parseCoverageXml(root, explicitPath) {
       }
       let hits = 0;
       for (const [ln, h] of m.lines) if (!nestedLines.has(ln)) hits += h;
-      functions.set(`${m.line}:${m.name}`, { name: m.name, line: m.line, hits });
+      const rec = { name: m.name, line: m.line, hits };
+      if (m.arity !== null) rec.arity = m.arity;
+      functions.set(`${m.line}:${m.name}`, rec);
     }
     const covered = new Set();
     const allLines = new Set();
@@ -138,14 +256,151 @@ function parseCoverageXml(root, explicitPath) {
       }
     }
     if (total > 0) {
-      byFile.set(path.resolve(root, filename), {
+      const entry = {
         linesTotal: total, linesCovered: hit,
         pct: Math.round((hit / total) * 100), coveredLines: covered,
         allLines, source: 'cobertura', functions,
-      });
+      };
+      // Cobertura for Java writes source-root-relative filenames
+      // (com/example/Foo.java); resolve them onto the scanned tree.
+      for (const file of resolveCoverageFiles(root, filename, resolveCache)) {
+        byFile.set(file, entry);
+      }
     }
   }
   return byFile.size ? byFile : null;
+}
+
+/**
+ * JaCoCo XML (Maven `target/site/jacoco/jacoco.xml`, Gradle
+ * `build/reports/jacoco/test/jacocoTestReport.xml`):
+ *   <report><package name="com/example">
+ *     <class name="com/example/Worker" sourcefilename="Worker.java">
+ *       <method name="run" desc="()I" line="8">
+ *         <counter type="METHOD" missed="0" covered="1"/> ...
+ *       </method> ...
+ *     </class>
+ *     <sourcefile name="Worker.java">
+ *       <line nr="8" mi="0" ci="3" mb="0" cb="0"/> ...
+ *     </sourcefile>
+ *   </package></report>
+ * Line data lives on <sourcefile>: `ci` covered instructions > 0
+ * means the line executed (a partially covered line has ci > 0 and
+ * mi > 0 — executed either way). Method identity lives on <class>:
+ * the METHOD counter is the executed-at-least-once signal (hits 1),
+ * falling back to the INSTRUCTION counter; `line` is the first
+ * bytecode line, inside the definition's range but not always its
+ * first line. Inner classes (`com/example/Outer$Inner`) share the
+ * outer sourcefile, so their methods merge into its entry.
+ * `<clinit>` (the static initializer) names no definition and is
+ * skipped. A class compiled without debug info has no `line` on its
+ * methods and no <sourcefile> lines — its methods carry no usable
+ * identity and are skipped, the fail-open direction.
+ */
+function parseJacocoXml(root, explicitPath, xmlText) {
+  const candidates = explicitPath ? [path.resolve(root, explicitPath)] : [
+    path.join(root, 'jacoco.xml'),
+    path.join(root, 'target', 'site', 'jacoco', 'jacoco.xml'),
+    path.join(root, 'build', 'reports', 'jacoco', 'test', 'jacocoTestReport.xml'),
+  ];
+  let xmlPath = null;
+  for (const c of candidates) if (fs.existsSync(c)) { xmlPath = c; break; }
+  if (!xmlPath) return null;
+  let xml = xmlText;
+  if (xml === undefined) {
+    try { xml = fs.readFileSync(xmlPath, 'utf8'); } catch (_) { return null; }
+  }
+
+  const resolveCache = {};
+  const byFile = new Map();
+  const entryFor = (rel) => {
+    let entry = byFile.get(rel);
+    if (!entry) {
+      entry = {
+        linesTotal: 0, linesCovered: 0, pct: 0,
+        coveredLines: new Set(), allLines: new Set(),
+        source: 'jacoco', functions: new Map(),
+      };
+      byFile.set(rel, entry);
+    }
+    return entry;
+  };
+
+  const packageRe = /<package\b[^>]*name="([^"]*)"[^>]*>([\s\S]*?)<\/package>/g;
+  let pm;
+  while ((pm = packageRe.exec(xml)) !== null) {
+    const pkg = decodeXmlEntities(pm[1]);
+    const body = pm[2];
+    const relFor = (sourceName) => (pkg ? `${pkg}/${sourceName}` : sourceName);
+
+    const sourceRe = /<sourcefile\b[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/sourcefile>/g;
+    let sm;
+    while ((sm = sourceRe.exec(body)) !== null) {
+      const entry = entryFor(relFor(decodeXmlEntities(sm[1])));
+      const lineRe = /<line\b[^>]*nr="(\d+)"[^>]*\/?>/g;
+      let lm;
+      while ((lm = lineRe.exec(sm[2])) !== null) {
+        const tag = lm[0];
+        const nr = parseInt(lm[1], 10);
+        const ciMatch = /ci="(\d+)"/.exec(tag);
+        const ci = ciMatch ? parseInt(ciMatch[1], 10) : 0;
+        entry.allLines.add(nr);
+        if (ci > 0) entry.coveredLines.add(nr);
+      }
+    }
+
+    const classRe = /<class\b([^>]*)>([\s\S]*?)<\/class>/g;
+    let cm;
+    while ((cm = classRe.exec(body)) !== null) {
+      const attrs = cm[1];
+      const classNameMatch = /name="([^"]+)"/.exec(attrs);
+      const sourceMatch = /sourcefilename="([^"]+)"/.exec(attrs);
+      let sourceName = sourceMatch ? decodeXmlEntities(sourceMatch[1]) : null;
+      if (!sourceName && classNameMatch) {
+        // Derive from the class name: com/example/Outer$Inner -> Outer.java
+        const simple = decodeXmlEntities(classNameMatch[1]).split('/').pop().split('$')[0];
+        if (simple) sourceName = `${simple}.java`;
+      }
+      if (!sourceName) continue;
+      const entry = entryFor(relFor(sourceName));
+      const methodRe = /<method\b([^>]*)>([\s\S]*?)<\/method>/g;
+      let mm;
+      while ((mm = methodRe.exec(cm[2])) !== null) {
+        const nameMatch = /name="([^"]+)"/.exec(mm[1]);
+        const lineMatch = /line="(\d+)"/.exec(mm[1]);
+        if (!nameMatch || !lineMatch) continue;
+        const rawName = decodeXmlEntities(nameMatch[1]);
+        if (rawName === '<clinit>') continue;
+        const name = coverageMethodName(nameMatch[1]);
+        const descMatch = /desc="([^"]+)"/.exec(mm[1]);
+        const arity = descMatch ? descriptorArity(decodeXmlEntities(descMatch[1])) : null;
+        const line = parseInt(lineMatch[1], 10);
+        let hits = 0;
+        const methodCounter = /<counter\b[^>]*type="METHOD"[^>]*covered="(\d+)"/.exec(mm[2]);
+        const insnCounter = /<counter\b[^>]*type="INSTRUCTION"[^>]*covered="(\d+)"/.exec(mm[2]);
+        if (methodCounter) hits = parseInt(methodCounter[1], 10) > 0 ? 1 : 0;
+        else if (insnCounter) hits = parseInt(insnCounter[1], 10) > 0 ? 1 : 0;
+        const key = `${line}:${name}`;
+        const prev = entry.functions.get(key);
+        const rec = { name, line, hits: prev ? Math.max(prev.hits, hits) : hits };
+        if (arity !== null) rec.arity = arity;
+        else if (prev && prev.arity !== undefined) rec.arity = prev.arity;
+        entry.functions.set(key, rec);
+      }
+    }
+  }
+
+  const resolved = new Map();
+  for (const [rel, entry] of byFile) {
+    entry.linesTotal = entry.allLines.size;
+    entry.linesCovered = entry.coveredLines.size;
+    entry.pct = entry.linesTotal > 0 ? Math.round((entry.linesCovered / entry.linesTotal) * 100) : 0;
+    if (entry.linesTotal === 0 && entry.functions.size === 0) continue;
+    for (const file of resolveCoverageFiles(root, rel, resolveCache)) {
+      resolved.set(file, entry);
+    }
+  }
+  return resolved.size ? resolved : null;
 }
 
 /**
@@ -176,6 +431,7 @@ function parseLcov(root, explicitPath) {
   let content;
   try { content = fs.readFileSync(lcovPath, 'utf8'); } catch (_) { return null; }
 
+  const resolveCache = {};
   const byFile = new Map();
   let current = null; // { file, covered:Set, allLines:Set, total, hit, fns:[{name,line}], fnda:[{name,hits}] }
   const flush = () => {
@@ -195,12 +451,17 @@ function parseLcov(root, explicitPath) {
         const fn = queue.shift();
         functions.set(`${fn.line}:${fn.name}`, { name: fn.name, line: fn.line, hits: fnda.hits });
       }
-      byFile.set(current.file, {
+      const entry = {
         linesTotal: current.total, linesCovered: current.hit,
         pct: Math.round((current.hit / current.total) * 100),
         coveredLines: current.covered, allLines: current.allLines, source: 'lcov',
         functions,
-      });
+      };
+      // A relative SF path that does not resolve directly may be
+      // source-root-relative; match it by suffix like the XML
+      // parsers. Absolute paths and direct hits are unchanged.
+      const files = current.rel ? resolveCoverageFiles(root, current.rel, resolveCache) : [current.file];
+      for (const file of files) byFile.set(file, entry);
     }
     current = null;
   };
@@ -209,7 +470,7 @@ function parseLcov(root, explicitPath) {
       flush();
       const raw = line.slice(3).trim();
       const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
-      current = { file: abs, covered: new Set(), allLines: new Set(), total: 0, hit: 0, fns: [], fnda: [] };
+      current = { file: abs, rel: path.isAbsolute(raw) ? null : raw.split(path.sep).join('/'), covered: new Set(), allLines: new Set(), total: 0, hit: 0, fns: [], fnda: [] };
     } else if (line.startsWith('FN:') && current) {
       const rest = line.slice(3);
       const comma = rest.indexOf(',');
@@ -275,7 +536,7 @@ function mergeCoverage(maps) {
         functions = new Map(prev.functions || []);
         for (const [key, rec] of entry.functions) {
           const old = functions.get(key);
-          functions.set(key, old ? { name: rec.name, line: rec.line, hits: Math.max(old.hits, rec.hits) } : { ...rec });
+          functions.set(key, old ? { ...old, hits: Math.max(old.hits, rec.hits) } : { ...rec });
         }
       }
       let total;
@@ -322,9 +583,10 @@ function parseSingleCoverageFile(root, absPath) {
 
 /**
  * Coverage report files inside a directory, recursively: files named
- * coverage.xml / lcov.info, or any *.xml / *.info file whose name
- * starts with `coverage` or `lcov` (coverage-run1.xml, lcov-e2e.info).
- * Other files are ignored, so a directory of mixed run outputs merges
+ * coverage.xml / lcov.info / jacoco.xml, or any *.xml / *.info file
+ * whose name starts with `coverage`, `lcov`, or `jacoco`
+ * (coverage-run1.xml, lcov-e2e.info, jacocoTestReport.xml). Other
+ * files are ignored, so a directory of mixed run outputs merges
  * only its reports. Sorted by path for a deterministic merge order.
  */
 function collectCoverageFiles(dir) {
@@ -337,9 +599,9 @@ function collectCoverageFiles(dir) {
       if (e.isDirectory()) { walk(full); continue; }
       if (!e.isFile()) continue;
       const base = e.name.toLowerCase();
-      if (base === 'coverage.xml' || base === 'lcov.info'
+      if (base === 'coverage.xml' || base === 'lcov.info' || base === 'jacoco.xml'
         || ((base.endsWith('.xml') || base.endsWith('.info'))
-          && (base.startsWith('coverage') || base.startsWith('lcov')))) {
+          && (base.startsWith('coverage') || base.startsWith('lcov') || base.startsWith('jacoco')))) {
         out.push(full);
       }
     }
@@ -371,21 +633,24 @@ function parseCoverageInput(root, input) {
 }
 
 /**
- * Coverage evidence for a scan: Cobertura XML or lcov, auto-discovered
- * or explicit. Returns the same file map as parseCoverageXml, with a
- * `source` field ('cobertura' | 'lcov' | 'merged') on each entry, or
- * null when no coverage file exists or none parses.
+ * Coverage evidence for a scan: Cobertura XML, JaCoCo XML, or lcov,
+ * auto-discovered or explicit. Returns the same file map as
+ * parseCoverageXml, with a `source` field ('cobertura' | 'jacoco' |
+ * 'lcov' | 'merged') on each entry, or null when no coverage file
+ * exists or none parses.
  *
  * `explicitPath` is one file path, one directory path, or a list of
  * either. A single file behaves exactly as before; a directory or a
  * list merges its reports by union of covered lines per file (see
  * mergeCoverage). With no explicit path, auto-discovery merges every
- * report it finds among the four standard locations (coverage.xml,
- * coverage/coverage.xml, lcov.info, coverage/lcov.info) — a repo
- * whose unit tests write coverage.xml and whose e2e tests write
- * lcov.info gets the union of both runs, not just the first file
- * found. A lone auto-discovered report keeps its own source; two or
- * more merge, exactly like an explicit list.
+ * report it finds among the standard locations (coverage.xml,
+ * coverage/coverage.xml, lcov.info, coverage/lcov.info, jacoco.xml,
+ * the Maven target/site/jacoco/jacoco.xml, and the Gradle
+ * build/reports/jacoco/test/jacocoTestReport.xml) — a repo whose
+ * unit tests write coverage.xml and whose e2e tests write lcov.info
+ * gets the union of both runs, not just the first file found. A
+ * lone auto-discovered report keeps its own source; two or more
+ * merge, exactly like an explicit list.
  */
 function parseCoverage(root, explicitPath) {
   if (explicitPath) {
@@ -403,6 +668,9 @@ function parseCoverage(root, explicitPath) {
     path.join(root, 'coverage', 'coverage.xml'),
     path.join(root, 'lcov.info'),
     path.join(root, 'coverage', 'lcov.info'),
+    path.join(root, 'jacoco.xml'),
+    path.join(root, 'target', 'site', 'jacoco', 'jacoco.xml'),
+    path.join(root, 'build', 'reports', 'jacoco', 'test', 'jacocoTestReport.xml'),
   ].filter((f) => fs.existsSync(f));
   const maps = autoFiles.map((f) => parseSingleCoverageFile(root, f)).filter(Boolean);
   if (maps.length === 0) return null;
@@ -449,31 +717,41 @@ function coverageForSymbolBody(coverage, file, startLine, endLine) {
 
 /**
  * Exact function-hit identity for one definition: the coverage
- * report's own per-function record (lcov `FN:` / `FNDA:` or
- * Cobertura `<method>`), matched by (name, definition line). When
- * the line does not match exactly, a record is still accepted when
- * it is the only record with that name in the file and its line
- * falls inside the definition's range (or just above it, where a
- * decorator sits) — some producers number the first body line
- * instead of the definition line. Returns { hits, line, source } or
- * null when the file has no coverage data or no record names this
- * function, so callers fall back to the body-line check.
+ * report's own per-function record (lcov `FN:` / `FNDA:`, Cobertura
+ * `<method>`, or JaCoCo `<method>`), matched by (name, definition
+ * line). When the line does not match exactly, a record is still
+ * accepted when its line falls inside the definition's range (or
+ * just above it, where a decorator sits) — some producers number
+ * the first body line instead of the definition line, and JaCoCo
+ * numbers the first bytecode line, which for a wrapped signature is
+ * a body line. Same-name records (Java overloads) are told apart
+ * by that range — overload ranges are disjoint — and, when the
+ * definition's arity and the records' descriptor arities are both
+ * known, by arity. Several records left in range after that is
+ * ambiguous identity, never a guess: null, and callers fall back
+ * to the body-line check. Returns { hits, line, source } or null
+ * when the file has no coverage data or no record names this
+ * function.
  */
-function coverageForFunction(coverage, file, name, startLine, endLine) {
+function coverageForFunction(coverage, file, name, startLine, endLine, arity) {
   if (!coverage) return null;
   const entry = coverage.get(path.resolve(file));
   if (!entry || !entry.functions) return null;
   const exact = entry.functions.get(`${startLine}:${name}`);
-  if (exact) return { hits: exact.hits, line: exact.line, source: entry.source || null };
-  let only = null;
-  let count = 0;
+  if (exact && (arity === undefined || arity === null || exact.arity === undefined || exact.arity === arity)) {
+    return { hits: exact.hits, line: exact.line, source: entry.source || null };
+  }
+  let candidates = [];
   for (const rec of entry.functions.values()) {
     if (rec.name !== name) continue;
-    count += 1;
-    only = rec;
+    if (rec.line >= startLine - 2 && rec.line <= endLine) candidates.push(rec);
   }
-  if (count === 1 && only.line >= startLine - 2 && only.line <= endLine) {
-    return { hits: only.hits, line: only.line, source: entry.source || null };
+  if (arity !== undefined && arity !== null) {
+    const byArity = candidates.filter((rec) => rec.arity === arity);
+    if (byArity.length > 0) candidates = byArity;
+  }
+  if (candidates.length === 1) {
+    return { hits: candidates[0].hits, line: candidates[0].line, source: entry.source || null };
   }
   return null;
 }
@@ -503,11 +781,11 @@ function coverageForFunction(coverage, file, name, startLine, endLine) {
  * coverage, the file is not in the report, or the report carries no
  * usable signal for this definition.
  */
-function coverageCorroboratesDead(coverage, file, name, startLine, endLine) {
+function coverageCorroboratesDead(coverage, file, name, startLine, endLine, arity) {
   if (!coverage) return false;
   const entry = coverage.get(path.resolve(file));
   if (!entry) return false;
-  const fnCov = coverageForFunction(coverage, file, name, startLine, endLine);
+  const fnCov = coverageForFunction(coverage, file, name, startLine, endLine, arity);
   if (fnCov) return fnCov.hits === 0;
   if (!entry.allLines) return false;
   let reported = 0;
@@ -519,4 +797,4 @@ function coverageCorroboratesDead(coverage, file, name, startLine, endLine) {
   return reported > 0;
 }
 
-module.exports = { parseCoverageXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead };
+module.exports = { parseCoverageXml, parseJacocoXml, parseLcov, parseCoverage, mergeCoverage, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead };

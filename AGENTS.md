@@ -17,7 +17,7 @@ and carries its evidence (importers, callers, string mentions, git age, coverage
   single-file-component parsers over them.
 - `src/graph.js` — import resolution + reachability from entry points.
 - `src/confidence.js` — SAFE / REVIEW / KEEP grading with evidence.
-- `src/git.js`, `src/coverage.js` — git age/churn and Cobertura coverage evidence.
+- `src/git.js`, `src/coverage.js` — git age/churn and coverage evidence (Cobertura / JaCoCo XML, lcov).
 - `src/map.js` — single-file offline HTML map.
 - `src/fix.js` — SAFE-only deletion, one file at a time.
 - `src/prove.js` — isolated git worktree + test run.
@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2541 findings,
-66 SAFE / 2015 REVIEW / 460 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2565 findings,
+66 SAFE / 2037 REVIEW / 462 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -859,6 +859,30 @@ FORMAT_VERSION 18): imports edge and credit their targets, a
 `.mdx` file never gets a file finding. The web analyzer reads
 no Gatsby config and parses no MDX (pinned in
 test/web-batch15.test.js, not ported).
+Batch 120: the java-jacoco fixture (`fixtures/java-jacoco/`, a
+Maven-shaped project whose tests execute private members only
+through computed-name reflection, with the JaCoCo report at
+`target/site/jacoco/jacoco.xml`) reports 23 findings standalone
+with `--java-safe`, 6 SAFE / 15 REVIEW / 2 KEEP. In the
+whole-repo scan it contributes 24 findings (22 REVIEW / 2 KEEP;
+2541 -> 2565): the standalone SAFEs read REVIEW through the
+test file's string mentions and the Java SAFE gate, plus one
+extra REVIEW (a `cls` local read as `.cls` in another fixture).
+The sharp proofs are the executed members demoting on coverage
+alone (`executedPrivate`, `oneLineExecuted`, `process(int)`,
+`pick(int)`, both reflectively-constructed private constructors
+— the one-line one only through its `<init>` record — and
+`initField` through its covered initializer lines), the dead
+overloads corroborating SAFE, and `bareField` staying SAFE
+uncorroborated (JaCoCo emits no line for a bare field
+declaration — the recorded limit). JaCoCo XML parses in
+src/coverage.js (`parseJacocoXml`, sniffed by schema);
+report paths resolve by suffix onto `src/main/java/...`
+(Cobertura for Java writes source-root-relative filenames);
+function records match by line range + descriptor arity;
+`jacoco*.xml` is excluded from the string-reference index and
+auto-discovered at the Maven/Gradle locations. The web
+analyzer has no coverage input (pinned, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -88,7 +88,7 @@ Options:
   --no-cache                       Force a full scan: ignore the cache and write nothing
   --cache-stats                    Enable the cache and print hit/miss stats after the scan
   --timing                         Print per-phase scan timings to stderr (prepare/parse/graph/git/coverage/grade/cache/total)
-  --coverage <file>                Use this Cobertura XML or lcov file/dir as a confidence signal
+  --coverage <file>                Use this Cobertura/JaCoCo XML or lcov file/dir as a confidence signal
   --no-coverage                    Ignore any coverage file in the scanned repo
   --no-color                       Disable coloured output
   --version                        Print the version

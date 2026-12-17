@@ -39,7 +39,7 @@ const { isJavaSerializationCallback } = require('./rules/java-policy');
  */
 function coverageDemotionReason(coverage, file, def) {
   if (!coverage) return null;
-  const fnCov = coverageForFunction(coverage, file, def.name, def.startLine, def.endLine);
+  const fnCov = coverageForFunction(coverage, file, def.name, def.startLine, def.endLine, def.arity);
   if (fnCov) {
     return fnCov.hits > 0
       ? `0 static callers, but coverage records show this function was executed (${fnCov.hits} hit${fnCov.hits === 1 ? '' : 's'}) — something executes it, likely dynamically or via a framework`
@@ -2091,7 +2091,7 @@ function gradeFindings(ctx) {
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
           // REVIEW finding carries no corroboration.
-          add(withCascade(withCorroboration(fieldFinding, fieldFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine), CORROBORATED_SYMBOL_SUFFIX)));
+          add(withCascade(withCorroboration(fieldFinding, fieldFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity), CORROBORATED_SYMBOL_SUFFIX)));
           continue;
         }
         // Private method / constructor: arity-aware liveness.
@@ -2156,7 +2156,7 @@ function gradeFindings(ctx) {
         // 0%-coverage corroboration, SAFE only (see the field site
         // above): a one-line method is corroborable through its
         // function record, a multi-line one through its body lines.
-        add(withCascade(withCorroboration(methodFinding, methodFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine), CORROBORATED_SYMBOL_SUFFIX)));
+        add(withCascade(withCorroboration(methodFinding, methodFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity), CORROBORATED_SYMBOL_SUFFIX)));
         continue;
       }
       if (stringElsewhere.length > 0) {
@@ -2308,7 +2308,7 @@ function gradeFindings(ctx) {
         // never ran in the covered runs now carries that second
         // observation as evidence — the grade stays SAFE.
         const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : 'unexported, 0 callers, 0 references, 0 string mentions' };
-        add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine), CORROBORATED_SYMBOL_SUFFIX)));
+        add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity), CORROBORATED_SYMBOL_SUFFIX)));
       }
     }
 
