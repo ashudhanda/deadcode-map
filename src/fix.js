@@ -16,6 +16,7 @@ const path = require('path');
 const { hasSyntaxErrors: hasJsSyntaxErrors } = require('./parse-js');
 const { hasSyntaxErrors: hasPySyntaxErrors } = require('./parse-py');
 const { hasSyntaxErrors: hasJavaSyntaxErrors } = require('./parse-java');
+const { hasSyntaxErrors: hasKotlinSyntaxErrors } = require('./parse-kotlin');
 
 const ID_CHAR = 'A-Za-z0-9_$';
 
@@ -66,6 +67,7 @@ function resultParses(abs, origSrc, newSrc) {
   else if (ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.jsx') check = (s) => !hasJsSyntaxErrors(s, '.js');
   else if (ext === '.py') check = (s) => !hasPySyntaxErrors(s);
   else if (ext === '.java') check = (s) => !hasJavaSyntaxErrors(s);
+  else if (ext === '.kt' || ext === '.kts') check = (s) => !hasKotlinSyntaxErrors(s);
   else return true;
   if (!check(origSrc)) return true;
   return check(newSrc);
@@ -733,7 +735,10 @@ function applyFix(root, graph, findings, opts) {
         }
       }
 
-      if (def.isParameter || def.multiDeclarator || def.chainAssignment) {
+      // A Kotlin primary-constructor property (`class Foo(private val
+      // x: Int)`) sits in a parameter list: deleting it must take a
+      // neighbouring comma with it, exactly like a parameter.
+      if (def.isParameter || def.multiDeclarator || def.chainAssignment || def.inParameterList) {
         if (def.chainAssignment) {
           // Chained assignment (`a = b = f()`): when every target in
           // the chain is slated, delete the whole statement; otherwise
@@ -774,7 +779,11 @@ function applyFix(root, graph, findings, opts) {
       } else {
         let start = def.range.startIndex;
         const end = expandToLineEnd(src, def.range.endIndex);
-        if (info.language === 'java' && (def.kind === 'method' || (def.kind === 'variable' && !def.local))) {
+        if ((info.language === 'java' || info.language === 'kotlin') && (def.kind === 'method' || (def.kind === 'variable' && !def.local))) {
+          // A Javadoc / KDoc block directly above the declaration
+          // documents it: deleting the declaration takes its doc
+          // comment with it, or the orphaned doc attaches to the
+          // next declaration.
           const js = javadocStart(def.startLine);
           if (js !== null) start = js;
         }

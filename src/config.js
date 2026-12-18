@@ -14,6 +14,7 @@
  *   "includeFixtures": false,
  *   "noGitignore": false,
  *   "javaSafe": false,
+ *   "kotlinSafe": false,
  *   "minConfidence": "review",
  *   "failOn": "safe",
  *   "testCommand": "npm test"

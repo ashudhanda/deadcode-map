@@ -107,6 +107,7 @@ function createScanCache() {
       root,
       includeFixtures: Boolean(opts && opts.includeFixtures),
       javaSafe: Boolean(opts && opts.javaSafe),
+      kotlinSafe: Boolean(opts && opts.kotlinSafe),
       configPath: (opts && opts.configPath) || null,
     });
   }
@@ -178,6 +179,7 @@ function createServer() {
     path: z.string().describe('Absolute path to the repo directory to scan. Relative paths resolve against the server working directory, which is usually not your project directory — prefer an absolute path so the server scans the repo you mean.'),
     includeFixtures: z.boolean().optional().default(false).describe('Also scan fixture/test-data directories (fixtures/, __fixtures__/); excluded by default'),
     javaSafe: z.boolean().optional().default(false).describe('Opt in to SAFE grades for Java findings'),
+    kotlinSafe: z.boolean().optional().default(false).describe('Opt in to SAFE grades for Kotlin findings'),
     configPath: z.string().optional().describe('Optional path to deadcode-map.config.json'),
   };
 
@@ -196,6 +198,7 @@ function createServer() {
       const { findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
         configPath: args.configPath,
       }, args.refresh);
       const visible = findings.filter(gradeFilter(args.minGrade));
@@ -240,6 +243,7 @@ function createServer() {
       const { findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
         configPath: args.configPath,
       }, false);
       const found = findings.find((f) => f.id === args.findingId);
@@ -265,6 +269,7 @@ function createServer() {
       const { discovery, graph, findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
         configPath: args.configPath,
       }, true);
       let targets = findings.filter((f) => f.grade === 'SAFE');
@@ -277,6 +282,7 @@ function createServer() {
         testCommand: testCmd,
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
       });
       return textResult(JSON.stringify({ root, testCommand: testCmd, ...result }, null, 2));
     } catch (e) {
@@ -309,6 +315,7 @@ function createServer() {
       const { graph, findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
         configPath: args.configPath,
       }, true);
       let targets = findings.filter((f) => f.grade === 'SAFE');
@@ -356,6 +363,7 @@ function createServer() {
       const { graph, findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
         configPath: args.configPath,
       }, false);
       const data = buildMapData(root, graph, findings);
@@ -382,6 +390,7 @@ function createServer() {
       const { discovery, findings } = await scanCache.getOrScan(root, {
         includeFixtures: args.includeFixtures,
         javaSafe: args.javaSafe,
+        kotlinSafe: args.kotlinSafe,
         configPath: args.configPath,
       }, false);
       const baseline = loadBaseline(root);

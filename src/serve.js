@@ -81,6 +81,7 @@ async function startServe(root, opts) {
   const scanOpts = {
     includeFixtures: Boolean(options.includeFixtures),
     javaSafe: Boolean(options.javaSafe),
+    kotlinSafe: Boolean(options.kotlinSafe),
   };
   // The git check runs once at startup: the server holds one project
   // root for its lifetime, and a repo does not gain git history

@@ -31,7 +31,7 @@ const SKIP_FILES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'])
 // parsed with the TypeScript grammar like .ts. Before this they were
 // invisible — a live module imported only from a .mts file false-SAFEd
 // and a dead .mts file produced no finding at all.
-const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.svelte', '.gjs', '.gts', '.vue', '.mdx']);
+const CODE_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.py', '.pyi', '.java', '.kt', '.kts', '.svelte', '.gjs', '.gts', '.vue', '.mdx']);
 const ALL_EXTS = new Set([...CODE_EXTS, '.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.html', '.css', '.xml', '.properties']);
 
 /** Normalize OS-specific path separators to POSIX forward slashes. */
@@ -40,6 +40,13 @@ function toPosix(p) {
 }
 
 function isCodeFile(p) {
+  // Gradle Kotlin-DSL build scripts (build.gradle.kts,
+  // settings.gradle.kts, precompiled script plugins) are build
+  // configuration, read as config text by the Gradle entry readers —
+  // never parsed as Kotlin code, so no findings are reported inside
+  // them (batch 126). Standalone Kotlin scripts (*.main.kts, plain
+  // *.kts) are code.
+  if (/\.gradle\.kts$/i.test(p)) return false;
   return CODE_EXTS.has(path.extname(p).toLowerCase());
 }
 
@@ -561,7 +568,7 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) 
             token = token.slice(eq + 1).replace(/^[({]+/, '').replace(/[)}`,:]+$/, '');
           }
           if (!token) continue;
-          if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java)$/.test(token)) {
+          if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts)$/.test(token)) {
             const p = resolveToken(cwd, token);
             if (p && fs.existsSync(p) && fs.statSync(p).isFile()) out.add(p);
           } else if (token.includes('/') && !token.includes('$') && !path.extname(token)) {
@@ -8739,12 +8746,44 @@ function angularWorkspaceRootFor(dir, absRoot) {
 // (Outer$Inner) resolves to the outer file. Several matches prefer
 // the src/main one; a tie registers every match — entry
 // registration is the safe direction.
+//
+// Kotlin (batch 126): a top-level `fun main` compiles to the file
+// facade class `<File>Kt`, so a mainClass of `com.example.MainKt`
+// names `com/example/Main.kt`; `@file:JvmName("App")` renames the
+// facade, so the .kt files under the build directory are also
+// scanned for a matching JvmName in the same package. A main class
+// that is a Kotlin object or companion (`object App` with a
+// @JvmStatic main) needs no mapping here: the graph registers the
+// file as an entry from the parse itself.
 function resolveJavaMainClass(dir, fqcn, codeFiles) {
   const name = String(fqcn || '').trim().split('$')[0];
   if (!/^[\w]+(\.[\w]+)*$/.test(name)) return [];
-  const rel = `${name.replace(/\./g, '/')}.java`;
   const prefix = `${dir}${path.sep}`;
-  const matches = (codeFiles || []).filter((f) => f.startsWith(prefix) && toPosix(f).endsWith(`/${rel}`));
+  const under = (codeFiles || []).filter((f) => f.startsWith(prefix));
+  const rel = `${name.replace(/\./g, '/')}.java`;
+  const matches = under.filter((f) => toPosix(f).endsWith(`/${rel}`));
+  const simple = name.split('.').pop();
+  const pkg = name.slice(0, name.length - simple.length).replace(/\.$/, '');
+  if (simple.endsWith('Kt') && simple.length > 2) {
+    const ktRel = `${name.replace(/\./g, '/').slice(0, -2)}.kt`;
+    for (const f of under) {
+      if (toPosix(f).endsWith(`/${ktRel}`) && !matches.includes(f)) matches.push(f);
+    }
+  }
+  for (const f of under) {
+    if (!f.toLowerCase().endsWith('.kt') || matches.includes(f)) continue;
+    let text;
+    try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+    const pm = text.match(/^\s*package\s+([\w.]+)/m);
+    if ((pm ? pm[1] : '') !== pkg) continue;
+    const jm = text.match(/@file\s*:\s*JvmName\s*\(\s*"([^"]+)"\s*\)/);
+    if (jm && jm[1] === simple) { matches.push(f); continue; }
+    // A Kotlin class/object mainClass (companion @JvmStatic main,
+    // object main): the file declaring the named class in the
+    // mainClass package.
+    const classRe = new RegExp(`\\b(?:class|object)\\s+${simple.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+    if (classRe.test(text)) matches.push(f);
+  }
   if (matches.length <= 1) return matches;
   const main = matches.filter((f) => toPosix(f).includes('/src/main/'));
   return main.length === 1 ? main : matches;
@@ -9567,7 +9606,13 @@ function discover(root, opts) {
     }
   }
   const codeFiles = allFiles.filter(isCodeFile);
-  const textFiles = allFiles.filter((f) => ALL_EXTS.has(path.extname(f).toLowerCase()));
+  // Gradle Kotlin-DSL build scripts stay out of the text set too
+  // (batch 126): they are build configuration read directly by the
+  // Gradle entry readers, and their string contents (task names,
+  // script paths) must not count as string references — a path a
+  // build file names is registered as an entry by gradleEntries,
+  // not kept alive by a string mention.
+  const textFiles = allFiles.filter((f) => ALL_EXTS.has(path.extname(f).toLowerCase()) && !/\.gradle\.kts$/i.test(f));
   const pkgPath = path.join(absRoot, 'package.json');
   const pkg = fs.existsSync(pkgPath) ? readJson(pkgPath) : null;
 

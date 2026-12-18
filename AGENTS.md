@@ -1027,6 +1027,40 @@ Maven 4 or nothing; the source wrapper's
 MavenWrapperDownloader.java registers as an entry. The web
 analyzer reads no .mvn directory (pinned in
 test/web-batch15.test.js, not ported).
+Batch 126: Kotlin support step 1 (vendored fwcd/tree-sitter-kotlin
+0.4.0 in `vendor/tree-sitter-kotlin/` with per-platform prebuilds;
+`src/parse-kotlin.js` mirrors the Java parser's record shape;
+`--kotlin-safe` opts in to private-only SAFE grades, off by
+default). The kotlin-basic fixture (`fixtures/kotlin-basic/`,
+six packages — visibility/overloads/operators, Java↔Kotlin
+interop, Spring, multiplatform expect/actual, scripts, a
+same-package control) reports per package, each scanned as its
+own root with --kotlin-safe --java-safe: a 62 findings
+(27 SAFE / 30 REVIEW / 5 KEEP), b 6 (3 / 3 / 0), c 8 (1 / 5 / 2),
+d 7 (3 / 4 / 0), e 6 (3 / 3 / 0), f 2 (1 / 1 / 0); with
+--kotlin-safe off, a reads 62 (0 / 57 / 5). The probe that
+opened the batch measured .kt files as totally invisible (19
+missed items, 0 false SAFE); after, the probe reports 29
+findings (5 before, all Java) with every planted item graded as
+designed. On square/okio (313 .kt files) the first scan found
+175 SAFE, all false — object-literal members double-collected
+as locals — then 10, each hand-diagnosed to a root cause
+(companion members attributed to the outer class, function-typed
+property invocation counting as a read, non-private accessor
+properties as live roots, local extension calls credited through
+navigation, nested-class scope reaching outer privates); after
+those fixes okio reports 2653 findings (1851 REVIEW / 802 KEEP /
+0 SAFE). The same batch added JVM cross-file call credit
+(same-package or imported unique candidates, arity-compatible,
+dispatch families through known receiver types, Kotlin facades):
+gson fell 3736 -> 3410 with 312 REVIEW/KEEP removals hand-sampled
+correct and 0 additions, and abstract/interface methods are no
+longer flagged on the JVM. Recorded limits for step 2: no Kotlin
+file-level findings, no constructor-call credit across files, no
+cross-file property-read credit, `internal` grades REVIEW (no
+module-boundary proof), Kotlin coverage corroboration unwired.
+The web analyzer does not parse Kotlin (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

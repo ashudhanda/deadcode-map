@@ -43,7 +43,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const FORMAT_VERSION = 18; // v18: .mdx files are parsed and JS/TS variable definitions record a graphql-tag initializer (batch 119) — v17 caches hold no .mdx parse and no graphqlTag flag, so a Gatsby page query served from one would grade as an ordinary dead export; v17: .vue files are parsed (batch 116) — v16 caches hold no .vue parse, and a .vue file served from one would grade as unparsed text; v16: JS/TS parses record memberRefs (batch 112) — v15 caches miss it, so the graph falls back to the references-minus-bare inference that graded live member reads SAFE; v15: JS/TS parses record an explicit type annotation on variable declarators (batch 81) — v14 caches miss typeAnnotation so annotated variables look flaggable; v14: Python parses count augmented-assignment targets as references and record full dotted class bases (batch 81) — v13 caches miss the `+=` read and flag `+=`-used imports unused, and miss fullBases so TestCase imports look unguarded
+const FORMAT_VERSION = 19; // v19: .kt/.kts files are parsed and Java/Kotlin parses record packageName + facadeName for the JVM cross-file call credit (batch 126) — v18 caches hold no Kotlin parse and no packageName, so a Kotlin file served from one would grade as unparsed text and JVM callers would earn no credit; v18: .mdx files are parsed and JS/TS variable definitions record a graphql-tag initializer (batch 119) — v17 caches hold no .mdx parse and no graphqlTag flag, so a Gatsby page query served from one would grade as an ordinary dead export; v17: .vue files are parsed (batch 116) — v16 caches hold no .vue parse, and a .vue file served from one would grade as unparsed text; v16: JS/TS parses record memberRefs (batch 112) — v15 caches miss it, so the graph falls back to the references-minus-bare inference that graded live member reads SAFE; v15: JS/TS parses record an explicit type annotation on variable declarators (batch 81) — v14 caches miss typeAnnotation so annotated variables look flaggable; v14: Python parses count augmented-assignment targets as references and record full dotted class bases (batch 81) — v13 caches miss the `+=` read and flag `+=`-used imports unused, and miss fullBases so TestCase imports look unguarded
 const DOTFILE_NAME = '.deadcode-map-cache.json';
 const NODE_MODULES_CACHE_REL = path.join('node_modules', '.cache', 'deadcode-map', 'cache.json');
 
@@ -58,9 +58,15 @@ function toolVersion() {
 function parserVersion() {
   try {
     const versionOf = (name) => require(`${name}/package.json`).version;
-    return ['tree-sitter', 'tree-sitter-javascript', 'tree-sitter-typescript', 'tree-sitter-python', 'tree-sitter-java']
-      .map((name) => `${name}@${versionOf(name)}`)
-      .join('+');
+    const parts = ['tree-sitter', 'tree-sitter-javascript', 'tree-sitter-typescript', 'tree-sitter-python', 'tree-sitter-java']
+      .map((name) => `${name}@${versionOf(name)}`);
+    // The Kotlin grammar is vendored (batch 126): its version comes
+    // from the vendored package.json, and a missing vendor tree
+    // (a partial install) must not break the version string.
+    try {
+      parts.push(`tree-sitter-kotlin@${require('../vendor/tree-sitter-kotlin/package.json').version}`);
+    } catch (_) { parts.push('tree-sitter-kotlin@absent'); }
+    return parts.join('+');
   } catch (_) {
     return 'unknown';
   }
@@ -321,6 +327,10 @@ function createCacheContext({ root, location, configHash, fallbackParallelism })
     parseJava(file, src, origParseJava) {
       const rel = path.relative(path.resolve(root), file);
       return wrapParse(rel, src, () => origParseJava(file, src));
+    },
+    parseKotlin(file, src, origParseKotlin) {
+      const rel = path.relative(path.resolve(root), file);
+      return wrapParse(rel, src, () => origParseKotlin(file, src));
     },
     parseSvelte(file, src, origParseSvelte) {
       const rel = path.relative(path.resolve(root), file);

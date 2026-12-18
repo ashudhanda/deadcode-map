@@ -10,6 +10,7 @@ const { analyze } = require('./graph');
 const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
+const { parseKotlin } = require('./parse-kotlin');
 const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
 const { parseVue } = require('./parse-vue');
@@ -93,6 +94,7 @@ function buildCacheContext(root, discovery, packs, opts) {
     includeFixtures: Boolean(opts.includeFixtures),
     noGitignore: Boolean(opts.noGitignore),
     javaSafe: Boolean(opts.javaSafe),
+    kotlinSafe: Boolean(opts.kotlinSafe),
     coveragePath: opts.coveragePath || null,
     noCoverage: Boolean(opts.noCoverage),
     packs: packs.map((p) => p._file || ''),
@@ -118,6 +120,7 @@ function buildCachedParsers(cacheCtx) {
     parseJsTs: (file, src, ext) => cacheCtx.parseJs(file, src, ext, parseJsTs),
     parsePy: (file, src) => cacheCtx.parsePy(file, src, parsePy),
     parseJava: (file, src) => cacheCtx.parseJava(file, src, parseJava),
+    parseKotlin: (file, src) => cacheCtx.parseKotlin(file, src, parseKotlin),
     parseSvelte: (file, src) => cacheCtx.parseSvelte(file, src, parseSvelte),
     parseGjs: (file, src) => cacheCtx.parseGjs(file, src, parseGjs),
     parseVue: (file, src) => cacheCtx.parseVue(file, src, parseVue),
@@ -133,6 +136,7 @@ function prepareScan(root, opts) {
     includeFixtures: (opts && opts.includeFixtures !== undefined) ? opts.includeFixtures : Boolean(cfg.includeFixtures),
     noGitignore: (opts && opts.noGitignore !== undefined) ? opts.noGitignore : Boolean(cfg.noGitignore),
     javaSafe: (opts && opts.javaSafe !== undefined) ? opts.javaSafe : Boolean(cfg.javaSafe),
+    kotlinSafe: (opts && opts.kotlinSafe !== undefined) ? opts.kotlinSafe : Boolean(cfg.kotlinSafe),
     extraEntries: Array.isArray(cfg.entries) ? cfg.entries : [],
     ignorePatterns: Array.isArray(cfg.ignore) ? cfg.ignore : [],
   };
@@ -210,6 +214,7 @@ function finalizeScan(root, opts, discovery, packs, cacheCtx, graph, timings) {
     packs,
     isLibrary: discovery.isLibrary,
     javaSafe: Boolean(opts && opts.javaSafe),
+    kotlinSafe: Boolean(opts && opts.kotlinSafe),
   });
   const findings = applyInlineIgnores(discovery.root, graph, rawFindings);
   timeIt(timings, 'grade', t);

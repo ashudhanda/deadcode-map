@@ -1,0 +1,66 @@
+name: Kotlin grammar prebuilds
+
+# Builds the vendored tree-sitter-kotlin native binding for every
+# supported platform and uploads it as a workflow artifact. The
+# committed prebuilds under vendor/tree-sitter-kotlin/prebuilds/
+# are refreshed from these artifacts when the vendored grammar
+# changes (see vendor/README.md). The runtime loader falls back
+# to fail-open Kotlin handling on platforms without a prebuild,
+# so a missing artifact never breaks a scan.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'vendor/tree-sitter-kotlin/**'
+      - '.github/workflows/kotlin-prebuilds.yml'
+
+jobs:
+  prebuild:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-latest
+            platform: darwin-arm64
+          - os: macos-13
+            platform: darwin-x64
+          - os: windows-latest
+            platform: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install root dependencies (tree-sitter for the smoke test)
+        run: npm ci
+      - name: Build the Kotlin grammar binding
+        shell: bash
+        run: |
+          cd vendor/tree-sitter-kotlin
+          npm install --no-save node-addon-api@8
+          npx --yes node-gyp rebuild
+          mkdir -p prebuilds/${{ matrix.platform }}
+          cp build/Release/tree_sitter_kotlin_binding.node prebuilds/${{ matrix.platform }}/node.napi.node
+      - name: Smoke-test the binding
+        shell: bash
+        run: |
+          node -e "
+            const Parser = require('./node_modules/tree-sitter');
+            const parser = new Parser();
+            parser.setLanguage(require('./vendor/tree-sitter-kotlin/prebuilds/${{ matrix.platform }}/node.napi.node'));
+            const tree = parser.parse('fun main() { println(1) }');
+            if (tree.rootNode.hasError) { console.error('parse failed'); process.exit(1); }
+            console.log('kotlin grammar OK on ${{ matrix.platform }}');
+          "
+      - name: Upload prebuild
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-prebuild-${{ matrix.platform }}
+          path: vendor/tree-sitter-kotlin/prebuilds/${{ matrix.platform }}/node.napi.node

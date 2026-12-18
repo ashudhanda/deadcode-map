@@ -81,6 +81,7 @@ Options:
   --sarif <file>                   Write a SARIF 2.1.0 report for GitHub Code Scanning
   --cascade                        With --fix: repeat scan-and-delete until no new SAFE findings appear
   --java-safe                      Opt in to SAFE grades for Java
+  --kotlin-safe                    Opt in to SAFE grades for Kotlin
   --include-fixtures               Scan fixture/test-data directories too (excluded by default)
   --no-gitignore                   Do not skip paths ignored by .gitignore
   --top <n>                        How many findings to list in the terminal (default 10)
@@ -115,7 +116,7 @@ function parseArgs(argv) {
     baseline: false, updateBaseline: false, showBaseline: false,
     fix: false, prove: false, testCommand: null, includeReview: false,
     includeFixtures: false, noGitignore: false, top: 10, color: true,
-    javaSafe: false, cache: false, noCache: false, cacheStats: false,
+    javaSafe: false, kotlinSafe: false, cache: false, noCache: false, cacheStats: false,
     timing: false, force: false,
     coveragePath: null, noCoverage: false,
     configPath: null, diff: null, diffScope: 'hunk', sarif: null, cascade: false,
@@ -163,6 +164,7 @@ function parseArgs(argv) {
     } else if (a === '--sarif') { opts.sarif = requireValue(args, i, a); i += 1; }
     else if (a === '--cascade') opts.cascade = true;
     else if (a === '--java-safe') opts.javaSafe = true;
+    else if (a === '--kotlin-safe') opts.kotlinSafe = true;
     else if (a === '--include-fixtures') opts.includeFixtures = true;
     else if (a === '--no-gitignore') opts.noGitignore = true;
     else if (a === '--top') {
@@ -217,7 +219,7 @@ async function runServe(root, serveOpts) {
 }
 
 function parseServeArgs(argv) {
-  const out = { path: '.', port: null, javaSafe: false, includeFixtures: false, force: false };
+  const out = { path: '.', port: null, javaSafe: false, kotlinSafe: false, includeFixtures: false, force: false };
   const args = argv.slice(3);
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -227,6 +229,7 @@ function parseServeArgs(argv) {
       out.port = n;
       i += 1;
     } else if (a === '--java-safe') out.javaSafe = true;
+    else if (a === '--kotlin-safe') out.kotlinSafe = true;
     else if (a === '--include-fixtures') out.includeFixtures = true;
     else if (a === '--force') out.force = true;
     else if (a.startsWith('-')) { console.error(`Unknown option: ${a}\n${help()}`); process.exit(2); }
@@ -281,7 +284,7 @@ async function main() {
     usageError('--update-baseline is not supported in single-file mode; run it on the project directory instead');
   }
   if (opts.serve) {
-    await runServe(root, { port: opts.port, javaSafe: opts.javaSafe, includeFixtures: opts.includeFixtures, force: opts.force });
+    await runServe(root, { port: opts.port, javaSafe: opts.javaSafe, kotlinSafe: opts.kotlinSafe, includeFixtures: opts.includeFixtures, force: opts.force });
     return;
   }
 
@@ -296,6 +299,7 @@ async function main() {
     noGitignore: opts.noGitignore,
     excludeFiles,
     javaSafe: opts.javaSafe,
+    kotlinSafe: opts.kotlinSafe,
     configPath: opts.configPath,
     timing: opts.timing,
     ...cacheOpts,
@@ -396,6 +400,7 @@ async function main() {
             configPath: opts.configPath,
             excludeFiles,
             javaSafe: opts.javaSafe,
+            kotlinSafe: opts.kotlinSafe,
             ...coverageOpts,
           });
           // Single-file mode: each cascade pass re-scans the project,
@@ -433,6 +438,7 @@ async function main() {
         includeFixtures: opts.includeFixtures,
         noGitignore: opts.noGitignore,
         javaSafe: opts.javaSafe,
+        kotlinSafe: opts.kotlinSafe,
         coveragePath: opts.coveragePath,
         noCoverage: opts.noCoverage,
       },

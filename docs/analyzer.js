@@ -5617,6 +5617,11 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
           add(javaCommon('REVIEW', 'Java member — REVIEW at most, never SAFE'));
           return;
         }
+        // An abstract method is a contract declaration: deleting it
+        // breaks every implementer, and the enclosing type's
+        // finding is the actionable unit — never flagged itself.
+        // (Native methods keep their own KEEP rule below.)
+        if (def.abstract && !def.native) return;
         if (def.visibility !== 'private') {
           add(javaCommon('REVIEW', (def.visibility === 'package' ? 'package-private' : def.visibility) + ' Java ' + (def.isConstructor ? 'constructor' : def.kind === 'method' ? 'method' : 'field') + ' — reachable from outside this file'));
           return;

@@ -872,10 +872,13 @@ test('java coverage: a renamed Kover-shaped XML is excluded from the string inde
 test('java coverage: Kover end-to-end on the java-kover fixture', () => {
   const fixture = path.join(__dirname, '..', 'fixtures', 'java-kover');
   const result = scan(fixture, { javaSafe: true });
-  assert.equal(result.findings.length, 19);
+  // Batch 126's JVM cross-file credit proves Main's construction
+  // of Worker and its run() call, so the Worker class and run
+  // carry no finding (−2 REVIEW vs batch 125).
+  assert.equal(result.findings.length, 17);
   const byGrade = {};
   for (const f of result.findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { REVIEW: 9, SAFE: 7, KEEP: 3 });
+  assert.deepEqual(byGrade, { REVIEW: 7, SAFE: 7, KEEP: 3 });
   const bySymbol = new Map();
   for (const f of result.findings) {
     if (!bySymbol.has(f.symbol)) bySymbol.set(f.symbol, []);

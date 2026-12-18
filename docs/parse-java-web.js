@@ -679,6 +679,7 @@ function parseJavaWeb(filePath, src) {
           visibility: mods.private ? 'private' : (hasPublicModifier(node, src) ? 'public' : 'package'),
           annotations: mods.annotations,
           decorators: mods.decorators,
+          supertypes: supertypesOf(node, src),
         });
         // A public class is part of the file's public surface (its
         // members may be called from outside the repo); a
@@ -694,6 +695,31 @@ function parseJavaWeb(filePath, src) {
     for (let i = 0; i < node.namedChildCount; i++) traverse(node.namedChild(i));
     if (anonPushed) anonDepth--;
     if (pushed) classStack.pop();
+  }
+
+  // Supertype simple names of a class/interface/enum/record
+  // declaration: the superclass type plus every implemented /
+  // extended interface type (last segment of each scoped name).
+  // Feeds the dispatch-aware cross-file credit in graph.js.
+  function supertypesOf(node, srcText) {
+    const out = [];
+    const collect = (typeNode) => {
+      if (!typeNode) return;
+      if (typeNode.type === 'type_list') {
+        for (let i = 0; i < typeNode.namedChildCount; i++) collect(typeNode.namedChild(i));
+        return;
+      }
+      if (typeNode.type === 'generic_type') { collect(typeNode.namedChild(0)); return; }
+      if (typeNode.type === 'scoped_type_identifier') {
+        const nameNode = childByField(typeNode, 'name');
+        if (nameNode) out.push(text(nameNode, srcText));
+        return;
+      }
+      if (typeNode.type === 'type_identifier') out.push(text(typeNode, srcText));
+    };
+    collect(childByField(node, 'superclass'));
+    collect(childByField(node, 'interfaces'));
+    return out;
   }
 
   // True when this node opens an anonymous class body: an
@@ -740,6 +766,10 @@ function parseJavaWeb(filePath, src) {
         annotations: mods.annotations,
         decorators: mods.decorators,
         native: mods.native,
+        // A method with no body is abstract (or an interface
+        // contract): the enclosing type's finding is the actionable
+        // unit, so the grader never flags the declaration itself.
+        abstract: !isCtor && !hasBody,
         static: mods.static,
         arity, varargs, fixedArity,
         isConstructor: isCtor,

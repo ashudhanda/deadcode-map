@@ -66,9 +66,12 @@ function symbolFinding(findings, file, symbol) {
   return findings.find((f) => f.file === file && f.symbol === symbol);
 }
 
+// Totals reflect batch 126's JVM cross-file credit: WorkerIT's
+// real call to Worker.work() credits the Worker class and the
+// work method in every package (−2 REVIEW each vs batch 125).
 const PACKAGES = {
   'a-maven': {
-    total: 36, grades: { SAFE: 11, REVIEW: 25 },
+    total: 34, grades: { SAFE: 11, REVIEW: 23 },
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/legacy.js',
@@ -76,7 +79,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Boot.java'],
   },
   'b-gradle': {
-    total: 35, grades: { SAFE: 11, REVIEW: 24 },
+    total: 33, grades: { SAFE: 11, REVIEW: 22 },
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js', 'automation/legacy.js'],
     controls: ['automation/comment-only.js', 'automation/echo-only.js',
@@ -84,7 +87,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Worker.java'],
   },
   'c-gradle-kts': {
-    total: 36, grades: { SAFE: 12, REVIEW: 24 },
+    total: 34, grades: { SAFE: 12, REVIEW: 22 },
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/echo-only.js',
@@ -93,7 +96,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Worker.java'],
   },
   'd-plain': {
-    total: 41, grades: { SAFE: 16, REVIEW: 25 },
+    total: 39, grades: { SAFE: 16, REVIEW: 23 },
     live: [],
     controls: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js', 'automation/legacy.js',

@@ -2275,3 +2275,19 @@ test('batch125 gap (web): Maven .mvn directory entries are CLI-only', () => {
   assert.ok(bySymbol(cli, 'a-config-override/automation/live-seed.js', 'liveSeedDead', 'REVIEW'),
     'CLI: the dead export in a live build script still surfaces');
 });
+
+// --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
+//
+// The CLI parses Kotlin with a vendored tree-sitter grammar; the web
+// analyzer has no Kotlin parser and treats .kt files as opaque, so
+// it reports nothing on them (fail-open, never a false SAFE). The
+// divergence is pinned here, not ported — web work is deprioritized
+// (1 Dec 2026). The CLI numbers are the batch-126 fixture totals.
+
+test('batch126: web analyzer does not parse Kotlin (pinned divergence)', () => {
+  const web = webFindings('kotlin-basic/a-kotlin-app');
+  assert.equal(web.length, 0, 'web: no findings on Kotlin sources (no Kotlin parser)');
+  const cli = scan(path.join(ROOT, 'fixtures', 'kotlin-basic', 'a-kotlin-app'), { kotlinSafe: true, javaSafe: true }).findings;
+  assert.equal(cli.length, 62, 'CLI: 62 findings on the Kotlin fixture package');
+  assert.equal(cli.filter((f) => f.grade === 'SAFE').length, 27, 'CLI: 27 SAFE with --kotlin-safe');
+});

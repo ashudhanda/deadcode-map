@@ -22,6 +22,7 @@ const { depMentionRegExp } = require('./graph');
 const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
+const { KOTLIN_FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-kotlin');
 const { loadFrameworks, buildPackageSignalIndex, activePacksForFile, frameworkKeepFile, frameworkKeepSymbol, frameworkEntryKindKeep, frameworkKeepsDependency, frameworkAppObject, frameworkAppObjectReason, collectFrameworkClassAnnotations } = require('./rules/frameworks');
 const { isJavaSerializationCallback } = require('./rules/java-policy');
 
@@ -73,7 +74,7 @@ const CORROBORATED_FILE_SUFFIX = ' — coverage corroborates: 0% of its lines ra
 // `.e2e-spec.` is the NestJS / vitest end-to-end marker (each sample
 // runs `e2e/**/*.e2e-spec.ts` via its own vitest.config.e2e.mts): a
 // test entry point like `.spec.` / `.test.`, never a dead file.
-const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^/]+\.py$|conftest\.py$|(^|\/)test\.(?:[jt]sx?|mts|cts)$|Test\.java$)/;
+const TEST_FILE = /(\.test\.|\.spec\.|\.test-d\.|\.e2e-spec\.|_test\.py$|test_[^/]+\.py$|conftest\.py$|(^|\/)test\.(?:[jt]sx?|mts|cts)$|Test\.java$|Tests?\.kt$)/;
 // A file literally named test.ts / test.tsx (date-fns) holds type-test
 // functions whose bodies ARE the assertions — the declarations are the
 // test, so the file is test code: KEEP at most, never SAFE.
@@ -116,7 +117,7 @@ function localGradesNormally(def) {
 // code list), JS/TS `eslint-disable` (bare, or with no-unused-vars) /
 // `@ts-ignore` / `@ts-expect-error`, Java `@SuppressWarnings` (with
 // "unused"). Returns the marker text for the reason, or null.
-function suppressionMarker(lines, def) {
+function suppressionMarker(lines, def, declarationOnly) {
   if (!lines || !def.startLine) return null;
   // The def's own lines first: a Java local's range INCLUDES its
   // annotations, so @SuppressWarnings sits inside the range (below
@@ -128,10 +129,21 @@ function suppressionMarker(lines, def) {
   // shape, whose def range starts at the declaration, not the
   // annotations). The walk stops at the first line that is not
   // blank, an annotation, or a comment, so a marker for a
-  // different declaration cannot leak in.
+  // different declaration cannot leak in. declarationOnly (JVM
+  // members) limits the own-lines scan to the declaration's first
+  // lines: a method's range spans its body, and a marker on a
+  // local inside the body must not demote the method itself.
   const near = [];
-  for (let i = def.startLine - 1; i < Math.min(lines.length, (def.endLine || def.startLine)); i++) {
+  const scanEnd = declarationOnly
+    ? Math.min(def.endLine || def.startLine, def.startLine + 3)
+    : (def.endLine || def.startLine);
+  for (let i = def.startLine - 1; i < Math.min(lines.length, scanEnd); i++) {
     near.push(lines[i]);
+    // Declaration-only scan stops at the body: a marker annotation
+    // sits on the declaration's own lines, never after the opening
+    // brace (a marker on a local inside the body belongs to the
+    // local, not to this definition).
+    if (declarationOnly && lines[i].includes('{')) break;
   }
   for (let i = def.startLine - 2; i >= Math.max(0, def.startLine - 5); i--) {
     const line = lines[i];
@@ -152,6 +164,9 @@ function suppressionMarker(lines, def) {
     if (eslint && (!eslint[1] || /no-unused-vars/.test(eslint[1]))) return 'eslint-disable';
     if (/\/\/\s*@ts-(?:ignore|expect-error)\s*$/.test(line)) return '@ts-ignore';
     if (/@SuppressWarnings\b/.test(line) && /unused/i.test(line)) return '@SuppressWarnings("unused")';
+    // Kotlin's spelling of the same author marker (batch 126):
+    // `@Suppress("unused")` on the declaration or its prefix lines.
+    if (/@Suppress\b/.test(line) && /"unused"/i.test(line)) return '@Suppress("unused")';
   }
   return null;
 }
@@ -217,12 +232,12 @@ function gradeFindings(ctx) {
   const classAnnotationsFor = (arr) => {
     let s = annSetsByPackSet.get(arr);
     if (!s) {
-      s = collectFrameworkClassAnnotations(arr, FRAMEWORK_CLASS_ANNOTATIONS);
+      s = collectFrameworkClassAnnotations(arr, new Set([...FRAMEWORK_CLASS_ANNOTATIONS, ...KOTLIN_FRAMEWORK_CLASS_ANNOTATIONS]));
       annSetsByPackSet.set(arr, s);
     }
     return s;
   };
-  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters } = graph;
+  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters, jvmCredited } = graph;
 
   // Java SAFE is OFF by default (batch 9): measured precision on real
   // Java repos is 0.3% (google/gson 0/64, junit-team/junit5 1/589),
@@ -236,6 +251,20 @@ function gradeFindings(ctx) {
   const javaGrade = (language, grade) => (language === 'java' && grade === 'SAFE' && !javaSafeEnabled ? 'REVIEW' : grade);
   const JAVA_SAFE_GATE = 'Java SAFE is disabled by default (batch 9: 0.3% precision on real repos) — review before deleting';
   const javaSafeReason = (reason) => (javaSafeEnabled ? reason : `${reason}. ${JAVA_SAFE_GATE}`);
+  // Kotlin SAFE is OFF by default for the same reason (batch 126):
+  // the parser is new and its precision on real Kotlin repos is not
+  // yet measured above the bar Java's gate sets. Opt in with
+  // ctx.kotlinSafe (--kotlin-safe) while measuring. Every Kotlin
+  // SAFE below goes through jvmGrade, so the gate cannot be
+  // bypassed by a new call site.
+  const kotlinSafeEnabled = Boolean(ctx.kotlinSafe);
+  const KOTLIN_SAFE_GATE = 'Kotlin SAFE is disabled by default (batch 126: new parser, real-repo precision not yet measured) — review before deleting';
+  const jvmGrade = (language, grade) => (language === 'kotlin'
+    ? (grade === 'SAFE' && !kotlinSafeEnabled ? 'REVIEW' : grade)
+    : javaGrade(language, grade));
+  const jvmSafeReason = (language, reason) => (language === 'kotlin'
+    ? (kotlinSafeEnabled ? reason : `${reason}. ${KOTLIN_SAFE_GATE}`)
+    : javaSafeReason(reason));
 
   // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
   // (name, decorators, receivers) — the rel argument is unused — but it
@@ -652,7 +681,7 @@ function gradeFindings(ctx) {
   const isSeedableFile = (f, compSet) => {
     const info = files.get(f);
     if (!info || info.parseError || !info.parsed) return false;
-    if (info.parsed.language === 'java') return false; // Java files are never dead-file candidates
+    if (info.parsed.language === 'java' || info.parsed.language === 'kotlin') return false; // JVM files are never dead-file candidates: package-scoped visibility means no file can be proven unimported from the import graph
     if (info.parsed.isSvelteFile) return false; // batch 64: a component file is never a dead-file candidate
     if (info.parsed.isMdxFile) return false; // batch 119: MDX content renders through GraphQL/templates that never import it — never a dead-cycle seed
     if (f.endsWith('.pyi')) return false; // batch 75: a type stub describes a compiled module — never a dead-cycle seed
@@ -849,7 +878,11 @@ function gradeFindings(ctx) {
     const gatsbyShadow = discovery.gatsbyShadowExports ? discovery.gatsbyShadowExports.get(file) : undefined;
     const isTest = TEST_FILE.test(rel) || TEST_DIR.test(rel);
     const isConfig = CONFIG_FILE.test(rel);
-    const isManualScript = isManualScriptPath(rel);
+    // A Kotlin script (.kts) is code with provable privates, not an
+    // operator-invoked shell-style script: it grades through the
+    // JVM branch like any Kotlin source, so the manual-script keep
+    // does not apply to it.
+    const isManualScript = isManualScriptPath(rel) && !(parsed && parsed.isScript);
     const fwReasons = frameworkKeepFile(rel, packsForFile(file));
     // A file defining a framework app object is an entry file (batch
     // 48): uvicorn / gunicorn loads the app by the "module:app"
@@ -903,11 +936,12 @@ function gradeFindings(ctx) {
     // count normally.
     const liveImporters = [...(importers.get(file) || new Set())].filter((f) => f !== file && !deadFiles.has(f));
     const importerCount = liveImporters.length;
-    // Java files are never dead-file candidates in this landing: there
-    // is no Java import resolution yet, so no file can be proven
+    // JVM files are never dead-file candidates: imports name
+    // packages, not files, and same-package references need no
+    // import at all, so no Java/Kotlin file can be proven
     // unimported (whole dead classes are out of scope). Symbol
-    // findings inside Java files still apply.
-    const isJavaFile = info.parsed && info.parsed.language === 'java';
+    // findings inside JVM files still apply.
+    const isJavaFile = info.parsed && (info.parsed.language === 'java' || info.parsed.language === 'kotlin');
     // A `.svelte` file never gets a file finding of its own (batch
     // 64): it carries no definitions, and a component can be loaded
     // dynamically (`<svelte:component>`, a variable dynamic import)
@@ -1081,7 +1115,12 @@ function gradeFindings(ctx) {
         }
       }
     }
-    const categoryOf = (kind) => ({ function: 'function', class: 'class', type: 'type', variable: 'variable', method: 'method' }[kind] || 'function');
+    // A Kotlin top-level function is a function, not a method: it
+    // belongs to no class. (The parser records it as kind 'method'
+    // so the JVM grading branch handles it uniformly.)
+    const categoryOf = (kind, def) => (parsed.language === 'kotlin' && kind === 'method' && def && !def.className && !def.isConstructor
+      ? 'function'
+      : ({ function: 'function', class: 'class', type: 'type', variable: 'variable', method: 'method' }[kind] || 'function'));
     // ---- Same-file cascade: per-definition reference scopes ----
     // A symbol is kept alive by same-file use only when the use comes
     // from live code. The parsers record, per definition, the names
@@ -1193,9 +1232,26 @@ function gradeFindings(ctx) {
       // sharing a public method's name must not become a root — its
       // liveness is decided by the arity check, and a dead private
       // overload must not rescue its own callees.
-      if (parsed.language === 'java') {
+      if (parsed.language === 'java' || parsed.language === 'kotlin') {
         for (const d of parsed.definitions) {
           if (d.kind === 'method' && d.visibility !== 'private') liveRootDefs.add(d);
+          // Kotlin top-level properties: a non-private top-level
+          // val/var may be read from any file in its module (or
+          // another), and its initializer runs when the file facade
+          // class loads — so it is a live root like a non-private
+          // method, and the helpers its initializer calls are live
+          // through it. The property itself keeps its REVIEW
+          // finding unless live code reads it (jvmUsedByLive).
+          if (parsed.language === 'kotlin' && d.kind === 'variable' && !d.local && !d.className && d.visibility !== 'private') liveRootDefs.add(d);
+          // A non-private Kotlin property with a getter/setter:
+          // the accessor runs on every read/write, including reads
+          // from other files this tool cannot credit yet, so the
+          // property is a live root and its accessor's callees are
+          // live through it (okio CipherFactory: encrypt's getter
+          // calls create(), which calls newCipher()). A private
+          // property's accessor runs only on in-file reads, which
+          // the bare channel already decides.
+          if (parsed.language === 'kotlin' && d.kind === 'variable' && !d.local && d.hasAccessor && d.visibility !== 'private') liveRootDefs.add(d);
           // A class's field initializers and static blocks run when
           // the class loads, and the tool never proves a class dead
           // (whole dead classes are out of scope) — so the class
@@ -1274,7 +1330,7 @@ function gradeFindings(ctx) {
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
-        || (parsed.language === 'java' && d.kind === 'method' && ((d.annotations || []).length > 0 || d.anonymousClass === true))
+        || ((parsed.language === 'java' || parsed.language === 'kotlin') && d.kind === 'method' && ((d.annotations || []).length > 0 || d.anonymousClass === true || d.override === true || d.expectActual === true))
         || (d.exported && (kind === 'library' || kind === 'unknown' || (reExportedFiles && reExportedFiles.has(file) && hasLiveReExporter(file))));
       const baseKeepDefs = new Set();
       for (const d of parsed.definitions) if (baseKeepDef(d)) baseKeepDefs.add(d);
@@ -1313,7 +1369,7 @@ function gradeFindings(ctx) {
         // base-kept above, so only unannotated private methods lose
         // conduit status here. Public / protected / package-private
         // methods of a live class stay conduits, as before.
-        return !(parsed.language === 'java' && d.visibility === 'private' && !(d.annotations || []).length);
+        return !((parsed.language === 'java' || parsed.language === 'kotlin') && d.visibility === 'private' && !(d.annotations || []).length && d.override !== true);
       };
       // Fixpoint (batch 8): a class reached only through a kept
       // method's callees is live too — its methods are conduits, and
@@ -1350,7 +1406,7 @@ function gradeFindings(ctx) {
       // Without this, every public method a live method calls and
       // every class live code constructs would newly show up as
       // REVIEW on real repos (352 new REVIEWs on junit5).
-      if (parsed.language === 'java') {
+      if (parsed.language === 'java' || parsed.language === 'kotlin') {
         javaUsedByLive = new Set();
         for (const e of [...liveDefs, ...viaKeptDefs]) {
           for (const used of defUses.get(e) || []) {
@@ -1364,6 +1420,16 @@ function gradeFindings(ctx) {
             if (used === 'constructor') continue;
             for (const d of defsByName.get(used) || []) if (d !== e) javaUsedByLive.add(d);
           }
+        }
+        // Kotlin top-level code (a script's statements, a top-level
+        // property initializer) runs when the file facade loads —
+        // the analogue of a Java static initializer, whose calls
+        // attribute to the class definition (a live root). Top-level
+        // uses therefore mark their targets used. Java's
+        // topLevelUses is empty in practice, so this is inert there.
+        for (const used of parsed.topLevelUses || []) {
+          if (used === 'constructor') continue;
+          for (const d of defsByName.get(used) || []) javaUsedByLive.add(d);
         }
       }
       // Java: a private method is live only when live code calls it
@@ -1382,7 +1448,7 @@ function gradeFindings(ctx) {
       // Constructors match by (name, arity, class): `new Foo()` and
       // `this()` carry the class, `super()` carries none and matches
       // nothing in this file.
-      if (parsed.language === 'java') {
+      if (parsed.language === 'java' || parsed.language === 'kotlin') {
         javaLiveScopeDefs = new Set([...liveDefs, ...viaKeptDefs]);
         javaArityIsLive = (def) => {
           const key = def.isConstructor
@@ -1409,8 +1475,98 @@ function gradeFindings(ctx) {
           if (def.isConstructor) {
             return calls.has(key) || calls.has(`constructor/*@${def.className || 'super'}`);
           }
+          // Kotlin scoped channel: calls carry their receiver
+          // context (`name/arity@Ctx` bare in class/extension Ctx,
+          // `name/arity#Rc` on a receiver of known type Rc, `#*`
+          // unknown), so two classes' private same-name methods
+          // are told apart — a bare tick() inside Service credits
+          // Service.tick, never OtherService.tick. A scoped key
+          // matches when the arity fits (default arguments widen
+          // the range) and the context can reach the definition:
+          // its own class, its extension receiver type, a dispatch
+          // relation (override of a supertype of Rc, or declared
+          // in a supertype of Rc), or — for bare calls — a plain
+          // top-level definition, visible from every context.
+          if (parsed.language === 'kotlin' && Array.isArray(parsed.topLevelUsesArityScoped)) {
+            const scopedCalls = new Set(parsed.topLevelUsesArityScoped || []);
+            for (const d of parsed.definitions) {
+              if (!javaLiveScopeDefs.has(d) || d === def) continue;
+              for (const u of d.usesArityScoped || []) scopedCalls.add(u);
+            }
+            const supertypesByClass = new Map();
+            const outerByClass = new Map();
+            for (const d of parsed.definitions) {
+              if (d.kind === 'class' && Array.isArray(d.supertypes)) supertypesByClass.set(d.name, d.supertypes);
+              if (d.kind === 'class' && d.className) outerByClass.set(d.name, d.className);
+            }
+            const chainHas = (from, target) => {
+              const seen = new Set();
+              const queue = [from];
+              while (queue.length) {
+                const cur = queue.pop();
+                if (!cur || seen.has(cur)) continue;
+                seen.add(cur);
+                if (cur === target) return true;
+                for (const s of supertypesByClass.get(cur) || []) queue.push(s);
+              }
+              return false;
+            };
+            // A private member of an outer class is visible inside
+            // its nested classes, so a bare call in a nested class
+            // reaches the outer class's private members.
+            const isAncestorClass = (ancestor, descendant) => {
+              let cur = descendant;
+              const seen = new Set();
+              while (cur && !seen.has(cur)) {
+                if (cur === ancestor) return true;
+                seen.add(cur);
+                cur = outerByClass.get(cur);
+              }
+              return false;
+            };
+            const arityFits = (a) => {
+              if (a === null) return true;
+              if (def.minArity !== undefined) return a >= def.minArity && (def.varargs || a <= def.arity);
+              return a === def.arity || (def.varargs && a >= (def.fixedArity || 0));
+            };
+            for (const c of scopedCalls) {
+              const m = c.match(/^(.+)\/(\d+|\*)([@#])(.*)$/);
+              if (!m || m[1] !== def.name) continue;
+              if (!arityFits(m[2] === '*' ? null : parseInt(m[2], 10))) continue;
+              const marker = m[3];
+              const target = m[4];
+              if (target === '*') return true;
+              if (marker === '#') {
+                if (def.className === target || def.receiverType === target) return true;
+                if (def.className && (chainHas(def.className, target) || chainHas(target, def.className))) return true;
+                // An extension function dispatches on the receiver
+                // type's hierarchy, which may live in another file:
+                // when the receiver class is not defined in this
+                // file, its hierarchy is unknown here and the
+                // extension cannot be ruled out (fail-open).
+                if (def.receiverType && (!supertypesByClass.has(target) || chainHas(target, def.receiverType))) return true;
+              } else {
+                if (def.className === target || def.receiverType === target) return true;
+                if (def.className && target && isAncestorClass(def.className, target)) return true;
+                if (!def.className && !def.receiverType) return true;
+              }
+            }
+            return false;
+          }
           if (calls.has(`${def.name}/*`)) return true;
           if (calls.has(`${def.name}/${def.arity}`)) return true;
+          // Kotlin default arguments: a call may omit any defaulted
+          // parameter, so every call arity from the required count
+          // (minArity) up to the declared total matches — and a
+          // vararg parameter absorbs any larger arity.
+          if (def.minArity !== undefined) {
+            for (const c of calls) {
+              const m = c.match(/^(.+)\/(\d+)$/);
+              if (!m || m[1] !== def.name) continue;
+              const a = parseInt(m[2], 10);
+              if (a >= def.minArity && (def.varargs || a <= def.arity)) return true;
+            }
+          }
           if (def.varargs) {
             for (const c of calls) {
               const m = c.match(/^(.+)\/(\d+)$/);
@@ -1495,7 +1651,7 @@ function gradeFindings(ctx) {
       // Java locals skip the name flag entirely: the Java branch
       // below grades them on binding-resolved reads (readCount), so a
       // same-named method call never keeps one alive.
-      const isJavaLocal = parsed.language === 'java' && def.local;
+      const isJavaLocal = (parsed.language === 'java' || parsed.language === 'kotlin') && def.local;
       const bareCallInFile = !isJavaLocal && bareCalledNames.has(def.name);
       // A getter/setter is invoked by property access, not by a call:
       // `ctx.slots` runs `get slots()`, so a same-file reference by
@@ -1517,7 +1673,7 @@ function gradeFindings(ctx) {
       // initializer runs at class load, and the class is a live root.
       // Without the per-definition bare channel (stale parse), fall
       // back to the old scope-based flag, fail-open.
-      const isJavaPrivateField = parsed.language === 'java' && def.kind === 'variable' && !def.local && def.visibility === 'private';
+      const isJavaPrivateField = (parsed.language === 'java' || parsed.language === 'kotlin') && def.kind === 'variable' && !def.local && def.visibility === 'private';
       let fieldSameFileUse;
       if (isJavaPrivateField && defBareUses) {
         const topBare = parsed.topLevelBareUses || [];
@@ -1540,7 +1696,7 @@ function gradeFindings(ctx) {
       // (Private fields keep the bare-name flag above: their reads are
       // bare-identifier occurrences from live code, so it is exact
       // for them.)
-      const javaPrivateMethod = parsed.language === 'java' && def.kind === 'method' && def.visibility === 'private';
+      const javaPrivateMethod = (parsed.language === 'java' || parsed.language === 'kotlin') && def.kind === 'method' && def.visibility === 'private';
       // A Java assumed-live root (a non-private method, a class
       // definition) is live by assumption, not by use: a same-file
       // call to one must not suppress its own REVIEW finding
@@ -1552,8 +1708,9 @@ function gradeFindings(ctx) {
       // above — is used, and keeps the old no-finding behaviour.
       // Without this, seeding the roots above would silently delete
       // every public-method and class REVIEW finding.
-      const javaAssumedLive = parsed.language === 'java'
-        && (def.kind === 'class' || (def.kind === 'method' && def.visibility !== 'private'));
+      const javaAssumedLive = (parsed.language === 'java' || parsed.language === 'kotlin')
+        && (def.kind === 'class' || (def.kind === 'method' && def.visibility !== 'private')
+          || (parsed.language === 'kotlin' && def.kind === 'variable' && !def.local && !def.className && def.visibility !== 'private'));
       const sameFileUseEffective = javaPrivateMethod
         ? false
         : (javaAssumedLive && javaUsedByLive ? javaUsedByLive.has(def) : sameFileUse);
@@ -1577,7 +1734,17 @@ function gradeFindings(ctx) {
       // surface, so it is graded as an export.)
       const isEscapableLocal = def.local && !def.exported && def.kind === 'variable';
       const crossFileImporters = isEscapableLocal ? [] : importedBy;
-      const crossFileCallers = isEscapableLocal ? [] : calledElsewhere;
+      // JVM cross-file credit is per-definition (graph.js
+      // jvmCredited): symbolUsage is keyed by name, so it cannot
+      // tell two same-name definitions in one file apart
+      // (FriendlyGreeter.greet vs UnusedGreeterImpl.greet). For
+      // JVM definitions the precise map decides; the name-keyed
+      // entry still feeds live-root seeding above.
+      const isJvmDef = parsed.language === 'java' || parsed.language === 'kotlin';
+      const crossFileCallers = isEscapableLocal ? []
+        : (isJvmDef && jvmCredited
+          ? [...(jvmCredited.get(def) || [])].filter((f) => f !== file && !deadFiles.has(f))
+          : calledElsewhere);
       if (crossFileImporters.length === 0 && crossFileCallers.length === 0 && sameFileUseEffective) {
         continue;
       }
@@ -1601,7 +1768,7 @@ function gradeFindings(ctx) {
       const snippet = info.src.slice(def.range.startIndex, Math.min(def.range.endIndex, def.range.startIndex + 400));
 
       const common = {
-        category: categoryOf(def.kind),
+        category: categoryOf(def.kind, def),
         file: rel, symbol: def.name, grade: 'REVIEW',
         startLine: def.startLine, endLine: def.endLine,
         rangeStart: def.range.startIndex,
@@ -1703,6 +1870,17 @@ function gradeFindings(ctx) {
       }
       if (parsed.dunder && parsed.dunder.has(def.name)) {
         add({ ...common, grade: 'KEEP', reason: `module dunder ${def.name} — read by the import system / packaging tooling, never auto-deleted` });
+        continue;
+      }
+      // A JVM private method that live code calls (arity channel)
+      // is used, full stop — the arity-aware analogue of the
+      // same-file-use skip above, which JVM private methods bypass
+      // because name-based use is inexact for overloads. Without
+      // this, a Kotlin script's top-level call to its own helper
+      // still produced a manual-script KEEP finding for the helper.
+      if (isManualScript && (parsed.language === 'java' || parsed.language === 'kotlin')
+        && def.kind === 'method' && def.visibility === 'private'
+        && javaArityIsLive && javaArityIsLive(def)) {
         continue;
       }
       if (keepSymbols && !localGradesNormally(def)) {
@@ -1832,12 +2010,16 @@ function gradeFindings(ctx) {
         add({ ...common, grade: 'REVIEW', reason: `0 callers, but file uses dynamic imports/reflection (${parsed.dynamicReasons[0] || 'dynamic'}) — cannot prove safe` });
         continue;
       }
-      // ---- Java: private-only SAFE scope ----
-      // Public / protected / package-private Java members can be
-      // reached from outside this file (another class, another
-      // package, a framework), and whole dead classes are out of
-      // scope: REVIEW at most, never SAFE. Private members are
-      // provable in-file, and only they can be SAFE.
+      // ---- JVM (Java + Kotlin): private-only SAFE scope ----
+      // Public / protected / package-private / internal JVM members
+      // can be reached from outside this file (another class,
+      // another package or module, a framework), and whole dead
+      // classes are out of scope: REVIEW at most, never SAFE.
+      // Private members are provable in-file (Kotlin private is
+      // file-scoped at top level and class-scoped for members), and
+      // only they can be SAFE. Kotlin internal is module-scoped:
+      // provable only with known module boundaries and a full-module
+      // scan, which this batch does not claim — REVIEW at most.
       //
       // This branch sits BEFORE the generic string-mention check
       // below on purpose: a local or parameter cannot be invoked by
@@ -1847,7 +2029,11 @@ function gradeFindings(ctx) {
       // Non-local members still get the string check, inside the
       // branch, after the more specific annotation / framework
       // reasons.
-      if (parsed.language === 'java') {
+      if (parsed.language === 'java' || parsed.language === 'kotlin') {
+        const isKotlin = parsed.language === 'kotlin';
+        const langLabel = isKotlin ? 'Kotlin' : 'Java';
+        const methodNoun = isKotlin ? 'function' : 'method';
+        const fieldNoun = isKotlin ? 'property' : 'field';
         // Locals and parameters grade on binding-resolved reads, not
         // on the file-level reference set: a same-named field read
         // elsewhere must not keep a local alive, and a local's own
@@ -1866,12 +2052,19 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: `unused local variable, but author-marked intentional (${marker}) — the author knows this name is unused; review before deleting` });
             continue;
           }
+          if (def.bindingForm) {
+            // A Kotlin destructuring local (`val (a, b) = pair`):
+            // removing one name corrupts the declaration — the
+            // component count must match. REVIEW, never SAFE.
+            add({ ...common, grade: 'REVIEW', reason: 'unused destructuring target — removing it alone would corrupt the declaration; remove the whole destructuring instead' });
+            continue;
+          }
           if (def.isParameter) {
             // An unused parameter is never SAFE: deleting it changes
             // the method's arity, so every call site would break, and
             // --fix only deletes the declaration. A human removes the
             // parameter and updates its call sites together.
-            add({ ...common, grade: 'REVIEW', reason: def.privateMethod ? 'unused parameter of a private method — removing it requires updating its call sites' : 'unused parameter of a non-private method — changing a public/protected signature is an API break, and removing it requires updating its call sites' });
+            add({ ...common, grade: 'REVIEW', reason: def.privateMethod ? `unused parameter of a private ${methodNoun} — removing it requires updating its call sites` : `unused parameter of a non-private ${methodNoun} — changing a public/protected signature is an API break, and removing it requires updating its call sites` });
             continue;
           }
           if ((def.writeCount || 0) > 0) {
@@ -1892,24 +2085,65 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: 'unused local variable, but its initializer calls a method or creates an object — the call may have side effects, so deleting the declaration would remove the call' });
             continue;
           }
-          add(withCascade({ ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('unused local variable — never read or written') }));
+          add(withCascade({ ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.kind === 'function' ? 'unused local function — never called' : 'unused local variable — never read or written') }));
           continue;
         }
         if (def.kind === 'class') {
-          add({ ...common, grade: 'REVIEW', reason: 'Java class — whole dead classes are out of scope for this tool' });
+          // A class holding the Kotlin entry main is launched by
+          // the JVM by name — proven live, never a finding.
+          if (isKotlin && parsed.definitions.some((d) => d.isEntryMain && d.className === def.name)) continue;
+          add({ ...common, grade: 'REVIEW', reason: `${langLabel} class — whole dead classes are out of scope for this tool` });
           continue;
         }
         if (def.kind !== 'method' && def.kind !== 'variable') {
-          add({ ...common, grade: 'REVIEW', reason: 'Java member — REVIEW at most, never SAFE' });
+          add({ ...common, grade: 'REVIEW', reason: `${langLabel} member — REVIEW at most, never SAFE` });
           continue;
         }
+        // Kotlin's entry main (top-level `fun main`, or a @JvmStatic
+        // main in a companion/object) is launched by the JVM by
+        // name — the entry point itself is never a finding.
+        if (def.isEntryMain) continue;
+        // An abstract method is a contract declaration: deleting it
+        // breaks every implementer, and the enclosing type's
+        // finding is the actionable unit — never flagged itself.
+        // (Native methods keep their own KEEP rule below.)
+        if (def.abstract && !def.native) continue;
         if (def.visibility !== 'private') {
-          add({ ...common, grade: 'REVIEW', reason: `${def.visibility === 'package' ? 'package-private' : def.visibility} Java ${def.isConstructor ? 'constructor' : def.kind === 'method' ? 'method' : 'field'} — reachable from outside this file` });
+          add({ ...common, grade: 'REVIEW', reason: def.visibility === 'internal'
+            ? `internal Kotlin ${def.isConstructor ? 'constructor' : def.kind === 'method' ? 'function' : 'property'} — module-scoped, and module boundaries are not proven in this batch`
+            : def.override
+              ? `override ${methodNoun} — dispatched through its supertype, reachable from outside this file`
+              : `${def.visibility === 'package' ? 'package-private' : def.visibility} ${langLabel} ${def.isConstructor ? 'constructor' : def.kind === 'method' ? methodNoun : fieldNoun} — reachable from outside this file` });
+          continue;
+        }
+        // Kotlin expect/actual: the pair is matched by the compiler
+        // across source sets, so neither side is provable from one
+        // file. REVIEW at most, never SAFE (a private expect/actual
+        // is not legal Kotlin, so this is defensive).
+        if (def.expectActual) {
+          add({ ...common, grade: 'REVIEW', reason: 'expect/actual declaration — matched by the compiler across source sets, never auto-deleted' });
           continue;
         }
         // Private member from here on.
+        // An author suppression marker (@SuppressWarnings("unused")
+        // in Java, @Suppress("unused") in Kotlin) means the author
+        // knows this member is unused and means to keep it — a
+        // deliberate test, not an oversight. REVIEW, never SAFE,
+        // and it outranks the annotated KEEP below: the marker
+        // annotation itself is not framework invocation. Unless
+        // another annotation is present too (@Serial, @Contract, a
+        // picocli @Option): then a framework really does reach the
+        // member and the suppression only silences the compiler, so
+        // the annotated KEEP below wins (junit5 batch-126 bench:
+        // serialPersistentFields, throwAs, the picocli fields).
+        const otherAnnotations = (def.annotations || []).filter((a) => a !== 'Suppress' && a !== 'SuppressWarnings');
+        const jvmMarker = suppressionMarker(srcLinesFor(file), def, true);
+        if (jvmMarker && otherAnnotations.length === 0) {
+          add({ ...common, grade: 'REVIEW', reason: `unused private ${def.kind === 'method' ? methodNoun : fieldNoun}, but author-marked intentional (${jvmMarker}) — the author knows this name is unused; review before deleting` });
+          continue;
+        }
         if ((def.annotations || []).length > 0) {
-          add({ ...common, grade: 'KEEP', reason: `annotated @${def.annotations[0]} — framework-invoked, never auto-deleted` });
+          add({ ...common, grade: 'KEEP', reason: `annotated @${otherAnnotations[0] || def.annotations[0]} — framework-invoked, never auto-deleted` });
           continue;
         }
         if (def.native) {
@@ -1935,7 +2169,7 @@ function gradeFindings(ctx) {
         // no constant invokes, and even then it is KEEP, never SAFE:
         // the constructor is the wrong deletion unit for an enum;
         // delete the constant, or the enum, instead.
-        if (def.isConstructor && def.classKind === 'enum_declaration'
+        if (def.isConstructor && (def.classKind === 'enum_declaration' || def.classKind === 'enum_class')
           && (!javaArityIsLive || !javaArityIsLive(def))) {
           add({ ...common, grade: 'KEEP', reason: 'private enum constructor — no enum constant invokes this constructor, but the constructor is the wrong deletion unit for an enum; delete the constant, or the enum, instead' });
           continue;
@@ -1949,7 +2183,7 @@ function gradeFindings(ctx) {
         // check). See README "Java scope" for the policy. A
         // constructor actually called from live code is live and
         // gets no finding — this rule only fires for uncalled ones.
-        if (def.isConstructor && def.className && javaUtilityClasses && javaUtilityClasses.has(def.className)
+        if (!isKotlin && def.isConstructor && def.className && javaUtilityClasses && javaUtilityClasses.has(def.className)
           && (!javaArityIsLive || !javaArityIsLive(def))) {
           add({ ...common, grade: 'KEEP', reason: `private constructor of utility class ${def.className} — every member is static, so the constructor is an instantiation guard, not dead code; deleting it would expose a public default constructor` });
           continue;
@@ -2001,7 +2235,7 @@ function gradeFindings(ctx) {
         // unavailable (stale parse) the method falls through to the
         // "arity data unavailable" REVIEW below instead.
         if (def.javadocMention && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
-          add({ ...common, grade: 'REVIEW', reason: 'referenced by a Javadoc {@link} / @see in this file — removing it breaks the Javadoc reference' });
+          add({ ...common, grade: 'REVIEW', reason: isKotlin ? 'referenced by a KDoc link in this file — removing it breaks the KDoc reference' : 'referenced by a Javadoc {@link} / @see in this file — removing it breaks the Javadoc reference' });
           continue;
         }
         if (stringElsewhere.length > 0 && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
@@ -2010,7 +2244,7 @@ function gradeFindings(ctx) {
         }
         if (def.kind === 'variable') {
           if ((def.writeCount || 0) > 0) {
-            add({ ...common, grade: 'REVIEW', reason: 'private field written but never read — deleting the declaration would leave the assignments behind' });
+            add({ ...common, grade: 'REVIEW', reason: `private ${fieldNoun} written but never read — deleting the declaration would leave the assignments behind` });
             continue;
           }
           // A load-bearing unused field (batch 11, the field analog
@@ -2023,7 +2257,7 @@ function gradeFindings(ctx) {
           // initializer (a literal, a name, arithmetic) stays SAFE
           // below.
           if (def.initHasEffect) {
-            add({ ...common, grade: 'REVIEW', reason: 'unused private field, but its initializer calls a method or creates an object — the call may have side effects, so deleting the declaration would remove the call' });
+            add({ ...common, grade: 'REVIEW', reason: `unused private ${fieldNoun}, but its initializer calls a ${methodNoun} or creates an object — the call may have side effects, so deleting the declaration would remove the call` });
             continue;
           }
           // Coverage demotion (batch 27): the same rule as the
@@ -2062,7 +2296,7 @@ function gradeFindings(ctx) {
           // annotation is on the method itself.
           const annClass = (def.classAnnotations || []).find((a) => !classAnnotationsFor(packsForFile(file)).has(a));
           if (annClass) {
-            add({ ...common, grade: 'REVIEW', reason: `enclosing class is annotated @${annClass} — an annotation may enable framework use of this field by reflection, so it is never auto-deleted (PMD 6.50 rule)` });
+            add({ ...common, grade: 'REVIEW', reason: isKotlin ? `enclosing class is annotated @${annClass} — an annotation may enable framework use of this property by reflection, so it is never auto-deleted` : `enclosing class is annotated @${annClass} — an annotation may enable framework use of this field by reflection, so it is never auto-deleted (PMD 6.50 rule)` });
             continue;
           }
           // Reflective lookup with a computed name (batch 45,
@@ -2087,7 +2321,16 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted' });
             continue;
           }
-          const fieldFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason('private field, never read or written, 0 string mentions') };
+          // Kotlin data-class properties: the generated componentN /
+          // copy / equals members read them, and destructuring
+          // reaches them without naming them, so an unread data
+          // property is not provable from name evidence alone in
+          // this batch. REVIEW, never SAFE.
+          if (def.dataClassProperty) {
+            add({ ...common, grade: 'REVIEW', reason: 'data-class property — generated componentN/copy/equals members and destructuring can read it without naming it' });
+            continue;
+          }
+          const fieldFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, `private ${fieldNoun}, never read or written, 0 string mentions`) };
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
           // REVIEW finding carries no corroboration.
@@ -2096,7 +2339,7 @@ function gradeFindings(ctx) {
         }
         // Private method / constructor: arity-aware liveness.
         if (!javaArityIsLive) {
-          add({ ...common, grade: 'REVIEW', reason: 'private method with 0 name-based callers, but arity data is unavailable (stale parse) — cannot prove safe' });
+          add({ ...common, grade: 'REVIEW', reason: `private ${methodNoun} with 0 name-based callers, but arity data is unavailable (stale parse) — cannot prove safe` });
           continue;
         }
         if (javaArityIsLive(def)) continue; // called from live code: no finding
@@ -2152,7 +2395,7 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted' });
           continue;
         }
-        const methodFinding = { ...common, grade: javaGrade('java', 'SAFE'), reason: javaSafeReason(def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : 'private method, no live callers by (name, arity), 0 string mentions') };
+        const methodFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : `private ${methodNoun}, no live callers by (name, arity), 0 string mentions`) };
         // 0%-coverage corroboration, SAFE only (see the field site
         // above): a one-line method is corroborable through its
         // function record, a multi-line one through its body lines.
@@ -2366,8 +2609,15 @@ function gradeFindings(ctx) {
           // `try: import numpy` flag, `try: from PIL import Image`); the
           // import IS the use. REVIEW, never SAFE — a leftover optional
           // import in a try block looks identical, so a human checks.
-          // Java imports are REVIEW while the Java SAFE gate is off.
-          const javaImportGated = parsed.language === 'java' && !javaSafeEnabled;
+          // JVM imports are REVIEW while their SAFE gate is off.
+          const javaImportGated = (parsed.language === 'java' && !javaSafeEnabled) || (parsed.language === 'kotlin' && !kotlinSafeEnabled);
+          // Kotlin lowercase imports name functions or properties,
+          // which operator, infix, delegate and destructuring
+          // conventions can use without the name ever appearing
+          // (`a + b` reaches an imported `plus`). REVIEW, never
+          // SAFE; a capitalized (type-like) import has no such
+          // invisible use and grades like a Java import.
+          const kotlinConventionImport = parsed.language === 'kotlin' && /^[a-z_]/.test(n.local);
           // Python test files (batch 81, Skylos 5.11.0 folder roles):
           // an unused import there is dead code like anywhere else —
           // except the names pytest/unittest read from the test
@@ -2377,13 +2627,13 @@ function gradeFindings(ctx) {
           const isPyTestFile = isTestFile && parsed.language === 'py';
           const namespaceReason = isPyTestFile ? testNamespaceReason(file, rel, imp, n) : null;
           const keptAsTestFile = isTestFile && (!isPyTestFile || namespaceReason);
-          const grade = keptAsTestFile ? 'KEEP' : (imp.inTryExcept || javaImportGated) ? 'REVIEW' : 'SAFE';
+          const grade = keptAsTestFile ? 'KEEP' : (imp.inTryExcept || javaImportGated || kotlinConventionImport) ? 'REVIEW' : 'SAFE';
           add({
             category: 'import', file: rel, symbol: n.local, grade,
             startLine: imp.range.startLine, endLine: imp.range.endLine,
             rangeStart: imp.range.startIndex,
             size: imp.range.endIndex - imp.range.startIndex,
-            reason: keptAsTestFile ? (namespaceReason ? `unused import in a test file — kept: ${namespaceReason}` : 'unused import in a test file (kept)') : imp.inTryExcept ? `imported "${n.imported}" from "${imp.source}" inside try/except but never referenced — the import itself may be the availability probe` : javaImportGated ? `imported "${n.imported}" from "${imp.source}" but never referenced in this file. ${JAVA_SAFE_GATE}` : `imported "${n.imported}" from "${imp.source}" but never referenced in this file`,
+            reason: keptAsTestFile ? (namespaceReason ? `unused import in a test file — kept: ${namespaceReason}` : 'unused import in a test file (kept)') : imp.inTryExcept ? `imported "${n.imported}" from "${imp.source}" inside try/except but never referenced — the import itself may be the availability probe` : javaImportGated ? `imported "${n.imported}" from "${imp.source}" but never referenced in this file. ${parsed.language === 'kotlin' ? KOTLIN_SAFE_GATE : JAVA_SAFE_GATE}` : kotlinConventionImport ? `imported "${n.imported}" from "${imp.source}" but never referenced by name in this file — a Kotlin function import can be used invisibly by operator, infix, delegate or destructuring conventions` : `imported "${n.imported}" from "${imp.source}" but never referenced in this file`,
             evidence: { importers: 0, callers: 0, stringRefs: [], exported: false, coveragePct: null, ...evidenceBase },
             deleteDiff: `remove "${n.local}" from import of "${imp.source}" in ${rel}`,
           });
@@ -2397,11 +2647,11 @@ function gradeFindings(ctx) {
     // alive), never a SAFE delete.
     for (const u of parsed.unreachable || []) {
       add({
-        category: 'unreachable', file: rel, symbol: null, grade: isTest ? 'KEEP' : javaGrade(parsed.language, 'SAFE'),
+        category: 'unreachable', file: rel, symbol: null, grade: isTest ? 'KEEP' : jvmGrade(parsed.language, 'SAFE'),
         startLine: u.line, endLine: u.line,
         rangeStart: u.range ? u.range.startIndex : undefined,
         size: u.snippet ? u.snippet.length : 0,
-        reason: isTest ? 'unreachable code in a test file (kept)' : (parsed.language === 'java' && !javaSafeEnabled ? `${u.reason}. ${JAVA_SAFE_GATE}` : u.reason),
+        reason: isTest ? 'unreachable code in a test file (kept)' : (parsed.language === 'java' && !javaSafeEnabled ? `${u.reason}. ${JAVA_SAFE_GATE}` : parsed.language === 'kotlin' && !kotlinSafeEnabled ? `${u.reason}. ${KOTLIN_SAFE_GATE}` : u.reason),
         evidence: { importers: 0, callers: 0, stringRefs: [], exported: false, coveragePct: null, ...evidenceBase },
         deleteDiff: u.snippet || '',
       });

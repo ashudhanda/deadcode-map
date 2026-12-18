@@ -188,6 +188,7 @@ function prove(root, graph, findings, opts) {
       packs: loadFrameworks(path.join(__dirname, '..', 'frameworks'), wtDiscovery.configEntryDirs, worktree, wtDiscovery.configEntryFiles),
       isLibrary: wtDiscovery.isLibrary,
       javaSafe: Boolean(options.javaSafe),
+      kotlinSafe: Boolean(options.kotlinSafe),
     });
     const wtById = new Map(wtFindings.map((f) => [f.id, f]));
 

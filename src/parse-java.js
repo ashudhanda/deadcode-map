@@ -427,7 +427,21 @@ function parseJava(filePath, src) {
     decorators: [],
     hasJsx: false,
     hasErrors: false,
+    // The declared package ('' for the default package), read by the
+    // JVM cross-file call credit in graph.js (batch 126). A file with
+    // parse errors carries no definitions or calls, so it takes no
+    // part in the credit either way.
+    packageName: null,
+    facadeName: null,
   };
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const c = root.namedChild(i);
+    if (c.type !== 'package_declaration') continue;
+    const nameNode = childByField(c, 'name') || firstNamed(c, 'scoped_identifier') || firstNamed(c, 'identifier');
+    result.packageName = nameNode ? text(nameNode, src) : '';
+    break;
+  }
+  if (result.packageName === null) result.packageName = '';
 
   // --- pass 0: ERROR / MISSING nodes fail the file open. ---
   // String literals are still collected: a name mentioned in a broken
@@ -605,6 +619,7 @@ function parseJava(filePath, src) {
           visibility: mods.private ? 'private' : (hasPublicModifier(node, src) ? 'public' : 'package'),
           annotations: mods.annotations,
           decorators: mods.decorators,
+          supertypes: supertypesOf(node, src),
         });
         // A public class is part of the file's public surface (its
         // members may be called from outside the repo); a
@@ -620,6 +635,31 @@ function parseJava(filePath, src) {
     for (let i = 0; i < node.namedChildCount; i++) traverse(node.namedChild(i));
     if (anonPushed) anonDepth--;
     if (pushed) classStack.pop();
+  }
+
+  // Supertype simple names of a class/interface/enum/record
+  // declaration: the superclass type plus every implemented /
+  // extended interface type (last segment of each scoped name).
+  // Feeds the dispatch-aware cross-file credit in graph.js.
+  function supertypesOf(node, srcText) {
+    const out = [];
+    const collect = (typeNode) => {
+      if (!typeNode) return;
+      if (typeNode.type === 'type_list') {
+        for (let i = 0; i < typeNode.namedChildCount; i++) collect(typeNode.namedChild(i));
+        return;
+      }
+      if (typeNode.type === 'generic_type') { collect(typeNode.namedChild(0)); return; }
+      if (typeNode.type === 'scoped_type_identifier') {
+        const nameNode = childByField(typeNode, 'name');
+        if (nameNode) out.push(text(nameNode, srcText));
+        return;
+      }
+      if (typeNode.type === 'type_identifier') out.push(text(typeNode, srcText));
+    };
+    collect(childByField(node, 'superclass'));
+    collect(childByField(node, 'interfaces'));
+    return out;
   }
 
   // True when this node opens an anonymous class body: an
@@ -666,6 +706,10 @@ function parseJava(filePath, src) {
         annotations: mods.annotations,
         decorators: mods.decorators,
         native: mods.native,
+        // A method with no body is abstract (or an interface
+        // contract): the enclosing type's finding is the actionable
+        // unit, so the grader never flags the declaration itself.
+        abstract: !isCtor && !hasBody,
         static: mods.static,
         arity, varargs, fixedArity,
         isConstructor: isCtor,

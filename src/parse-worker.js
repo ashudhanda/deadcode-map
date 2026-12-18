@@ -11,6 +11,7 @@ const { parentPort } = require('worker_threads');
 const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
+const { parseKotlin } = require('./parse-kotlin');
 const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
 const { parseVue } = require('./parse-vue');
@@ -45,7 +46,9 @@ function parseOne(file) {
           ? parseJsTs(file, src, ext)
           : ext === '.java'
             ? parseJava(file, src)
-            : parsePy(file, src);
+            : (ext === '.kt' || ext === '.kts')
+              ? parseKotlin(file, src)
+              : parsePy(file, src);
   } catch (_) {
     parsed = null;
     parseError = 'parse failed';

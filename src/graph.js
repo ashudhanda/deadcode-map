@@ -14,6 +14,7 @@ const { performance } = require('perf_hooks');
 const { parseJsTs } = require('./parse-js');
 const { parsePy } = require('./parse-py');
 const { parseJava } = require('./parse-java');
+const { parseKotlin } = require('./parse-kotlin');
 const { parseSvelte } = require('./parse-svelte');
 const { parseGjs } = require('./parse-gjs');
 const { parseVue } = require('./parse-vue');
@@ -30,6 +31,14 @@ const JS_EXTS = ['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs'];
 // ships stubs next to source for no accuracy gain).
 const PY_EXTS = ['.py', '.pyi'];
 const JAVA_EXTS = ['.java'];
+// Kotlin sources (batch 126): `.kt` files and standalone `.kts`
+// scripts. Gradle build scripts (`*.gradle.kts`) never reach the
+// graph — discover.js excludes them from code files; they are read
+// as build configuration instead. JVM import resolution does not
+// create file edges (Java precedent), so Kotlin files resolve no
+// extensionless specifiers; cross-file JVM credit flows through
+// the package-aware call channel below.
+const KOTLIN_EXTS = ['.kt', '.kts'];
 // A `.gjs` / `.gts` file is a parsed code file too (batch 71): its
 // salvaged imports are real edges, and its strings are indexed like
 // a JS file's. It is NOT in JS_EXTS: import resolution never appends
@@ -55,7 +64,7 @@ const GJS_EXTS = ['.gjs', '.gts'];
 // references (see parse-mdx.js). It is NOT in JS_EXTS: import
 // resolution appends `.mdx` only through the explicit candidate
 // list in resolveFromBase, after the plain JS/TS ones.
-const isParsedCodeExt = (ext) => JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext) || ext === '.svelte' || ext === '.vue' || ext === '.mdx' || GJS_EXTS.includes(ext);
+const isParsedCodeExt = (ext) => JS_EXTS.includes(ext) || PY_EXTS.includes(ext) || JAVA_EXTS.includes(ext) || KOTLIN_EXTS.includes(ext) || ext === '.svelte' || ext === '.vue' || ext === '.mdx' || GJS_EXTS.includes(ext);
 
 const WORD_CHAR = 'A-Za-z0-9_';
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -619,6 +628,7 @@ function analyze(root, discovery, opts) {
   const parseJsFn = parsers.parseJsTs || parseJsTs;
   const parsePyFn = parsers.parsePy || parsePy;
   const parseJavaFn = parsers.parseJava || parseJava;
+  const parseKotlinFn = parsers.parseKotlin || parseKotlin;
   const parseSvelteFn = parsers.parseSvelte || parseSvelte;
   const parseGjsFn = parsers.parseGjs || parseGjs;
   const parseVueFn = parsers.parseVue || parseVue;
@@ -636,7 +646,7 @@ function analyze(root, discovery, opts) {
     if (pre) {
       files.set(f, {
         rel: toPosix(path.relative(root, f)),
-        language: pre.parsed ? pre.parsed.language : (ext === '.py' ? 'py' : ext === '.java' ? 'java' : 'js'),
+        language: pre.parsed ? pre.parsed.language : (ext === '.py' ? 'py' : ext === '.java' ? 'java' : KOTLIN_EXTS.includes(ext) ? 'kotlin' : 'js'),
         parsed: pre.parsed,
         src: pre.src,
         size: pre.src.length,
@@ -654,14 +664,14 @@ function analyze(root, discovery, opts) {
       // unparsed (parse-java.js sets hasErrors and returns no
       // definitions): its own findings are skipped, but its string
       // literals still protect the same names elsewhere.
-      parsed = ext === '.svelte' ? parseSvelteFn(f, src) : ext === '.vue' ? parseVueFn(f, src) : ext === '.mdx' ? parseMdxFn(f, src) : GJS_EXTS.includes(ext) ? parseGjsFn(f, src) : JS_EXTS.includes(ext) ? parseJsFn(f, src, ext) : JAVA_EXTS.includes(ext) ? parseJavaFn(f, src) : parsePyFn(f, src);
+      parsed = ext === '.svelte' ? parseSvelteFn(f, src) : ext === '.vue' ? parseVueFn(f, src) : ext === '.mdx' ? parseMdxFn(f, src) : GJS_EXTS.includes(ext) ? parseGjsFn(f, src) : JS_EXTS.includes(ext) ? parseJsFn(f, src, ext) : JAVA_EXTS.includes(ext) ? parseJavaFn(f, src) : KOTLIN_EXTS.includes(ext) ? parseKotlinFn(f, src) : parsePyFn(f, src);
     } catch (e) {
       // A parse failure must never kill the whole run; the file is skipped
       // with a warning and treated as live (never flagged).
       parsed = null;
     }
     files.set(f, {
-      rel: toPosix(path.relative(root, f)), language: parsed ? parsed.language : (ext === '.py' ? 'py' : ext === '.java' ? 'java' : 'js'),
+      rel: toPosix(path.relative(root, f)), language: parsed ? parsed.language : (ext === '.py' ? 'py' : ext === '.java' ? 'java' : KOTLIN_EXTS.includes(ext) ? 'kotlin' : 'js'),
       parsed, src, size: src.length, ext, parseError: parsed ? (parsed.hasErrors ? 'parse errors' : null) : 'parse failed',
     });
   }
@@ -698,6 +708,23 @@ function analyze(root, discovery, opts) {
         discovery.entries.set(target, 'package.json subpath import entry point');
       }
     }
+  }
+
+  // Kotlin entry points (batch 126): a file declaring a top-level
+  // `fun main` (or an object / companion `@JvmStatic fun main`, or a
+  // Spring `runApplication` main) is launched by the JVM by name, and
+  // a standalone `.kts` script executes top to bottom — both are
+  // entries. The signal comes from the parse (parse-kotlin.js sets
+  // hasMain / isScript), not a text pattern, so a `fun main` inside a
+  // comment or string registers nothing. Registered here, before the
+  // reachability BFS, exactly like the subpath-import entries above.
+  // Entry status keeps the file; its dead private helpers still grade
+  // normally, so this cannot hide dead code inside a main file.
+  for (const [f, info] of files) {
+    if (!info.parsed || info.parsed.language !== 'kotlin') continue;
+    if (discovery.entries.has(f)) continue;
+    if (info.parsed.isScript) discovery.entries.set(f, 'Kotlin script entry point');
+    else if (info.parsed.hasMain) discovery.entries.set(f, 'Kotlin main entry point');
   }
 
   // Nuxt package lookup + alias resolution (batches 115/116): a
@@ -1724,7 +1751,7 @@ function analyze(root, discovery, opts) {
       const norm = s.replace(/^[@~]\//, '').replace(/^\//, '');
       let targets = suffixMap.get(norm);
       if (!targets) {
-        const m = norm.match(/^(.*)(\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java))$/);
+        const m = norm.match(/^(.*)(\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts))$/);
         if (m) targets = suffixMap.get(m[1]);
       }
       if (targets) for (const t of targets) addPathMention(t, referrer);
@@ -2032,6 +2059,331 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // --- JVM cross-file call credit (batch 126) ---
+  // Java and Kotlin imports name packages and classes, not files, so
+  // the import-edge machinery above never credits a JVM method
+  // called from another file: a public Java method called from
+  // Kotlin (and a Kotlin top-level function called from Java
+  // through its file facade) graded REVIEW with 0 callers, and its
+  // evidence said nothing calls it. This channel credits a call
+  // across JVM files only when the target is unambiguous:
+  //
+  //   * the defining file is in the caller's package, or the caller
+  //     imports its class, its Kotlin file facade, or the called
+  //     top-level name itself (a star import of the package counts);
+  //   * the call's arity is compatible with the definition (exact /
+  //     varargs for Java, the required..total range for Kotlin
+  //     default arguments; a method reference has no arity and
+  //     matches every overload);
+  //   * exactly ONE candidate definition survives across every
+  //     eligible file — two same-named methods in one package are
+  //     ambiguous and neither is credited, so the credit can only
+  //     remove a REVIEW whose caller is certain, never invent one.
+  //
+  // Private members are untouched: they are file- or class-scoped,
+  // so no cross-file call can reach them, and their grading stays
+  // with the same-file arity channel in confidence.js. Constructor
+  // calls are not credited here: a constructed class keeps its
+  // REVIEW until JVM constructor credit gets its own measurement.
+  // A file whose parse predates packageName (stale cache) takes no
+  // part — the FORMAT_VERSION bump makes that window one run.
+  const jvmCredited = new Map(); // def -> Set<caller file>
+  {
+    const jvmFiles = [];
+    const jvmMethodsByName = new Map(); // name -> [{ file, def }]
+    for (const [f, info] of files) {
+      if (!info.parsed || (info.language !== 'java' && info.language !== 'kotlin')) continue;
+      if (typeof info.parsed.packageName !== 'string') continue;
+      jvmFiles.push(f);
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' || d.isConstructor) continue;
+        if (!jvmMethodsByName.has(d.name)) jvmMethodsByName.set(d.name, []);
+        jvmMethodsByName.get(d.name).push({ file: f, def: d });
+      }
+    }
+    if (jvmFiles.length > 1) {
+      const classNamesOf = new Map(); // file -> Set<class simple names>
+      for (const f of jvmFiles) {
+        const names = new Set();
+        for (const d of files.get(f).parsed.definitions || []) {
+          if (d.kind === 'class') names.add(d.name);
+        }
+        classNamesOf.set(f, names);
+      }
+      const arityCompatible = (call, def) => {
+        if (call.arity === null || call.arity === undefined) return true;
+        if (def.minArity !== undefined) {
+          return call.arity >= def.minArity && (def.varargs || call.arity <= def.arity);
+        }
+        if (call.arity === def.arity) return true;
+        return Boolean(def.varargs && call.arity >= (def.fixedArity || 0));
+      };
+      const eligibleMemo = new Map(); // `${caller}|${target}` -> boolean (call-name independent part)
+      const importEligible = (caller, target, callName) => {
+        const cInfo = files.get(caller);
+        const tInfo = files.get(target);
+        const tPkg = tInfo.parsed.packageName;
+        if (cInfo.parsed.packageName === tPkg) return true;
+        const key = `${caller}|${target}`;
+        let base = eligibleMemo.get(key);
+        if (base === undefined) {
+          base = false;
+          const tClasses = classNamesOf.get(target) || new Set();
+          const tFacade = tInfo.parsed.facadeName || null;
+          for (const imp of cInfo.parsed.imports || []) {
+            const src = imp.source || '';
+            if (!src) continue;
+            const star = imp.onDemand || (imp.names || []).some((n) => n.kind === 'namespace');
+            if (star) {
+              if (src === tPkg) { base = true; break; }
+              continue;
+            }
+            // A Java static import names the member after the class
+            // (`import static com.example.Util.help`): the class is
+            // everything but the last segment.
+            const fqcn = imp.staticImport ? src.split('.').slice(0, -1).join('.') : src;
+            if (!tPkg || !fqcn.startsWith(`${tPkg}.`)) continue;
+            const rest = fqcn.slice(tPkg.length + 1);
+            const first = rest.split('.')[0];
+            if (tClasses.has(first) || (tFacade && rest === tFacade)) { base = true; break; }
+          }
+          eligibleMemo.set(key, base);
+        }
+        if (base) return true;
+        // A direct import of the called top-level name itself
+        // (Kotlin `import com.other.helper`): the import's last
+        // segment is the name, its package part the defining
+        // file's package.
+        for (const imp of cInfo.parsed.imports || []) {
+          const src = imp.source || '';
+          if (!src || imp.staticImport) continue;
+          const parts = src.split('.');
+          if (parts[parts.length - 1] !== callName) continue;
+          if (parts.slice(0, -1).join('.') === tPkg) return true;
+        }
+        return false;
+      };
+      // Supertype graph by fully-qualified class name, for
+      // dispatch-aware credit: a call on a Greeter receiver reaches
+      // Greeter.greet and every override in a subtype, never an
+      // unrelated same-name method. Supertype names resolve in the
+      // declaring file's package (or through its imports).
+      const fqcnOf = (file, def) => {
+        const pkg = files.get(file).parsed.packageName || '';
+        // A Java class definition's className is its own name (the
+        // parser pushes the class before recording it); only a
+        // genuinely enclosing class contributes a nesting prefix.
+        const nested = def.className && def.className !== def.name ? `${def.className}.` : '';
+        return pkg ? `${pkg}.${nested}${def.name}` : `${nested}${def.name}`;
+      };
+      const classFqcnByFileName = new Map(); // `${file}|${simpleName}` -> fqcn
+      const supertypesByFqcn = new Map(); // fqcn -> Set<fqcn>
+      for (const f of jvmFiles) {
+        for (const d of files.get(f).parsed.definitions || []) {
+          if (d.kind !== 'class') continue;
+          classFqcnByFileName.set(`${f}|${d.name}`, fqcnOf(f, d));
+        }
+      }
+      const resolveTypeName = (file, simpleName) => {
+        const info = files.get(file);
+        const pkg = info.parsed.packageName || '';
+        const sameFile = classFqcnByFileName.get(`${file}|${simpleName}`);
+        if (sameFile) return sameFile;
+        for (const imp of info.parsed.imports || []) {
+          const src = imp.source || '';
+          if (src.endsWith(`.${simpleName}`)) return src;
+        }
+        const candidate = pkg ? `${pkg}.${simpleName}` : simpleName;
+        for (const f of jvmFiles) {
+          if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) return candidate;
+        }
+        return candidate;
+      };
+      for (const f of jvmFiles) {
+        for (const d of files.get(f).parsed.definitions || []) {
+          if (d.kind !== 'class' || !Array.isArray(d.supertypes)) continue;
+          const set = new Set();
+          for (const s of d.supertypes) set.add(resolveTypeName(f, s));
+          supertypesByFqcn.set(fqcnOf(f, d), set);
+        }
+      }
+      const chainCache = new Map();
+      const supertypeChain = (fqcn) => {
+        if (chainCache.has(fqcn)) return chainCache.get(fqcn);
+        const out = new Set();
+        const queue = [fqcn];
+        while (queue.length) {
+          const cur = queue.pop();
+          if (!cur || out.has(cur)) continue;
+          out.add(cur);
+          for (const s of supertypesByFqcn.get(cur) || []) queue.push(s);
+        }
+        chainCache.set(fqcn, out);
+        return out;
+      };
+      const defClassFqcn = (cand) => {
+        if (!cand.def.className) return null;
+        return classFqcnByFileName.get(`${cand.file}|${cand.def.className}`)
+          || resolveTypeName(cand.file, cand.def.className);
+      };
+      // Precise per-definition credit, beside the name-keyed
+      // symbolUsage entry: symbolUsage is keyed by name, so it
+      // cannot tell FriendlyGreeter.greet from
+      // UnusedGreeterImpl.greet in the same file. The grader reads
+      // this map for JVM definitions; the name-keyed entry stays
+      // for live-root seeding.
+      const credit = (cand, g) => {
+        const map = symbolUsage.get(cand.file);
+        const u = map && map.get(cand.def.name);
+        if (u) u.calledIn.add(g);
+        if (!jvmCredited.has(cand.def)) jvmCredited.set(cand.def, new Set());
+        jvmCredited.get(cand.def).add(g);
+      };
+      for (const g of jvmFiles) {
+        const gInfo = files.get(g);
+        // Same-file top-level definitions shadow cross-file ones
+        // for bare calls (a private top-level function is
+        // file-scoped; a same-package redeclaration would not
+        // compile), so a bare call that binds locally earns no
+        // cross-file credit.
+        const localTopLevel = new Map(); // name -> [defs]
+        for (const d of gInfo.parsed.definitions || []) {
+          if (d.kind === 'method' && !d.className && !d.local) {
+            if (!localTopLevel.has(d.name)) localTopLevel.set(d.name, []);
+            localTopLevel.get(d.name).push(d);
+          }
+        }
+        for (const call of gInfo.parsed.calls || []) {
+          if (!call.name || call.name === 'constructor') continue;
+          let candidates = [];
+          for (const cand of jvmMethodsByName.get(call.name) || []) {
+            if (cand.file === g) continue;
+            if (!arityCompatible(call, cand.def)) continue;
+            if (!importEligible(g, cand.file, call.name)) continue;
+            candidates.push(cand);
+          }
+          if (!candidates.length) continue;
+          if (call.bare) {
+            // A bare call binds to a same-file top-level definition
+            // first, then to a member of the enclosing class or its
+            // supertypes — never to an unrelated class's member.
+            // An expect declaration is the exception: the call
+            // binds the expect/actual pair, so the actuals must
+            // still be credited by the pairing below.
+            const localMatches = (localTopLevel.get(call.name) || []).filter((d) => arityCompatible(call, d));
+            if (localMatches.length && !localMatches.some((d) => d.expect)) continue;
+            if (localMatches.some((d) => d.expect)) {
+              candidates = candidates.filter((c) => c.def.actual);
+            }
+            const enclosingFqcn = call.enclosingClass ? resolveTypeName(g, call.enclosingClass) : null;
+            const reachable = enclosingFqcn ? supertypeChain(enclosingFqcn) : new Set();
+            candidates = candidates.filter((cand) => {
+              if (!cand.def.className) return true;
+              const cf = defClassFqcn(cand);
+              return cf && reachable.has(cf);
+            });
+          } else if (call.receiverClass) {
+            const rcFqcn = resolveTypeName(g, call.receiverClass);
+            const rcChain = supertypeChain(rcFqcn);
+            candidates = candidates.filter((cand) => {
+              if (cand.def.receiverType === call.receiverClass) return true;
+              const cf = defClassFqcn(cand);
+              if (!cf) return false;
+              return rcChain.has(cf) || supertypeChain(cf).has(rcFqcn);
+            });
+          }
+          if (!candidates.length) continue;
+          // Kotlin expect/actual: the compiler pairs an expect
+          // declaration with its actuals across source sets, so a
+          // call matching the pair credits the whole pair. The
+          // expect usually sits in the caller's own (common) file,
+          // so it counts toward the pair even though same-file
+          // candidates are excluded above.
+          const pair = candidates.filter((c) => c.def.expect || c.def.actual);
+          const expectInCaller = (gInfo.parsed.definitions || []).some((d) => d.expect && d.name === call.name && arityCompatible(call, d));
+          if ((expectInCaller || pair.some((c) => c.def.expect)) && pair.some((c) => c.def.actual)) {
+            for (const c of pair) credit(c, g);
+            candidates = candidates.filter((c) => !pair.includes(c));
+            if (!candidates.length) continue;
+          }
+          if (candidates.length === 1) {
+            credit(candidates[0], g);
+            continue;
+          }
+          // Dispatch family: one base declaration plus overrides in
+          // its subtypes — a call through the base type reaches
+          // the base and every override, so the whole family is
+          // credited. Anything else stays ambiguous: no credit.
+          const bases = candidates.filter((c) => !c.def.override);
+          if (bases.length === 1) {
+            const baseFqcn = defClassFqcn(bases[0]);
+            const family = candidates.every((c) => c === bases[0]
+              || (c.def.override && baseFqcn && supertypeChain(defClassFqcn(c)).has(baseFqcn)));
+            if (family) for (const c of candidates) credit(c, g);
+          }
+        }
+        // Expect/actual properties pair the same way over bare
+        // reads: common code reading the expect val reaches every
+        // actual val through the compiler's pairing.
+        for (const name of gInfo.parsed.bareReferences || []) {
+          const varCandidates = [];
+          for (const f of jvmFiles) {
+            if (f === g) continue;
+            if (!importEligible(g, f, name)) continue;
+            for (const d of files.get(f).parsed.definitions || []) {
+              if (d.kind === 'variable' && !d.local && d.name === name && (d.expect || d.actual)) {
+                varCandidates.push({ file: f, def: d });
+              }
+            }
+          }
+          if (!varCandidates.length) continue;
+          const expectInCaller = (gInfo.parsed.definitions || []).some((d) => d.expect && d.name === name);
+          if ((expectInCaller || varCandidates.some((c) => c.def.expect)) && varCandidates.some((c) => c.def.actual)) {
+            for (const c of varCandidates) credit(c, g);
+          }
+        }
+        // Destructuring reads a data class's constructor properties
+        // positionally: a componentN call on a receiver of known
+        // data-class type credits the Nth constructor property.
+        for (const call of gInfo.parsed.calls || []) {
+          const m = call.name && call.name.match(/^component(\d+)$/);
+          if (!m || !call.receiverClass) continue;
+          const idx = parseInt(m[1], 10) - 1;
+          for (const f of jvmFiles) {
+            if (f === g) continue;
+            if (!importEligible(g, f, call.receiverClass)) continue;
+            const props = (files.get(f).parsed.definitions || [])
+              .filter((d) => d.dataClassProperty && d.className === call.receiverClass);
+            if (props[idx]) credit({ file: f, def: props[idx] }, g);
+          }
+        }
+        // Type references credit class definitions the same way: a
+        // class named in a type position, a supertype list or a
+        // constructor call in an eligible file is used, so its
+        // "whole dead classes are out of scope" REVIEW is noise.
+        // The parsers' bareReferences carry type names (binding-
+        // resolved, so a same-named local never counts), and the
+        // unique-candidate rule keeps the credit precise. The
+        // constructor definition itself is not credited — public
+        // constructors stay REVIEW, as in same-file grading.
+        for (const name of gInfo.parsed.bareReferences || []) {
+          if (!/^[A-Z]/.test(name)) continue;
+          const candidates = [];
+          for (const f of jvmFiles) {
+            if (f === g) continue;
+            if (!(classNamesOf.get(f) || new Set()).has(name)) continue;
+            if (!importEligible(g, f, name)) continue;
+            candidates.push(f);
+          }
+          if (candidates.length !== 1) continue;
+          const classDef = (files.get(candidates[0]).parsed.definitions || [])
+            .find((d) => d.kind === 'class' && d.name === name);
+          if (classDef) credit({ file: candidates[0], def: classDef }, g);
+        }
+      }
+    }
+  }
+
   // --- classic scripts and global-scope calls (Django admin JS) ---
   // A classic (non-module) script has no module syntax: `module.exports`
   // counts even when it binds no names (`module.exports = {}`), and so
@@ -2102,7 +2454,7 @@ function analyze(root, discovery, opts) {
 
   return {
     files, importers, importsByFile, externalDeps, reachable,
-    filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts,
+    filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts, jvmCredited,
   };
 }
 

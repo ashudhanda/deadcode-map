@@ -155,9 +155,13 @@ test('java-basic: write-only fields, non-private members and unused parameters a
   assert.equal(bySymbol(f, BASIC, 'writeOnlyCounter').grade, 'REVIEW');
   // Public / protected / package-private members are reachable from
   // outside the file.
-  for (const symbol of ['live', 'sum', 'describe', 'items', 'runCompute']) {
+  for (const symbol of ['sum', 'describe', 'items', 'runCompute']) {
     assert.equal(bySymbol(f, BASIC, symbol).grade, 'REVIEW', `${symbol} is public — REVIEW at most`);
   }
+  // `live` is called from ServiceTest (service.live()): batch 126's
+  // JVM cross-file credit proves the call, so it carries no
+  // finding — used code is used.
+  assert.equal(bySymbol(f, BASIC, 'live'), undefined, 'live is called from the test — no finding');
   assert.equal(bySymbol(f, MODERN, 'demo').grade, 'REVIEW');
   assert.equal(bySymbol(f, MODERN, 'runProcess').grade, 'REVIEW');
   // Unused parameters are REVIEW, never SAFE: deleting one changes
