@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2821 findings,
-66 SAFE / 2290 REVIEW / 465 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2876 findings,
+66 SAFE / 2345 REVIEW / 465 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -995,6 +995,37 @@ falls back to its path-segment directory. Main-class
 registration is now scoped to the owning project (lib's
 same-FQCN class is an entry only by its own `main()` signature).
 The web analyzer reads no settings file (pinned in
+test/web-batch15.test.js, not ported).
+Batch 125: the maven-config-entries fixture
+(`fixtures/maven-config-entries/`, one package per .mvn shape —
+a maven.config -D override of the exec script and main class, a
+-f alternate pom, a root .mvn over a submodule pom, nested .mvn
+modes, the wrapper downloader, a -s settings file, Maven 4
+project settings and its Maven 3 inert twin, jvm.config system
+properties, plain and comment/misplaced-config controls, the
+--file=/--define/-D-separate token forms, and a -f directory)
+reports per package, each scanned as its own root: a 11
+findings (4 SAFE / 7 REVIEW), b 8 (4 / 4), c 4 (3 / 1), d 2
+(1 / 1), e 4 (2 / 2), f 3 (2 / 1), g 1 (1 / 0), h 1 (1 / 0),
+i 2 (2 / 0), j 9 (3 / 6), k 2 (2 / 0), l 4 (3 / 1), m 3
+(2 / 1). In the whole-repo scan it adds +55 REVIEW with SAFE
+unchanged at 66 (whole-repo total 2821 -> 2876): the standalone
+SAFEs read REVIEW through the test file's string mentions, and
+the downloader gains an `args` variable REVIEW through the
+attribute-read channel (a `.args` read in the typer fixture).
+The sharp proofs are the .mvn-configured scripts with no file
+finding (file SAFE before this batch — the walk skipped .mvn
+entirely, so maven.config -D overrides, alternate POMs,
+settings profiles and jvm.config properties were all unread,
+and the overridden pom-default controls were wrongly kept
+instead) and the controls now staying SAFE. A pom is read once
+per applicable .mvn mode (its own directory's and ancestors' —
+standalone and reactor builds are both real), each mode's
+layers applied in Maven's precedence (user > settings > pom >
+system); .mvn/settings.xml counts only when the wrapper pins
+Maven 4 or nothing; the source wrapper's
+MavenWrapperDownloader.java registers as an entry. The web
+analyzer reads no .mvn directory (pinned in
 test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with

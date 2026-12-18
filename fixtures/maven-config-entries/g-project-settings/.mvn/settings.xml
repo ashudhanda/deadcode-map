@@ -1,0 +1,13 @@
+<settings>
+  <profiles>
+    <profile>
+      <id>proj</id>
+      <properties>
+        <seed.script>automation/proj-live.js</seed.script>
+      </properties>
+    </profile>
+  </profiles>
+  <activeProfiles>
+    <activeProfile>proj</activeProfile>
+  </activeProfiles>
+</settings>

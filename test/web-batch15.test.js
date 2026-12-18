@@ -2236,3 +2236,42 @@ test('batch124 gap (web): Gradle settings / project-scoped entries are CLI-only'
   assert.ok(bySymbol(cli, 'a-project-block/app/automation/seed.js', 'seedDead', 'REVIEW'),
     'CLI: the dead export in a live subproject script still surfaces');
 });
+
+test('batch125 gap (web): Maven .mvn directory entries are CLI-only', () => {
+  // Batch 125 is CLI-only: the web analyzer reads no .mvn
+  // directory, so on fixtures/maven-config-entries/ the scripts
+  // a maven.config -D override, an alternate POM, a settings
+  // profile or a jvm.config system property executes grade file
+  // SAFE there (REVIEW where its string net names them), while
+  // the CLI registers each under its invocation mode's property
+  // layers. Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  const web = webFindings('maven-config-entries');
+  const cli = cliFindings('maven-config-entries');
+  assert.equal(web.length, 41, 'web: exactly 41 findings');
+  assert.equal(cli.length, 54, 'CLI: 54 findings');
+  for (const file of [
+    'a-config-override/automation/live-seed.js',
+    'g-project-settings/automation/proj-live.js',
+    'i-jvmconfig/automation/jvm-live.js',
+    'l-forms/ci/automation/forms-live.js',
+    'm-alt-dir/backend/automation/dir-live.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no .mvn reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} is a .mvn-configured build entry, no file finding`);
+  }
+  for (const file of [
+    'a-config-override/automation/default-seed.js',
+    'b-alt-pom/automation/run.js',
+    'f-settings/automation/inactive.js',
+    'h-settings-maven3/automation/proj-live.js',
+    'k-controls/automation/commented.js',
+  ]) {
+    assert.ok(cli.find((f) => f.file === file && f.category === 'file' && f.grade === 'SAFE'),
+      `CLI: control ${file} stays SAFE (overridden, inactive, inert or commented out)`);
+  }
+  assert.ok(bySymbol(cli, 'a-config-override/automation/live-seed.js', 'liveSeedDead', 'REVIEW'),
+    'CLI: the dead export in a live build script still surfaces');
+});

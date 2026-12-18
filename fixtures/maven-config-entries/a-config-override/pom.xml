@@ -1,0 +1,36 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>demo</artifactId>
+  <version>1.0</version>
+  <properties>
+    <seed.script>automation/default-seed.js</seed.script>
+    <app.main>com.example.DefaultMain</app.main>
+  </properties>
+  <build>
+    <plugins>
+    <plugin>
+      <groupId>org.codehaus.mojo</groupId>
+      <artifactId>exec-maven-plugin</artifactId>
+      <executions>
+        <execution>
+          <goals><goal>exec</goal></goals>
+          <configuration>
+            <executable>node</executable>
+            <arguments>
+              <argument>${seed.script}</argument>
+            </arguments>
+          </configuration>
+        </execution>
+      </executions>
+    </plugin>
+    <plugin>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+      <configuration>
+        <mainClass>${app.main}</mainClass>
+      </configuration>
+    </plugin>
+    </plugins>
+  </build>
+</project>

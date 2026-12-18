@@ -180,7 +180,7 @@ function walk(dir, out, includeFixtures, respectGitignore, inheritedRules) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker')) continue;
+      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn')) continue;
       if (!includeFixtures && FIXTURE_DIRS.has(e.name)) continue;
       if (respectGitignore && isIgnoredByGitignore(full, true, rules)) continue;
       walk(full, out, includeFixtures, respectGitignore, rules);
@@ -8793,6 +8793,171 @@ function xmlTagTexts(xml, tag) {
   return out;
 }
 
+// Maven .mvn directory (batch 125): the checked-in per-project
+// Maven configuration. maven.config carries command-line
+// arguments for every invocation (Maven 3.9+: one argument per
+// line, # comments from 3.9.3) — a -D user property there
+// overrides the pom's own <properties> in interpolation
+// (precedence: user > profile > project > system), and -f /
+// --file names an alternate POM file (or a directory holding
+// pom.xml) that Maven builds instead of ./pom.xml. jvm.config
+// carries JVM options; its -D system properties are the lowest
+// interpolation layer, filling only names nothing else defines.
+// settings files (named by -s / -gs, or .mvn/settings.xml under
+// Maven 4) contribute active-profile properties between the
+// pom's properties and user properties. The wrapper's
+// maven-wrapper.properties pins the Maven distribution — its
+// distributionUrl major version decides whether .mvn/settings.xml
+// is read at all (Maven 4 reads project settings, Maven 3 does
+// not) — and the source wrapper type ships
+// .mvn/wrapper/MavenWrapperDownloader.java, which mvnw compiles
+// and runs when the wrapper jar is missing. The walk descends
+// into .mvn so these files are seen; before this batch the whole
+// directory was skipped and every shape above misgraded (probe
+// at hidden_files/maven-wrapper-measure-2026-12-18/: 8 live
+// files false-SAFE, 5 overridden controls wrongly kept).
+// Extensions (.mvn/extensions.xml) name external artifacts by
+// coordinates, never local files, and register nothing.
+
+// Tokenize one maven.config line: whitespace-separated arguments
+// with single/double quotes preserving spaces (quotes stripped).
+// A line whose first non-space character is # is a comment.
+function mavenConfigTokens(text) {
+  const tokens = [];
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (/^\s*#/.test(line)) continue;
+    let i = 0;
+    while (i < line.length) {
+      while (i < line.length && /\s/.test(line[i])) i++;
+      if (i >= line.length) break;
+      let token = '';
+      while (i < line.length && !/\s/.test(line[i])) {
+        const c = line[i];
+        if (c === '"' || c === "'") {
+          i++;
+          while (i < line.length && line[i] !== c) { token += line[i]; i++; }
+          if (i < line.length) i++;
+        } else { token += c; i++; }
+      }
+      if (token) tokens.push(token);
+    }
+  }
+  return tokens;
+}
+
+function mavenPropertyPair(text) {
+  const eq = String(text || '').indexOf('=');
+  const name = (eq === -1 ? String(text || '') : String(text).slice(0, eq)).trim();
+  if (!name || /[\s$]/.test(name)) return null;
+  return [name, eq === -1 ? 'true' : String(text).slice(eq + 1)];
+}
+
+// Parse .mvn/maven.config arguments: -D/--define user
+// properties (last wins, as on the command line), -f/--file
+// alternate POM, -s/--settings and -gs/--global-settings
+// settings files. Other arguments (goals, -T, -P profiles —
+// profile builds are read unconditionally by mavenEntries)
+// register nothing here.
+function parseMavenConfig(text) {
+  const out = { properties: new Map(), file: null, settings: null, globalSettings: null };
+  const tokens = mavenConfigTokens(text);
+  const takeValue = (token, short, long, i) => {
+    if (long && token.startsWith(`${long}=`)) return [token.slice(long.length + 1), i];
+    if (token === short || token === long) return [tokens[i + 1] || null, i + 1];
+    if (short && token.startsWith(short) && token.length > short.length) {
+      const attached = token.slice(short.length);
+      // -ff is --fail-fast, not -f with an attached value; an
+      // attached path names a file or directory, so require a
+      // path shape before treating it as one.
+      if (short === '-f' && attached === 'f') return [null, i];
+      if (short === '-f' && !/[./\\]/.test(attached)) return [null, i];
+      return [attached, i];
+    }
+    return [null, i];
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    let value;
+    if (token === '-D' || token === '--define') {
+      value = tokens[++i];
+      const pair = value && mavenPropertyPair(value);
+      if (pair) out.properties.set(pair[0], pair[1]);
+    } else if (token.startsWith('--define=')) {
+      const pair = mavenPropertyPair(token.slice('--define='.length));
+      if (pair) out.properties.set(pair[0], pair[1]);
+    } else if (token.startsWith('-D') && token.length > 2) {
+      const pair = mavenPropertyPair(token.slice(2));
+      if (pair) out.properties.set(pair[0], pair[1]);
+    } else if (token === '-f' || token === '--file' || token.startsWith('--file=') || token.startsWith('-f')) {
+      [value, i] = takeValue(token, '-f', '--file', i);
+      if (value) out.file = value;
+    } else if (token === '-gs' || token === '--global-settings' || token.startsWith('--global-settings=') || token.startsWith('-gs')) {
+      [value, i] = takeValue(token, '-gs', '--global-settings', i);
+      if (value) out.globalSettings = value;
+    } else if (token === '-s' || token === '--settings' || token.startsWith('--settings=') || token.startsWith('-s')) {
+      [value, i] = takeValue(token, '-s', '--settings', i);
+      if (value) out.settings = value;
+    }
+  }
+  return out;
+}
+
+// .mvn/jvm.config: JVM options, whitespace-separated; # lines
+// are comments under Maven 4 (Maven 3 rejects them, so no live
+// file uses one as an option). Only -D system properties matter
+// here — the lowest interpolation layer.
+function mavenJvmProperties(text) {
+  const out = new Map();
+  const kept = String(text || '').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  for (const token of kept.split(/\s+/)) {
+    if (token.startsWith('-D') && token.length > 2) {
+      const pair = mavenPropertyPair(token.slice(2));
+      if (pair) out.set(pair[0], pair[1]);
+    }
+  }
+  return out;
+}
+
+// Active-profile properties from a Maven settings file: a
+// profile is active when its activation says activeByDefault
+// or its id is listed in <activeProfiles>; an inactive
+// profile's properties register nothing. Later active profiles
+// override earlier ones.
+function mavenSettingsProperties(text) {
+  const out = new Map();
+  if (!text) return out;
+  const xml = text
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+  const activeIds = new Set();
+  for (const block of xmlBlocks(xml, 'activeProfiles')) {
+    for (const id of xmlTagTexts(block.inner, 'activeProfile')) activeIds.add(id);
+  }
+  for (const profile of xmlBlocks(xml, 'profile')) {
+    const id = xmlTagText(profile.inner, 'id') || '';
+    const activation = xmlBlocks(profile.inner, 'activation')[0];
+    const byDefault = activation && xmlTagText(activation.inner, 'activeByDefault') === 'true';
+    if (!byDefault && !activeIds.has(id)) continue;
+    for (const block of xmlBlocks(profile.inner, 'properties')) {
+      const re = /<([A-Za-z0-9_.-]+)>([^<]*)<\/\1>/g;
+      let m;
+      while ((m = re.exec(block.inner))) out.set(m[1], m[2].trim());
+    }
+  }
+  return out;
+}
+
+// The Maven major version a wrapper properties file pins, from
+// its distributionUrl (…/apache-maven/3.9.9/… or
+// …/apache-maven-3.9.9-bin.zip), or null when unreadable.
+function mavenWrapperMajorVersion(text) {
+  const m = /distributionUrl\s*=\s*(\S+)/.exec(String(text || ''));
+  if (!m) return null;
+  const v = /apache-maven[/-](\d+)\./.exec(m[1]);
+  return v ? parseInt(v[1], 10) : null;
+}
+
 // Maven entries (batch 121): pom.xml. Plugins under
 // <build><plugins> (and profile builds) run; <pluginManagement>
 // only configures and registers nothing. Read per plugin:
@@ -8803,7 +8968,7 @@ function xmlTagTexts(xml, tag) {
 // <mainClass> / <Main-Class> (jar manifest, spring-boot, exec:java,
 // shade transformer). An execution's configuration overrides the
 // plugin-level one element by element, as Maven merges them.
-function mavenEntries(dir, text, codeFiles) {
+function mavenEntries(dir, text, codeFiles, layers) {
   const out = [];
   if (!text) return out;
   const xml = text
@@ -8815,6 +8980,21 @@ function mavenEntries(dir, text, codeFiles) {
     let m;
     while ((m = re.exec(block.inner))) props.set(m[1], m[2].trim());
   }
+  // Interpolation layers from the .mvn directory (batch 125),
+  // in Maven's precedence: user properties (-D in maven.config)
+  // override active settings-profile properties, which override
+  // the pom's own properties, which override system properties
+  // (-D in jvm.config). Built-in project.* values stay first.
+  const userProps = (layers && layers.user) || null;
+  const settingsProps = (layers && layers.settings) || null;
+  const systemProps = (layers && layers.system) || null;
+  const lookupProp = (name) => {
+    if (userProps && userProps.has(name)) return userProps.get(name);
+    if (settingsProps && settingsProps.has(name)) return settingsProps.get(name);
+    if (props.has(name)) return props.get(name);
+    if (systemProps && systemProps.has(name)) return systemProps.get(name);
+    return null;
+  };
   const substitute = (s) => {
     let v = String(s || '');
     for (let i = 0; i < 5; i++) {
@@ -8822,7 +9002,8 @@ function mavenEntries(dir, text, codeFiles) {
         if (name === 'project.basedir' || name === 'basedir' || name === 'pom.basedir') return dir;
         if (name === 'project.build.directory') return path.join(dir, 'target');
         if (name === 'project.build.outputDirectory') return path.join(dir, 'target', 'classes');
-        return props.has(name) ? props.get(name) : whole;
+        const value = lookupProp(name);
+        return value === null ? whole : value;
       });
       if (next === v) break;
       v = next;
@@ -9553,6 +9734,102 @@ function discover(root, opts) {
       }
     }
   }
+  // Maven .mvn directories (batch 125): each .mvn directory is
+  // one invocation mode's configuration — Maven finds the
+  // project base directory by walking up from the working
+  // directory to a .mvn directory, so a pom can be built under
+  // its own directory's .mvn (standalone) or an ancestor's
+  // (reactor build from the root). Both modes are real, so a
+  // pom's entries are the union over every .mvn at or above its
+  // directory, each mode applying its own property layers
+  // (maven.config -D > settings > pom > jvm.config -D). A -f in
+  // a mode's maven.config names an alternate POM that mode
+  // builds; the source wrapper's MavenWrapperDownloader.java is
+  // compiled and run by mvnw and registers as an entry. See
+  // parseMavenConfig / mavenSettingsProperties.
+  const mavenModes = []; // { dir, layers: { user, settings, system }, file }
+  const mavenAltPomModes = new Map(); // abs pom file -> mode[]
+  {
+    const allFileSet = new Set(allFiles);
+    const mvnDirs = new Map(); // configDir -> { config, jvm, settings, wrapperProps }
+    for (const f of allFiles) {
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      const mvnAt = parts.indexOf('.mvn');
+      if (mvnAt === -1 || mvnAt === parts.length - 1) continue;
+      const configDir = mvnAt === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, mvnAt));
+      if (!mvnDirs.has(configDir)) mvnDirs.set(configDir, {});
+      const slot = mvnDirs.get(configDir);
+      const rest = parts.slice(mvnAt + 1).join('/');
+      if (rest === 'maven.config') slot.config = f;
+      else if (rest === 'jvm.config') slot.jvm = f;
+      else if (rest === 'settings.xml') slot.settings = f;
+      else if (rest === 'wrapper/maven-wrapper.properties') slot.wrapperProps = f;
+      else if (rest === 'wrapper/MavenWrapperDownloader.java') {
+        if (!pkgEntries.has(f)) {
+          pkgEntries.set(f, 'Maven wrapper downloader (compiled and run by mvnw when the wrapper jar is missing)');
+        }
+      }
+    }
+    const readSettingsProps = (configDir, value) => {
+      if (!value || value.includes('$')) return null;
+      const file = path.resolve(configDir, value);
+      return allFileSet.has(file) ? mavenSettingsProperties(readText(file)) : null;
+    };
+    for (const [configDir, slot] of mvnDirs) {
+      const parsed = slot.config ? parseMavenConfig(readText(slot.config)) : { properties: new Map(), file: null, settings: null, globalSettings: null };
+      const settingsProps = new Map();
+      const mergeInto = (props) => { if (props) for (const [k, v] of props) settingsProps.set(k, v); };
+      mergeInto(readSettingsProps(configDir, parsed.globalSettings));
+      // Project settings (.mvn/settings.xml) are read by Maven 4
+      // only; the wrapper's pinned major version decides. With
+      // no wrapper properties the installed Maven is unknown, so
+      // the file is read (entry registration is the safe
+      // direction).
+      const wrapperMajor = slot.wrapperProps ? mavenWrapperMajorVersion(readText(slot.wrapperProps)) : null;
+      if (slot.settings && wrapperMajor !== 3) mergeInto(mavenSettingsProperties(readText(slot.settings)));
+      mergeInto(readSettingsProps(configDir, parsed.settings));
+      const mode = {
+        dir: configDir,
+        layers: {
+          user: parsed.properties,
+          settings: settingsProps,
+          system: slot.jvm ? mavenJvmProperties(readText(slot.jvm)) : new Map(),
+        },
+        file: parsed.file,
+      };
+      mavenModes.push(mode);
+      if (parsed.file && !parsed.file.includes('$')) {
+        let pomFile = path.resolve(configDir, parsed.file);
+        try {
+          if (fs.existsSync(pomFile) && fs.statSync(pomFile).isDirectory()) pomFile = path.join(pomFile, 'pom.xml');
+        } catch (_) { /* unreadable -f target registers nothing */ }
+        if (allFileSet.has(pomFile)) {
+          if (!mavenAltPomModes.has(pomFile)) mavenAltPomModes.set(pomFile, []);
+          mavenAltPomModes.get(pomFile).push(mode);
+        }
+      }
+    }
+    // Alternate POMs not named pom.xml are never dispatched by
+    // the walk below; read each under the modes whose -f names
+    // it, with its own directory as the basedir.
+    for (const [pomFile, modes] of mavenAltPomModes) {
+      if (path.basename(pomFile) === 'pom.xml') continue;
+      for (const mode of modes) {
+        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers)) {
+          if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+        }
+      }
+    }
+  }
+  const mavenModesFor = (pomDir, pomFile) => {
+    const modes = new Set();
+    for (const mode of mavenModes) {
+      if (pomDir === mode.dir || pomDir.startsWith(mode.dir + path.sep)) modes.add(mode);
+    }
+    for (const mode of mavenAltPomModes.get(pomFile) || []) modes.add(mode);
+    return [...modes];
+  };
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
@@ -9633,9 +9910,22 @@ function discover(root, opts) {
       // (exec/antrun/frontend plugin commands) and its main classes
       // (jar manifest, spring-boot, exec:java) are entry points —
       // the build and the JVM load them by path and name, never by
-      // import. See mavenEntries.
-      for (const e of mavenEntries(dir, readText(f), codeFiles)) {
-        if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+      // import. Batch 125: the pom is read once per applicable
+      // .mvn mode (its own directory's and ancestors'), each
+      // mode's property layers applied, and the entries unioned.
+      // See mavenEntries.
+      const modes = mavenModesFor(dir, f);
+      const text = readText(f);
+      if (!modes.length) {
+        for (const e of mavenEntries(dir, text, codeFiles)) {
+          if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+        }
+      } else {
+        for (const mode of modes) {
+          for (const e of mavenEntries(dir, text, codeFiles, mode.layers)) {
+            if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+          }
+        }
       }
     } else if (base === 'build.gradle' || base === 'build.gradle.kts') {
       // Gradle entries (batch 121): files an Exec task, exec block,
@@ -11304,4 +11594,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, gradleEntries, gradleSettingsProjects, resolveJavaMainClass };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, resolveJavaMainClass };
