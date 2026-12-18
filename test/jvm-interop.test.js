@@ -1,0 +1,161 @@
+'use strict';
+
+// JVM cross-file member / accessor / constructor credit (batch 127,
+// Kotlin step 2 interop half). Before this batch, a live cross-file
+// property or field read graded REVIEW "reachable from outside
+// this file" with 0 readers, a Java getX() call onto a Kotlin
+// property credited nothing, a Kotlin synthetic-property read of a
+// Java getter credited nothing, and a constructed class's public
+// constructors stayed REVIEW. The probe
+// (hidden_files/kotlin-interop-measure-2026-12-18/) measured 16 /
+// 17 / 27 / 6 findings across the first four packages, every live
+// interop use uncredited; after: 7 / 9 / 20 / 4, all controls.
+// The channels credit only an unambiguous target: receiver typing
+// and the supertype graph narrow the candidates, and exactly one
+// survivor earns the credit — an ambiguous read credits neither.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { scan } = require('../src/index.js');
+
+const FIXTURE = path.join(__dirname, '..', 'fixtures', 'jvm-interop');
+const cache = new Map();
+
+function findingsFor(pkg) {
+  if (!cache.has(pkg)) {
+    cache.set(pkg, scan(path.join(FIXTURE, pkg), { kotlinSafe: true, javaSafe: true }).findings);
+  }
+  return cache.get(pkg);
+}
+
+function bySymbol(findings, fileSuffix, symbol) {
+  return findings.find((f) => f.file.endsWith(fileSuffix) && f.symbol === symbol);
+}
+
+function gradeCounts(findings) {
+  const grades = {};
+  for (const f of findings) grades[f.grade] = (grades[f.grade] || 0) + 1;
+  return grades;
+}
+
+const PACKAGES = {
+  'a-kotlin-reads': { total: 7, grades: { REVIEW: 7 } },
+  'b-java-reads': { total: 9, grades: { REVIEW: 9 } },
+  'c-ctors': { total: 20, grades: { REVIEW: 20 } },
+  'd-internal': { total: 4, grades: { REVIEW: 4 } },
+  'e-ambiguity': { total: 9, grades: { REVIEW: 9 } },
+};
+
+for (const [pkg, spec] of Object.entries(PACKAGES)) {
+  test(`jvm-interop ${pkg}: designed totals per package`, () => {
+    const f = findingsFor(pkg);
+    assert.equal(f.length, spec.total,
+      `${pkg} total: got ${JSON.stringify(f.map((x) => `${x.grade}:${x.category}:${x.file}:${x.symbol || ''}`))}`);
+    assert.deepEqual(gradeCounts(f), spec.grades, `${pkg} grades`);
+  });
+}
+
+test('a-kotlin-reads: Kotlin reads credit Kotlin and Java members across files', () => {
+  const f = findingsFor('a-kotlin-reads');
+  // Top-level val (bare read), member prop, written var, companion
+  // prop, object prop, Java field, Java static field, and the Java
+  // getter behind the synthetic property `j.label` are all read
+  // from Reader.kt: no finding.
+  for (const symbol of ['topVal', 'memberProp', 'mutableProp', 'companionProp',
+    'singletonProp', 'Companion']) {
+    assert.equal(bySymbol(f, 'Holder.kt', symbol), undefined, `${symbol} must not be flagged`);
+  }
+  for (const symbol of ['javaField', 'javaStaticField', 'getLabel']) {
+    assert.equal(bySymbol(f, 'JavaHolder.java', symbol), undefined, `${symbol} must not be flagged`);
+  }
+  // Dead controls stay REVIEW (non-private members are never SAFE).
+  for (const symbol of ['topDeadVal', 'memberDeadProp', 'companionDead', 'singletonDead']) {
+    assert.equal(bySymbol(f, 'Holder.kt', symbol).grade, 'REVIEW', `${symbol} must stay REVIEW`);
+  }
+  for (const symbol of ['javaDeadField', 'javaStaticDead', 'getDeadLabel']) {
+    assert.equal(bySymbol(f, 'JavaHolder.java', symbol).grade, 'REVIEW', `${symbol} must stay REVIEW`);
+  }
+});
+
+test('b-java-reads: Java reads credit Java fields and Kotlin properties', () => {
+  const f = findingsFor('b-java-reads');
+  // Field + static field reads, and every Kotlin accessor form:
+  // facade getter (getKtTopVal), member getter (getKtProp),
+  // setter (setKtMutable), @JvmField companion field access,
+  // Companion getter, object INSTANCE getter.
+  for (const symbol of ['field', 'staticField']) {
+    assert.equal(bySymbol(f, 'JavaHolder2.java', symbol), undefined, `${symbol} must not be flagged`);
+  }
+  for (const symbol of ['ktTopVal', 'ktProp', 'ktMutable', 'ktCompanion',
+    'ktCompanionProp', 'ktSingletonProp']) {
+    assert.equal(bySymbol(f, 'KotlinHolder.kt', symbol), undefined, `${symbol} must not be flagged`);
+  }
+  for (const symbol of ['deadField', 'staticDead']) {
+    assert.equal(bySymbol(f, 'JavaHolder2.java', symbol).grade, 'REVIEW', `${symbol} must stay REVIEW`);
+  }
+  for (const symbol of ['ktTopDead', 'ktDeadProp', 'ktCompanionDead', 'ktSingletonDead']) {
+    assert.equal(bySymbol(f, 'KotlinHolder.kt', symbol).grade, 'REVIEW', `${symbol} must stay REVIEW`);
+  }
+});
+
+test('c-ctors: constructor calls credit the invoked constructor only', () => {
+  const f = findingsFor('c-ctors');
+  const ctors = f.filter((x) => x.symbol === 'constructor');
+  // Gadget(int) via Kotlin + super(7), Gadget(int,int) via Java,
+  // SubGadget() via Java, Widget secondary ctor via Kotlin,
+  // SecondaryOnly(int), Base(int) via `Sub : Base(1)`, and the
+  // exact-arity Varargs(int) (preferred over the varargs overload)
+  // are constructed: no finding. Four constructors remain REVIEW:
+  // DeadWidget's, SecondaryOnly(int,int), Base(int,int), and the
+  // varargs Varargs constructor.
+  assert.equal(ctors.length, 4, `expected 4 unconstructed constructors, got ${JSON.stringify(ctors.map((x) => `${x.file}:${x.startLine}`))}`);
+  assert.ok(ctors.every((x) => x.grade === 'REVIEW'));
+  // Widget.size is read from both factories (a.size, getSize()).
+  assert.equal(bySymbol(f, 'Widgets.kt', 'size') && bySymbol(f, 'Widgets.kt', 'size').startLine, 7,
+    'only DeadWidget.size (line 7) keeps its REVIEW — Widget.size is credited');
+  assert.equal(bySymbol(f, 'Widgets.kt', 'DeadWidget').grade, 'REVIEW');
+});
+
+test('d-internal: internal members used in-module are credited, dead ones REVIEW', () => {
+  const f = findingsFor('d-internal');
+  // internalUsed / internalMethodUsed were already credited by the
+  // call channel; internalValUsed / internalPropUsed join them
+  // through the member-read channel.
+  for (const symbol of ['internalUsed', 'internalValUsed', 'internalMethodUsed', 'internalPropUsed']) {
+    assert.equal(bySymbol(f, 'Api.kt', symbol), undefined, `${symbol} must not be flagged`);
+  }
+  // The internal tier itself (SAFE with proven module boundaries)
+  // is step 2's remaining half: dead internals stay REVIEW.
+  for (const symbol of ['internalDead', 'internalValDead', 'internalMethodDead', 'internalPropDead']) {
+    const finding = bySymbol(f, 'Api.kt', symbol);
+    assert.equal(finding.grade, 'REVIEW', `${symbol} must stay REVIEW`);
+    assert.match(finding.reason, /module boundaries are not proven/);
+  }
+});
+
+test('e-ambiguity: receiver typing, super reads, and static imports decide', () => {
+  const f = findingsFor('e-ambiguity');
+  // Left.shared is read through a Left-typed parameter: credited.
+  // Right.shared is read only through a call result (receiver type
+  // untracked), so the read is ambiguous and credits neither —
+  // Right.shared keeps its REVIEW (the fail-open limit).
+  const shared = f.filter((x) => x.symbol === 'shared');
+  assert.equal(shared.length, 1, 'exactly one shared keeps its REVIEW');
+  assert.equal(shared[0].startLine, 9, 'the surviving shared is Right.shared at line 9');
+  assert.equal(bySymbol(f, 'Holders.kt', 'rightOnly'), undefined,
+    'r.rightOnly (constructor-typed receiver) must credit Right.rightOnly');
+  assert.equal(bySymbol(f, 'Holders.kt', 'leftOnly').grade, 'REVIEW');
+  // super.baseProp credits Base.baseProp across files; the Child
+  // override keeps its own REVIEW (a super read never counts as a
+  // use of the override).
+  assert.equal(bySymbol(f, 'Holders.kt', 'baseProp'), undefined,
+    'Base.baseProp must be credited by the super read');
+  const override = bySymbol(f, 'Child.kt', 'baseProp');
+  assert.equal(override.grade, 'REVIEW');
+  assert.match(override.reason, /override property/);
+  assert.equal(bySymbol(f, 'Holders.kt', 'baseDead').grade, 'REVIEW');
+  // A statically imported field read bare credits its field.
+  assert.equal(bySymbol(f, 'Statics.java', 'importedField'), undefined);
+  assert.equal(bySymbol(f, 'Statics.java', 'unimportedField').grade, 'REVIEW');
+});

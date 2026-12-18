@@ -141,7 +141,6 @@ function isJavaReady() {
 function languageVersion() {
   return JavaLanguage ? JavaLanguage.version : null;
 }
-
 function rangeOf(node) {
   return {
     startIndex: node.startIndex,
@@ -150,9 +149,6 @@ function rangeOf(node) {
     endLine: node.endPosition.row + 1,
   };
 }
-
-// The web binding has no 32 KiB string limit, so parse() takes the
-// whole source string: no chunked callback, no surrogate-pair handling.
 
 function text(node, src) {
   return src.slice(node.startIndex, node.endIndex);
@@ -445,6 +441,17 @@ function constructedClassName(node, src) {
   const parts = text(node, src).split(/[^A-Za-z0-9_$]+/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : null;
 }
+// The simple class name a declared type denotes, for receiver
+// typing (batch 127): generics reduce to their base, arrays to
+// their element, qualified names to the last segment. Primitives
+// and `var` denote no class a member read can target — null.
+function simpleTypeNameOf(node, src) {
+  if (!node) return null;
+  if (node.type === 'array_type') return simpleTypeNameOf(childByField(node, 'element'), src);
+  if (node.type === 'primitive_type' || node.type === 'void_type') return null;
+  const name = constructedClassName(node, src);
+  return name && name !== 'var' ? name : null;
+}
 // Number of real arguments in an argument_list: every named child
 // except comments. (Arguments are expressions; nothing else legal
 // sits in the list.)
@@ -489,6 +496,10 @@ function parseJavaWeb(filePath, src) {
     definitions: [],
     references: new Set(),
     calls: [],
+    // Member reads with receiver context (batch 127): field reads
+    // and writes, bare member reads — the JVM cross-file member
+    // credit in graph.js reads these. Plain JSON, like calls.
+    memberReads: [],
     dynamic: false,
     dynamicReasons: [],
     dynamicImports: [],
@@ -501,7 +512,21 @@ function parseJavaWeb(filePath, src) {
     decorators: [],
     hasJsx: false,
     hasErrors: false,
+    // The declared package ('' for the default package), read by the
+    // JVM cross-file call credit in graph.js (batch 126). A file with
+    // parse errors carries no definitions or calls, so it takes no
+    // part in the credit either way.
+    packageName: null,
+    facadeName: null,
   };
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const c = root.namedChild(i);
+    if (c.type !== 'package_declaration') continue;
+    const nameNode = childByField(c, 'name') || firstNamed(c, 'scoped_identifier') || firstNamed(c, 'identifier');
+    result.packageName = nameNode ? text(nameNode, src) : '';
+    break;
+  }
+  if (result.packageName === null) result.packageName = '';
 
   // --- pass 0: ERROR / MISSING nodes fail the file open. ---
   // String literals are still collected: a name mentioned in a broken
@@ -622,7 +647,7 @@ function parseJavaWeb(filePath, src) {
     return { name: null, annotations: [], node: null };
   };
   const isTestFile = /(^|\/)src\/test\/java\//.test(filePath.replace(/\\/g, '/'))
-    || /Test\.java$/.test(filePath.replace(/\\/g, '/').split('/').pop());
+    || /Test\.java$/.test(String(filePath).replace(/\/+$/, '').split('/').pop());
 
   const addDef = (name, kind, node, extra) => {
     if (!name) return null;
@@ -830,6 +855,10 @@ function parseJavaWeb(filePath, src) {
           annotations: mods.annotations,
           decorators: mods.decorators,
           static: mods.static,
+          // Declared type (batch 127): receiver typing for
+          // cross-file member credit — `holder.field` where holder
+          // is a field of known type.
+          typeName: simpleTypeNameOf(childByField(node, 'type'), src),
           multiDeclarator: declarators.length > 1,
           // The whole declaration, so --fix can delete the statement
           // when every declarator in it is dead (see fix.js).
@@ -961,11 +990,25 @@ function parseJavaWeb(filePath, src) {
   // A binding shadows a field use only after its declaration and inside
   // its scope — a use before the declaration still means the field.
   const scopesByStart = new Map();
-  const addBinding = (scopeNode, name, start, def) => {
+  const addBinding = (scopeNode, name, start, def, typeName) => {
     if (!name || !scopeNode) return;
     const key = scopeNode.startIndex;
     if (!scopesByStart.has(key)) scopesByStart.set(key, []);
-    scopesByStart.get(key).push({ name, start, end: scopeNode.endIndex, def: def || null });
+    scopesByStart.get(key).push({ name, start, end: scopeNode.endIndex, def: def || null, typeName: typeName || null });
+  };
+  // Declared type of a parameter / local for receiver typing
+  // (batch 127): the type field, with `var` inferred from a
+  // constructor-call initializer.
+  const bindingTypeOf = (typeNode, declaratorNode) => {
+    const t = simpleTypeNameOf(typeNode, src);
+    if (t) return t;
+    if (typeNode && text(typeNode, src) === 'var' && declaratorNode) {
+      const init = childByField(declaratorNode, 'value');
+      if (init && init.type === 'object_creation_expression') {
+        return constructedClassName(childByField(init, 'type'), src);
+      }
+    }
+    return null;
   };
   const defByParamNode = new Map(); // param node start -> def object
   for (const d of result.definitions) {
@@ -990,7 +1033,7 @@ function parseJavaWeb(filePath, src) {
             ? (() => { const v = firstNamed(p, 'variable_declarator'); return v ? childByField(v, 'name') : null; })()
             : childByField(p, 'name');
           if (!pName) continue;
-          addBinding(node, text(pName, src), p.startIndex, defByParamNode.get(p.startIndex) || null);
+          addBinding(node, text(pName, src), p.startIndex, defByParamNode.get(p.startIndex) || null, bindingTypeOf(childByField(p, 'type'), null));
         }
       }
     } else if (node.type === 'lambda_expression') {
@@ -1003,7 +1046,7 @@ function parseJavaWeb(filePath, src) {
             const pName = p.type === 'spread_parameter'
               ? (() => { const v = firstNamed(p, 'variable_declarator'); return v ? childByField(v, 'name') : null; })()
               : childByField(p, 'name');
-            if (pName) addBinding(node, text(pName, src), p.startIndex, null);
+            if (pName) addBinding(node, text(pName, src), p.startIndex, null, bindingTypeOf(childByField(p, 'type'), null));
           }
         } else if (params.type === 'identifier') {
           addBinding(node, text(params, src), params.startIndex, null);
@@ -1017,7 +1060,7 @@ function parseJavaWeb(filePath, src) {
             const d = stmt.namedChild(j);
             if (d.type !== 'variable_declarator') continue;
             const n = childByField(d, 'name');
-            if (n) addBinding(node, text(n, src), d.startIndex, defByLocalNode.get(d.startIndex) || findLocalDef(d));
+            if (n) addBinding(node, text(n, src), d.startIndex, defByLocalNode.get(d.startIndex) || findLocalDef(d), bindingTypeOf(childByField(stmt, 'type'), d));
           }
         }
       }
@@ -1028,7 +1071,7 @@ function parseJavaWeb(filePath, src) {
           const d = init.namedChild(j);
           if (d.type !== 'variable_declarator') continue;
           const n = childByField(d, 'name');
-          if (n) addBinding(node, text(n, src), d.startIndex, defByLocalNode.get(d.startIndex) || findLocalDef(d));
+          if (n) addBinding(node, text(n, src), d.startIndex, defByLocalNode.get(d.startIndex) || findLocalDef(d), bindingTypeOf(childByField(init, 'type'), d));
         }
       }
     } else if (node.type === 'switch_block_statement_group') {
@@ -1049,18 +1092,19 @@ function parseJavaWeb(filePath, src) {
               const d = stmt.namedChild(j);
               if (d.type !== 'variable_declarator') continue;
               const n = childByField(d, 'name');
-              if (n) addBinding(switchBlock, text(n, src), d.startIndex, defByLocalNode.get(d.startIndex) || findLocalDef(d));
+              if (n) addBinding(switchBlock, text(n, src), d.startIndex, defByLocalNode.get(d.startIndex) || findLocalDef(d), bindingTypeOf(childByField(stmt, 'type'), d));
             }
           }
         }
       }
     } else if (node.type === 'enhanced_for_statement') {
       const n = childByField(node, 'name');
-      if (n) addBinding(node, text(n, src), n.startIndex, null);
+      if (n) addBinding(node, text(n, src), n.startIndex, null, bindingTypeOf(childByField(node, 'type'), null));
     } else if (node.type === 'catch_clause') {
       const param = firstNamed(node, 'catch_formal_parameter');
       const n = param ? childByField(param, 'name') : null;
-      if (n) addBinding(node, text(n, src), n.startIndex, null);
+      const catchType = param ? firstNamed(param, 'catch_type') : null;
+      if (n) addBinding(node, text(n, src), n.startIndex, null, catchType ? bindingTypeOf(catchType.namedChild(0), null) : null);
     }
   });
 
@@ -1178,6 +1222,52 @@ function parseJavaWeb(filePath, src) {
     'catch_clause', 'switch_block',
   ]);
 
+  // Receiver typing for cross-file member credit (batch 127),
+  // mirroring parse-kotlin.js: the static type of a receiver
+  // expression from the evidence in the file — a typed binding, a
+  // field of known type, a constructor call, a cast, `this`, a
+  // class-name (static) receiver. Null when unknown: the credit
+  // then falls back to the unique-candidate rule.
+  const fieldTypeByClass = new Map(); // `${className}|${field}` -> typeName
+  for (const d of result.definitions) {
+    if (d.kind === 'variable' && !d.local && d.className && d.typeName) {
+      fieldTypeByClass.set(`${d.className}|${d.name}`, d.typeName);
+    }
+  }
+  function receiverClassOf(node) {
+    if (!node) return null;
+    if (node.type === 'parenthesized_expression') return receiverClassOf(firstNonCommentChild(node));
+    if (node.type === 'this') return currentClass().name || null;
+    if (node.type === 'identifier') {
+      const name = text(node, src);
+      const b = resolveBinding(name, node.startIndex);
+      if (b && b.typeName) return b.typeName;
+      const cls = currentClass().name;
+      if (cls && fieldTypeByClass.get(`${cls}|${name}`)) return fieldTypeByClass.get(`${cls}|${name}`);
+      if (/^[A-Z]/.test(name)) return name;
+      return null;
+    }
+    if (node.type === 'object_creation_expression') {
+      return constructedClassName(childByField(node, 'type'), src);
+    }
+    if (node.type === 'cast_expression') {
+      return simpleTypeNameOf(childByField(node, 'type'), src);
+    }
+    if (node.type === 'field_access') {
+      const rc = receiverClassOf(childByField(node, 'object'));
+      const f = childByField(node, 'field');
+      if (rc && f) return fieldTypeByClass.get(`${rc}|${text(f, src)}`) || null;
+      return null;
+    }
+    return null;
+  }
+  const recordMemberRead = (name, node, extra) => {
+    result.memberReads.push({
+      name, line: node.startPosition.row + 1, startIndex: node.startIndex,
+      enclosingClass: currentClass().name, ...(extra || {}),
+    });
+  };
+
   // visitNode handles one node (class-stack push/pop + scope push/pop +
   // the node-type cases above, inlined via handleNode) and recurses.
   // The handler is split out so the class stack stays correct while
@@ -1191,26 +1281,68 @@ function parseJavaWeb(filePath, src) {
           writeCounts.set(name, (writeCounts.get(name) || 0) + 1);
           const b = resolveBinding(name, node.startIndex);
           if (b && b.def) b.def._writeCount += 1;
+          // A field_access target is recorded by the field_access
+          // case below; a bare target writes a member of the
+          // enclosing class (or a statically imported field).
+          else if (!b && !(node.parent && node.parent.type === 'field_access')) {
+            recordMemberRead(name, node, { bare: true, write: true });
+          }
         } else {
           const b = resolveBinding(name, node.startIndex);
           if (b) {
             if (b.def) b.def._readCount += 1;
           } else {
-            addBareRef(name, node);
+            // A super field read binds the supertype's field, not
+            // this class's same-named one: no bare reference (the
+            // field_access case records the super memberRead).
+            const superField = node.parent && node.parent.type === 'field_access'
+              && childByField(node.parent, 'object')
+              && childByField(node.parent, 'object').type === 'super';
+            if (!superField) addBareRef(name, node);
+            // The field identifier of a field_access is recorded
+            // by the field_access case with its receiver; every
+            // other unbound identifier reads a member of the
+            // enclosing class or a statically imported field.
+            if (!(node.parent && node.parent.type === 'field_access')) {
+              recordMemberRead(name, node, { bare: true });
+            }
           }
         }
       }
     } else if (node.type === 'type_identifier') {
       if (!isDefinitionSite(node)) addBareRef(text(node, src), node);
+    } else if (node.type === 'field_access') {
+      const fieldNode = childByField(node, 'field');
+      const objectNode = childByField(node, 'object');
+      if (fieldNode) {
+        recordMemberRead(text(fieldNode, src), fieldNode, {
+          receiverClass: receiverClassOf(objectNode),
+          superAccess: Boolean(objectNode && objectNode.type === 'super'),
+          write: isPlainAssignTarget(fieldNode),
+        });
+      }
     } else if (node.type === 'method_invocation') {
       const nameNode = childByField(node, 'name');
       if (nameNode) {
         const name = text(nameNode, src);
         const args = childByField(node, 'arguments');
         const arity = argumentArity(args);
-        result.calls.push({ name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity });
-        addRef(name, nameNode);
-        addArityOcc(`${name}/${arity}`, node.startIndex);
+        const objectNode = childByField(node, 'object');
+        const superAccess = Boolean(objectNode && objectNode.type === 'super');
+        result.calls.push({
+          name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity,
+          enclosingClass: currentClass().name,
+          receiverClass: objectNode ? receiverClassOf(objectNode) : null,
+          superAccess,
+        });
+        // A super call binds a supertype method — never this
+        // class's own override or private method — so it enters
+        // neither the name-based same-file channels nor the arity
+        // channel; graph.js credits the supertype method.
+        if (!superAccess) {
+          addRef(name, nameNode);
+          addArityOcc(`${name}/${arity}`, node.startIndex);
+        }
         // Reflective member lookup with a computed name (batch 45,
         // research 2026-12-04 false SAFE 2): a class that calls
         // getDeclaredMethod / getMethod / getDeclaredField with a
@@ -1252,7 +1384,7 @@ function parseJavaWeb(filePath, src) {
       if (isNew) {
         const first = firstNonCommentChild(node);
         const forClass = constructedClassName(first, src);
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity: null, forClass, methodRef: true });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity: null, forClass, methodRef: true, enclosingClass: currentClass().name });
         addArityOcc(`constructor/*@${forClass || 'super'}`, node.startIndex);
         // The class name is a real reference: the identifier child of
         // a `::new` reference is a definition site (the last named
@@ -1265,9 +1397,18 @@ function parseJavaWeb(filePath, src) {
         const last = lastNonCommentChild(node);
         if (last && last.type === 'identifier') {
           const name = text(last, src);
-          result.calls.push({ name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity: null, methodRef: true });
-          addRef(name, last);
-          addArityOcc(`${name}/*`, node.startIndex);
+          const first = firstNonCommentChild(node);
+          const superAccess = Boolean(first && first.type === 'super');
+          result.calls.push({
+            name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity: null, methodRef: true,
+            enclosingClass: currentClass().name,
+            receiverClass: first ? receiverClassOf(first) : null,
+            superAccess,
+          });
+          if (!superAccess) {
+            addRef(name, last);
+            addArityOcc(`${name}/*`, node.startIndex);
+          }
         }
       }
     } else if (node.type === 'object_creation_expression') {
@@ -1276,7 +1417,7 @@ function parseJavaWeb(filePath, src) {
       if (typeNode) {
         const forClass = constructedClassName(typeNode, src);
         const arity = argumentArity(args);
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@${forClass || 'super'}`, node.startIndex);
       }
     } else if (node.type === 'explicit_constructor_invocation') {
@@ -1286,10 +1427,10 @@ function parseJavaWeb(filePath, src) {
       const raw = ctor ? text(ctor, src) : '';
       if (raw === 'this') {
         const cls = currentClass();
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name, enclosingClass: cls.name });
         addArityOcc(`constructor/${arity}@${cls.name || 'super'}`, node.startIndex);
       } else if (raw === 'super') {
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: null });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: null, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@super`, node.startIndex);
       }
     } else if (node.type === 'enum_constant') {
@@ -1301,7 +1442,7 @@ function parseJavaWeb(filePath, src) {
       const args = childByField(node, 'arguments');
       const cls = currentClass();
       const arity = argumentArity(args);
-      result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name });
+      result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name, enclosingClass: cls.name });
       addArityOcc(`constructor/${arity}@${cls.name || 'super'}`, node.startIndex);
     }
   }
@@ -1388,7 +1529,9 @@ function parseJavaWeb(filePath, src) {
   // test is the fast path (a name mentioned nowhere needs no scan);
   // only a mentioned name pays the per-literal range check. The
   // range-less fallback is defensive only (a parse always builds
-  // stringRanges in pass 0).
+  // stringRanges in pass 0); no FORMAT_VERSION bump is needed
+  // either way — a stale cache carries the old stringMention flag,
+  // which can only over-REVIEW, never false-SAFE.
   const allStrings = result.strings.join('\n');
   const stringMention = (name, def) => {
     const re = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
@@ -1499,6 +1642,7 @@ function parseJavaWeb(filePath, src) {
 
   return result;
 }
+
 
 return { parseJavaWeb, initJava, isJavaReady, languageVersion, FRAMEWORK_CLASS_ANNOTATIONS };
 

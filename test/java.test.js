@@ -47,10 +47,16 @@ test('java-basic: planted dead items are found at SAFE', () => {
     assert.equal(bySymbol(f, BASIC, symbol).category, 'method', `${symbol} must be a method finding`);
   }
   // Constructors share the symbol 'constructor': the private arity-2
-  // one is SAFE, the public ones are REVIEW.
+  // one is SAFE. The public no-arg constructor is constructed by
+  // the test (`new BasicService()`), so constructor credit
+  // (batch 127) leaves it no finding; the public (String)
+  // constructor is never constructed and stays REVIEW.
   const ctors = f.filter((x) => x.file.endsWith(BASIC) && x.symbol === 'constructor');
   assert.ok(ctors.some((x) => x.grade === 'SAFE'), 'the unused private constructor must be SAFE');
-  assert.ok(ctors.filter((x) => x.grade === 'REVIEW').length >= 2, 'the public constructors are REVIEW');
+  assert.equal(ctors.filter((x) => x.grade === 'REVIEW').length, 1,
+    'only the never-constructed public (String) constructor is REVIEW');
+  assert.equal(ctors.find((x) => x.grade === 'REVIEW').startLine, 26,
+    'the REVIEW constructor is the (String) one at line 26');
   // Private fields, incl. both declarators of one statement and one
   // declarator of a mixed statement.
   for (const symbol of ['deadCounter', 'unusedLabel', 'multiA', 'multiB', 'mixedDead']) {

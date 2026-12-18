@@ -1203,6 +1203,7 @@ function gradeFindings(ctx) {
       // Without that last step, every exported-but-never-imported
       // function vanished from the report instead of being REVIEW.
       const liveRootNames = new Set(parsed.topLevelUses || []);
+      const isJvmFile = parsed.language === 'java' || parsed.language === 'kotlin';
       for (const [name, u] of usageMap) {
         const liveImporters = [...u.importedBy].filter((f) => !deadFiles.has(f));
         const liveCallers = [...u.calledIn].filter((f) => f !== file && !deadFiles.has(f));
@@ -1210,6 +1211,28 @@ function gradeFindings(ctx) {
       }
       const liveRootDefs = new Set();
       for (const name of liveRootNames) for (const d of defsByName.get(name) || []) liveRootDefs.add(d);
+      if (isJvmFile && jvmCredited) {
+        // JVM cross-file credit is per-definition (graph.js
+        // jvmCredited), but usageMap is keyed by name: seeding
+        // roots by name makes every same-named definition a root,
+        // so crediting Widget.size also seeded DeadWidget.size as
+        // live and its REVIEW vanished (batch 127 probe). Re-seed
+        // the cross-file part per definition: drop the name-keyed
+        // roots that came only from calledIn, then add exactly
+        // the credited definitions with a live caller. Top-level
+        // uses and importer roots stay name-keyed (JVM imports
+        // resolve to no file edge, so importedBy is empty here).
+        const nameSeeded = new Set();
+        for (const name of liveRootNames) {
+          if ((parsed.topLevelUses || []).includes(name)) continue;
+          for (const d of defsByName.get(name) || []) nameSeeded.add(d);
+        }
+        for (const d of nameSeeded) liveRootDefs.delete(d);
+        for (const d of parsed.definitions) {
+          const callers = jvmCredited.get(d);
+          if (callers && [...callers].some((f) => f !== file && !deadFiles.has(f))) liveRootDefs.add(d);
+        }
+      }
       // Java: seed the live roots with the file's own non-private
       // methods. Java has no import resolution (graph.js never
       // resolves a fully-qualified class-name import to a file edge),
@@ -2112,7 +2135,7 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: def.visibility === 'internal'
             ? `internal Kotlin ${def.isConstructor ? 'constructor' : def.kind === 'method' ? 'function' : 'property'} — module-scoped, and module boundaries are not proven in this batch`
             : def.override
-              ? `override ${methodNoun} — dispatched through its supertype, reachable from outside this file`
+              ? `override ${def.kind === 'method' ? methodNoun : fieldNoun} — dispatched through its supertype, reachable from outside this file`
               : `${def.visibility === 'package' ? 'package-private' : def.visibility} ${langLabel} ${def.isConstructor ? 'constructor' : def.kind === 'method' ? methodNoun : fieldNoun} — reachable from outside this file` });
           continue;
         }

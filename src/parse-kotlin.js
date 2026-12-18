@@ -412,6 +412,11 @@ function emptyResult() {
     definitions: [],
     references: new Set(),
     calls: [],
+    // Member reads with receiver context (batch 127): property /
+    // field reads and writes, bare member reads, and callable
+    // references to properties — the JVM cross-file member credit
+    // in graph.js reads these. Plain JSON, like calls.
+    memberReads: [],
     dynamic: false,
     dynamicReasons: [],
     dynamicImports: [],
@@ -1324,6 +1329,15 @@ function parseKotlinTree(filePath, src, root, result) {
       name, full: full || name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity,
       enclosingClass: currentClass().name, ...(extra || {}),
     });
+    // A super call binds a supertype member, never this class's
+    // own override or private member: it must not enter the
+    // name-based same-file channels (occurrences / bare uses) or
+    // the scoped arity channel as a wildcard — the cross-file
+    // super channel in graph.js credits the supertype member.
+    if (extra && extra.superAccess) {
+      addArityOcc(`${name}/${arity}`, node.startIndex, `${name}/${arity}#super`);
+      return;
+    }
     addRef(name, node);
     const arityKey = (arity === null || arity === undefined) ? `${name}/*` : `${name}/${arity}`;
     addArityOcc(arityKey, node.startIndex, scoped || arityKey);
@@ -1334,6 +1348,19 @@ function parseKotlinTree(filePath, src, root, result) {
       enclosingClass: currentClass().name, receiverClass: receiverClass || null,
     });
     addArityOcc(`${name}/${arity}`, node.startIndex, `${name}/${arity}#${receiverClass || '*'}`);
+  };
+  // A member read/write with receiver context (batch 127). The
+  // bareReferences channel already carries the name; this record
+  // adds what cross-file credit needs to tell two same-named
+  // properties apart: the receiver's static type when the file
+  // proves it, and the enclosing class for bare reads (which bind
+  // a member of the enclosing class or its supertypes, or a
+  // top-level declaration).
+  const recordMemberRead = (name, node, extra) => {
+    result.memberReads.push({
+      name, line: node.startPosition.row + 1, startIndex: node.startIndex,
+      enclosingClass: currentClass().name, ...(extra || {}),
+    });
   };
 
   function isDefinitionSite(node) {
@@ -1377,6 +1404,10 @@ function parseKotlinTree(filePath, src, root, result) {
       return;
     }
     addBareRef(name, node);
+    // An unbound bare identifier reads a member of the enclosing
+    // class (or a supertype), a top-level declaration, or an
+    // imported name — record it for cross-file member credit.
+    recordMemberRead(name, node, { bare: true });
   }
 
   function handleWriteTarget(node, compound) {
@@ -1395,17 +1426,23 @@ function parseKotlinTree(filePath, src, root, result) {
       } else {
         writeCounts.set(name, (writeCounts.get(name) || 0) + 1);
       }
+      if (!b) recordMemberRead(name, node, { bare: true, write: true });
       return;
     }
-    if (node.type === 'navigation_expression') {
+    // A navigation write target arrives as a navigation_expression
+    // or, from an assignment's left-hand side, as a
+    // directly_assignable_expression wrapping the same parts.
+    if (node.type === 'navigation_expression' || node.type === 'directly_assignable_expression') {
       const kids = namedChildren(node);
       const suffix = kids[kids.length - 1];
       if (suffix && suffix.type === 'navigation_suffix') {
         const nameNode = firstChildOfType(suffix, 'simple_identifier');
         if (nameNode) {
           const name = identName(nameNode, src);
-          if (compound) addBareRef(name, nameNode);
-          else writeCounts.set(name, (writeCounts.get(name) || 0) + 1);
+          const superAccess = Boolean(kids[0] && kids[0].type === 'super_expression');
+          if (compound && !superAccess) addBareRef(name, nameNode);
+          else if (!compound) writeCounts.set(name, (writeCounts.get(name) || 0) + 1);
+          recordMemberRead(name, nameNode, { receiverClass: receiverClassOf(kids[0]), write: true, superAccess });
         }
       }
       // The base expression is read.
@@ -1441,7 +1478,7 @@ function parseKotlinTree(filePath, src, root, result) {
         // Constructor call: Kotlin has no distinct node; a
         // capitalized callee with no same-named function in the
         // file constructs the type.
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: name, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@${name}`, node.startIndex);
         addBareRef(name, callee);
       } else {
@@ -1459,7 +1496,7 @@ function parseKotlinTree(filePath, src, root, result) {
         const base = navKids[0];
         const full = base && base.type === 'simple_identifier' ? `${identName(base, src)}.${name}` : name;
         const receiverClass = receiverClassOf(base);
-        recordCall(name, full, node, arity, { receiverClass }, `${name}/${arity}#${receiverClass || '*'}`);
+        recordCall(name, full, node, arity, { receiverClass, superAccess: Boolean(base && base.type === 'super_expression') }, `${name}/${arity}#${receiverClass || '*'}`);
         // A local extension function is invoked through navigation
         // (`buffer.emitSingleBytes()`): the call reads its binding.
         // (A same-named member would win resolution in Kotlin, so
@@ -1520,7 +1557,18 @@ function parseKotlinTree(filePath, src, root, result) {
         const suffix = kids[kids.length - 1];
         if (suffix && suffix.type === 'navigation_suffix') {
           const nameNode = firstChildOfType(suffix, 'simple_identifier');
-          if (nameNode) addBareRef(identName(nameNode, src), nameNode);
+          if (nameNode) {
+            const name = identName(nameNode, src);
+            const superAccess = Boolean(kids[0] && kids[0].type === 'super_expression');
+            // A super read binds the supertype's member, not this
+            // class's same-named one: no bare reference (the
+            // memberRead below carries it to the super channel).
+            if (!superAccess) addBareRef(name, nameNode);
+            recordMemberRead(name, nameNode, {
+              receiverClass: receiverClassOf(kids[0]),
+              superAccess,
+            });
+          }
         }
         for (const c of kids) if (c.type !== 'navigation_suffix') walk2(c);
         return false;
@@ -1581,6 +1629,12 @@ function parseKotlinTree(filePath, src, root, result) {
           });
           addRef(name, nameNode);
           addArityOcc(`${name}/*`, node.startIndex, receiverClass ? `${name}/*#${receiverClass}` : `${name}/*@${currentContext()}`);
+          // A callable reference can name a property (`Holder::prop`)
+          // as well as a function: record the member read too, so
+          // cross-file property credit sees it. The two channels
+          // cannot both fire wrongly — one class cannot hold a
+          // property and a function with the same name.
+          recordMemberRead(name, nameNode, { receiverClass });
         }
         if (typeNode) addBareRef(identName(typeNode, src), typeNode);
         return false;
@@ -1622,7 +1676,7 @@ function parseKotlinTree(filePath, src, root, result) {
         const name = text(node, src).replace(/^\$/, '').replace(/`/g, '');
         if (name) {
           const b = resolveBinding(name, node.startIndex);
-          if (b) { if (b.def) b.def._readCount += 1; } else addBareRef(name, node);
+          if (b) { if (b.def) b.def._readCount += 1; } else { addBareRef(name, node); recordMemberRead(name, node, { bare: true }); }
         }
         return false;
       }
@@ -1650,7 +1704,7 @@ function parseKotlinTree(filePath, src, root, result) {
         const args = firstChildOfType(node, 'value_arguments');
         const arity = args ? childrenOfType(args, 'value_argument').length : 0;
         if (typeName) {
-          result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: typeName });
+          result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: typeName, enclosingClass: currentClass().name });
           addArityOcc(`constructor/${arity}@${typeName}`, node.startIndex);
         }
         for (const c of namedChildren(node)) walk2(c);
@@ -1662,7 +1716,7 @@ function parseKotlinTree(filePath, src, root, result) {
         const args = firstChildOfType(node, 'value_arguments');
         const arity = args ? childrenOfType(args, 'value_argument').length : 0;
         const cls = currentClass();
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: isThis ? cls.name : null });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: isThis ? cls.name : null, enclosingClass: cls.name });
         addArityOcc(`constructor/${arity}@${isThis ? (cls.name || 'super') : 'super'}`, node.startIndex);
         if (args) walk2(args);
         return false;
@@ -1671,7 +1725,7 @@ function parseKotlinTree(filePath, src, root, result) {
         const args = firstChildOfType(node, 'value_arguments');
         const arity = args ? childrenOfType(args, 'value_argument').length : 0;
         const cls = currentClass();
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name, enclosingClass: cls.name });
         addArityOcc(`constructor/${arity}@${cls.name || 'super'}`, node.startIndex);
         for (const c of namedChildren(node)) {
           if (c.type === 'simple_identifier') continue;

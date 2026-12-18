@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2876 findings,
-66 SAFE / 2345 REVIEW / 465 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3012 findings,
+66 SAFE / 2474 REVIEW / 472 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -1061,6 +1061,44 @@ cross-file property-read credit, `internal` grades REVIEW (no
 module-boundary proof), Kotlin coverage corroboration unwired.
 The web analyzer does not parse Kotlin (pinned in
 test/web-batch15.test.js, not ported).
+Batch 127: Kotlin step 2, interop half (the internal tier via
+module boundaries stays for the next batch). Both JVM parsers
+record member reads with receiver context (`memberReads`;
+receiver typing from declarations, `super` reads bind the
+supertype member and no longer leak into name-based channels;
+cache FORMAT_VERSION 20), and graph.js gains three channels
+under batch 126's unambiguous-target rule: member reads/writes
+(receiver-typed, bare, statically imported, string-template),
+accessor credit (Java `getX`/`setX`/`isX` calls credit the
+Kotlin property; a Kotlin synthetic-property read credits the
+Java getter), and constructor credit (`new`, Kotlin
+construction, `super(...)`, `::new`; exact arity beats
+varargs/default widening). JVM live-root seeding is now
+per-definition instead of name-keyed, which removes a
+name-leakage class (crediting `Widget.size` used to seed
+`DeadWidget.size` as a root). The jvm-interop fixture
+(`fixtures/jvm-interop/`, five packages — Kotlin reads,
+Java reads, constructors, internal, ambiguity controls)
+reports per package, each scanned as its own root with
+--kotlin-safe --java-safe: a 7 REVIEW, b 9, c 20, d 4, e 9;
+the probe that opened the batch measured 16/17/27/6 with
+every live cross-file use uncredited. Bench (8 repos,
+batch-126 code vs this batch): gson 3410 -> 3218 (208
+removed, 16 added), junit5 13798 -> 13204 (643 removed, 49
+added), okio 2653 -> 2583 (72 removed, 2 added, 25
+reason-only noun fixes), vue2/flask-sqlalchemy/axios/typer/
+umami byte-identical; 0 SAFE moved anywhere. Removed
+findings hand-sampled correct (constructed constructors,
+cross-file-read fields and Constants, dispatch-credited
+methods); added findings are public/override methods the
+name-keyed seeding used to hide, now REVIEW with no credited
+in-repo caller — the honest grade. Recorded limits: implicit
+`super()` earns no constructor credit, a member read through
+a call-result receiver credits neither candidate, `internal`
+still REVIEW (module boundaries unproven), no Kotlin
+file-level findings, Kotlin coverage unwired. The web Java
+parser was regenerated from src/parse-java.js (parity test
+green); the web analyzer still does not parse Kotlin.
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

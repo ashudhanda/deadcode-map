@@ -103,7 +103,7 @@ function gradeCounts(findings) {
 
 const PACKAGES = {
   'a-kotlin-app': { total: 62, grades: { SAFE: 27, REVIEW: 30, KEEP: 5 } },
-  'b-mixed': { total: 6, grades: { SAFE: 3, REVIEW: 3 } },
+  'b-mixed': { total: 5, grades: { SAFE: 3, REVIEW: 2 } },
   'c-spring-kotlin': { total: 8, grades: { SAFE: 1, REVIEW: 5, KEEP: 2 } },
   'd-kmp': { total: 7, grades: { SAFE: 3, REVIEW: 4 } },
   'e-plain': { total: 6, grades: { SAFE: 3, REVIEW: 3 } },
@@ -370,10 +370,11 @@ test('b-mixed: Java/Kotlin interop credits both directions', () => {
     'javaStatic', 'callsKotlin', 'callsFacade']) {
     assert.equal(bySymbol(f, B_JAVA, symbol), undefined, `${symbol} must not be flagged`);
   }
-  // The Java field read from Kotlin still grades REVIEW in this
-  // batch: cross-file property-read credit is step 2 (interop)
-  // work; step 1 credits cross-file calls and type references only.
-  assert.equal(bySymbol(f, B_JAVA, 'javaField').grade, 'REVIEW');
+  // The Java field read from Kotlin (`j.javaField`) is credited
+  // by the cross-file member-read channel (batch 127, Kotlin
+  // step 2): no finding.
+  assert.equal(bySymbol(f, B_JAVA, 'javaField'), undefined,
+    'a Java field read from Kotlin must not be flagged');
   assert.equal(bySymbol(f, B_JAVA, 'deadPrivate').grade, 'SAFE');
   // Java facade calls credit Kotlin top-level functions, including
   // the @file:JvmName variant.

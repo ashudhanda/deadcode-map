@@ -2082,20 +2082,39 @@ function analyze(root, discovery, opts) {
   //
   // Private members are untouched: they are file- or class-scoped,
   // so no cross-file call can reach them, and their grading stays
-  // with the same-file arity channel in confidence.js. Constructor
-  // calls are not credited here: a constructed class keeps its
-  // REVIEW until JVM constructor credit gets its own measurement.
+  // with the same-file arity channel in confidence.js.
   // A file whose parse predates packageName (stale cache) takes no
   // part — the FORMAT_VERSION bump makes that window one run.
+  //
+  // Batch 127 adds the member channels beside the call channel,
+  // under the same unambiguous-target rule: cross-file property /
+  // field reads and writes (memberReads from the parsers, with
+  // receiver typing), Java accessor calls onto Kotlin properties
+  // (getX/setX/isX), Kotlin synthetic-property reads of Java
+  // getters, and constructor calls (including super(...) through
+  // the supertype graph, with exact-arity preference over varargs
+  // and default-argument widening, as overload resolution does).
   const jvmCredited = new Map(); // def -> Set<caller file>
   {
     const jvmFiles = [];
     const jvmMethodsByName = new Map(); // name -> [{ file, def }]
+    const jvmVarsByName = new Map(); // name -> [{ file, def }] (batch 127 member channels)
+    const jvmCtorsByClass = new Map(); // class simple name -> [{ file, def }]
+    const jvmDefFile = new Map(); // def -> file
     for (const [f, info] of files) {
       if (!info.parsed || (info.language !== 'java' && info.language !== 'kotlin')) continue;
       if (typeof info.parsed.packageName !== 'string') continue;
       jvmFiles.push(f);
       for (const d of info.parsed.definitions || []) {
+        jvmDefFile.set(d, f);
+        if (d.kind === 'variable' && !d.local && !d.isParameter && d.visibility !== 'private') {
+          if (!jvmVarsByName.has(d.name)) jvmVarsByName.set(d.name, []);
+          jvmVarsByName.get(d.name).push({ file: f, def: d });
+        }
+        if (d.isConstructor && d.className) {
+          if (!jvmCtorsByClass.has(d.className)) jvmCtorsByClass.set(d.className, []);
+          jvmCtorsByClass.get(d.className).push({ file: f, def: d });
+        }
         if (d.kind !== 'method' || d.isConstructor) continue;
         if (!jvmMethodsByName.has(d.name)) jvmMethodsByName.set(d.name, []);
         jvmMethodsByName.get(d.name).push({ file: f, def: d });
@@ -2184,20 +2203,29 @@ function analyze(root, discovery, opts) {
           classFqcnByFileName.set(`${f}|${d.name}`, fqcnOf(f, d));
         }
       }
+      const resolveTypeMemo = new Map();
       const resolveTypeName = (file, simpleName) => {
+        const memoKey = `${file}|${simpleName}`;
+        if (resolveTypeMemo.has(memoKey)) return resolveTypeMemo.get(memoKey);
         const info = files.get(file);
         const pkg = info.parsed.packageName || '';
         const sameFile = classFqcnByFileName.get(`${file}|${simpleName}`);
-        if (sameFile) return sameFile;
-        for (const imp of info.parsed.imports || []) {
-          const src = imp.source || '';
-          if (src.endsWith(`.${simpleName}`)) return src;
+        let resolved = sameFile || null;
+        if (!resolved) {
+          for (const imp of info.parsed.imports || []) {
+            const src = imp.source || '';
+            if (src.endsWith(`.${simpleName}`)) { resolved = src; break; }
+          }
         }
-        const candidate = pkg ? `${pkg}.${simpleName}` : simpleName;
-        for (const f of jvmFiles) {
-          if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) return candidate;
+        if (!resolved) {
+          const candidate = pkg ? `${pkg}.${simpleName}` : simpleName;
+          for (const f of jvmFiles) {
+            if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) { resolved = candidate; break; }
+          }
+          if (!resolved) resolved = candidate;
         }
-        return candidate;
+        resolveTypeMemo.set(memoKey, resolved);
+        return resolved;
       };
       for (const f of jvmFiles) {
         for (const d of files.get(f).parsed.definitions || []) {
@@ -2239,6 +2267,41 @@ function analyze(root, discovery, opts) {
         if (!jvmCredited.has(cand.def)) jvmCredited.set(cand.def, new Set());
         jvmCredited.get(cand.def).add(g);
       };
+      // Receiver match for the member channels (batch 127): a
+      // member candidate matches a receiver of known type when the
+      // member's class is in the receiver's supertype chain or the
+      // receiver's class is in the member class's chain (dispatch
+      // both ways, as in the call channel). A top-level candidate
+      // matches only its file's facade name — Java reads a Kotlin
+      // top-level @JvmField through `FacadeKt.name`.
+      const receiverMatches = (cand, receiverClass, g) => {
+        if (!cand.def.className) {
+          return files.get(cand.file).parsed.facadeName === receiverClass;
+        }
+        const cf = defClassFqcn(cand);
+        if (!cf) return false;
+        const rcFqcn = resolveTypeName(g, receiverClass);
+        return supertypeChain(rcFqcn).has(cf) || supertypeChain(cf).has(rcFqcn);
+      };
+      // A super access binds a member of a supertype of the
+      // enclosing class — never the enclosing class's own override.
+      const superMatches = (cand, enclosingClass, g) => {
+        if (!enclosingClass || !cand.def.className) return false;
+        const encFqcn = resolveTypeName(g, enclosingClass);
+        const cf = defClassFqcn(cand);
+        return Boolean(cf && cf !== encFqcn && supertypeChain(encFqcn).has(cf));
+      };
+      // A Java static import names the member itself
+      // (`import static com.example.Util.FIELD`): a bare read or
+      // call of that name binds the imported member even though
+      // its class is outside the enclosing chain.
+      const staticallyImported = (g, cand, name) => {
+        const cf = defClassFqcn(cand);
+        if (!cf) return false;
+        return (files.get(g).parsed.imports || []).some(
+          (imp) => imp.staticImport && imp.source === `${cf}.${name}`,
+        );
+      };
       for (const g of jvmFiles) {
         const gInfo = files.get(g);
         // Same-file top-level definitions shadow cross-file ones
@@ -2279,17 +2342,21 @@ function analyze(root, discovery, opts) {
             const reachable = enclosingFqcn ? supertypeChain(enclosingFqcn) : new Set();
             candidates = candidates.filter((cand) => {
               if (!cand.def.className) return true;
+              if (staticallyImported(g, cand, call.name)) return true;
               const cf = defClassFqcn(cand);
               return cf && reachable.has(cf);
             });
+          } else if (call.superAccess) {
+            candidates = candidates.filter((cand) => superMatches(cand, call.enclosingClass, g));
           } else if (call.receiverClass) {
-            const rcFqcn = resolveTypeName(g, call.receiverClass);
-            const rcChain = supertypeChain(rcFqcn);
             candidates = candidates.filter((cand) => {
               if (cand.def.receiverType === call.receiverClass) return true;
-              const cf = defClassFqcn(cand);
-              if (!cf) return false;
-              return rcChain.has(cf) || supertypeChain(cf).has(rcFqcn);
+              // A top-level candidate matches its file's facade
+              // name (`KotlinSideKt.kotlinHelper()` from Java):
+              // receiverMatches carries that rule (batch 127 —
+              // Java calls gained receiverClass, and the old
+              // class-only filter dropped every facade call).
+              return receiverMatches(cand, call.receiverClass, g);
             });
           }
           if (!candidates.length) continue;
@@ -2314,6 +2381,28 @@ function analyze(root, discovery, opts) {
           // its subtypes — a call through the base type reaches
           // the base and every override, so the whole family is
           // credited. Anything else stays ambiguous: no credit.
+          // The family is derived from the supertype graph (batch
+          // 127): Java definitions carry no override flag, so the
+          // flag-based test never formed a Java family — a call on
+          // a JsonElement receiver left JsonElement.toString and
+          // its overrides uncredited. A base is a candidate whose
+          // class sits in every other candidate's supertype chain;
+          // exactly one base makes a family. The override-flag
+          // form stays as a fallback for candidates the graph
+          // cannot place (extension functions).
+          const chainBases = candidates.filter((c) => {
+            const cf = defClassFqcn(c);
+            if (!cf) return false;
+            return candidates.every((o) => {
+              if (o === c) return true;
+              const of = defClassFqcn(o);
+              return Boolean(of && of !== cf && supertypeChain(of).has(cf));
+            });
+          });
+          if (chainBases.length === 1) {
+            for (const c of candidates) credit(c, g);
+            continue;
+          }
           const bases = candidates.filter((c) => !c.def.override);
           if (bases.length === 1) {
             const baseFqcn = defClassFqcn(bases[0]);
@@ -2357,6 +2446,176 @@ function analyze(root, discovery, opts) {
             if (props[idx]) credit({ file: f, def: props[idx] }, g);
           }
         }
+        // Cross-file member reads and writes (batch 127): a
+        // property/field read in another file (`holder.prop`,
+        // `Holder.STATIC`, a bare top-level or inherited read, a
+        // write) credits the definition under the same
+        // unambiguous-target rule as calls. Before this channel
+        // every live cross-file read graded REVIEW "reachable from
+        // outside this file" with 0 readers — the evidence said
+        // nothing reads it (probe: 14 of 16 findings in
+        // a-kotlin-reads, 8 of 17 in b-java-reads). Private members
+        // are excluded: no cross-file read can reach them. A bare
+        // read that binds a same-file member or top-level (the
+        // enclosing class's own field shadows an imported name)
+        // earns no cross-file credit.
+        const localVarBinds = (name, enclosingClass) => {
+          const encFqcn = enclosingClass ? resolveTypeName(g, enclosingClass) : null;
+          const encChain = encFqcn ? supertypeChain(encFqcn) : new Set();
+          return (gInfo.parsed.definitions || []).some((d) => {
+            if (d.kind !== 'variable' || d.local || d.isParameter || d.name !== name) return false;
+            if (!d.className) return true;
+            const cf = classFqcnByFileName.get(`${g}|${d.className}`);
+            return Boolean(cf && encChain.has(cf));
+          });
+        };
+        const memberCandidates = (name, read) => {
+          let candidates = [];
+          for (const cand of jvmVarsByName.get(name) || []) {
+            if (cand.file === g) continue;
+            if (!importEligible(g, cand.file, name)) continue;
+            candidates.push(cand);
+          }
+          if (read.superAccess) {
+            candidates = candidates.filter((c) => superMatches(c, read.enclosingClass, g));
+          } else if (read.bare) {
+            const encFqcn = read.enclosingClass ? resolveTypeName(g, read.enclosingClass) : null;
+            const encChain = encFqcn ? supertypeChain(encFqcn) : new Set();
+            candidates = candidates.filter((c) => {
+              if (!c.def.className) return true;
+              if (staticallyImported(g, c, name)) return true;
+              const cf = defClassFqcn(c);
+              return Boolean(cf && encChain.has(cf));
+            });
+          } else if (read.receiverClass) {
+            candidates = candidates.filter((c) => receiverMatches(c, read.receiverClass, g));
+          }
+          return candidates;
+        };
+        for (const read of gInfo.parsed.memberReads || []) {
+          if (!read.name) continue;
+          if (read.bare && localVarBinds(read.name, read.enclosingClass)) continue;
+          const candidates = memberCandidates(read.name, read);
+          if (candidates.length === 1) {
+            credit(candidates[0], g);
+            continue;
+          }
+          if (candidates.length > 0) continue;
+          // Kotlin synthetic property: `holder.label` where the
+          // Java class declares getLabel() — the read binds the
+          // getter, not a field. Only when no field candidate
+          // survived (a real field wins the syntax), and only for
+          // a navigation read: a bare `label` never binds a getter.
+          if (gInfo.language !== 'kotlin' || read.bare) continue;
+          const cap = read.name.charAt(0).toUpperCase() + read.name.slice(1);
+          const getters = [];
+          for (const getterName of [`get${cap}`, `is${cap}`]) {
+            for (const cand of jvmMethodsByName.get(getterName) || []) {
+              if (cand.file === g) continue;
+              if (files.get(cand.file).language !== 'java') continue;
+              if (!arityCompatible({ arity: 0 }, cand.def)) continue;
+              if (!importEligible(g, cand.file, getterName)) continue;
+              if (read.superAccess && !superMatches(cand, read.enclosingClass, g)) continue;
+              if (read.receiverClass && !receiverMatches(cand, read.receiverClass, g)) continue;
+              getters.push(cand);
+            }
+          }
+          if (getters.length === 1) credit(getters[0], g);
+        }
+        // Java accessor calls onto Kotlin properties (batch 127):
+        // `holder.getProp()`, `holder.setProp(v)`,
+        // `FacadeKt.getTopVal()`, `Outer.Companion.getProp()` read
+        // or write the Kotlin property, whose definition name is
+        // the property name — the call channel cannot see it.
+        // Kotlin's accessor naming: get + Capitalized(name), a
+        // name starting with `is` keeps its getter (`isReady()`)
+        // and its setter replaces the prefix (`setReady(v)`).
+        // The channel fires only when no real method of that name
+        // survives the call channel's own filters — a Java
+        // getX() method is the call channel's business.
+        const decapitalize = (s) => (/^[A-Z][A-Z]/.test(s) ? s : s.charAt(0).toLowerCase() + s.slice(1));
+        for (const call of gInfo.parsed.calls || []) {
+          if (!call.name || call.name === 'constructor') continue;
+          const propNames = [];
+          let m;
+          const readArity = call.arity === 0 || (call.methodRef && call.arity === null);
+          const writeArity = call.arity === 1 || (call.methodRef && call.arity === null);
+          if (readArity && (m = call.name.match(/^get([A-Z].*)$/))) propNames.push(decapitalize(m[1]));
+          if (readArity && (m = call.name.match(/^is([A-Z].*)$/))) propNames.push(`is${m[1]}`);
+          if (writeArity && (m = call.name.match(/^set([A-Z].*)$/))) {
+            propNames.push(decapitalize(m[1]), `is${m[1]}`);
+          }
+          if (!propNames.length) continue;
+          const methodCandidates = (jvmMethodsByName.get(call.name) || []).filter((cand) => {
+            if (cand.file === g) return false;
+            if (!arityCompatible(call, cand.def)) return false;
+            if (!importEligible(g, cand.file, call.name)) return false;
+            if (call.superAccess) return superMatches(cand, call.enclosingClass, g);
+            if (call.receiverClass) return receiverMatches(cand, call.receiverClass, g);
+            return true;
+          });
+          if (methodCandidates.length) continue;
+          const candidates = [];
+          for (const propName of propNames) {
+            for (const cand of jvmVarsByName.get(propName) || []) {
+              if (cand.file === g) continue;
+              if (files.get(cand.file).language !== 'kotlin') continue;
+              if (!importEligible(g, cand.file, propName)) continue;
+              candidates.push(cand);
+            }
+          }
+          const filtered = call.superAccess
+            ? candidates.filter((c) => superMatches(c, call.enclosingClass, g))
+            : call.receiverClass
+              ? candidates.filter((c) => receiverMatches(c, call.receiverClass, g))
+              : candidates;
+          if (filtered.length === 1) credit(filtered[0], g);
+        }
+        // Constructor calls (batch 127): `new Gadget(1)`,
+        // `Widget(3)`, `Sub : Base(1)`, `super(7)`, `Gadget::new`
+        // credit the constructor definition they invoke. The
+        // class definition already earned its type-reference
+        // credit; the constructor REVIEW ("reachable from
+        // outside") was pure noise for a constructed class. Overload
+        // resolution prefers an exact-arity constructor over a
+        // varargs or default-argument widening, so exact candidates
+        // win before the unique-candidate rule applies. A super
+        // call targets the direct supertypes of the enclosing
+        // class. Private constructors are excluded: only same-file
+        // code (the class itself, a nested class, a companion) can
+        // invoke one, and the same-file arity channel owns those.
+        // Implicit super() calls (a Java subclass constructor with
+        // no explicit super/this) are not recorded by the parser
+        // and earn no credit — a recorded limit.
+        const exactArity = (call, def) => {
+          if (call.arity === null || call.arity === undefined) return false;
+          if (def.varargs) return false;
+          return call.arity === def.arity;
+        };
+        for (const call of gInfo.parsed.calls || []) {
+          if (call.name !== 'constructor') continue;
+          let targetNames = [];
+          if (call.forClass) {
+            targetNames = [call.forClass];
+          } else if (call.enclosingClass) {
+            const encFqcn = resolveTypeName(g, call.enclosingClass);
+            targetNames = [...(supertypesByFqcn.get(encFqcn) || [])].map((fq) => fq.split('.').pop());
+          }
+          if (!targetNames.length) continue;
+          let candidates = [];
+          for (const t of targetNames) {
+            for (const cand of jvmCtorsByClass.get(t) || []) {
+              if (cand.file === g) continue;
+              if (cand.def.visibility === 'private') continue;
+              if (!arityCompatible(call, cand.def)) continue;
+              if (!importEligible(g, cand.file, t)) continue;
+              candidates.push(cand);
+            }
+          }
+          const exact = candidates.filter((c) => exactArity(call, c.def));
+          if (exact.length) candidates = exact;
+          if (candidates.length === 1) credit(candidates[0], g);
+        }
         // Type references credit class definitions the same way: a
         // class named in a type position, a supertype list or a
         // constructor call in an eligible file is used, so its
@@ -2379,6 +2638,23 @@ function analyze(root, discovery, opts) {
           const classDef = (files.get(candidates[0]).parsed.definitions || [])
             .find((d) => d.kind === 'class' && d.name === name);
           if (classDef) credit({ file: candidates[0], def: classDef }, g);
+        }
+      }
+      // A companion object whose member earned cross-file credit
+      // is itself used: `Holder.companionProp` never names the
+      // Companion class, so the type channel cannot credit it,
+      // and its "whole dead classes" REVIEW would outlive the
+      // member credit that proves it live. Credit the companion
+      // definition from the same callers when a credited member's
+      // range sits inside it.
+      for (const [def, callers] of [...jvmCredited]) {
+        const f = jvmDefFile.get(def);
+        if (!f || files.get(f).language !== 'kotlin') continue;
+        for (const d of files.get(f).parsed.definitions || []) {
+          if (d.kind !== 'class' || d.name !== 'Companion' || d.className !== def.className) continue;
+          if (def.startLine >= d.startLine && def.endLine <= d.endLine) {
+            for (const g of callers) credit({ file: f, def: d }, g);
+          }
         }
       }
     }
