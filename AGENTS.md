@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (2756 findings,
-66 SAFE / 2225 REVIEW / 465 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (2821 findings,
+66 SAFE / 2290 REVIEW / 465 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -964,6 +964,38 @@ report: 19 findings standalone (7 SAFE / 9 REVIEW / 3 KEEP),
 at 66; whole-repo total 2736 -> 2756). Bench findings
 byte-identical on all 7 repos. The web analyzer has no coverage
 input (pinned, not ported).
+Batch 124: the gradle-settings-entries fixture
+(`fixtures/gradle-settings-entries/`, one package per
+multi-project shape — a root `project(':app')` block with a
+mainClass, Exec tasks, a workingDir, a `$projectDir` command and
+a disabled control plus a same-FQCN lib class, `subprojects`
+Exec + NodeTask, `allprojects`, a Kotlin custom `projectDir`, a
+custom `buildFileName` for root and subproject, a nested
+`libs:util` include whose intermediate `:libs` project also
+runs the subprojects task, an own-build control, a plain
+control, and a computed-include fallback) reports per package,
+each scanned as its own root: a 19 findings (6 SAFE /
+13 REVIEW), b 10 (3 / 7), c 4 (1 / 3), d 7 (2 / 5), e 4 (1 / 3),
+f 7 (2 / 5), g 5 (1 / 4), h 6 (2 / 4), i 3 (1 / 2). In the
+whole-repo scan it adds +65 REVIEW with SAFE unchanged at 66
+(whole-repo total 2756 -> 2821): the standalone SAFEs read
+REVIEW through the test file's string mentions. The sharp
+proofs are the subproject scripts with no file finding (file
+SAFE before this batch — the root build file's project blocks
+resolved their paths from the root, keeping the same-named
+root controls instead) and the root controls now staying SAFE.
+Settings parsing (`gradleSettingsProjects`) reads `include` in
+Groovy and Kotlin forms with intermediate projects,
+`project(':x').projectDir` / `.buildFileName` and
+`rootProject.buildFileName`; a build file belongs to the
+nearest settings file at or above it, scoped blocks are masked
+out of the enclosing scope and read once per project they
+apply to, and a project path the settings parser did not see
+falls back to its path-segment directory. Main-class
+registration is now scoped to the owning project (lib's
+same-FQCN class is an entry only by its own `main()` signature).
+The web analyzer reads no settings file (pinned in
+test/web-batch15.test.js, not ported).
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

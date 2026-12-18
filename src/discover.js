@@ -8994,13 +8994,18 @@ function gradleCallArgs(block, keyword) {
 // exec {} block): commandLine replaces, executable + args
 // accumulate (args = replaces, args += / args(...) append, as
 // Gradle applies them), workingDir moves the resolution base, and
-// enabled = false / onlyIf { false } registers nothing.
-function gradleExecCommand(block, vars, dir, absRoot) {
+// enabled = false / onlyIf { false } registers nothing. Paths
+// resolve from baseDir — the directory of the project the task
+// belongs to (batch 124: a task a root build file defines inside
+// project(':app') {} runs with the subproject as its project
+// directory, so its relative paths and $projectDir mean the
+// subproject's directory, not the root's).
+function gradleExecCommand(block, vars, baseDir, rootDir) {
   if (/\benabled\s*=\s*false\b/.test(block) || /\benabled\s+false\b/.test(block)) return null;
   if (/\bonlyIf\s*\{\s*false\s*\}/.test(block)) return null;
   let command = null;
   for (const call of gradleCallArgs(block, 'commandLine')) {
-    command = gradleArgList(call.text, vars, dir, absRoot);
+    command = gradleArgList(call.text, vars, baseDir, rootDir);
   }
   let executable = null;
   const exeM = /\bexecutable\s*(?:=\s*)?(?:\(\s*)?(['"])((?:\\.|[^\\])*?)\1/.exec(block)
@@ -9011,24 +9016,113 @@ function gradleExecCommand(block, vars, dir, absRoot) {
   }
   let args = [];
   for (const call of gradleCallArgs(block, 'args')) {
-    const list = gradleArgList(call.text, vars, dir, absRoot);
+    const list = gradleArgList(call.text, vars, baseDir, rootDir);
     args = call.replace ? list : args.concat(list);
   }
   const setArgs = gradleCallArgs(block, 'setArgs');
-  if (setArgs.length) args = gradleArgList(setArgs[setArgs.length - 1].text, vars, dir, absRoot);
+  if (setArgs.length) args = gradleArgList(setArgs[setArgs.length - 1].text, vars, baseDir, rootDir);
   const parts = (command && command.length ? command : [executable, ...args])
     .filter((a) => a !== null && a !== undefined && a !== '');
   if (!parts.length) return null;
-  let cwd = dir;
+  let cwd = baseDir;
   const wdM = /\bworkingDir\s*(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1\s*\)/.exec(block)
     || /\bworkingDir\s*(?:=\s*)?(['"])((?:\\.|[^\\])*?)\1/.exec(block)
     || /\bworkingDir\s*=\s*([A-Za-z_]\w*)\b/.exec(block);
   if (wdM) {
     const v = wdM[2] !== undefined ? wdM[2] : wdM[1];
     const resolved = vars.has(v) ? vars.get(v) : v;
-    cwd = path.resolve(dir, resolved.replace(/\$\{projectDir\}|\$projectDir/g, dir));
+    cwd = path.resolve(baseDir, resolved
+      .replace(/\$\{projectDir\}|\$projectDir/g, baseDir)
+      .replace(/\$\{rootDir\}|\$rootDir/g, rootDir));
   }
   return { cwd, command: parts.map((a) => (/\s/.test(a) ? `'${a}'` : a)).join(' ') };
+}
+
+// Gradle settings (batch 124): settings.gradle(.kts) declares the
+// multi-project build — include() names the subprojects (a project
+// path's segments are its default directory under the settings
+// directory, intermediate projects included, as Gradle creates
+// them), and project(':x') descriptors can move a subproject
+// (projectDir) or rename its build file (buildFileName);
+// rootProject.buildFileName renames the root build file. The map
+// lets gradleEntries resolve project(':x') / subprojects /
+// allprojects blocks against each subproject's own directory, and
+// lets discover read build files Gradle loads under a custom
+// name. Computed includes (variables, loops) are not read — a
+// project they name falls back to its path-segment directory when
+// a build file configures it by path. Comments are blanked first,
+// so a commented-out include registers nothing.
+function gradleSettingsProjects(dir, text) {
+  const projects = new Map(); // ':a:b' -> { dir, buildFileName }
+  let rootBuildFileName = null;
+  if (!text) return { projects, rootBuildFileName };
+  const src = blankComments(text);
+  const addProject = (rawPath) => {
+    const segments = String(rawPath || '').split(':').filter(Boolean);
+    if (!segments.length) return null;
+    let key = '';
+    let cur = dir;
+    for (const seg of segments) {
+      key += `:${seg}`;
+      cur = path.join(cur, seg);
+      if (!projects.has(key)) projects.set(key, { dir: cur, buildFileName: null });
+    }
+    return key;
+  };
+  const stringsIn = (s) => {
+    const out = [];
+    const re = /'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"/g;
+    let m;
+    while ((m = re.exec(s))) out.push(m[1] !== undefined ? m[1] : m[2]);
+    return out;
+  };
+  const includeRe = /\binclude\b/g;
+  let m;
+  while ((m = includeRe.exec(src))) {
+    let i = includeRe.lastIndex;
+    while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++;
+    let listText;
+    if (src[i] === '(') {
+      const end = matchingParen(src, i);
+      if (end === -1) continue;
+      listText = src.slice(i + 1, end);
+      includeRe.lastIndex = end + 1;
+    } else {
+      let lineEnd = src.indexOf('\n', i);
+      if (lineEnd === -1) lineEnd = src.length;
+      listText = src.slice(i, lineEnd);
+      // Groovy continues a parenthesis-free call over lines while
+      // the line ends with a comma.
+      while (/,\s*$/.test(listText) && lineEnd < src.length) {
+        const nextEnd = src.indexOf('\n', lineEnd + 1);
+        const stop = nextEnd === -1 ? src.length : nextEnd;
+        listText += src.slice(lineEnd, stop);
+        lineEnd = stop;
+      }
+      includeRe.lastIndex = lineEnd;
+    }
+    for (const s of stringsIn(listText)) {
+      if (!s.includes('$')) addProject(s);
+    }
+  }
+  const descriptor = (rawPath) => {
+    const key = addProject(rawPath);
+    return key ? projects.get(key) : null;
+  };
+  const dirRe = /\bproject\s*\(\s*(['"])([^'"]+)\1\s*\)\s*\.projectDir\s*=\s*(?:(?:file|File|new\s+File)\s*\(\s*(?:(?:settingsDir|rootDir)\s*,\s*)?(['"])((?:\\.|[^\\])*?)\3|(['"])((?:\\.|[^\\])*?)\5)/g;
+  while ((m = dirRe.exec(src))) {
+    const p = descriptor(m[2]);
+    const value = m[4] !== undefined ? m[4] : m[6];
+    if (p && value && !value.includes('$')) p.dir = path.resolve(dir, value);
+  }
+  const buildFileRe = /\bproject\s*\(\s*(['"])([^'"]+)\1\s*\)\s*\.buildFileName\s*=\s*(['"])((?:\\.|[^\\])*?)\3/g;
+  while ((m = buildFileRe.exec(src))) {
+    const p = descriptor(m[2]);
+    if (p && m[4] && !m[4].includes('$')) p.buildFileName = m[4];
+  }
+  const rootBuildFile = /\brootProject\.buildFileName\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(src);
+  if (rootBuildFile && !rootBuildFile[2].includes('$')) rootBuildFileName = rootBuildFile[2];
+  return { projects, rootBuildFileName };
 }
 
 // Gradle entries (batch 121): build.gradle / build.gradle.kts.
@@ -9038,12 +9132,32 @@ function gradleExecCommand(block, vars, dir, absRoot) {
 // main-class declaration (application mainClass, JavaExec
 // mainClass, jar manifest Main-Class). Variables come from the
 // build's own def/val/var/ext string assignments; $projectDir /
-// $rootDir substitute to the module / scan root. Comments are
-// blanked first, so a commented-out task registers nothing.
-function gradleEntries(dir, text, codeFiles, absRoot) {
+// $rootDir substitute to the owning project's directory / the
+// build root. Comments are blanked first, so a commented-out task
+// registers nothing.
+//
+// Batch 124: a build file can configure other projects —
+// project(':app') {}, subprojects {}, allprojects {} — and a task
+// or main class declared there belongs to that project: its
+// relative script paths, workingDir, $projectDir, NodeTask script
+// and main-class sources resolve from the subproject's directory
+// (settings include / projectDir via gradleSettingsProjects),
+// never the directory of the file that declares it. Reading a
+// project block from the root kept a same-named root file and
+// false-SAFEd the subproject's live script. Scoped blocks are
+// masked out of the enclosing scope's reading and read once per
+// project they apply to; a project path the settings parser did
+// not see (computed include) falls back to its path-segment
+// directory under the settings directory. Non-block forms
+// (project(':x').tasks..., configure(project(':x')) {}) are not
+// read.
+function gradleEntries(dir, text, codeFiles, absRoot, build) {
   const out = [];
   if (!text) return out;
   const src = blankComments(text);
+  const settingsDir = build && build.settingsDir ? build.settingsDir : null;
+  const rootDir = settingsDir || absRoot || dir;
+  const projects = build && build.projects ? build.projects : null;
   const vars = new Map();
   let vm;
   const varRe = /\b(?:def|val|var)\s+([A-Za-z_]\w*)\s*=\s*(?:file\s*\(\s*)?(['"])((?:\\.|[^\\])*?)\2/g;
@@ -9060,106 +9174,169 @@ function gradleEntries(dir, text, codeFiles, absRoot) {
     let am;
     while ((am = assignRe.exec(inner))) vars.set(am[1], am[3]);
   }
-  const addCommand = (cmd, source) => {
-    if (!cmd) return;
-    const found = new Set();
-    shellScriptEntries(dir, cmd.cwd, cmd.command, found);
-    for (const file of found) out.push({ file, reason: `Gradle build command (${source})` });
+  const projectDirFor = (rawPath) => {
+    const segments = String(rawPath || '').split(':').filter(Boolean);
+    if (!segments.length) return null;
+    const key = `:${segments.join(':')}`;
+    if (projects && projects.has(key)) return projects.get(key).dir;
+    return path.join(settingsDir || dir, ...segments);
   };
-  const addMainClass = (fqcn, source) => {
-    for (const file of resolveJavaMainClass(dir, fqcn, codeFiles)) {
-      out.push({ file, reason: `Gradle main class (${source})` });
-    }
-  };
-  const taskBlock = (openIdx) => {
-    const end = matchingBrace(src, openIdx);
-    return end === -1 ? null : src.slice(openIdx + 1, end);
-  };
-  const execSpans = [];
-  const taskPatterns = [
-    /\btasks\.(?:register|create|named)\s*<Exec>\s*\(\s*['"][^'"]*['"]\s*\)\s*\{/g,
-    /\btasks\.(?:register|create|named)\s*\(\s*['"][^'"]*['"]\s*,\s*Exec\s*\)\s*\{/g,
-    /\btask\s+[A-Za-z_]\w*\s*\(\s*type\s*:\s*Exec\s*\)\s*\{/g,
-    /\btask\s*\(\s*['"][^'"]*['"]\s*,\s*type\s*:\s*Exec\s*\)\s*\{/g,
-    /\btasks\.withType\s*(?:<Exec>|\(\s*Exec\s*\))\s*\{/g,
-  ];
-  for (const re of taskPatterns) {
-    let m;
-    while ((m = re.exec(src))) {
-      const open = src.indexOf('{', m.index);
-      const block = taskBlock(open);
-      if (block === null) continue;
-      execSpans.push([m.index, open + block.length]);
-      addCommand(gradleExecCommand(block, vars, dir, absRoot), 'Exec task');
-    }
-  }
-  const execBlockRe = /\bexec\s*\{/g;
-  let em;
-  while ((em = execBlockRe.exec(src))) {
-    if (execSpans.some(([a, b]) => em.index >= a && em.index < b)) continue;
-    const open = src.indexOf('{', em.index);
-    const block = taskBlock(open);
-    if (block === null) continue;
-    addCommand(gradleExecCommand(block, vars, dir, absRoot), 'exec block');
-  }
-  const antExecRe = /\bant\.exec\s*\(/g;
-  while ((em = antExecRe.exec(src))) {
-    const open = src.indexOf('(', em.index);
-    const close = matchingParen(src, open);
-    if (close === -1) continue;
-    const attrs = src.slice(open + 1, close);
-    const exe = /executable\s*:\s*(['"])((?:\\.|[^\\])*?)\1/.exec(attrs);
-    if (!exe) continue;
-    const parts = [exe[2]];
-    let cwd = dir;
-    const dirAttr = /\bdir\s*:\s*(['"])((?:\\.|[^\\])*?)\1/.exec(attrs);
-    if (dirAttr) cwd = path.resolve(dir, dirAttr[2]);
-    let j = close + 1;
-    while (j < src.length && /\s/.test(src[j])) j++;
-    if (src[j] === '{') {
-      const block = taskBlock(j);
-      if (block !== null) {
-        const argRe = /\barg\s*\(\s*(?:value|line)\s*:\s*(['"])((?:\\.|[^\\])*?)\1/g;
-        let am;
-        while ((am = argRe.exec(block))) parts.push(am[2]);
+  const subprojectDirs = () => (projects ? [...projects.values()].map((p) => p.dir) : [dir]);
+  // Read one scope's text (a whole build file, or one scoped
+  // block) as the project at baseDir: every relative path, main
+  // class and $projectDir in it means that project.
+  const readScope = (scopeText, baseDir, scopeLabel) => {
+    const addCommand = (cmd, source) => {
+      if (!cmd) return;
+      const found = new Set();
+      shellScriptEntries(dir, cmd.cwd, cmd.command, found);
+      for (const file of found) out.push({ file, reason: `Gradle build command (${source}${scopeLabel})` });
+    };
+    const addMainClass = (fqcn, source) => {
+      for (const file of resolveJavaMainClass(baseDir, fqcn, codeFiles)) {
+        out.push({ file, reason: `Gradle main class (${source}${scopeLabel})` });
+      }
+    };
+    const taskBlock = (openIdx) => {
+      const end = matchingBrace(scopeText, openIdx);
+      return end === -1 ? null : scopeText.slice(openIdx + 1, end);
+    };
+    const execSpans = [];
+    const taskPatterns = [
+      /\btasks\.(?:register|create|named)\s*<Exec>\s*\(\s*['"][^'"]*['"]\s*\)\s*\{/g,
+      /\btasks\.(?:register|create|named)\s*\(\s*['"][^'"]*['"]\s*,\s*Exec\s*\)\s*\{/g,
+      /\btask\s+[A-Za-z_]\w*\s*\(\s*type\s*:\s*Exec\s*\)\s*\{/g,
+      /\btask\s*\(\s*['"][^'"]*['"]\s*,\s*type\s*:\s*Exec\s*\)\s*\{/g,
+      /\btasks\.withType\s*(?:<Exec>|\(\s*Exec\s*\))\s*\{/g,
+    ];
+    for (const re of taskPatterns) {
+      let m;
+      while ((m = re.exec(scopeText))) {
+        const open = scopeText.indexOf('{', m.index);
+        const block = taskBlock(open);
+        if (block === null) continue;
+        execSpans.push([m.index, open + block.length]);
+        addCommand(gradleExecCommand(block, vars, baseDir, rootDir), 'Exec task');
       }
     }
-    addCommand({ cwd, command: parts.map((a) => (/\s/.test(a) ? `'${a}'` : a)).join(' ') }, 'ant.exec');
-  }
-  const antJavaRe = /\bant\.java\s*\(\s*classname\s*:\s*(['"])([\w$.]+)\1/g;
-  while ((em = antJavaRe.exec(src))) addMainClass(em[2], 'ant.java');
-  const nodePatterns = [
-    /\btasks\.(?:register|create|named)\s*<NodeTask>\s*\(\s*['"][^'"]*['"]\s*\)\s*\{/g,
-    /\btasks\.(?:register|create|named)\s*\(\s*['"][^'"]*['"]\s*,\s*NodeTask\s*\)\s*\{/g,
-    /\btask\s+[A-Za-z_]\w*\s*\(\s*type\s*:\s*NodeTask\s*\)\s*\{/g,
-  ];
-  for (const re of nodePatterns) {
-    let m;
-    while ((m = re.exec(src))) {
-      const open = src.indexOf('{', m.index);
+    const execBlockRe = /\bexec\s*\{/g;
+    let em;
+    while ((em = execBlockRe.exec(scopeText))) {
+      if (execSpans.some(([a, b]) => em.index >= a && em.index < b)) continue;
+      const open = scopeText.indexOf('{', em.index);
       const block = taskBlock(open);
       if (block === null) continue;
-      if (/\benabled\s*=\s*false\b/.test(block)) continue;
-      const scriptM = /\bscript\s*(?:\.set\s*\(\s*)?(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block)
-        || /\bscript\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block);
-      if (!scriptM) continue;
-      const v = scriptM[2] !== undefined ? scriptM[2] : scriptM[1];
-      const p = path.resolve(dir, vars.has(v) ? vars.get(v) : v);
-      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-        out.push({ file: p, reason: 'Gradle build command (NodeTask script)' });
+      addCommand(gradleExecCommand(block, vars, baseDir, rootDir), 'exec block');
+    }
+    const antExecRe = /\bant\.exec\s*\(/g;
+    while ((em = antExecRe.exec(scopeText))) {
+      const open = scopeText.indexOf('(', em.index);
+      const close = matchingParen(scopeText, open);
+      if (close === -1) continue;
+      const attrs = scopeText.slice(open + 1, close);
+      const exe = /executable\s*:\s*(['"])((?:\\.|[^\\])*?)\1/.exec(attrs);
+      if (!exe) continue;
+      const parts = [exe[2]];
+      let cwd = baseDir;
+      const dirAttr = /\bdir\s*:\s*(['"])((?:\\.|[^\\])*?)\1/.exec(attrs);
+      if (dirAttr) cwd = path.resolve(baseDir, dirAttr[2]);
+      let j = close + 1;
+      while (j < scopeText.length && /\s/.test(scopeText[j])) j++;
+      if (scopeText[j] === '{') {
+        const block = taskBlock(j);
+        if (block !== null) {
+          const argRe = /\barg\s*\(\s*(?:value|line)\s*:\s*(['"])((?:\\.|[^\\])*?)\1/g;
+          let am;
+          while ((am = argRe.exec(block))) parts.push(am[2]);
+        }
+      }
+      addCommand({ cwd, command: parts.map((a) => (/\s/.test(a) ? `'${a}'` : a)).join(' ') }, 'ant.exec');
+    }
+    const antJavaRe = /\bant\.java\s*\(\s*classname\s*:\s*(['"])([\w$.]+)\1/g;
+    while ((em = antJavaRe.exec(scopeText))) addMainClass(em[2], 'ant.java');
+    const nodePatterns = [
+      /\btasks\.(?:register|create|named)\s*<NodeTask>\s*\(\s*['"][^'"]*['"]\s*\)\s*\{/g,
+      /\btasks\.(?:register|create|named)\s*\(\s*['"][^'"]*['"]\s*,\s*NodeTask\s*\)\s*\{/g,
+      /\btask\s+[A-Za-z_]\w*\s*\(\s*type\s*:\s*NodeTask\s*\)\s*\{/g,
+    ];
+    for (const re of nodePatterns) {
+      let m;
+      while ((m = re.exec(scopeText))) {
+        const open = scopeText.indexOf('{', m.index);
+        const block = taskBlock(open);
+        if (block === null) continue;
+        if (/\benabled\s*=\s*false\b/.test(block)) continue;
+        const scriptM = /\bscript\s*(?:\.set\s*\(\s*)?(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block)
+          || /\bscript\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block);
+        if (!scriptM) continue;
+        const v = scriptM[2] !== undefined ? scriptM[2] : scriptM[1];
+        const p = path.resolve(baseDir, vars.has(v) ? vars.get(v) : v);
+        if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+          out.push({ file: p, reason: `Gradle build command (NodeTask script${scopeLabel})` });
+        }
       }
     }
-  }
-  const mainClassRes = [
-    /\bmainClass\s*(?:=|\.set\s*\()\s*(['"])([\w$.]+)\1/g,
-    /\bgetMainClass\s*\(\s*\)\s*\.set\s*\(\s*(['"])([\w$.]+)\1/g,
-    /\bmain\s*=\s*(['"])([\w$]+(?:\.[\w$]+)+)\1/g,
-    /(['"])Main-Class\1\s*(?::|to|=)\s*(['"])([\w$.]+)\2/g,
-  ];
-  for (const re of mainClassRes) {
+    const mainClassRes = [
+      /\bmainClass\s*(?:=|\.set\s*\()\s*(['"])([\w$.]+)\1/g,
+      /\bgetMainClass\s*\(\s*\)\s*\.set\s*\(\s*(['"])([\w$.]+)\1/g,
+      /\bmain\s*=\s*(['"])([\w$]+(?:\.[\w$]+)+)\1/g,
+      /(['"])Main-Class\1\s*(?::|to|=)\s*(['"])([\w$.]+)\2/g,
+    ];
+    for (const re of mainClassRes) {
+      let m;
+      while ((m = re.exec(scopeText))) addMainClass(m[m.length - 1], 'build.gradle mainClass');
+    }
+  };
+  // Split a scope into its own text and the project-scoped blocks
+  // it declares; read the scope's own text once per project it
+  // applies to, then each block under its own project(s).
+  const processScope = (scopeText, baseDirs, scopeLabel, depth) => {
+    const blocks = [];
+    const projectRe = /\bproject\s*\(\s*(['"])([^'"]+)\1\s*\)\s*\{/g;
     let m;
-    while ((m = re.exec(src))) addMainClass(m[m.length - 1], 'build.gradle mainClass');
-  }
+    while ((m = projectRe.exec(scopeText))) {
+      if (m[2].includes('$')) continue;
+      const open = scopeText.indexOf('{', m.index);
+      const end = matchingBrace(scopeText, open);
+      if (end === -1) continue;
+      const pdir = projectDirFor(m[2]);
+      if (!pdir) continue;
+      blocks.push({ start: m.index, end: end + 1, inner: scopeText.slice(open + 1, end), baseDirs: [pdir], label: `, project '${m[2]}'` });
+    }
+    const bulkBlocks = [
+      [/\bsubprojects\s*\{/g, () => subprojectDirs(), ', subprojects'],
+      [/\ballprojects\s*\{/g, () => [settingsDir || dir, ...subprojectDirs()], ', allprojects'],
+    ];
+    for (const [re, dirsFn, label] of bulkBlocks) {
+      while ((m = re.exec(scopeText))) {
+        const open = scopeText.indexOf('{', m.index);
+        const end = matchingBrace(scopeText, open);
+        if (end === -1) continue;
+        blocks.push({ start: m.index, end: end + 1, inner: scopeText.slice(open + 1, end), baseDirs: dirsFn(), label });
+      }
+    }
+    blocks.sort((a, b) => a.start - b.start);
+    const outer = [];
+    let coveredUntil = -1;
+    for (const b of blocks) {
+      if (b.start < coveredUntil) continue; // nested: the recursion reads it
+      outer.push(b);
+      coveredUntil = b.end;
+    }
+    let masked = scopeText;
+    if (outer.length) {
+      const chars = masked.split('');
+      for (const b of outer) {
+        for (let i = b.start; i < b.end; i++) if (chars[i] !== '\n') chars[i] = ' ';
+      }
+      masked = chars.join('');
+    }
+    for (const baseDir of [...new Set(baseDirs)]) readScope(masked, baseDir, scopeLabel);
+    if (depth < 4) {
+      for (const b of outer) processScope(b.inner, b.baseDirs, b.label, depth + 1);
+    }
+  };
+  processScope(src, [dir], '', 0);
   return out;
 }
 
@@ -9331,6 +9508,51 @@ function discover(root, opts) {
       earthDockerfileContexts.get(ref.dockerfile).add(ref.context);
     }
   }
+  // Gradle multi-project builds (batch 124): each settings.gradle
+  // (.kts) declares one build's subprojects. A build file belongs
+  // to the nearest settings file at or above its directory (an
+  // included build carries its own settings), and gradleEntries
+  // resolves its project-scoped blocks against that build's map.
+  // Build files Gradle loads under a custom buildFileName are not
+  // named build.gradle, so the walk below never reads them — they
+  // are read here, with their project's directory as the base.
+  const gradleBuilds = new Map(); // settingsDir -> { settingsDir, projects, rootBuildFileName }
+  for (const f of allFiles) {
+    const base = path.basename(f);
+    if (base !== 'settings.gradle' && base !== 'settings.gradle.kts') continue;
+    const sdir = path.dirname(f);
+    if (gradleBuilds.has(sdir)) continue;
+    gradleBuilds.set(sdir, { settingsDir: sdir, ...gradleSettingsProjects(sdir, readText(f)) });
+  }
+  const gradleBuildFor = (fileDir) => {
+    let cur = fileDir;
+    for (;;) {
+      if (gradleBuilds.has(cur)) return gradleBuilds.get(cur);
+      if (cur === absRoot) return null;
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    }
+  };
+  if (gradleBuilds.size) {
+    const allFileSet = new Set(allFiles);
+    for (const build of gradleBuilds.values()) {
+      const custom = [];
+      if (build.rootBuildFileName) custom.push({ dir: build.settingsDir, name: build.rootBuildFileName });
+      for (const p of build.projects.values()) {
+        if (p.buildFileName) custom.push({ dir: p.dir, name: p.buildFileName });
+      }
+      for (const c of custom) {
+        const base = path.basename(c.name);
+        if (base === 'build.gradle' || base === 'build.gradle.kts') continue;
+        const file = path.resolve(c.dir, c.name);
+        if (!allFileSet.has(file)) continue;
+        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build)) {
+          if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
+        }
+      }
+    }
+  }
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
@@ -9419,8 +9641,10 @@ function discover(root, opts) {
       // Gradle entries (batch 121): files an Exec task, exec block,
       // ant.exec or NodeTask executes, and the build's main classes
       // (application / JavaExec mainClass, jar Main-Class), are
-      // entry points. See gradleEntries.
-      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot)) {
+      // entry points. Batch 124: project-scoped blocks resolve
+      // against the owning subproject (the nearest settings
+      // file's map). See gradleEntries.
+      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, gradleBuildFor(dir))) {
         if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
       }
     } else if (base === 'pyproject.toml') {
@@ -11080,4 +11304,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, gradleEntries, resolveJavaMainClass };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, gradleEntries, gradleSettingsProjects, resolveJavaMainClass };

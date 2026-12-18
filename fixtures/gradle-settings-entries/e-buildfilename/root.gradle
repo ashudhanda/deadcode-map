@@ -1,0 +1,4 @@
+
+tasks.register('rootRun', Exec) {
+    commandLine 'node', 'automation/root.js'
+}

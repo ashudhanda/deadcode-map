@@ -1,0 +1,4 @@
+
+tasks.register('run', Exec) {
+    commandLine 'node', 'automation/run.js'
+}

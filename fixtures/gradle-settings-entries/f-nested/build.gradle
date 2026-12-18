@@ -1,0 +1,11 @@
+
+project(':libs:util') {
+    tasks.register('gen', Exec) {
+        commandLine 'node', 'gen.js'
+    }
+}
+subprojects {
+    tasks.register('mid', Exec) {
+        commandLine 'node', 'mid.js'
+    }
+}

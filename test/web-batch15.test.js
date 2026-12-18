@@ -2188,3 +2188,51 @@ test('batch121 gap (web): Maven/Gradle build entries are CLI-only', () => {
   assert.ok(bySymbol(cli, 'a-maven/automation/gen-assets.js', 'genAssetsDead', 'REVIEW'),
     'CLI: the dead export in a live build script still surfaces');
 });
+
+test('batch124 gap (web): Gradle settings / project-scoped entries are CLI-only', () => {
+  // Batch 124 is CLI-only: the web analyzer reads no
+  // settings.gradle, so on fixtures/gradle-settings-entries/ the
+  // subproject scripts a root build file executes through
+  // project(':x') / subprojects / allprojects blocks grade file
+  // REVIEW through its string net there (file SAFE where no
+  // string names them, as in the buildFileName package), while
+  // the CLI registers each under its owning project. Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('gradle-settings-entries');
+  const cli = cliFindings('gradle-settings-entries');
+  assert.equal(web.length, 53, 'web: exactly 53 findings');
+  assert.equal(cli.length, 65, 'CLI: 65 findings');
+  for (const file of [
+    'e-buildfilename/runner/automation/run.js',
+    'e-buildfilename/automation/root.js',
+  ]) {
+    assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
+      `web: ${file} file SAFE (no settings reader)`);
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} is a buildFileName build entry, no file finding`);
+  }
+  for (const file of [
+    'b-subprojects/one/automation/gen.js',
+    'b-subprojects/two/automation/web.js',
+    'c-allprojects/sub/automation/gen.js',
+    'd-custom-dir/modules/core/automation/seed.js',
+    'f-nested/libs/util/gen.js',
+    'f-nested/libs/mid.js',
+  ]) {
+    assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
+      undefined, `CLI: ${file} is a subproject build entry, no file finding`);
+    assert.ok(web.find((f) => f.file === file && !f.symbol),
+      `web: ${file} still carries a file finding (string net at best)`);
+  }
+  for (const file of [
+    'a-project-block/automation/seed.js',
+    'a-project-block/app/automation/disabled.js',
+    'b-subprojects/automation/gen.js',
+    'f-nested/gen.js',
+  ]) {
+    assert.ok(cli.find((f) => f.file === file && f.category === 'file' && f.grade === 'SAFE'),
+      `CLI: control ${file} stays SAFE (same-named file outside the project)`);
+  }
+  assert.ok(bySymbol(cli, 'a-project-block/app/automation/seed.js', 'seedDead', 'REVIEW'),
+    'CLI: the dead export in a live subproject script still surfaces');
+});

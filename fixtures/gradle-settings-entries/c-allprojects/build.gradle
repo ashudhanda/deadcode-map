@@ -1,0 +1,6 @@
+
+allprojects {
+    tasks.register('gen', Exec) {
+        commandLine 'node', 'automation/gen.js'
+    }
+}

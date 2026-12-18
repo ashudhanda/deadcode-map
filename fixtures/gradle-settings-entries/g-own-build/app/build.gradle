@@ -1,0 +1,7 @@
+
+application {
+    mainClass = 'com.example.AppMain'
+}
+tasks.register('seed', Exec) {
+    commandLine 'node', 'automation/seed.js'
+}

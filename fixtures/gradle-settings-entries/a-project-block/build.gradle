@@ -1,0 +1,21 @@
+
+project(':app') {
+    apply plugin: 'application'
+    application {
+        mainClass = 'com.example.AppMain'
+    }
+    tasks.register('seed', Exec) {
+        commandLine 'node', 'automation/seed.js'
+    }
+    tasks.register('check', Exec) {
+        workingDir 'ci'
+        commandLine 'node', 'check.js'
+    }
+    tasks.register('bydir', Exec) {
+        commandLine 'node', "$projectDir/automation/bydir.js"
+    }
+    tasks.register('off', Exec) {
+        enabled = false
+        commandLine 'node', 'automation/disabled.js'
+    }
+}
