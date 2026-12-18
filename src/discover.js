@@ -9345,6 +9345,226 @@ function gradleSettingsProjects(dir, text) {
   return { projects, rootBuildFileName };
 }
 
+// Kotlin module boundaries (batch 128): Kotlin `internal` is
+// visible only inside its module — the set of files compiled
+// together (a Gradle project's source-set compilations, with the
+// test compilation a friend of main; a Maven project's main +
+// test compilations likewise). An internal member with no caller
+// in a COMPLETELY scanned module is provably dead, the same proof
+// shape as a private member in one file, one level up. This
+// function decides, per Kotlin/Java file, whether its module is
+// proven complete inside the scan root:
+//
+// - the file sits in a Gradle project (settings include / root
+//   project, or a standalone build file with no settings file in
+//   the parent directory — a subproject scanned alone is not a
+//   complete build) or a Maven project (pom.xml), under a
+//   conventional source-set layout (src/<set>/kotlin|java) or a
+//   custom source dir the build file declares inside the root;
+// - the build applies the Kotlin plugin (own build file, a root
+//   subprojects/allprojects block, or a Maven parent chain);
+// - no friend-paths declaration anywhere in the build (a friend
+//   compilation outside the scanned sources could call internal
+//   members invisibly — the automatic test-source-set friendship
+//   needs no declaration and its sources are scanned);
+// - no code generation (KSP / kapt / protobuf / SQLDelight /
+//   kotlinx-serialization plugin): generated sources join the
+//   module compilation and can call internal members, but the
+//   walk never sees them;
+// - no custom source dir resolves outside the scan root or from
+//   a computed value the reader cannot verify.
+//
+// Anything unproven keeps internal members at REVIEW, with the
+// reason recorded. Parse errors and computed-name reflection
+// inside the module void the proof at grading time (confidence.js
+// re-checks both, since discovery cannot know parse results).
+const KOTLIN_SIGNAL_RE = /org\.jetbrains\.kotlin|kotlin\s*\(\s*["'](?:jvm|android|multiplatform)["']\s*\)|kotlin-android|kotlin-multiplatform|kotlin-jvm|id\s*\(\s*["']kotlin["']\s*\)|apply\s+plugin:\s*["']kotlin["']|kotlin-maven-plugin/;
+const KOTLIN_CODEGEN_RE = /com\.google\.devtools\.ksp|org\.jetbrains\.kotlin\.kapt|kotlin-kapt|\bkapt\s*\(|protobuf|sqldelight|plugin\.serialization|kotlinx-serialization/;
+const KOTLIN_FRIEND_RE = /friend-paths|friendPaths|Xfriend-paths/;
+
+function kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds) {
+  const proofs = new Map(); // abs file -> { module, proven, reason }
+  const allFileSet = new Set(allFiles);
+  const insideRoot = (p) => p === absRoot || p.startsWith(absRoot + path.sep);
+  const buildFileFor = (dir, buildFileName) => {
+    if (buildFileName) {
+      const f = path.resolve(dir, buildFileName);
+      return allFileSet.has(f) ? f : null;
+    }
+    for (const name of ['build.gradle.kts', 'build.gradle']) {
+      const f = path.join(dir, name);
+      if (allFileSet.has(f)) return f;
+    }
+    return null;
+  };
+  // Custom source dirs declared in a build text. Returns
+  // { dirs: [abs], unverifiable: bool } — a srcDirs call whose
+  // arguments carry no plain string literal, or a literal with a
+  // computed $ segment, cannot be verified.
+  const gradleSrcDirs = (dir, text) => {
+    const dirs = [];
+    let unverifiable = false;
+    if (!text) return { dirs, unverifiable };
+    const src = blankComments(text);
+    const re = /\bsrcDirs?\b/g;
+    let m;
+    while ((m = re.exec(src))) {
+      let i = re.lastIndex;
+      // The argument region: a parenthesized list, an assignment
+      // listOf(...) / = "...", or a bare string argument.
+      while (i < src.length && /[\s=+]/.test(src[i])) i++;
+      let region = '';
+      if (src[i] === '(') {
+        const end = matchingParen(src, i);
+        if (end === -1) { unverifiable = true; continue; }
+        region = src.slice(i + 1, end);
+        re.lastIndex = end + 1;
+      } else {
+        const lineEnd = src.indexOf('\n', i);
+        region = src.slice(i, lineEnd === -1 ? src.length : lineEnd);
+        re.lastIndex = i + region.length;
+      }
+      const lits = [...region.matchAll(/'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"/g)].map((x) => (x[1] !== undefined ? x[1] : x[2]));
+      if (!lits.length) { unverifiable = true; continue; }
+      for (const lit of lits) {
+        if (lit.includes('$')) {
+          const cleaned = lit.replace(/^\$\{?projectDir\}?\//, '').replace(/^\$projectDir\//, '');
+          if (cleaned.includes('$')) { unverifiable = true; continue; }
+          dirs.push(path.resolve(dir, cleaned));
+        } else {
+          dirs.push(path.resolve(dir, lit));
+        }
+      }
+    }
+    return { dirs, unverifiable };
+  };
+  const mavenSrcDirs = (dir, text) => {
+    const dirs = [];
+    let unverifiable = false;
+    if (!text) return { dirs, unverifiable };
+    const tags = [...text.matchAll(/<(?:sourceDirectory|testSourceDirectory|sourceDir)>\s*([^<]+?)\s*<\//g)];
+    for (const t of tags) {
+      const value = t[1].trim();
+      const cleaned = value.replace(/\$\{project\.basedir\}\/?/, '').replace(/\$\{basedir\}\/?/, '');
+      if (cleaned.includes('${')) { unverifiable = true; continue; }
+      dirs.push(path.resolve(dir, cleaned));
+    }
+    return { dirs, unverifiable };
+  };
+  const projects = []; // { dir, kind, buildTexts, rootTexts, srcDirs, blockers }
+  const addProject = (dir, kind, ownTexts, rootTexts) => {
+    const blockers = [];
+    const ownSignal = ownTexts.some((t) => KOTLIN_SIGNAL_RE.test(t));
+    const rootSignal = rootTexts.some((t) => KOTLIN_SIGNAL_RE.test(t) && /\b(?:subprojects|allprojects)\b/.test(t));
+    const signal = ownSignal || rootSignal;
+    if (!signal) blockers.push('the build files apply no Kotlin plugin the reader can see, so the module boundary is unproven');
+    const allTexts = [...ownTexts, ...rootTexts];
+    if (allTexts.some((t) => KOTLIN_FRIEND_RE.test(t))) {
+      blockers.push('the build declares friend paths, so a friend compilation outside the scanned sources may call internal members');
+    }
+    if (allTexts.some((t) => KOTLIN_CODEGEN_RE.test(t))) {
+      blockers.push('the build runs Kotlin code generation (KSP / kapt / protobuf / SQLDelight / kotlinx-serialization), whose generated sources join the module unseen');
+    }
+    const srcDirs = [];
+    for (const t of ownTexts) {
+      const found = kind === 'maven' ? mavenSrcDirs(dir, t) : gradleSrcDirs(dir, t);
+      if (found.unverifiable) blockers.push('the build declares a computed source directory the reader cannot verify');
+      for (const d of found.dirs) {
+        srcDirs.push(d);
+        if (!insideRoot(d)) blockers.push('the build declares a source directory outside the scanned root');
+      }
+    }
+    projects.push({ dir, kind, srcDirs, blockers });
+  };
+  // Gradle projects from settings files.
+  const gradleProjectDirs = new Set();
+  for (const build of gradleBuilds.values()) {
+    const rootFile = buildFileFor(build.settingsDir, build.rootBuildFileName);
+    const rootTexts = rootFile ? [readText(rootFile)] : [];
+    addProject(build.settingsDir, 'gradle', rootTexts, []);
+    gradleProjectDirs.add(build.settingsDir);
+    for (const p of build.projects.values()) {
+      if (!insideRoot(p.dir)) continue;
+      const f = buildFileFor(p.dir, p.buildFileName);
+      addProject(p.dir, 'gradle', f ? [readText(f)] : [], rootTexts);
+      gradleProjectDirs.add(p.dir);
+    }
+  }
+  // Standalone Gradle projects (a build file with no settings
+  // file at or above it inside the root). A settings file in the
+  // parent directory means this directory is a subproject of a
+  // build rooted outside the scan — its friend compilations and
+  // root configuration are unseen, so it stays unproven.
+  const nearestGradleBuild = (dir) => {
+    let cur = dir;
+    for (;;) {
+      if (gradleBuilds.has(cur)) return true;
+      if (cur === absRoot) return false;
+      const parent = path.dirname(cur);
+      if (parent === cur) return false;
+      cur = parent;
+    }
+  };
+  for (const f of allFiles) {
+    const base = path.basename(f);
+    if (base !== 'build.gradle' && base !== 'build.gradle.kts') continue;
+    const dir = path.dirname(f);
+    if (gradleProjectDirs.has(dir) || nearestGradleBuild(dir)) continue;
+    const parent = path.dirname(dir);
+    const parentSettings = parent !== dir
+      && (fs.existsSync(path.join(parent, 'settings.gradle')) || fs.existsSync(path.join(parent, 'settings.gradle.kts')));
+    if (parentSettings) {
+      projects.push({ dir, kind: 'gradle', srcDirs: [], blockers: ['this directory is a subproject of a Gradle build rooted outside the scanned root'] });
+    } else {
+      addProject(dir, 'gradle', [readText(f)], []);
+    }
+    gradleProjectDirs.add(dir);
+  }
+  // Maven projects: each pom.xml is one module; the Kotlin signal
+  // may come from a parent pom in the scan (relativePath, default
+  // ../pom.xml).
+  for (const f of allFiles) {
+    if (path.basename(f) !== 'pom.xml') continue;
+    const dir = path.dirname(f);
+    const texts = [readText(f)];
+    let cur = f;
+    for (let depth = 0; depth < 5; depth++) {
+      const text = readText(cur);
+      const parentBlock = /<parent>[\s\S]*?<\/parent>/.exec(text);
+      if (!parentBlock) break;
+      const rel = /<relativePath>\s*([^<]*?)\s*<\/relativePath>/.exec(parentBlock[0]);
+      const relPath = rel && rel[1] ? rel[1] : '../pom.xml';
+      if (relPath.includes('${')) break;
+      const parentFile = path.resolve(path.dirname(cur), relPath);
+      if (!allFileSet.has(parentFile)) break;
+      texts.push(readText(parentFile));
+      cur = parentFile;
+    }
+    addProject(dir, 'maven', texts, []);
+  }
+  if (!projects.length) return proofs;
+  projects.sort((a, b) => b.dir.length - a.dir.length);
+  const projectFor = (file) => projects.find((p) => file.startsWith(p.dir + path.sep)) || null;
+  for (const file of codeFiles) {
+    if (!/\.(kt|java)$/.test(file)) continue;
+    const project = projectFor(file);
+    if (!project) continue;
+    const rel = toPosix(path.relative(project.dir, file));
+    const inSourceSet = /^src\/[^/]+\/(kotlin|java)\//.test(rel)
+      || project.srcDirs.some((d) => file.startsWith(d + path.sep));
+    if (!inSourceSet) {
+      proofs.set(file, { module: project.dir, proven: false, reason: 'the file sits outside the module source sets the build files declare' });
+      continue;
+    }
+    proofs.set(file, {
+      module: project.dir,
+      proven: project.blockers.length === 0,
+      reason: project.blockers[0] || '',
+    });
+  }
+  return proofs;
+}
+
 // Gradle entries (batch 121): build.gradle / build.gradle.kts.
 // Exec tasks in every definition form (register/create/named with
 // Exec, task name(type: Exec), withType), exec {} blocks (doLast
@@ -11609,7 +11829,11 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports };
+  // Kotlin module proofs (batch 128): per .kt/.java file, whether
+  // its Gradle/Maven module is proven completely scanned, so an
+  // internal member with no in-module caller can grade SAFE.
+  const kotlinModules = kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds);
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -11639,4 +11863,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, resolveJavaMainClass };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass };

@@ -93,9 +93,16 @@ function getParser() {
 // classes too (Spring stereotypes are the same annotations);
 // confidence.js unions both sets. This set adds the Kotlin-specific
 // stereotypes: kotlinx.serialization generates a serializer that
-// reads every property of a @Serializable class.
+// reads every property of a @Serializable class; @Parcelize
+// generates a CREATOR + writeToParcel that read the primary
+// constructor properties; Moshi's @JsonClass(generateAdapter = true)
+// generates an adapter that calls the constructor and reads the
+// properties. Generated code in the same module reaches members no
+// source call names, so members of such classes are REVIEW at most.
 const KOTLIN_FRAMEWORK_CLASS_ANNOTATIONS = new Set([
   'Serializable',
+  'Parcelize',
+  'JsonClass',
 ]);
 
 function rangeOf(node) {
@@ -214,6 +221,7 @@ function modifiersOf(node, src) {
   const mods = {
     visibility: 'public', annotations: [], decorators: [],
     override: false, expectActual: false, expect: false, actual: false,
+    open: false,
     data: false, sealed: false,
     inner: false, const: false, lateinit: false, abstract: false,
     operator: false, infix: false, suspend: false, external: false,
@@ -245,6 +253,7 @@ function modifiersOf(node, src) {
       if (text(c, src) === 'const') mods.const = true;
     } else if (c.type === 'inheritance_modifier') {
       if (text(c, src) === 'abstract') mods.abstract = true;
+      if (text(c, src) === 'open') mods.open = true;
     } else if (c.type === 'function_modifier') {
       const t = text(c, src);
       if (t === 'operator') mods.operator = true;
@@ -346,9 +355,16 @@ function parseValueParameters(paramsNode, src) {
           }
         }
       }
+      // Declared parameter type (batch 128): overload
+      // disambiguation in graph.js compares argument types
+      // against these simple names.
+      const typeNode = namedChildren(c).find(
+        (k) => k !== nameNode && nameNode && k.startIndex > nameNode.startIndex,
+      );
       params.push({
         name: nameNode ? identName(nameNode, src) : null,
         node: c, nameNode, hasDefault: false, vararg, annotations,
+        typeName: simpleTypeName(typeNode, src),
       });
       pendingMods = null;
     } else if (params.length && !params[params.length - 1].hasDefault) {
@@ -641,6 +657,13 @@ function parseKotlinTree(filePath, src, root, result) {
     const params = parseValueParameters(paramsNode, src);
     const { arity, minArity, varargs } = arityOf(params);
     const hasBody = Boolean(firstChildOfType(node, 'function_body'));
+    // Declared return type (batch 128): a call on a call
+    // result (`readShort().reverseBytes()`) resolves its
+    // receiver type through the inner call's return type in
+    // graph.js.
+    const fnKids = namedChildren(node);
+    const paramsIdx = fnKids.findIndex((k) => k.type === 'function_value_parameters');
+    const returnType = paramsIdx >= 0 ? simpleTypeName(fnKids[paramsIdx + 1], src) : null;
     const cls = currentClass();
     const inCompanionOrObject = cls.kind === 'companion_object' || cls.kind === 'object_declaration';
     const def = addDef(name, local ? 'function' : 'method', node, {
@@ -650,11 +673,21 @@ function parseKotlinTree(filePath, src, root, result) {
       local,
       static: inCompanionOrObject || mods.annotations.includes('JvmStatic'),
       arity, minArity, varargs, fixedArity: minArity,
+      paramTypes: params.map((p) => ({ name: p.name, type: p.typeName || null })),
+      returnType,
       isConstructor: false,
       javaName: name,
       override: mods.override,
-      expectActual: mods.expectActual,
-      expect: mods.expect,
+      open: mods.open,
+      external: mods.external,
+      // Members of an expect class/interface are expect
+      // declarations even without the modifier (the compiler
+      // pairs them with actuals), so the enclosing class's
+      // expect flag propagates (batch 128 — okio's expect
+      // members read as plain internal declarations and their
+      // actuals never paired).
+      expectActual: mods.expectActual || Boolean(cls.expect),
+      expect: mods.expect || Boolean(cls.expect),
       actual: mods.actual,
       // An abstract function (explicit `abstract`, or an interface
       // member with no body) is a contract declaration: the
@@ -742,8 +775,9 @@ function parseKotlinTree(filePath, src, root, result) {
         local,
         static: cls.kind === 'companion_object' || cls.kind === 'object_declaration',
         override: mods.override,
-        expectActual: mods.expectActual,
-        expect: mods.expect,
+        open: mods.open,
+        expectActual: mods.expectActual || Boolean(cls.expect),
+        expect: mods.expect || Boolean(cls.expect),
         actual: mods.actual,
         receiverType: receiverTypeOf(node, src),
         initHasEffect,
@@ -798,7 +832,7 @@ function parseKotlinTree(filePath, src, root, result) {
       const kids = namedChildren(cp);
       const typeNode = kids.find((c) => c.type !== 'modifiers' && c.type !== 'binding_pattern_kind' && c !== nameNode && c.startIndex > nameNode.startIndex);
       const defaultNode = kids.filter((c) => c.startIndex > (typeNode ? typeNode.endIndex : nameNode.endIndex))[0] || null;
-      const rec = { name, node: cp, nameNode, hasDefault: Boolean(defaultNode), defaultNode, vararg: false, annotations: mods.annotations };
+      const rec = { name, node: cp, nameNode, hasDefault: Boolean(defaultNode), defaultNode, vararg: false, annotations: mods.annotations, typeName: simpleTypeName(typeNode, src) };
       params.push(rec);
       if (bindingKind) {
         const def = addDef(name, 'variable', cp, {
@@ -807,12 +841,19 @@ function parseKotlinTree(filePath, src, root, result) {
           decorators: mods.decorators,
           static: false,
           override: mods.override,
+          open: mods.open,
+          expectActual: mods.expectActual || Boolean(clsInfo && clsInfo.expect),
+          expect: mods.expect || Boolean(clsInfo && clsInfo.expect),
+          actual: mods.actual,
           inParameterList: true,
           dataClassProperty: Boolean(clsInfo && clsInfo.dataClass),
           initHasEffect: initializerHasEffect(defaultNode, src),
         });
         if (def) rec._def = def;
-      } else {
+      } else if (!(clsInfo && clsInfo.expect)) {
+        // A plain parameter of an expect class's constructor is
+        // signature-only (the actual constructor's parameter is
+        // the usable one), so it gets no definition to flag.
         const def = addDef(name, 'variable', cp, {
           local: true, isParameter: true, privateMethod: ctorMods.visibility === 'private',
           visibility: 'private', annotations: mods.annotations, decorators: [],
@@ -834,7 +875,13 @@ function parseKotlinTree(filePath, src, root, result) {
         annotations: ctorMods.annotations,
         decorators: ctorMods.decorators,
         arity, minArity, varargs, fixedArity: minArity,
+        paramTypes: params.map((p) => ({ name: p.name, type: p.typeName || null })),
         isConstructor: true,
+        open: false,
+        external: false,
+        expectActual: ctorMods.expectActual || Boolean(clsInfo && clsInfo.expect),
+        expect: ctorMods.expect || Boolean(clsInfo && clsInfo.expect),
+        actual: ctorMods.actual,
         javaName: clsInfo ? clsInfo.name : null,
       });
       if (def) def._params = params;
@@ -853,17 +900,27 @@ function parseKotlinTree(filePath, src, root, result) {
       annotations: mods.annotations,
       decorators: mods.decorators,
       arity, minArity, varargs, fixedArity: minArity,
+      paramTypes: params.map((p) => ({ name: p.name, type: p.typeName || null })),
       isConstructor: true,
+      open: false,
+      external: false,
+      expectActual: mods.expectActual || Boolean(cls.expect),
+      expect: mods.expect || Boolean(cls.expect),
+      actual: mods.actual,
       javaName: cls.name,
     });
     if (def) def._params = params;
-    for (const p of params) {
-      if (!p.name) continue;
-      const pDef = addDef(p.name, 'variable', p.node, {
-        local: true, isParameter: true, privateMethod: mods.visibility === 'private',
-        visibility: 'private', annotations: p.annotations, decorators: [],
-      });
-      if (pDef) p._def = pDef;
+    // An expect secondary constructor's parameters are
+    // signature-only, like an expect primary constructor's.
+    if (!cls.expect) {
+      for (const p of params) {
+        if (!p.name) continue;
+        const pDef = addDef(p.name, 'variable', p.node, {
+          local: true, isParameter: true, privateMethod: mods.visibility === 'private',
+          visibility: 'private', annotations: p.annotations, decorators: [],
+        });
+        if (pDef) p._def = pDef;
+      }
     }
     return def;
   }
@@ -892,10 +949,14 @@ function parseKotlinTree(filePath, src, root, result) {
     // outer class's name and annotations; only the companion
     // definition itself keeps the companion's own name.
     const info = node.type === 'companion_object'
-      ? { name: outer.name, annotations: outer.annotations, node, kind, dataClass: false }
+      ? { name: outer.name, annotations: outer.annotations, node, kind, dataClass: false, expect: outer.expect, actual: outer.actual }
       : {
         name, annotations: mods.annotations, node, kind,
         dataClass: mods.data,
+        // A class nested in an expect class is itself expect
+        // (okio's Buffer.UnsafeCursor): its members pair with
+        // actuals like the outer class's do.
+        expect: mods.expect || Boolean(outer.expect), actual: mods.actual,
       };
     classStack.push(info);
     if (name) {
@@ -1284,6 +1345,62 @@ function parseKotlinTree(filePath, src, root, result) {
     if (receiverContextStack.length) return receiverContextStack[receiverContextStack.length - 1];
     return currentClass().name || '';
   };
+  // The extension receivers in scope, recorded on calls and
+  // member reads so cross-file credit can bind a bare use
+  // inside an extension function/property to the receiver's
+  // members and same-receiver extensions (batch 128). Kotlin
+  // stacks implicit receivers (an extension inside a
+  // scope-function lambda sees both), so every context in
+  // scope is recorded, not only the innermost.
+  const currentReceiverContexts = () => [...receiverContextStack];
+  // Scoped arity keys for a bare call: one per implicit
+  // receiver context in scope (the enclosing class when no
+  // extension receiver is), so the same-file scoped channel
+  // can match a definition reachable through any of them.
+  const bareScopedKeys = (name, arity) => {
+    const contexts = receiverContextStack.length ? receiverContextStack : [currentClass().name || ''];
+    return contexts.map((c) => `${name}/${arity}@${c}`);
+  };
+  // The receiver a scope-function lambda runs with, when the
+  // file proves it: `sequence { }` (SequenceScope), the
+  // build* family, `with(x) { }` (x's type), and
+  // `x.run { }` / `x.apply { }` (the navigation receiver).
+  // `let`/`also` lambdas take a parameter, not a receiver.
+  const LAMBDA_RECEIVERS = {
+    sequence: 'SequenceScope', buildString: 'StringBuilder',
+    buildList: 'MutableList', buildSet: 'MutableSet', buildMap: 'MutableMap',
+    coroutineScope: 'CoroutineScope', supervisorScope: 'CoroutineScope',
+    withContext: 'CoroutineScope',
+  };
+  function lambdaReceiverContext(node) {
+    const annotated = node.parent;
+    if (!annotated || annotated.type !== 'annotated_lambda') return null;
+    const suffix = annotated.parent;
+    if (!suffix || suffix.type !== 'call_suffix') return null;
+    const call = suffix.parent;
+    if (!call || call.type !== 'call_expression') return null;
+    const callee = namedChildren(call)[0];
+    if (!callee) return null;
+    if (callee.type === 'simple_identifier') {
+      const name = identName(callee, src);
+      if (LAMBDA_RECEIVERS[name]) return LAMBDA_RECEIVERS[name];
+      if (name === 'with') {
+        const args = firstChildOfType(suffix, 'value_arguments');
+        const first = args ? firstChildOfType(args, 'value_argument') : null;
+        const expr = first ? namedChildren(first)[namedChildren(first).length - 1] : null;
+        return receiverClassOf(expr);
+      }
+      return null;
+    }
+    if (callee.type === 'navigation_expression') {
+      const navKids = namedChildren(callee);
+      const suffixNode = navKids[navKids.length - 1];
+      const nameNode = suffixNode ? firstChildOfType(suffixNode, 'simple_identifier') : null;
+      const name = nameNode ? identName(nameNode, src) : null;
+      if (name === 'run' || name === 'apply') return receiverClassOf(navKids[0]);
+    }
+    return null;
+  }
   const LITERAL_TYPES = {
     string_literal: 'String', integer_literal: 'Int', boolean_literal: 'Boolean',
     character_literal: 'Char', real_literal: 'Double',
@@ -1327,7 +1444,7 @@ function parseKotlinTree(filePath, src, root, result) {
   const recordCall = (name, full, node, arity, extra, scoped) => {
     result.calls.push({
       name, full: full || name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity,
-      enclosingClass: currentClass().name, ...(extra || {}),
+      enclosingClass: currentClass().name, receiverContexts: currentReceiverContexts(), ...(extra || {}),
     });
     // A super call binds a supertype member, never this class's
     // own override or private member: it must not enter the
@@ -1340,12 +1457,13 @@ function parseKotlinTree(filePath, src, root, result) {
     }
     addRef(name, node);
     const arityKey = (arity === null || arity === undefined) ? `${name}/*` : `${name}/${arity}`;
-    addArityOcc(arityKey, node.startIndex, scoped || arityKey);
+    const scopedKeys = Array.isArray(scoped) ? scoped : [scoped || arityKey];
+    for (const k of scopedKeys) addArityOcc(arityKey, node.startIndex, k);
   };
   const recordOperator = (name, arity, node, receiverClass) => {
     result.calls.push({
       name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity,
-      enclosingClass: currentClass().name, receiverClass: receiverClass || null,
+      enclosingClass: currentClass().name, receiverContexts: currentReceiverContexts(), receiverClass: receiverClass || null,
     });
     addArityOcc(`${name}/${arity}`, node.startIndex, `${name}/${arity}#${receiverClass || '*'}`);
   };
@@ -1359,7 +1477,7 @@ function parseKotlinTree(filePath, src, root, result) {
   const recordMemberRead = (name, node, extra) => {
     result.memberReads.push({
       name, line: node.startPosition.row + 1, startIndex: node.startIndex,
-      enclosingClass: currentClass().name, ...(extra || {}),
+      enclosingClass: currentClass().name, receiverContexts: currentReceiverContexts(), ...(extra || {}),
     });
   };
 
@@ -1461,28 +1579,62 @@ function parseKotlinTree(filePath, src, root, result) {
     return arity;
   }
 
+  // Best-effort argument types (batch 128): overload
+  // disambiguation in graph.js compares these simple type
+  // names against candidates' declared parameter types. Null
+  // when the file cannot prove an argument's type (a lambda,
+  // a complex expression, a spread) — the filter then leaves
+  // that position unconstrained.
+  function valueArgTypes(args) {
+    const argTypes = [];
+    const argNames = [];
+    if (args) {
+      for (const arg of childrenOfType(args, 'value_argument')) {
+        const argKids = namedChildren(arg);
+        const named = argKids.length > 1 && argKids[0].type === 'simple_identifier';
+        argNames.push(named ? identName(argKids[0], src) : null);
+        let spread = false;
+        for (let i = 0; i < arg.childCount; i++) if (arg.child(i).type === '*') spread = true;
+        const expr = argKids[argKids.length - 1];
+        argTypes.push(spread ? null : receiverClassOf(expr));
+      }
+    }
+    return { argTypes, argNames };
+  }
+
+  function callArgTypes(suffix) {
+    if (!suffix) return { argTypes: [], argNames: [] };
+    const { argTypes, argNames } = valueArgTypes(firstChildOfType(suffix, 'value_arguments'));
+    if (firstChildOfType(suffix, 'annotated_lambda')) {
+      argTypes.push(null);
+      argNames.push(null);
+    }
+    return { argTypes, argNames };
+  }
+
   function handleCall(node) {
     const kids = namedChildren(node);
     const callee = kids[0];
     const suffix = kids.find((c) => c.type === 'call_suffix');
     const arity = callArity(suffix);
+    const { argTypes, argNames } = callArgTypes(suffix);
     if (callee && callee.type === 'simple_identifier') {
       const name = identName(callee, src);
-      const scoped = `${name}/${arity}@${currentContext()}`;
+      const scoped = bareScopedKeys(name, arity);
       const b = resolveBinding(name, callee.startIndex);
       if (b && b.def) {
         // Invoking a bound local/parameter/function reads it.
         b.def._readCount += 1;
-        recordCall(name, name, node, arity, { bare: true }, scoped);
+        recordCall(name, name, node, arity, { bare: true, argTypes, argNames }, scoped);
       } else if (!functionNamesInFile.has(name) && /^[A-Z]/.test(name)) {
         // Constructor call: Kotlin has no distinct node; a
         // capitalized callee with no same-named function in the
         // file constructs the type.
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: name, enclosingClass: currentClass().name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes, argNames, forClass: name, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@${name}`, node.startIndex);
         addBareRef(name, callee);
       } else {
-        recordCall(name, name, node, arity, { bare: true }, scoped);
+        recordCall(name, name, node, arity, { bare: true, argTypes, argNames }, scoped);
         // Invoking a function-typed property (`handler()`) reads
         // the property: the call is a bare read for the field rule.
         if (propertyNamesInFile.has(name)) addBareRef(name, callee);
@@ -1496,7 +1648,27 @@ function parseKotlinTree(filePath, src, root, result) {
         const base = navKids[0];
         const full = base && base.type === 'simple_identifier' ? `${identName(base, src)}.${name}` : name;
         const receiverClass = receiverClassOf(base);
-        recordCall(name, full, node, arity, { receiverClass, superAccess: Boolean(base && base.type === 'super_expression') }, `${name}/${arity}#${receiverClass || '*'}`);
+        // A call on a call result (`readShort().reverseBytes()`):
+        // the inner call's name lets graph.js resolve the
+        // receiver type through its declared return type.
+        let receiverCallName = null;
+        let receiverCallArity = null;
+        if (!receiverClass && base && base.type === 'call_expression') {
+          const innerCallee = namedChildren(base)[0];
+          if (innerCallee && innerCallee.type === 'simple_identifier') {
+            receiverCallName = identName(innerCallee, src);
+            receiverCallArity = callArity(namedChildren(base).find((c) => c.type === 'call_suffix'));
+          } else if (innerCallee && innerCallee.type === 'navigation_expression') {
+            const innerKids = namedChildren(innerCallee);
+            const innerSuffix = innerKids[innerKids.length - 1];
+            const innerName = innerSuffix ? firstChildOfType(innerSuffix, 'simple_identifier') : null;
+            if (innerName) {
+              receiverCallName = identName(innerName, src);
+              receiverCallArity = callArity(namedChildren(base).find((c) => c.type === 'call_suffix'));
+            }
+          }
+        }
+        recordCall(name, full, node, arity, { receiverClass, receiverCallName, receiverCallArity, argTypes, argNames, superAccess: Boolean(base && base.type === 'super_expression') }, `${name}/${arity}#${receiverClass || '*'}`);
         // A local extension function is invoked through navigation
         // (`buffer.emitSingleBytes()`): the call reads its binding.
         // (A same-named member would win resolution in Kotlin, so
@@ -1625,10 +1797,14 @@ function parseKotlinTree(filePath, src, root, result) {
           const receiverClass = typeNode ? identName(typeNode, src) : null;
           result.calls.push({
             name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity: null,
-            methodRef: true, enclosingClass: currentClass().name, receiverClass,
+            methodRef: true, enclosingClass: currentClass().name, receiverContexts: currentReceiverContexts(), receiverClass,
           });
           addRef(name, nameNode);
-          addArityOcc(`${name}/*`, node.startIndex, receiverClass ? `${name}/*#${receiverClass}` : `${name}/*@${currentContext()}`);
+          if (receiverClass) {
+            addArityOcc(`${name}/*`, node.startIndex, `${name}/*#${receiverClass}`);
+          } else {
+            for (const k of bareScopedKeys(name, '*')) addArityOcc(`${name}/*`, node.startIndex, k);
+          }
           // A callable reference can name a property (`Holder::prop`)
           // as well as a function: record the member read too, so
           // cross-file property credit sees it. The two channels
@@ -1663,7 +1839,7 @@ function parseKotlinTree(filePath, src, root, result) {
           const name = `component${i + 1}`;
           result.calls.push({
             name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity: 0,
-            enclosingClass: currentClass().name, receiverClass,
+            enclosingClass: currentClass().name, receiverContexts: currentReceiverContexts(), receiverClass,
           });
           addArityOcc(`${name}/0`, node.startIndex, `${name}/0#${receiverClass || '*'}`);
         }
@@ -1704,7 +1880,8 @@ function parseKotlinTree(filePath, src, root, result) {
         const args = firstChildOfType(node, 'value_arguments');
         const arity = args ? childrenOfType(args, 'value_argument').length : 0;
         if (typeName) {
-          result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: typeName, enclosingClass: currentClass().name });
+          const { argTypes, argNames } = valueArgTypes(args);
+          result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes, argNames, forClass: typeName, enclosingClass: currentClass().name });
           addArityOcc(`constructor/${arity}@${typeName}`, node.startIndex);
         }
         for (const c of namedChildren(node)) walk2(c);
@@ -1716,7 +1893,8 @@ function parseKotlinTree(filePath, src, root, result) {
         const args = firstChildOfType(node, 'value_arguments');
         const arity = args ? childrenOfType(args, 'value_argument').length : 0;
         const cls = currentClass();
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: isThis ? cls.name : null, enclosingClass: cls.name });
+        const { argTypes, argNames } = valueArgTypes(args);
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes, argNames, forClass: isThis ? cls.name : null, enclosingClass: cls.name });
         addArityOcc(`constructor/${arity}@${isThis ? (cls.name || 'super') : 'super'}`, node.startIndex);
         if (args) walk2(args);
         return false;
@@ -1725,7 +1903,8 @@ function parseKotlinTree(filePath, src, root, result) {
         const args = firstChildOfType(node, 'value_arguments');
         const arity = args ? childrenOfType(args, 'value_argument').length : 0;
         const cls = currentClass();
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name, enclosingClass: cls.name });
+        const { argTypes, argNames } = valueArgTypes(args);
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes, argNames, forClass: cls.name, enclosingClass: cls.name });
         addArityOcc(`constructor/${arity}@${cls.name || 'super'}`, node.startIndex);
         for (const c of namedChildren(node)) {
           if (c.type === 'simple_identifier') continue;
@@ -1792,6 +1971,11 @@ function parseKotlinTree(filePath, src, root, result) {
     let pushedReceiver = false;
     if (node.type === 'function_declaration' || node.type === 'property_declaration') {
       const rt = receiverTypeOf(node, src);
+      if (rt) { receiverContextStack.push(rt); pushedReceiver = true; }
+    } else if (node.type === 'lambda_literal') {
+      // A scope-function lambda adds its receiver as another
+      // implicit receiver for its body (batch 128).
+      const rt = lambdaReceiverContext(node);
       if (rt) { receiverContextStack.push(rt); pushedReceiver = true; }
     }
     const isAnon = node.type === 'object_literal';

@@ -395,6 +395,48 @@ function argumentArity(args) {
   return n;
 }
 
+// Simple type name including primitives (batch 128): overload
+// disambiguation in graph.js compares argument types against
+// declared parameter types, and `int` vs `long` overloads are
+// exactly what it must tell apart. An array type keeps a []
+// marker; a spread (vararg) parameter's type is its element.
+function javaTypeName(node, src) {
+  if (!node) return null;
+  if (node.type === 'array_type') {
+    const el = javaTypeName(childByField(node, 'element'), src);
+    return el ? `${el}[]` : null;
+  }
+  if (node.type === 'primitive_type' || node.type === 'void_type') return text(node, src);
+  const name = constructedClassName(node, src);
+  return name && name !== 'var' ? name : null;
+}
+
+function paramTypesOf(node, src) {
+  const params = childByField(node, 'parameters');
+  const out = [];
+  if (!params) return out;
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const p = params.namedChild(i);
+    if (p.type !== 'formal_parameter' && p.type !== 'spread_parameter') continue;
+    let nameNode = childByField(p, 'name');
+    if (!nameNode && p.type === 'spread_parameter') {
+      for (let j = 0; j < p.namedChildCount; j++) {
+        const c = p.namedChild(j);
+        if (c.type === 'variable_declarator') { nameNode = childByField(c, 'name'); break; }
+      }
+    }
+    let typeNode = childByField(p, 'type');
+    if (!typeNode && p.type === 'spread_parameter') {
+      for (let j = 0; j < p.namedChildCount; j++) {
+        const c = p.namedChild(j);
+        if (c.type !== 'variable_declarator' && c.type !== 'modifiers') { typeNode = c; break; }
+      }
+    }
+    out.push({ name: nameNode ? text(nameNode, src) : null, type: javaTypeName(typeNode, src) });
+  }
+  return out;
+}
+
 // (name, arity) of a method/constructor declaration. The last
 // parameter of a varargs method is a spread_parameter: it still counts
 // as one parameter, and fixedArity is the count before it — a call
@@ -727,6 +769,8 @@ function parseJava(filePath, src) {
         abstract: !isCtor && !hasBody,
         static: mods.static,
         arity, varargs, fixedArity,
+        paramTypes: paramTypesOf(node, src),
+        returnType: isCtor ? null : javaTypeName(childByField(node, 'type'), src),
         isConstructor: isCtor,
         javaName: isCtor ? (nameNode ? text(nameNode, src) : cls.name) : name,
         // CDI observer (batch 44, research 2026-12-04 false SAFE 4):
@@ -1197,6 +1241,34 @@ function parseJava(filePath, src) {
       enclosingClass: currentClass().name, ...(extra || {}),
     });
   };
+  // Best-effort argument types (batch 128): literals carry
+  // their Java type; other expressions reuse receiver typing.
+  // Null when unknown — graph.js then leaves that position
+  // unconstrained.
+  const argTypeOf = (node) => {
+    if (!node) return null;
+    switch (node.type) {
+      case 'string_literal': return 'String';
+      case 'character_literal': return 'char';
+      case 'true': case 'false': return 'boolean';
+      case 'decimal_integer_literal': case 'hex_integer_literal':
+      case 'octal_integer_literal': case 'binary_integer_literal':
+        return /[lL]$/.test(text(node, src)) ? 'long' : 'int';
+      case 'decimal_floating_point_literal': case 'hex_floating_point_literal':
+        return /[fF]$/.test(text(node, src)) ? 'float' : 'double';
+      case 'parenthesized_expression': return argTypeOf(firstNonCommentChild(node));
+      default: return receiverClassOf(node);
+    }
+  };
+  const argTypesOf = (args) => {
+    const out = [];
+    if (!args) return out;
+    for (let i = 0; i < args.namedChildCount; i++) {
+      const c = args.namedChild(i);
+      if (!isComment(c)) out.push(argTypeOf(c));
+    }
+    return out;
+  };
 
   // visitNode handles one node (class-stack push/pop + scope push/pop +
   // the node-type cases above, inlined via handleNode) and recurses.
@@ -1259,10 +1331,26 @@ function parseJava(filePath, src) {
         const arity = argumentArity(args);
         const objectNode = childByField(node, 'object');
         const superAccess = Boolean(objectNode && objectNode.type === 'super');
+        const receiverClass = objectNode ? receiverClassOf(objectNode) : null;
+        // A call on a call result (`readShort().reverseBytes()`
+        // shapes): the inner call's name lets graph.js resolve
+        // the receiver type through its declared return type.
+        let receiverCallName = null;
+        let receiverCallArity = null;
+        if (!receiverClass && objectNode && objectNode.type === 'method_invocation') {
+          const innerName = childByField(objectNode, 'name');
+          if (innerName) {
+            receiverCallName = text(innerName, src);
+            receiverCallArity = argumentArity(childByField(objectNode, 'arguments'));
+          }
+        }
         result.calls.push({
           name, full: name, line: node.startPosition.row + 1, startIndex: node.startIndex, arity,
+          argTypes: argTypesOf(args),
           enclosingClass: currentClass().name,
-          receiverClass: objectNode ? receiverClassOf(objectNode) : null,
+          receiverClass,
+          receiverCallName,
+          receiverCallArity,
           superAccess,
         });
         // A super call binds a supertype method — never this
@@ -1347,7 +1435,7 @@ function parseJava(filePath, src) {
       if (typeNode) {
         const forClass = constructedClassName(typeNode, src);
         const arity = argumentArity(args);
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass, enclosingClass: currentClass().name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes: argTypesOf(args), forClass, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@${forClass || 'super'}`, node.startIndex);
       }
     } else if (node.type === 'explicit_constructor_invocation') {
@@ -1357,10 +1445,10 @@ function parseJava(filePath, src) {
       const raw = ctor ? text(ctor, src) : '';
       if (raw === 'this') {
         const cls = currentClass();
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name, enclosingClass: cls.name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes: argTypesOf(args), forClass: cls.name, enclosingClass: cls.name });
         addArityOcc(`constructor/${arity}@${cls.name || 'super'}`, node.startIndex);
       } else if (raw === 'super') {
-        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: null, enclosingClass: currentClass().name });
+        result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes: argTypesOf(args), forClass: null, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@super`, node.startIndex);
       }
     } else if (node.type === 'enum_constant') {
@@ -1372,7 +1460,7 @@ function parseJava(filePath, src) {
       const args = childByField(node, 'arguments');
       const cls = currentClass();
       const arity = argumentArity(args);
-      result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, forClass: cls.name, enclosingClass: cls.name });
+      result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes: argTypesOf(args), forClass: cls.name, enclosingClass: cls.name });
       addArityOcc(`constructor/${arity}@${cls.name || 'super'}`, node.startIndex);
     }
   }

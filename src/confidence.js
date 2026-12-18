@@ -265,6 +265,31 @@ function gradeFindings(ctx) {
   const jvmSafeReason = (language, reason) => (language === 'kotlin'
     ? (kotlinSafeEnabled ? reason : `${reason}. ${KOTLIN_SAFE_GATE}`)
     : javaSafeReason(reason));
+  // Kotlin internal tier (batch 128): discovery proves which
+  // Gradle/Maven modules are completely scanned
+  // (discovery.kotlinModules). Grading re-checks two voids
+  // discovery cannot know: a module file with parse errors (its
+  // calls are unread, so an internal caller could hide there) and
+  // a module class doing computed-name reflection (it may invoke
+  // any member by a name no string literal carries). Either voids
+  // the proof for the whole module — fail-open, never a new SAFE.
+  const kotlinModules = (ctx.discovery && ctx.discovery.kotlinModules) || new Map();
+  const voidKotlinModules = new Map(); // module dir -> reason
+  files.forEach((info, f) => {
+    const mod = kotlinModules.get(f);
+    if (!mod || !mod.proven || voidKotlinModules.has(mod.module)) return;
+    if (info.parseError) {
+      voidKotlinModules.set(mod.module, 'a file in the module has parse errors, so its calls cannot be ruled out');
+    } else if (info.parsed && (info.parsed.definitions || []).some((d) => d.reflectiveLookup)) {
+      voidKotlinModules.set(mod.module, 'a class in the module looks up members by reflection with a computed name, so an internal member may be invoked reflectively');
+    }
+  });
+  const kotlinModuleState = (file) => {
+    const mod = kotlinModules.get(file);
+    if (!mod) return null;
+    const voidReason = voidKotlinModules.get(mod.module);
+    return voidReason ? { ...mod, proven: false, reason: voidReason } : mod;
+  };
 
   // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
   // (name, decorators, receivers) — the rel argument is unused — but it
@@ -1156,6 +1181,30 @@ function gradeFindings(ctx) {
     // `foo`), so the only change is which definitions a kept-but-unreached
     // name takes down with it: none that it does not own.
     const scopes = Array.isArray(parsed.topLevelUses);
+    // Kotlin internal tier (batch 128): an internal member is
+    // SAFE-eligible when its module is proven complete (above) or
+    // its effective visibility is private — an internal member of
+    // a private or local class cannot be reached outside this
+    // file, whatever the module boundary. Overrides and open /
+    // interface members stay REVIEW: dispatch through a supertype
+    // and module-local overrides make deletion unsafe. A missing
+    // `open` flag (stale parse) is never eligible — fail-open.
+    const ktModule = parsed.language === 'kotlin' ? kotlinModuleState(file) : null;
+    const ktModuleProven = Boolean(ktModule && ktModule.proven);
+    const ktClassDefs = parsed.language === 'kotlin'
+      ? parsed.definitions.filter((d) => d.kind === 'class') : [];
+    const ktEffectivePrivate = (def) => ktClassDefs.some((c) => c !== def
+      && (c.visibility === 'private' || c.local)
+      && c.range.startIndex <= def.range.startIndex
+      && def.range.endIndex <= c.range.endIndex);
+    const ktInternalEligible = (def) => parsed.language === 'kotlin'
+      && def.visibility === 'internal' && !def.local
+      && def.override !== true && def.open === false
+      && def.classKind !== 'interface'
+      && (ktModuleProven || ktEffectivePrivate(def));
+    const ktInternalProofLabel = (def) => (ktModuleProven
+      ? 'in a proven-complete module'
+      : 'inside a private class, so effectively private');
     let sameFileLiveDefs = null;
     // Java bare-use channel (parse-java.js pass 4): definition ->
     // Set<names it reads by bare identifier>. Null when the parse
@@ -1257,7 +1306,12 @@ function gradeFindings(ctx) {
       // overload must not rescue its own callees.
       if (parsed.language === 'java' || parsed.language === 'kotlin') {
         for (const d of parsed.definitions) {
-          if (d.kind === 'method' && d.visibility !== 'private') liveRootDefs.add(d);
+          // A proven-module internal method is NOT an assumed-live
+          // root (batch 128): every caller it can have is inside
+          // the scanned module, so its liveness is decided by the
+          // arity channel and cross-file credit, like a private
+          // method's. Unproven internal methods keep the root.
+          if (d.kind === 'method' && d.visibility !== 'private' && !ktInternalEligible(d)) liveRootDefs.add(d);
           // Kotlin top-level properties: a non-private top-level
           // val/var may be read from any file in its module (or
           // another), and its initializer runs when the file facade
@@ -1265,7 +1319,7 @@ function gradeFindings(ctx) {
           // method, and the helpers its initializer calls are live
           // through it. The property itself keeps its REVIEW
           // finding unless live code reads it (jvmUsedByLive).
-          if (parsed.language === 'kotlin' && d.kind === 'variable' && !d.local && !d.className && d.visibility !== 'private') liveRootDefs.add(d);
+          if (parsed.language === 'kotlin' && d.kind === 'variable' && !d.local && !d.className && d.visibility !== 'private' && !ktInternalEligible(d)) liveRootDefs.add(d);
           // A non-private Kotlin property with a getter/setter:
           // the accessor runs on every read/write, including reads
           // from other files this tool cannot credit yet, so the
@@ -1274,7 +1328,7 @@ function gradeFindings(ctx) {
           // calls create(), which calls newCipher()). A private
           // property's accessor runs only on in-file reads, which
           // the bare channel already decides.
-          if (parsed.language === 'kotlin' && d.kind === 'variable' && !d.local && d.hasAccessor && d.visibility !== 'private') liveRootDefs.add(d);
+          if (parsed.language === 'kotlin' && d.kind === 'variable' && !d.local && d.hasAccessor && d.visibility !== 'private' && !ktInternalEligible(d)) liveRootDefs.add(d);
           // A class's field initializers and static blocks run when
           // the class loads, and the tool never proves a class dead
           // (whole dead classes are out of scope) — so the class
@@ -1391,8 +1445,12 @@ function gradeFindings(ctx) {
         // private methods). An annotated private method is already
         // base-kept above, so only unannotated private methods lose
         // conduit status here. Public / protected / package-private
-        // methods of a live class stay conduits, as before.
-        return !((parsed.language === 'java' || parsed.language === 'kotlin') && d.visibility === 'private' && !(d.annotations || []).length && d.override !== true);
+        // methods of a live class stay conduits, as before. A
+        // proven-module Kotlin internal method loses conduit status
+        // the same way (batch 128): its callers are all in-module,
+        // so a helper only it calls is dead with it.
+        return !(((parsed.language === 'java' || parsed.language === 'kotlin') && d.visibility === 'private' && !(d.annotations || []).length && d.override !== true)
+          || (ktInternalEligible(d) && !(d.annotations || []).length));
       };
       // Fixpoint (batch 8): a class reached only through a kept
       // method's callees is live too — its methods are conduits, and
@@ -1696,7 +1754,11 @@ function gradeFindings(ctx) {
       // initializer runs at class load, and the class is a live root.
       // Without the per-definition bare channel (stale parse), fall
       // back to the old scope-based flag, fail-open.
-      const isJavaPrivateField = (parsed.language === 'java' || parsed.language === 'kotlin') && def.kind === 'variable' && !def.local && def.visibility === 'private';
+      // A proven-module Kotlin internal property grades on the
+      // same bare-read channel as a private field (batch 128):
+      // every read it can have is a bare or member read inside
+      // the scanned module.
+      const isJavaPrivateField = (parsed.language === 'java' || parsed.language === 'kotlin') && def.kind === 'variable' && !def.local && (def.visibility === 'private' || ktInternalEligible(def));
       let fieldSameFileUse;
       if (isJavaPrivateField && defBareUses) {
         const topBare = parsed.topLevelBareUses || [];
@@ -1719,7 +1781,7 @@ function gradeFindings(ctx) {
       // (Private fields keep the bare-name flag above: their reads are
       // bare-identifier occurrences from live code, so it is exact
       // for them.)
-      const javaPrivateMethod = (parsed.language === 'java' || parsed.language === 'kotlin') && def.kind === 'method' && def.visibility === 'private';
+      const javaPrivateMethod = (parsed.language === 'java' || parsed.language === 'kotlin') && def.kind === 'method' && (def.visibility === 'private' || ktInternalEligible(def));
       // A Java assumed-live root (a non-private method, a class
       // definition) is live by assumption, not by use: a same-file
       // call to one must not suppress its own REVIEW finding
@@ -1732,6 +1794,7 @@ function gradeFindings(ctx) {
       // Without this, seeding the roots above would silently delete
       // every public-method and class REVIEW finding.
       const javaAssumedLive = (parsed.language === 'java' || parsed.language === 'kotlin')
+        && !ktInternalEligible(def)
         && (def.kind === 'class' || (def.kind === 'method' && def.visibility !== 'private')
           || (parsed.language === 'kotlin' && def.kind === 'variable' && !def.local && !def.className && def.visibility !== 'private'));
       const sameFileUseEffective = javaPrivateMethod
@@ -1902,7 +1965,7 @@ function gradeFindings(ctx) {
       // this, a Kotlin script's top-level call to its own helper
       // still produced a manual-script KEEP finding for the helper.
       if (isManualScript && (parsed.language === 'java' || parsed.language === 'kotlin')
-        && def.kind === 'method' && def.visibility === 'private'
+        && def.kind === 'method' && (def.visibility === 'private' || ktInternalEligible(def))
         && javaArityIsLive && javaArityIsLive(def)) {
         continue;
       }
@@ -2034,15 +2097,18 @@ function gradeFindings(ctx) {
         continue;
       }
       // ---- JVM (Java + Kotlin): private-only SAFE scope ----
-      // Public / protected / package-private / internal JVM members
-      // can be reached from outside this file (another class,
-      // another package or module, a framework), and whole dead
-      // classes are out of scope: REVIEW at most, never SAFE.
-      // Private members are provable in-file (Kotlin private is
-      // file-scoped at top level and class-scoped for members), and
-      // only they can be SAFE. Kotlin internal is module-scoped:
-      // provable only with known module boundaries and a full-module
-      // scan, which this batch does not claim — REVIEW at most.
+      // Public / protected / package-private JVM members can be
+      // reached from outside this file (another class, another
+      // package, a framework), and whole dead classes are out of
+      // scope: REVIEW at most, never SAFE. Private members are
+      // provable in-file (Kotlin private is file-scoped at top
+      // level and class-scoped for members), and only they can be
+      // SAFE. Kotlin internal is module-scoped (batch 128): an
+      // internal member grades through the same private path when
+      // its module is proven completely scanned
+      // (ktInternalEligible) or its effective visibility is
+      // private; every other internal member stays REVIEW with
+      // the unproven boundary named.
       //
       // This branch sits BEFORE the generic string-mention check
       // below on purpose: a local or parameter cannot be invoked by
@@ -2131,19 +2197,30 @@ function gradeFindings(ctx) {
         // finding is the actionable unit — never flagged itself.
         // (Native methods keep their own KEEP rule below.)
         if (def.abstract && !def.native) continue;
-        if (def.visibility !== 'private') {
+        if (def.visibility !== 'private' && !ktInternalEligible(def)) {
           add({ ...common, grade: 'REVIEW', reason: def.visibility === 'internal'
-            ? `internal Kotlin ${def.isConstructor ? 'constructor' : def.kind === 'method' ? 'function' : 'property'} — module-scoped, and module boundaries are not proven in this batch`
+            ? (def.override
+              ? `internal override ${def.kind === 'method' ? methodNoun : fieldNoun} — dispatched through its supertype, so deleting it breaks the override contract`
+              : (def.open || def.classKind === 'interface')
+                ? `open internal Kotlin ${def.isConstructor ? 'constructor' : def.kind === 'method' ? 'function' : 'property'} — overridable inside the module, so deleting it can break an override`
+                : `internal Kotlin ${def.isConstructor ? 'constructor' : def.kind === 'method' ? 'function' : 'property'} — module-scoped, and ${ktModule ? ktModule.reason : 'no Gradle/Maven module boundary is proven for this file'}`)
             : def.override
               ? `override ${def.kind === 'method' ? methodNoun : fieldNoun} — dispatched through its supertype, reachable from outside this file`
               : `${def.visibility === 'package' ? 'package-private' : def.visibility} ${langLabel} ${def.isConstructor ? 'constructor' : def.kind === 'method' ? methodNoun : fieldNoun} — reachable from outside this file` });
           continue;
         }
+        // Private member, or a proven-module internal member
+        // (batch 128), from here on. visLabel keeps every reason
+        // below honest about which tier proved the member.
+        const visLabel = def.visibility === 'internal' ? 'internal' : 'private';
         // Kotlin expect/actual: the pair is matched by the compiler
         // across source sets, so neither side is provable from one
         // file. REVIEW at most, never SAFE (a private expect/actual
-        // is not legal Kotlin, so this is defensive).
-        if (def.expectActual) {
+        // is not legal Kotlin, so this is defensive). Like the
+        // demotions below, it fires only for a method the arity
+        // test says is not live: an expect member live code calls
+        // is used, and gets no finding (batch 128).
+        if (def.expectActual && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'REVIEW', reason: 'expect/actual declaration — matched by the compiler across source sets, never auto-deleted' });
           continue;
         }
@@ -2162,7 +2239,7 @@ function gradeFindings(ctx) {
         const otherAnnotations = (def.annotations || []).filter((a) => a !== 'Suppress' && a !== 'SuppressWarnings');
         const jvmMarker = suppressionMarker(srcLinesFor(file), def, true);
         if (jvmMarker && otherAnnotations.length === 0) {
-          add({ ...common, grade: 'REVIEW', reason: `unused private ${def.kind === 'method' ? methodNoun : fieldNoun}, but author-marked intentional (${jvmMarker}) — the author knows this name is unused; review before deleting` });
+          add({ ...common, grade: 'REVIEW', reason: `unused ${visLabel} ${def.kind === 'method' ? methodNoun : fieldNoun}, but author-marked intentional (${jvmMarker}) — the author knows this name is unused; review before deleting` });
           continue;
         }
         if ((def.annotations || []).length > 0) {
@@ -2171,6 +2248,14 @@ function gradeFindings(ctx) {
         }
         if (def.native) {
           add({ ...common, grade: 'KEEP', reason: 'native method — implemented outside Java, never called from Java source' });
+          continue;
+        }
+        // Kotlin external function (batch 128): the declaration
+        // names a native implementation, and native code invokes
+        // JVM methods by name through JNI — a name no Kotlin call
+        // site needs. REVIEW, never SAFE.
+        if (def.external) {
+          add({ ...common, grade: 'REVIEW', reason: 'external function — implemented in native code, which may invoke it by name through JNI, so it is never auto-deleted' });
           continue;
         }
         if (def.name === 'serialVersionUID') {
@@ -2267,7 +2352,7 @@ function gradeFindings(ctx) {
         }
         if (def.kind === 'variable') {
           if ((def.writeCount || 0) > 0) {
-            add({ ...common, grade: 'REVIEW', reason: `private ${fieldNoun} written but never read — deleting the declaration would leave the assignments behind` });
+            add({ ...common, grade: 'REVIEW', reason: `${visLabel} ${fieldNoun} written but never read — deleting the declaration would leave the assignments behind` });
             continue;
           }
           // A load-bearing unused field (batch 11, the field analog
@@ -2280,7 +2365,7 @@ function gradeFindings(ctx) {
           // initializer (a literal, a name, arithmetic) stays SAFE
           // below.
           if (def.initHasEffect) {
-            add({ ...common, grade: 'REVIEW', reason: `unused private ${fieldNoun}, but its initializer calls a ${methodNoun} or creates an object — the call may have side effects, so deleting the declaration would remove the call` });
+            add({ ...common, grade: 'REVIEW', reason: `unused ${visLabel} ${fieldNoun}, but its initializer calls a ${methodNoun} or creates an object — the call may have side effects, so deleting the declaration would remove the call` });
             continue;
           }
           // Coverage demotion (batch 27): the same rule as the
@@ -2353,7 +2438,7 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: 'data-class property — generated componentN/copy/equals members and destructuring can read it without naming it' });
             continue;
           }
-          const fieldFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, `private ${fieldNoun}, never read or written, 0 string mentions`) };
+          const fieldFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.visibility === 'internal' ? `internal ${fieldNoun} ${ktInternalProofLabel(def)}, never read or written, 0 string mentions` : `private ${fieldNoun}, never read or written, 0 string mentions`) };
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
           // REVIEW finding carries no corroboration.
@@ -2362,7 +2447,7 @@ function gradeFindings(ctx) {
         }
         // Private method / constructor: arity-aware liveness.
         if (!javaArityIsLive) {
-          add({ ...common, grade: 'REVIEW', reason: `private ${methodNoun} with 0 name-based callers, but arity data is unavailable (stale parse) — cannot prove safe` });
+          add({ ...common, grade: 'REVIEW', reason: `${visLabel} ${methodNoun} with 0 name-based callers, but arity data is unavailable (stale parse) — cannot prove safe` });
           continue;
         }
         if (javaArityIsLive(def)) continue; // called from live code: no finding
@@ -2418,7 +2503,9 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted' });
           continue;
         }
-        const methodFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : `private ${methodNoun}, no live callers by (name, arity), 0 string mentions`) };
+        const methodFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.visibility === 'internal'
+          ? (def.isConstructor ? `internal constructor ${ktInternalProofLabel(def)}, never called with this arity, 0 string mentions` : `internal ${methodNoun} ${ktInternalProofLabel(def)}, no live callers by (name, arity), 0 string mentions`)
+          : (def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : `private ${methodNoun}, no live callers by (name, arity), 0 string mentions`)) };
         // 0%-coverage corroboration, SAFE only (see the field site
         // above): a one-line method is corroborable through its
         // function record, a multi-line one through its body lines.

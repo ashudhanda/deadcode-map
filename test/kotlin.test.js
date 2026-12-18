@@ -103,7 +103,9 @@ function gradeCounts(findings) {
 
 const PACKAGES = {
   'a-kotlin-app': { total: 62, grades: { SAFE: 27, REVIEW: 30, KEEP: 5 } },
-  'b-mixed': { total: 5, grades: { SAFE: 3, REVIEW: 2 } },
+  // Batch 128: b-mixed carries a Kotlin Gradle build, so its
+  // module is proven complete and the dead internal grades SAFE.
+  'b-mixed': { total: 5, grades: { SAFE: 4, REVIEW: 1 } },
   'c-spring-kotlin': { total: 8, grades: { SAFE: 1, REVIEW: 5, KEEP: 2 } },
   'd-kmp': { total: 7, grades: { SAFE: 3, REVIEW: 4 } },
   'e-plain': { total: 6, grades: { SAFE: 3, REVIEW: 3 } },
@@ -386,7 +388,10 @@ test('b-mixed: Java/Kotlin interop credits both directions', () => {
   assert.equal(bySymbol(f, B_MAIN, 'main'), undefined);
   // Kotlin grading still applies inside the mixed package.
   assert.equal(bySymbol(f, B_KOTLIN, 'kotlinDead').grade, 'SAFE');
-  assert.equal(bySymbol(f, B_KOTLIN, 'kotlinInternal').grade, 'REVIEW');
+  // Batch 128: the package's Gradle build proves the module
+  // complete, so the dead internal grades SAFE (was REVIEW
+  // while module boundaries were unproven).
+  assert.equal(bySymbol(f, B_KOTLIN, 'kotlinInternal').grade, 'SAFE');
   assert.equal(bySymbol(f, B_FACADE, 'facadeDead').grade, 'SAFE');
   assert.equal(bySymbol(f, B_FACADE, 'facadePublicDead').grade, 'REVIEW');
 });

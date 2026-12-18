@@ -2222,7 +2222,14 @@ function analyze(root, discovery, opts) {
           for (const f of jvmFiles) {
             if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) { resolved = candidate; break; }
           }
-          if (!resolved) resolved = candidate;
+          // A type defined nowhere in the scan (a stdlib type
+          // like String, an external library type) resolves to
+          // its bare simple name, so both sides of a comparison
+          // agree on it (batch 128: fabricating the caller's
+          // package made `String` in okio.internal a different
+          // type from `String` in okio, and every extension on
+          // a stdlib receiver lost its credit).
+          if (!resolved) resolved = simpleName;
         }
         resolveTypeMemo.set(memoKey, resolved);
         return resolved;
@@ -2302,6 +2309,188 @@ function analyze(root, discovery, opts) {
           (imp) => imp.staticImport && imp.source === `${cf}.${name}`,
         );
       };
+      // Implicit-receiver contexts of a bare use (batch 128): the
+      // enclosing class and, inside an extension function or
+      // property, the extension receiver type. A bare call/read
+      // binds a member of either context (or its supertypes), or
+      // an extension whose receiver type is a supertype of a
+      // context type. With no known context (a scope-function
+      // lambda receiver the parser does not track) the filters
+      // keep every candidate and the unambiguous-target rule
+      // decides, as before.
+      const contextChain = (g, names) => {
+        const chain = new Set();
+        for (const n of names) {
+          if (!n) continue;
+          for (const x of supertypeChain(resolveTypeName(g, n))) chain.add(x);
+        }
+        return chain;
+      };
+      const extensionApplies = (cand, chain) => {
+        if (!cand.def.receiverType) return false;
+        const rf = resolveTypeName(cand.file, cand.def.receiverType);
+        return Boolean(rf && chain.has(rf));
+      };
+      // Overload resolution by argument types (batch 128): the
+      // parsers record best-effort argument types and declared
+      // parameter types; a candidate is type-applicable when
+      // every known argument type fits its parameter (equal,
+      // a subtype through the supertype graph or the stdlib
+      // hierarchy hints, or a Java widening/boxing step). An
+      // unknown type on either side leaves the position
+      // unconstrained, and a filter that would remove every
+      // candidate falls back to the unfiltered set — type
+      // evidence narrows, it never invents a dead end.
+      const STDLIB_SUPERTYPES = {
+        Byte: ['Number', 'Comparable'], Short: ['Number', 'Comparable'],
+        Int: ['Number', 'Comparable'], Long: ['Number', 'Comparable'],
+        Float: ['Number', 'Comparable'], Double: ['Number', 'Comparable'],
+        Integer: ['Number', 'Comparable'], Character: ['Comparable'],
+        Number: ['Any', 'Object'], Char: ['Comparable', 'Any'],
+        Boolean: ['Comparable', 'Any'], String: ['CharSequence', 'Comparable', 'Any', 'Object'],
+        CharSequence: ['Any', 'Object'], StringBuilder: ['CharSequence', 'Object'],
+        List: ['Collection', 'Any', 'Object'], ArrayList: ['List', 'Object'],
+        LinkedList: ['List', 'Object'], Set: ['Collection', 'Any', 'Object'],
+        HashSet: ['Set', 'Object'], Collection: ['Iterable', 'Any', 'Object'],
+        Iterable: ['Any', 'Object'], Map: ['Any', 'Object'], HashMap: ['Map', 'Object'],
+        Comparable: ['Any', 'Object'],
+      };
+      const stdlibChain = (simple) => {
+        const out = new Set();
+        const queue = [simple];
+        while (queue.length) {
+          const cur = queue.pop();
+          if (!cur || out.has(cur)) continue;
+          out.add(cur);
+          for (const s of STDLIB_SUPERTYPES[cur] || []) queue.push(s);
+        }
+        return out;
+      };
+      const simpleOf = (fq) => (fq ? fq.split('.').pop() : null);
+      const isSubtypeOrEq = (subFq, supFq) => {
+        if (!subFq || !supFq) return false;
+        if (subFq === supFq) return true;
+        if (supertypeChain(subFq).has(supFq)) return true;
+        const supSimple = simpleOf(supFq);
+        if (supSimple === 'Any' || supSimple === 'Object') return true;
+        return stdlibChain(simpleOf(subFq)).has(supSimple);
+      };
+      const JAVA_WIDENING = {
+        byte: ['short', 'int', 'long', 'float', 'double', 'Byte', 'Number', 'Object'],
+        short: ['int', 'long', 'float', 'double', 'Short', 'Number', 'Object'],
+        char: ['int', 'long', 'float', 'double', 'Character', 'Object'],
+        int: ['long', 'float', 'double', 'Integer', 'Number', 'Object'],
+        long: ['float', 'double', 'Long', 'Number', 'Object'],
+        float: ['double', 'Float', 'Number', 'Object'],
+        double: ['Double', 'Number', 'Object'],
+        boolean: ['Boolean', 'Object'],
+        Byte: ['byte', 'Number', 'Object'], Short: ['short', 'Number', 'Object'],
+        Integer: ['int', 'Number', 'Object'], Long: ['long', 'Number', 'Object'],
+        Float: ['float', 'Number', 'Object'], Double: ['double', 'Number', 'Object'],
+        Character: ['char', 'Object'], Boolean: ['boolean', 'Object'],
+      };
+      const paramCompatible = (g, call, cand) => {
+        const pts = cand.def.paramTypes;
+        if (!pts || !Array.isArray(call.argTypes)) return true;
+        const pairs = [];
+        const used = new Set();
+        call.argTypes.forEach((t, i) => {
+          const nm = call.argNames && call.argNames[i];
+          if (!nm) return;
+          const pi = pts.findIndex((p) => p.name === nm);
+          if (pi >= 0) { pairs.push([t, pts[pi]]); used.add(pi); }
+        });
+        let pi = 0;
+        call.argTypes.forEach((t, i) => {
+          if (call.argNames && call.argNames[i]) return;
+          while (pi < pts.length && used.has(pi)) pi++;
+          if (pi < pts.length) { pairs.push([t, pts[pi]]); used.add(pi); pi++; }
+          else if (cand.def.varargs && pts.length) pairs.push([t, pts[pts.length - 1]]);
+        });
+        const javaCaller = files.get(g).language === 'java';
+        for (const [t, p] of pairs) {
+          if (!t || !p || !p.type) continue;
+          const af = resolveTypeName(g, t);
+          const pf = resolveTypeName(cand.file, p.type);
+          if (isSubtypeOrEq(af, pf)) continue;
+          if (javaCaller && (JAVA_WIDENING[t] || []).includes(simpleOf(pf))) continue;
+          return false;
+        }
+        return true;
+      };
+      // Most-specific selection: a candidate dominates another
+      // when every compared type (extension receiver, then
+      // parameters) is a subtype-or-equal of the other's and
+      // at least one is strict. The receiver position compares
+      // only between two extensions — between two members the
+      // declaring class is the dispatch family, not a
+      // specificity signal, and dropping the base would break
+      // the family credit below.
+      const dominates = (a, b) => {
+        const pa = a.def.paramTypes || [];
+        const pb = b.def.paramTypes || [];
+        if (pa.length !== pb.length) return false;
+        let strict = false;
+        if (a.def.receiverType && b.def.receiverType) {
+          const ra = resolveTypeName(a.file, a.def.receiverType);
+          const rb = resolveTypeName(b.file, b.def.receiverType);
+          if (ra !== rb) {
+            if (!isSubtypeOrEq(ra, rb)) return false;
+            strict = true;
+          }
+        }
+        for (let i = 0; i < pa.length; i++) {
+          const ta = pa[i] && pa[i].type ? resolveTypeName(a.file, pa[i].type) : null;
+          const tb = pb[i] && pb[i].type ? resolveTypeName(b.file, pb[i].type) : null;
+          if (!ta || !tb || ta === tb) continue;
+          if (!isSubtypeOrEq(ta, tb)) return false;
+          strict = true;
+        }
+        return strict;
+      };
+      const mostSpecific = (candidates) => (candidates.length < 2
+        ? candidates
+        : candidates.filter((c) => !candidates.some((o) => o !== c && dominates(o, c))));
+      // Resolution precedence: a member binds before an
+      // extension, an extension before a plain top-level
+      // declaration (Kotlin and Java both prefer the implicit
+      // receiver's members). Applied only after the type
+      // filter, so a member whose parameters do not fit never
+      // shadows an applicable extension.
+      const tierOf = (cand) => (cand.def.className ? 0 : (cand.def.receiverType ? 1 : 2));
+      const applyTiers = (candidates) => {
+        if (candidates.length < 2) return candidates;
+        const min = Math.min(...candidates.map(tierOf));
+        return candidates.filter((c) => tierOf(c) === min);
+      };
+      const refineCandidates = (g, call, candidates, useTiers) => {
+        let out = candidates;
+        const typed = out.filter((c) => paramCompatible(g, call, c));
+        if (typed.length) out = typed;
+        if (useTiers) out = applyTiers(out);
+        return mostSpecific(out);
+      };
+      // A call on a call result: resolve the receiver type
+      // through the inner call's declared return type when
+      // every arity-compatible definition agrees on it (the
+      // stdlib conversion names cover the no-definition case).
+      const STDLIB_CONVERSIONS = {
+        toByte: 'Byte', toShort: 'Short', toInt: 'Int', toLong: 'Long',
+        toChar: 'Char', toFloat: 'Float', toDouble: 'Double', toString: 'String',
+      };
+      const resolveReceiverCall = (call) => {
+        if (!call.receiverCallName) return null;
+        const types = new Set();
+        for (const cand of jvmMethodsByName.get(call.receiverCallName) || []) {
+          if (!cand.def.returnType) continue;
+          if (call.receiverCallArity !== null && call.receiverCallArity !== undefined
+            && !arityCompatible({ arity: call.receiverCallArity }, cand.def)) continue;
+          types.add(cand.def.returnType);
+        }
+        if (types.size === 1) return [...types][0];
+        if (types.size === 0) return STDLIB_CONVERSIONS[call.receiverCallName] || null;
+        return null;
+      };
       for (const g of jvmFiles) {
         const gInfo = files.get(g);
         // Same-file top-level definitions shadow cross-file ones
@@ -2326,6 +2515,8 @@ function analyze(root, discovery, opts) {
             candidates.push(cand);
           }
           if (!candidates.length) continue;
+          const receiverClass = call.receiverClass || resolveReceiverCall(call);
+          let useTiers = false;
           if (call.bare) {
             // A bare call binds to a same-file top-level definition
             // first, then to a member of the enclosing class or its
@@ -2338,27 +2529,104 @@ function analyze(root, discovery, opts) {
             if (localMatches.some((d) => d.expect)) {
               candidates = candidates.filter((c) => c.def.actual);
             }
-            const enclosingFqcn = call.enclosingClass ? resolveTypeName(g, call.enclosingClass) : null;
-            const reachable = enclosingFqcn ? supertypeChain(enclosingFqcn) : new Set();
+            const ctxNames = [call.enclosingClass, ...(call.receiverContexts || [])].filter(Boolean);
+            useTiers = ctxNames.length > 0;
+            const reachable = contextChain(g, ctxNames);
             candidates = candidates.filter((cand) => {
-              if (!cand.def.className) return true;
               if (staticallyImported(g, cand, call.name)) return true;
+              // An extension candidate binds a bare call only
+              // through an implicit receiver it applies to — two
+              // same-named extensions on different receivers
+              // (okio's Buffer.commonReadByte beside
+              // RealBufferedSource.commonReadByte) are told apart
+              // by the call's context, not left ambiguous. A
+              // member extension (declared inside a class) also
+              // needs its dispatch receiver in scope: okio's
+              // TestUtil.reverseBytes must not shadow the
+              // top-level Util.reverseBytes outside TestUtil.
+              if (cand.def.receiverType) {
+                if (!ctxNames.length) return true;
+                if (!extensionApplies(cand, reachable)) return false;
+                if (cand.def.className) {
+                  const cf = defClassFqcn(cand);
+                  return Boolean(cf && reachable.has(cf));
+                }
+                return true;
+              }
+              if (!cand.def.className) return true;
+              if (!ctxNames.length) return true;
               const cf = defClassFqcn(cand);
-              return cf && reachable.has(cf);
+              return Boolean(cf && reachable.has(cf));
             });
           } else if (call.superAccess) {
             candidates = candidates.filter((cand) => superMatches(cand, call.enclosingClass, g));
-          } else if (call.receiverClass) {
+          } else if (receiverClass) {
+            useTiers = true;
+            const dispatchChain = contextChain(g, [call.enclosingClass, ...(call.receiverContexts || [])]);
             candidates = candidates.filter((cand) => {
-              if (cand.def.receiverType === call.receiverClass) return true;
+              // A member extension binds a receiver call only
+              // with its dispatch receiver in scope (or named
+              // as the receiver itself, the explicit form).
+              if (cand.def.className && cand.def.receiverType) {
+                const cf = defClassFqcn(cand);
+                const dispatchInScope = Boolean(cf && dispatchChain.has(cf));
+                if (!dispatchInScope) return receiverMatches(cand, receiverClass, g);
+              }
+              if (cand.def.receiverType === receiverClass) return true;
+              // An extension on a supertype of the receiver's
+              // type applies too (`fun BufferedSource.x()`
+              // called on a Buffer).
+              if (cand.def.receiverType
+                && extensionApplies(cand, supertypeChain(resolveTypeName(g, receiverClass)))) return true;
               // A top-level candidate matches its file's facade
               // name (`KotlinSideKt.kotlinHelper()` from Java):
               // receiverMatches carries that rule (batch 127 —
               // Java calls gained receiverClass, and the old
               // class-only filter dropped every facade call).
-              return receiverMatches(cand, call.receiverClass, g);
+              return receiverMatches(cand, receiverClass, g);
             });
           }
+          if (!candidates.length) continue;
+          // A same-file member (or extension) that the call
+          // binds shadows cross-file extensions and top-level
+          // declarations: member precedence is by type, not by
+          // file, so excluding same-file definitions from the
+          // candidate set must not hand the call to a cross-file
+          // extension (batch 128: Gauge.read the member in the
+          // caller's file vs Gauge.read the extension in
+          // another). Cross-file members stay: an override in
+          // another file still joins the dispatch family.
+          const localShadow = (() => {
+            const defs = gInfo.parsed.definitions || [];
+            const bindsLocally = (d, chain) => {
+              if (d.kind !== 'method' || d.isConstructor || d.name !== call.name) return false;
+              if (!arityCompatible(call, d)) return false;
+              if (!paramCompatible(g, call, { file: g, def: d })) return false;
+              if (d.className && !d.receiverType) {
+                const cf = classFqcnByFileName.get(`${g}|${d.className}`) || resolveTypeName(g, d.className);
+                return Boolean(cf && chain.has(cf));
+              }
+              if (d.receiverType) {
+                const rf = resolveTypeName(g, d.receiverType);
+                return Boolean(rf && chain.has(rf));
+              }
+              return false;
+            };
+            if (call.bare) {
+              const chain = contextChain(g, [call.enclosingClass, ...(call.receiverContexts || [])]);
+              return defs.some((d) => bindsLocally(d, chain));
+            }
+            if (receiverClass) {
+              const chain = supertypeChain(resolveTypeName(g, receiverClass));
+              return defs.some((d) => bindsLocally(d, chain));
+            }
+            return false;
+          })();
+          if (localShadow) {
+            candidates = candidates.filter((c) => c.def.className && !c.def.receiverType);
+            if (!candidates.length) continue;
+          }
+          candidates = refineCandidates(g, call, candidates, useTiers);
           if (!candidates.length) continue;
           // Kotlin expect/actual: the compiler pairs an expect
           // declaration with its actuals across source sets, so a
@@ -2459,9 +2727,8 @@ function analyze(root, discovery, opts) {
         // read that binds a same-file member or top-level (the
         // enclosing class's own field shadows an imported name)
         // earns no cross-file credit.
-        const localVarBinds = (name, enclosingClass) => {
-          const encFqcn = enclosingClass ? resolveTypeName(g, enclosingClass) : null;
-          const encChain = encFqcn ? supertypeChain(encFqcn) : new Set();
+        const localVarBinds = (name, enclosingClass, receiverContexts) => {
+          const encChain = contextChain(g, [enclosingClass, ...(receiverContexts || [])]);
           return (gInfo.parsed.definitions || []).some((d) => {
             if (d.kind !== 'variable' || d.local || d.isParameter || d.name !== name) return false;
             if (!d.className) return true;
@@ -2479,28 +2746,63 @@ function analyze(root, discovery, opts) {
           if (read.superAccess) {
             candidates = candidates.filter((c) => superMatches(c, read.enclosingClass, g));
           } else if (read.bare) {
-            const encFqcn = read.enclosingClass ? resolveTypeName(g, read.enclosingClass) : null;
-            const encChain = encFqcn ? supertypeChain(encFqcn) : new Set();
+            const ctxNames = [read.enclosingClass, ...(read.receiverContexts || [])].filter(Boolean);
+            const encChain = contextChain(g, ctxNames);
             candidates = candidates.filter((c) => {
               if (!c.def.className) return true;
               if (staticallyImported(g, c, name)) return true;
+              if (!ctxNames.length) return true;
               const cf = defClassFqcn(c);
-              return Boolean(cf && encChain.has(cf));
+              if (!cf || !encChain.has(cf)) return false;
+              // A member extension property also needs its
+              // extension receiver in scope.
+              if (c.def.receiverType) return extensionApplies(c, encChain);
+              return true;
             });
           } else if (read.receiverClass) {
-            candidates = candidates.filter((c) => receiverMatches(c, read.receiverClass, g));
+            const dispatchChain = contextChain(g, [read.enclosingClass, ...(read.receiverContexts || [])]);
+            candidates = candidates.filter((c) => {
+              // A member extension property needs its dispatch
+              // receiver in scope, like the call channel.
+              if (c.def.className && c.def.receiverType) {
+                const cf = defClassFqcn(c);
+                if (!cf || !dispatchChain.has(cf)) return receiverMatches(c, read.receiverClass, g);
+              }
+              // An extension property binds a read on a receiver
+              // of its receiver type (or a subtype), like the
+              // call channel.
+              if (c.def.receiverType) {
+                return c.def.receiverType === read.receiverClass
+                  || extensionApplies(c, supertypeChain(resolveTypeName(g, read.receiverClass)));
+              }
+              return receiverMatches(c, read.receiverClass, g);
+            });
           }
           return candidates;
         };
         for (const read of gInfo.parsed.memberReads || []) {
           if (!read.name) continue;
-          if (read.bare && localVarBinds(read.name, read.enclosingClass)) continue;
-          const candidates = memberCandidates(read.name, read);
+          if (read.bare && localVarBinds(read.name, read.enclosingClass, read.receiverContexts)) continue;
+          let candidates = memberCandidates(read.name, read);
+          // Member-before-extension precedence and extension
+          // specificity, as in the call channel (batch 128).
+          if (read.receiverClass) candidates = mostSpecific(applyTiers(candidates));
           if (candidates.length === 1) {
             credit(candidates[0], g);
             continue;
           }
-          if (candidates.length > 0) continue;
+          // Expect/actual properties pair over receiver reads
+          // too (batch 128): a read matching the pair credits
+          // the expect declaration and every actual — the
+          // bareReferences loop above covers only bare reads.
+          if (candidates.length > 1) {
+            const pair = candidates.filter((c) => c.def.expect || c.def.actual);
+            if (pair.length === candidates.length
+              && pair.some((c) => c.def.expect) && pair.some((c) => c.def.actual)) {
+              for (const c of pair) credit(c, g);
+            }
+            continue;
+          }
           // Kotlin synthetic property: `holder.label` where the
           // Java class declares getLabel() — the read binds the
           // getter, not a field. Only when no field candidate
@@ -2614,7 +2916,18 @@ function analyze(root, discovery, opts) {
           }
           const exact = candidates.filter((c) => exactArity(call, c.def));
           if (exact.length) candidates = exact;
+          candidates = refineCandidates(g, call, candidates, false);
           if (candidates.length === 1) credit(candidates[0], g);
+          // Expect/actual constructors pair like members (batch
+          // 128): a construction matching the pair credits the
+          // expect constructor and every actual.
+          else if (candidates.length > 1) {
+            const pair = candidates.filter((c) => c.def.expect || c.def.actual);
+            if (pair.length === candidates.length
+              && pair.some((c) => c.def.expect) && pair.some((c) => c.def.actual)) {
+              for (const c of pair) credit(c, g);
+            }
+          }
         }
         // Type references credit class definitions the same way: a
         // class named in a type position, a supertype list or a

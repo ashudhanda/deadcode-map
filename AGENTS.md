@@ -51,8 +51,8 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3012 findings,
-66 SAFE / 2474 REVIEW / 472 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3086 findings,
+66 SAFE / 2543 REVIEW / 477 KEEP, 0 in `src/`); that is expected.
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
@@ -1099,6 +1099,61 @@ still REVIEW (module boundaries unproven), no Kotlin
 file-level findings, Kotlin coverage unwired. The web Java
 parser was regenerated from src/parse-java.js (parity test
 green); the web analyzer still does not parse Kotlin.
+
+Batch 128: Kotlin step 2 remainder — the internal tier via
+proven Gradle/Maven module boundaries, plus the
+compiler-shaped credit resolution the okio bench demanded.
+discover.js proves per-file Kotlin module completeness
+(`kotlinModuleProofs`: settings/root/standalone Gradle
+projects and Maven poms with parent chains; Kotlin plugin
+signal required; friend-paths declarations, codegen markers
+(KSP/KAPT/protobuf/SQLDelight/kotlinx-serialization), and
+custom srcDirs outside the scan root block the proof with
+the blocker named; the file must sit in a src/<set>/(kotlin|
+java)/ layout or a declared srcDir). confidence.js grades an
+`internal` member SAFE only when its module is proven, the
+module has no parse error and no reflective lookup, and the
+member is not open, not an override, not in an interface,
+and not `external` (JNI); an internal inside a private class
+is effectively private and grades SAFE without a proof.
+Non-eligible internals keep REVIEW with the specific reason.
+The first tier implementation produced ~141 false SAFEs on
+okio, which exposed the credit gaps this batch also fixed:
+expect/actual propagation to members of expect classes (and
+pairing on the member-read and constructor channels),
+extension-receiver contexts (all implicit receivers in
+scope, including scope-function lambda receivers),
+stdlib/external type names resolving to their bare simple
+name, overload resolution by argument types with
+most-specific selection and member > extension > top-level
+tiers, call-result receivers resolved through declared
+return types, member-extension dispatch scope, and same-file
+shadowing. The kotlin-internal fixture
+(`fixtures/kotlin-internal/`, eleven packages) pins the
+proof cases, the blockers, expect/actual, and the
+resolution shapes (22 tests; bite-check 6 pass / 16 fail
+pre-fix). Bench (batch-127 code vs this batch): okio 2583
+-> 1666 (942 removed, 25 added, 33 new SAFEs — all
+hand-verified unused WASI preview1 constants plus one
+compression constant), gson 3218 -> 3196 (28 removed, 6
+added), junit5 13204 -> 13129 (90 removed, 15 added), 0
+SAFE lost anywhere; vue2/flask-sqlalchemy/axios/typer/
+umami byte-identical. Added findings on gson/junit5 are
+dispatch-ambiguous overrides the name-keyed seeding used to
+hide — REVIEW is the honest grade. Recorded limits: friend-
+paths declarations block proof even when the friend consumer
+is in-scan; convention-plugin Kotlin signals (buildSrc/
+build-logic) may read unproven; open internals stay REVIEW
+even with no override in the module; cross-file credit is
+file-level (a dead def's writes still credit its targets —
+def-level cascade is backlog); type filtering falls back to
+unfiltered candidates when it would empty the set; scope-
+function lambda receivers cover the named builders/scope
+functions only. junit5 scans run slower under the pairwise
+most-specific selection (memoizing resolution by call shape
+is backlog). Cache FORMAT_VERSION 21. The web Java parser
+was re-synced from src/parse-java.js (parity test green);
+the web analyzer still does not parse Kotlin.
 Batch 80: the astro-entrypoint fixture (`fixtures/astro-entrypoint/`,
 a production-shaped repo: root astro.config.mjs with
 image.service.entrypoint + the 3-function live service, an app2

@@ -43,7 +43,9 @@ const PACKAGES = {
   'a-kotlin-reads': { total: 7, grades: { REVIEW: 7 } },
   'b-java-reads': { total: 9, grades: { REVIEW: 9 } },
   'c-ctors': { total: 20, grades: { REVIEW: 20 } },
-  'd-internal': { total: 4, grades: { REVIEW: 4 } },
+  // Batch 128: d-internal carries a Kotlin Gradle build, so its
+  // module is proven complete and the dead internals grade SAFE.
+  'd-internal': { total: 4, grades: { SAFE: 4 } },
   'e-ambiguity': { total: 9, grades: { REVIEW: 9 } },
 };
 
@@ -117,7 +119,7 @@ test('c-ctors: constructor calls credit the invoked constructor only', () => {
   assert.equal(bySymbol(f, 'Widgets.kt', 'DeadWidget').grade, 'REVIEW');
 });
 
-test('d-internal: internal members used in-module are credited, dead ones REVIEW', () => {
+test('d-internal: internal members used in-module are credited, dead ones SAFE in the proven module', () => {
   const f = findingsFor('d-internal');
   // internalUsed / internalMethodUsed were already credited by the
   // call channel; internalValUsed / internalPropUsed join them
@@ -125,12 +127,15 @@ test('d-internal: internal members used in-module are credited, dead ones REVIEW
   for (const symbol of ['internalUsed', 'internalValUsed', 'internalMethodUsed', 'internalPropUsed']) {
     assert.equal(bySymbol(f, 'Api.kt', symbol), undefined, `${symbol} must not be flagged`);
   }
-  // The internal tier itself (SAFE with proven module boundaries)
-  // is step 2's remaining half: dead internals stay REVIEW.
+  // Batch 128 built the internal tier: this package's Gradle
+  // build proves the module complete, so the dead internals
+  // grade SAFE (they were REVIEW while boundaries were
+  // unproven). The full boundary matrix lives in
+  // test/kotlin-internal.test.js.
   for (const symbol of ['internalDead', 'internalValDead', 'internalMethodDead', 'internalPropDead']) {
     const finding = bySymbol(f, 'Api.kt', symbol);
-    assert.equal(finding.grade, 'REVIEW', `${symbol} must stay REVIEW`);
-    assert.match(finding.reason, /module boundaries are not proven/);
+    assert.equal(finding.grade, 'SAFE', `${symbol} must grade SAFE`);
+    assert.match(finding.reason, /proven-complete module/);
   }
 });
 
