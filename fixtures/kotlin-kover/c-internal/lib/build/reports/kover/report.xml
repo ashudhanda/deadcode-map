@@ -1,0 +1,76 @@
+<?xml version="1.0" ?>
+<report name="Intellij Coverage Report">
+<package name="com/example/lib">
+<class name="com/example/lib/LibWorker" sourcefilename="LibWorker.kt">
+<method name="getInternalComputed$probe_lib" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="getInternalComputedDead$probe_lib" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="privateOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="internalMulti$probe_lib" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="internalOne$probe_lib" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="internalDead$probe_lib" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="internalDeadMulti$probe_lib" desc="()I">
+<counter type="INSTRUCTION" missed="3" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<counter type="INSTRUCTION" missed="5" covered="8"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="4" covered="6"/>
+<counter type="METHOD" missed="3" covered="5"/>
+</class>
+<sourcefile name="LibWorker.kt">
+<line nr="3" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="4" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="7" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="8" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="11" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="14" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="15" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="18" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="20" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="22" mi="0" ci="1" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="5" covered="8"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="4" covered="6"/>
+</sourcefile>
+<counter type="INSTRUCTION" missed="5" covered="8"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="4" covered="6"/>
+<counter type="METHOD" missed="3" covered="5"/>
+<counter type="CLASS" missed="0" covered="1"/>
+</package>
+<counter type="INSTRUCTION" missed="5" covered="8"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="4" covered="6"/>
+<counter type="METHOD" missed="3" covered="5"/>
+<counter type="CLASS" missed="0" covered="1"/>
+</report>

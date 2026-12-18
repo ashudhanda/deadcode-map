@@ -29,7 +29,14 @@
  * name constructors `<init>`; records store them as `constructor`,
  * the name the Java parser gives constructor definitions, and carry
  * the parameter count parsed from the descriptor / signature so
- * overloads can be told apart. A function record is exact identity
+ * overloads can be told apart. JVM records also carry their
+ * class name and full descriptor (batch 129), so same-arity
+ * overloads and same-named members of two classes in one file
+ * separate by descriptor parameter types and class, and Kotlin
+ * records match through the identity hints coverageForFunction
+ * documents (suspend/extension/defaults descriptor shapes,
+ * module-mangled internal names, property accessors). A
+ * function record is exact identity
  * where line ranges are approximate: it demotes a one-line
  * definition the body-line check cannot see, and it is
  * authoritative when present — a nested definition or decorator
@@ -97,6 +104,64 @@ function descriptorArity(desc) {
     return null;
   }
   return desc[i] === ')' ? arity : null;
+}
+
+/**
+ * Parameter types of a JVM method descriptor as raw descriptor
+ * fragments (`(ILjava/lang/String;[I)V` -> ['I', 'Ljava/lang/String;', '[I']),
+ * or null when the text is not a descriptor.
+ */
+function descriptorParams(desc) {
+  if (!desc || desc[0] !== '(') return null;
+  const params = [];
+  let i = 1;
+  while (i < desc.length && desc[i] !== ')') {
+    let j = i;
+    while (desc[j] === '[') j += 1;
+    if (desc[j] === 'L') {
+      const semi = desc.indexOf(';', j);
+      if (semi === -1) return null;
+      params.push(desc.slice(i, semi + 1));
+      i = semi + 1;
+      continue;
+    }
+    if ('BCDFIJSZ'.includes(desc[j])) { params.push(desc.slice(i, j + 1)); i = j + 1; continue; }
+    return null;
+  }
+  return desc[i] === ')' ? params : null;
+}
+
+const DESCRIPTOR_PRIMITIVES = { B: 'byte', C: 'char', D: 'double', F: 'float', I: 'int', J: 'long', S: 'short', Z: 'boolean' };
+
+/**
+ * One descriptor parameter in the normalized vocabulary coverage
+ * hints use: primitives by Java name (`I` -> `int`), object types
+ * by simple name (`Ljava/lang/String;` -> `String`,
+ * `Lcom/example/Outer$Inner;` -> `Outer$Inner`), arrays with a
+ * `[]` suffix per dimension. Null for an unparseable fragment.
+ */
+function normalizedDescriptorParam(fragment) {
+  if (!fragment) return null;
+  let dims = 0;
+  let i = 0;
+  while (fragment[i] === '[') { dims += 1; i += 1; }
+  let base;
+  if (fragment[i] === 'L' && fragment.endsWith(';')) {
+    base = fragment.slice(i + 1, -1).split('/').pop();
+  } else if (DESCRIPTOR_PRIMITIVES[fragment[i]]) {
+    base = DESCRIPTOR_PRIMITIVES[fragment[i]];
+  } else {
+    return null;
+  }
+  return base + '[]'.repeat(dims);
+}
+
+/** Normalized parameter list of a descriptor, or null. */
+function normalizedDescriptorParams(desc) {
+  const params = descriptorParams(desc);
+  if (!params) return null;
+  const out = params.map(normalizedDescriptorParam);
+  return out.includes(null) ? null : out;
 }
 
 /** Function-record name for a report method name: Java constructors arrive as `<init>`, the parser calls them `constructor`. */
@@ -216,6 +281,10 @@ function parseCoverageXml(root, explicitPath) {
       parsedMethods.push({
         name,
         arity,
+        // Only a JVM-shaped signature is a descriptor worth
+        // keeping (Python Cobertura writes signatures like
+        // `_dead()`, which carry no parameter types).
+        desc: sigMatch && descriptorParams(decodeXmlEntities(sigMatch[1])) ? decodeXmlEntities(sigMatch[1]) : null,
         line: lineAttr ? parseInt(lineAttr[1], 10) : sorted[0],
         lastLine: sorted[sorted.length - 1],
         lines,
@@ -238,6 +307,7 @@ function parseCoverageXml(root, explicitPath) {
       for (const [ln, h] of m.lines) if (!nestedLines.has(ln)) hits += h;
       const rec = { name: m.name, line: m.line, hits };
       if (m.arity !== null) rec.arity = m.arity;
+      if (m.desc) rec.desc = m.desc;
       functions.set(`${m.line}:${m.name}`, rec);
     }
     const covered = new Set();
@@ -448,7 +518,15 @@ function parseJacocoXml(root, explicitPath, xmlText) {
         const rec = { name, line, hits: prev ? Math.max(prev.hits, hits) : hits };
         if (arity !== null) rec.arity = arity;
         else if (prev && prev.arity !== undefined) rec.arity = prev.arity;
-        if (line === null) rec.className = className;
+        // Identity beyond (name, arity) (batch 129): the class
+        // separates same-named members of two classes in one
+        // file, and the descriptor's parameter types separate
+        // same-arity overloads — both were ambiguity the
+        // body-line fallback had to carry alone.
+        if (className) rec.className = className;
+        else if (prev && prev.className) rec.className = prev.className;
+        if (desc) rec.desc = desc;
+        else if (prev && prev.desc) rec.desc = prev.desc;
         entry.functions.set(key, rec);
       }
     }
@@ -902,53 +980,185 @@ function coverageForSymbolBody(coverage, file, startLine, endLine) {
  * attribute) match by elimination instead: when no lined record
  * names this function in range, a line-less record is accepted
  * only when it is the file's sole line-less record for this
- * (name, arity) — two same-arity overloads, or the same
- * (name, arity) in two classes of one file, stay ambiguous and
- * fall back to the body-line check, which separates overloads by
- * their disjoint ranges. A lined record in range always wins over
- * a line-less one (a merged JaCoCo + Kover pair describes the
- * same methods twice; the lined identity is the precise one).
+ * identity. The optional `hints` carry the JVM identity a
+ * source name alone cannot express (batch 129): acceptable
+ * arities and descriptor parameter shapes (a Kotlin suspend
+ * function's descriptor adds a Continuation parameter, an
+ * extension's adds the receiver, and Kover merges a member
+ * function's `$default` synthetic into a record whose
+ * descriptor leads with the enclosing class), the enclosing
+ * class, module-mangled internal names, and local-function
+ * host names. Hints only ever narrow a candidate set that
+ * contains a matching member — they never create a match and
+ * never exclude a sole candidate — so same-arity overloads
+ * and same-named members of two classes separate by
+ * descriptor shape and class when the report carries them,
+ * and stay ambiguous (body-line fallback) when it does not.
+ * A lined record in range always wins over a line-less one (a
+ * merged JaCoCo + Kover pair describes the same methods
+ * twice; the lined identity is the precise one).
  * Returns { hits, line, source } or null
  * when the file has no coverage data or no record names this
  * function.
  */
-function coverageForFunction(coverage, file, name, startLine, endLine, arity) {
+function coverageForFunction(coverage, file, name, startLine, endLine, arity, hints) {
   if (!coverage) return null;
   const entry = coverage.get(path.resolve(file));
   if (!entry || !entry.functions) return null;
+  const h = hints || {};
+  // JVM identity beyond the source name (batch 129, measured on
+  // real Kover + JaCoCo reports from compiled Kotlin): an
+  // internal member's record carries the module-mangled name
+  // (`internalOne$probe_a` — a `$` suffix with no further `$`,
+  // never the `$default` synthetic), and a local function's
+  // record is `<host>$<name>`. Both are opt-in hints: Java has
+  // no mangling, so a Java `foo$bar` method must never match
+  // `foo`.
+  const nameOk = (rec) => {
+    if (rec.name === name) return true;
+    if (h.names && h.names.includes(rec.name)) return true;
+    if (h.hostName && rec.name === `${h.hostName}$${name}`) return true;
+    if (h.mangled && rec.name.startsWith(`${name}$`)) {
+      const suffix = rec.name.slice(name.length + 1);
+      if (suffix && !suffix.includes('$') && suffix !== 'default') return true;
+    }
+    return false;
+  };
+  const arities = h.arities && h.arities.length
+    ? h.arities
+    : (arity === undefined || arity === null ? null : [arity]);
+  const arityOk = (rec) => !arities || rec.arity === undefined || arities.includes(rec.arity);
+  // Descriptor parameter shapes: the record's descriptor
+  // parameter list, normalized, must equal one expected shape.
+  // Shapes only ever NARROW a candidate set that has a
+  // shape-matching member — a sole candidate is never excluded
+  // by a shape, so a shape the type erasure makes wrong (a
+  // typealias, a generic Array) costs the narrowing, never the
+  // match.
+  const shapeOk = (rec) => {
+    if (!h.paramShapes || !h.paramShapes.length || !rec.desc) return false;
+    const params = normalizedDescriptorParams(rec.desc);
+    if (!params) return false;
+    return h.paramShapes.some((shape) => shape.length === params.length
+      && shape.every((t, i) => t === params[i]));
+  };
+  const classOk = (rec) => {
+    if (!h.className || !rec.className) return false;
+    const simple = rec.className.split('/').pop();
+    return simple === h.className || simple.endsWith(`$${h.className}`);
+  };
+  // Narrowing tiers: descriptor shape, then arity, then
+  // class. Shape and class tiers apply only when they keep at
+  // least one candidate — a shape the type erasure makes
+  // wrong costs the narrowing, never the match. The arity
+  // tier is lenient for lined candidates (the line range is
+  // the primary identity there) but strict for line-less
+  // ones: with no line to rescue it, a sole line-less record
+  // of the wrong arity is a different overload, not this
+  // function (the pre-batch-129 line-less rule).
+  const narrow = (candidates, arityStrict) => {
+    let out = candidates;
+    if (h.paramShapes && h.paramShapes.length) {
+      const shaped = out.filter(shapeOk);
+      if (shaped.length > 0) out = shaped;
+    }
+    if (arities) {
+      const byArity = out.filter(arityOk);
+      if (arityStrict || byArity.length > 0) out = byArity;
+    }
+    if (h.className) {
+      const byClass = out.filter(classOk);
+      if (byClass.length > 0) out = byClass;
+    }
+    return out;
+  };
   const exact = entry.functions.get(`${startLine}:${name}`);
-  if (exact && (arity === undefined || arity === null || exact.arity === undefined || exact.arity === arity)) {
+  if (exact && arityOk(exact)) {
     return { hits: exact.hits, line: exact.line, source: entry.source || null };
   }
   let candidates = [];
   for (const rec of entry.functions.values()) {
-    if (rec.name !== name) continue;
+    if (!nameOk(rec)) continue;
     if (rec.line === null || rec.line === undefined) continue;
     if (rec.line >= startLine - 2 && rec.line <= endLine) candidates.push(rec);
   }
-  if (arity !== undefined && arity !== null) {
-    const byArity = candidates.filter((rec) => rec.arity === arity);
-    if (byArity.length > 0) candidates = byArity;
-  }
+  candidates = narrow(candidates, false);
   if (candidates.length === 1) {
     return { hits: candidates[0].hits, line: candidates[0].line, source: entry.source || null };
   }
   if (candidates.length > 1) return null;
   // No lined record in range: a line-less record (Kover) matches
-  // only as the file's sole record for this (name, arity).
+  // only as the file's sole record for this identity — name
+  // (with its JVM variants), arity/shape, and class tiers
+  // applied the same way.
   let lineLess = [];
   for (const rec of entry.functions.values()) {
-    if (rec.name !== name) continue;
+    if (!nameOk(rec)) continue;
     if (rec.line !== null && rec.line !== undefined) continue;
     lineLess.push(rec);
   }
-  if (arity !== undefined && arity !== null) {
-    lineLess = lineLess.filter((rec) => rec.arity === arity);
-  }
+  lineLess = narrow(lineLess, true);
   if (lineLess.length === 1) {
     return { hits: lineLess[0].hits, line: lineLess[0].line, source: entry.source || null };
   }
   return null;
+}
+
+/**
+ * Coverage identity for one Kotlin property: its getter/setter
+ * records (`getX` / `setX`, `isX` for a Boolean `isX` property,
+ * each possibly module-mangled for an internal property).
+ * A property's execution lives on its accessors, not on a
+ * record under the property's own name, so the field body-line
+ * check alone cannot see a one-line custom getter run — the
+ * measured false SAFE this closes (batch 129). The aggregate
+ * is one-way like every coverage signal: any accessor record
+ * with hits proves the property was touched; accessor records
+ * all at 0 hits prove none of them ran. Records are narrowed
+ * by class when a class hint matches any of them, else by
+ * lined records inside the property's range, else line-less
+ * records — the same fail-open ladder as coverageForFunction.
+ * Returns { hits, source } or null when no accessor record
+ * names this property.
+ */
+function coverageForProperty(coverage, file, accessorNames, startLine, endLine, hints) {
+  if (!coverage || !accessorNames || accessorNames.length === 0) return null;
+  const entry = coverage.get(path.resolve(file));
+  if (!entry || !entry.functions) return null;
+  const h = hints || {};
+  const nameOk = (rec) => accessorNames.some((n) => {
+    if (rec.name === n) return true;
+    if (h.mangled && rec.name.startsWith(`${n}$`)) {
+      const suffix = rec.name.slice(n.length + 1);
+      return Boolean(suffix) && !suffix.includes('$') && suffix !== 'default';
+    }
+    return false;
+  });
+  // Getter arity 0, setter arity 1; an extension property's
+  // accessors take the receiver first (+1). Anything else
+  // under an accessor name is a different member.
+  const arityOk = (rec) => rec.arity === undefined || rec.arity <= 2;
+  let records = [...entry.functions.values()].filter((rec) => nameOk(rec) && arityOk(rec));
+  if (records.length === 0) return null;
+  if (h.className) {
+    const byClass = records.filter((rec) => {
+      if (!rec.className) return false;
+      const simple = rec.className.split('/').pop();
+      return simple === h.className || simple.endsWith(`$${h.className}`);
+    });
+    if (byClass.length > 0) records = byClass;
+  }
+  const linedInRange = records.filter((rec) => rec.line !== null && rec.line !== undefined
+    && rec.line >= startLine - 2 && rec.line <= endLine);
+  if (linedInRange.length > 0) {
+    records = linedInRange;
+  } else {
+    const lineLess = records.filter((rec) => rec.line === null || rec.line === undefined);
+    if (lineLess.length > 0) records = lineLess;
+    else return null; // only lined records outside the range: another property's accessors
+  }
+  const hits = records.some((rec) => rec.hits > 0) ? 1 : 0;
+  return { hits, source: entry.source || null };
 }
 
 /**
@@ -976,11 +1186,18 @@ function coverageForFunction(coverage, file, name, startLine, endLine, arity) {
  * coverage, the file is not in the report, or the report carries no
  * usable signal for this definition.
  */
-function coverageCorroboratesDead(coverage, file, name, startLine, endLine, arity) {
+function coverageCorroboratesDead(coverage, file, name, startLine, endLine, arity, hints) {
   if (!coverage) return false;
   const entry = coverage.get(path.resolve(file));
   if (!entry) return false;
-  const fnCov = coverageForFunction(coverage, file, name, startLine, endLine, arity);
+  // A Kotlin property's execution lives on its accessor
+  // records; when they exist they are authoritative the same
+  // way a function record is (batch 129).
+  if (hints && hints.propertyNames) {
+    const propCov = coverageForProperty(coverage, file, hints.propertyNames, startLine, endLine, hints);
+    if (propCov) return propCov.hits === 0;
+  }
+  const fnCov = coverageForFunction(coverage, file, name, startLine, endLine, arity, hints);
   if (fnCov) return fnCov.hits === 0;
   if (!entry.allLines) return false;
   let reported = 0;
@@ -992,4 +1209,4 @@ function coverageCorroboratesDead(coverage, file, name, startLine, endLine, arit
   return reported > 0;
 }
 
-module.exports = { parseCoverageXml, parseJacocoXml, parseLcov, parseCoverage, mergeCoverage, findModuleCoverageFiles, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead };
+module.exports = { parseCoverageXml, parseJacocoXml, parseLcov, parseCoverage, mergeCoverage, findModuleCoverageFiles, coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageForProperty, coverageCorroboratesDead };

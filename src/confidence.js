@@ -19,7 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { depMentionRegExp } = require('./graph');
-const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageCorroboratesDead } = require('./coverage');
+const { coverageForSymbol, coverageForSymbolBody, coverageForFunction, coverageForProperty, coverageCorroboratesDead } = require('./coverage');
 const { isManualScriptPath, toPosix } = require('./discover');
 const { FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-java');
 const { KOTLIN_FRAMEWORK_CLASS_ANNOTATIONS } = require('./parse-kotlin');
@@ -38,9 +38,126 @@ const { isJavaSerializationCallback } = require('./rules/java-policy');
  * Fields have no function record, so their call site keeps the
  * body-line check inline instead of using this helper.
  */
-function coverageDemotionReason(coverage, file, def) {
+/**
+ * JVM coverage identity hints for one definition (batch 129,
+ * measured on real Kover + JaCoCo reports from compiled
+ * Kotlin): the descriptor shapes and name variants a coverage
+ * record for this definition can carry. A Kotlin suspend
+ * function's descriptor adds a trailing Continuation
+ * parameter, an extension's adds the receiver first, and
+ * Kover merges a member function's `$default` synthetic into
+ * a record whose descriptor leads with the enclosing class —
+ * each shifts the descriptor arity away from the declared
+ * arity, so (name, declared arity) identity missed every
+ * one-line member of those shapes and graded executed members
+ * SAFE at 100% coverage. Descriptor parameter shapes
+ * (normalized simple type names) separate same-arity
+ * overloads; the enclosing JVM class separates same-named
+ * members of two classes in one file. Java definitions get
+ * the shape + class hints only (Java has no mangling, no
+ * receiver or Continuation parameters). Returns undefined for
+ * non-JVM definitions, which keep the plain (name, arity)
+ * identity.
+ */
+const KOTLIN_TYPE_NORMALIZED = {
+  Int: 'int', Long: 'long', Boolean: 'boolean', Double: 'double',
+  Float: 'float', Byte: 'byte', Short: 'short', Char: 'char',
+  Unit: 'void', Any: 'Object', Nothing: 'Void',
+  IntArray: 'int[]', LongArray: 'long[]', BooleanArray: 'boolean[]',
+  DoubleArray: 'double[]', FloatArray: 'float[]', ByteArray: 'byte[]',
+  ShortArray: 'short[]', CharArray: 'char[]',
+};
+
+function normalizedKotlinType(t) {
+  if (!t) return null;
+  if (KOTLIN_TYPE_NORMALIZED[t]) return KOTLIN_TYPE_NORMALIZED[t];
+  // Array<T> erases to an array of its element type, which the
+  // simple name does not carry — no trustworthy shape.
+  if (t === 'Array') return null;
+  // A type parameter erases to Object.
+  if (/^[A-Z]$/.test(t)) return 'Object';
+  return t;
+}
+
+function kotlinAccessorNames(def) {
+  const name = def.name;
+  if (!name) return null;
+  const cap = name.charAt(0).toUpperCase() + name.slice(1);
+  if (def.typeName === 'Boolean' && /^is[A-Z]/.test(name)) {
+    return [name, `set${name.slice(2)}`];
+  }
+  return [`get${cap}`, `set${cap}`];
+}
+
+function jvmCoverageHints(def, parsed) {
+  if (!parsed || (parsed.language !== 'kotlin' && parsed.language !== 'java')) return undefined;
+  const isKotlin = parsed.language === 'kotlin';
+  const hints = {};
+  if (isKotlin) {
+    // Only internal members compile to module-mangled names;
+    // gating on visibility keeps a local function's synthetic
+    // record (`hostLive$localHelper`) from matching its host.
+    hints.mangled = def.visibility === 'internal';
+    if (def.jvmClassName) hints.className = def.jvmClassName;
+    if (def.hostName) hints.hostName = def.hostName;
+    if (def.kind === 'variable' && !def.local) {
+      const names = kotlinAccessorNames(def);
+      if (names) hints.propertyNames = names;
+    }
+  } else if (def.className) {
+    hints.className = def.className;
+  }
+  if ((def.kind === 'method' || def.kind === 'function') && Array.isArray(def.paramTypes)) {
+    const rawTypes = def.paramTypes.map((p) => p.type);
+    let shapes = null;
+    if (rawTypes.every(Boolean)) {
+      const normalized = isKotlin
+        ? rawTypes.map(normalizedKotlinType)
+        : rawTypes.map((t) => (/^[A-Z]$/.test(t) ? 'Object' : t));
+      if (normalized.every(Boolean)) {
+        if (def.varargs && normalized.length > 0) {
+          normalized[normalized.length - 1] += '[]';
+        }
+        if (isKotlin) {
+          const receiver = def.receiverType ? normalizedKotlinType(def.receiverType) : null;
+          if (!def.receiverType || receiver) {
+            const base = [...(receiver ? [receiver] : []), ...normalized, ...(def.suspend ? ['Continuation'] : [])];
+            shapes = [base];
+            const memberWithDefaults = !def.local && def.className
+              && def.minArity !== undefined && def.minArity < def.arity && def.jvmClassName;
+            if (memberWithDefaults) shapes.push([def.jvmClassName, ...base]);
+          }
+        } else {
+          shapes = [normalized];
+          // A type parameter's raw name as an alternate shape:
+          // a same-named real class erases to itself, not Object.
+          if (rawTypes.some((t) => /^[A-Z]$/.test(t))) {
+            const raw = rawTypes.map((t, i) => (def.varargs && i === rawTypes.length - 1 ? `${t}[]` : t));
+            shapes.push(raw);
+          }
+        }
+      }
+    }
+    if (shapes) {
+      hints.paramShapes = shapes;
+      hints.arities = [...new Set(shapes.map((s) => s.length))];
+    } else if (def.arity !== undefined && def.arity !== null) {
+      const expected = def.arity
+        + (isKotlin && def.suspend ? 1 : 0)
+        + (isKotlin && def.receiverType ? 1 : 0);
+      hints.arities = [expected];
+      if (isKotlin && !def.local && def.className
+        && def.minArity !== undefined && def.minArity < def.arity) {
+        hints.arities.push(expected + 1);
+      }
+    }
+  }
+  return hints;
+}
+
+function coverageDemotionReason(coverage, file, def, parsed) {
   if (!coverage) return null;
-  const fnCov = coverageForFunction(coverage, file, def.name, def.startLine, def.endLine, def.arity);
+  const fnCov = coverageForFunction(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed));
   if (fnCov) {
     return fnCov.hits > 0
       ? `0 static callers, but coverage records show this function was executed (${fnCov.hits} hit${fnCov.hits === 1 ? '' : 's'}) — something executes it, likely dynamically or via a framework`
@@ -2375,6 +2492,17 @@ function gradeFindings(ctx) {
           // load and proves nothing. (Unreachable findings and dead
           // imports get no coverage check: no coverage signal can
           // exist for code that never runs or for an import line.)
+          // A Kotlin property is the exception (batch 129): its
+          // execution lives on its getter/setter records, so an
+          // executed accessor demotes a one-line custom getter
+          // the body-line check cannot see.
+          const propCov = coverage && isKotlin
+            ? coverageForProperty(coverage, file, kotlinAccessorNames(def), def.startLine, def.endLine, jvmCoverageHints(def, parsed))
+            : null;
+          if (propCov && propCov.hits > 0) {
+            add({ ...common, grade: 'REVIEW', reason: '0 static callers, but coverage records show its getter/setter was executed — something accesses it, likely dynamically or via a framework' });
+            continue;
+          }
           const fieldBodyCov = coverage ? coverageForSymbolBody(coverage, file, def.startLine, def.endLine) : null;
           if (fieldBodyCov && fieldBodyCov.pct > 0) {
             add({ ...common, grade: 'REVIEW', reason: `0 static callers, but ${fieldBodyCov.pct}% of its body lines are covered by tests — something executes it, likely dynamically or via a framework` });
@@ -2442,7 +2570,7 @@ function gradeFindings(ctx) {
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
           // REVIEW finding carries no corroboration.
-          add(withCascade(withCorroboration(fieldFinding, fieldFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity), CORROBORATED_SYMBOL_SUFFIX)));
+          add(withCascade(withCorroboration(fieldFinding, fieldFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed)), CORROBORATED_SYMBOL_SUFFIX)));
           continue;
         }
         // Private method / constructor: arity-aware liveness.
@@ -2488,7 +2616,7 @@ function gradeFindings(ctx) {
         // dispatch, dynamic calls the graph cannot see). A one-line
         // method has no body lines, so only its function record can
         // demote it.
-        const methodCovReason = coverageDemotionReason(coverage, file, def);
+        const methodCovReason = coverageDemotionReason(coverage, file, def, parsed);
         if (methodCovReason) {
           add({ ...common, grade: 'REVIEW', reason: methodCovReason });
           continue;
@@ -2509,7 +2637,7 @@ function gradeFindings(ctx) {
         // 0%-coverage corroboration, SAFE only (see the field site
         // above): a one-line method is corroborable through its
         // function record, a multi-line one through its body lines.
-        add(withCascade(withCorroboration(methodFinding, methodFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity), CORROBORATED_SYMBOL_SUFFIX)));
+        add(withCascade(withCorroboration(methodFinding, methodFinding.grade === 'SAFE' && coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed)), CORROBORATED_SYMBOL_SUFFIX)));
         continue;
       }
       if (stringElsewhere.length > 0) {
@@ -2651,7 +2779,7 @@ function gradeFindings(ctx) {
       // function, its hit count decides instead: a one-line definition
       // becomes demotable, and a nested definition sharing the range
       // no longer demotes the outer one (see coverageDemotionReason).
-      const covReason = coverageDemotionReason(coverage, file, def);
+      const covReason = coverageDemotionReason(coverage, file, def, parsed);
       if (covReason) {
         add({ ...common, grade: 'REVIEW', reason: covReason });
       } else {
@@ -2661,7 +2789,7 @@ function gradeFindings(ctx) {
         // never ran in the covered runs now carries that second
         // observation as evidence — the grade stays SAFE.
         const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : 'unexported, 0 callers, 0 references, 0 string mentions' };
-        add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity), CORROBORATED_SYMBOL_SUFFIX)));
+        add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed)), CORROBORATED_SYMBOL_SUFFIX)));
       }
     }
 

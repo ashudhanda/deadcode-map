@@ -18,7 +18,10 @@
  * observesParameter, reflectiveLookup, override, expectActual,
  * dataClassProperty, inParameterList, bindingForm, and the arity
  * channel (usesArity / topLevelUsesArity) that lets overloads be
- * told apart by (name, arity) without a type resolver.
+ * told apart by (name, arity) without a type resolver. Coverage
+ * identity fields (batch 129): suspend + inline on functions,
+ * jvmClassName ($-joined enclosing class or file facade),
+ * typeName on properties, hostName on local functions.
  *
  * ERROR-node policy (mirrors parse-java.js): a file whose parse
  * contains ERROR or MISSING nodes yields no findings at all (fail
@@ -224,7 +227,7 @@ function modifiersOf(node, src) {
     open: false,
     data: false, sealed: false,
     inner: false, const: false, lateinit: false, abstract: false,
-    operator: false, infix: false, suspend: false, external: false,
+    operator: false, infix: false, suspend: false, external: false, inline: false,
     annotationClass: false, valueClass: false, contextParams: [],
   };
   const modifiers = firstChildOfType(node, 'modifiers');
@@ -260,6 +263,7 @@ function modifiersOf(node, src) {
       else if (t === 'infix') mods.infix = true;
       else if (t === 'suspend') mods.suspend = true;
       else if (t === 'external') mods.external = true;
+      else if (t === 'inline') mods.inline = true;
     } else if (c.type === 'context_receiver') {
       for (const p of childrenOfType(c, 'parameter')) {
         const nameNode = firstChildOfType(p, 'simple_identifier');
@@ -618,6 +622,20 @@ function parseKotlinTree(filePath, src, root, result) {
     return { name: null, annotations: [], node: null, kind: null, dataClass: false };
   };
 
+  // JVM binary name of the enclosing class (batch 129): the
+  // class stack's $-joined segments (`Outer$Inner`,
+  // `Worker$Companion`), or the file facade for top-level
+  // declarations. Coverage reports name methods by this class,
+  // so it is the identity that separates same-named members of
+  // two classes in one file. Null when any segment is unknown
+  // (an anonymous class compiles to a numbered name no source
+  // name predicts).
+  const jvmClassNameOf = () => {
+    if (classStack.length === 0) return result.facadeName || null;
+    const segments = classStack.map((c) => c.jvmSegment);
+    return segments.every(Boolean) ? segments.join('$') : null;
+  };
+
   const addDef = (name, kind, node, extra) => {
     if (!name) return null;
     const cls = currentClass();
@@ -629,6 +647,7 @@ function parseKotlinTree(filePath, src, root, result) {
       local: false,
       visibility: 'public',
       className: cls.name,
+      jvmClassName: jvmClassNameOf(),
       classAnnotations: [...cls.annotations],
       classKind: cls.kind || null,
       anonymousClass: anonDepth > 0,
@@ -680,6 +699,12 @@ function parseKotlinTree(filePath, src, root, result) {
       override: mods.override,
       open: mods.open,
       external: mods.external,
+      // Coverage identity (batch 129): a suspend function's JVM
+      // descriptor carries a trailing Continuation parameter the
+      // declared arity does not count, so coverage matching
+      // needs the flag to accept the +1 descriptor shape.
+      suspend: mods.suspend,
+      inline: mods.inline,
       // Members of an expect class/interface are expect
       // declarations even without the modifier (the compiler
       // pairs them with actuals), so the enclosing class's
@@ -768,7 +793,12 @@ function parseKotlinTree(filePath, src, root, result) {
       if (!nameNode) return;
       const name = identName(nameNode, src);
       if (name === '_') return; // destructuring discard: not a usable name
+      // Declared type (batch 129): coverage identity names a
+      // Boolean `isX` property's getter `isX`, not `getIsX`, so
+      // the accessor-name derivation needs the declared type.
+      const typeNode = namedChildren(vd).find((c) => c !== nameNode && c.startIndex > nameNode.startIndex);
       const def = addDef(name, 'variable', node, {
+        typeName: simpleTypeName(typeNode, src),
         visibility: local ? 'private' : mods.visibility,
         annotations: mods.annotations,
         decorators: mods.decorators,
@@ -839,6 +869,7 @@ function parseKotlinTree(filePath, src, root, result) {
           visibility: mods.visibility,
           annotations: mods.annotations,
           decorators: mods.decorators,
+          typeName: rec.typeName,
           static: false,
           override: mods.override,
           open: mods.open,
@@ -949,9 +980,9 @@ function parseKotlinTree(filePath, src, root, result) {
     // outer class's name and annotations; only the companion
     // definition itself keeps the companion's own name.
     const info = node.type === 'companion_object'
-      ? { name: outer.name, annotations: outer.annotations, node, kind, dataClass: false, expect: outer.expect, actual: outer.actual }
+      ? { name: outer.name, jvmSegment: name, annotations: outer.annotations, node, kind, dataClass: false, expect: outer.expect, actual: outer.actual }
       : {
-        name, annotations: mods.annotations, node, kind,
+        name, jvmSegment: name, annotations: mods.annotations, node, kind,
         dataClass: mods.data,
         // A class nested in an expect class is itself expect
         // (okio's Buffer.UnsafeCursor): its members pair with
@@ -1951,11 +1982,13 @@ function parseKotlinTree(filePath, src, root, result) {
       const nameNode = firstChildOfType(node, 'type_identifier');
       const mods = modifiersOf(node, src);
       let name = nameNode ? identName(nameNode, src) : null;
+      let jvmSegment = name;
       if (node.type === 'companion_object') {
         // Companion members resolve in the outer class's scope.
         name = currentClass().name;
+        jvmSegment = jvmSegment || 'Companion';
       }
-      classStack.push({ name, annotations: mods.annotations, node, kind: classKindOf(node), dataClass: mods.data });
+      classStack.push({ name, jvmSegment, annotations: mods.annotations, node, kind: classKindOf(node), dataClass: mods.data });
       pushedClass = true;
     }
     let pushedScope = false;
@@ -2071,6 +2104,20 @@ function parseKotlinTree(filePath, src, root, result) {
   const scopeEntries = [];
   for (const d of result.definitions) {
     if (d.kind !== 'variable') scopeEntries.push({ def: d, startIndex: d.range.startIndex, endIndex: d.range.endIndex });
+  }
+  // Local-function host chain (batch 129): a local function
+  // compiles to a synthetic method named `<host>$<name>` in the
+  // enclosing class (measured: `hostLive$localHelper`), so
+  // coverage identity needs the enclosing function names,
+  // outermost first. Containment is by range, like the scope
+  // attribution below.
+  const functionDefs = result.definitions.filter((d) => d.kind === 'function' || d.kind === 'method');
+  for (const d of functionDefs) {
+    if (!d.local) continue;
+    const hosts = functionDefs
+      .filter((h) => h !== d && h.range.startIndex <= d.range.startIndex && h.range.endIndex >= d.range.endIndex)
+      .sort((a, b) => (b.range.endIndex - b.range.startIndex) - (a.range.endIndex - a.range.startIndex));
+    if (hosts.length) d.hostName = hosts.map((h) => h.name).join('$');
   }
   for (const s of accessorScopes) scopeEntries.push(s);
   scopeEntries.sort((a, b) => a.startIndex - b.startIndex);

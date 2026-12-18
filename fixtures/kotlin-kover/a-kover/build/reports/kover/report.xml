@@ -1,0 +1,556 @@
+<?xml version="1.0" ?>
+<report name="Intellij Coverage Report">
+<package name="com/example">
+<class name="com/example/MainKt" sourcefilename="Main.kt">
+<method name="m" desc="([Ljava/lang/String;)Ljava/lang/String;">
+<counter type="INSTRUCTION" missed="0" covered="11"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="&lt;clinit&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="5"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="main$topCall" desc="(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;">
+<counter type="INSTRUCTION" missed="0" covered="31"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="4"/>
+</method>
+<method name="main" desc="()V">
+<counter type="INSTRUCTION" missed="4" covered="1000"/>
+<counter type="BRANCH" missed="1" covered="1"/>
+<counter type="LINE" missed="1" covered="55"/>
+</method>
+<method name="main$call" desc="(Ljava/lang/Class;Lcom/example/Worker;Ljava/lang/String;[Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;">
+<counter type="INSTRUCTION" missed="0" covered="32"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="4"/>
+</method>
+<counter type="INSTRUCTION" missed="4" covered="1079"/>
+<counter type="BRANCH" missed="1" covered="1"/>
+<counter type="LINE" missed="1" covered="65"/>
+<counter type="METHOD" missed="0" covered="5"/>
+</class>
+<class name="com/example/MainKt$cont$1" sourcefilename="Main.kt">
+<method name="resumeWith" desc="(Ljava/lang/Object;)V">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="8"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<counter type="INSTRUCTION" missed="1" covered="8"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="2"/>
+<counter type="METHOD" missed="1" covered="1"/>
+</class>
+<class name="com/example/Other" sourcefilename="Other.kt">
+<method name="otherOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="otherDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<counter type="INSTRUCTION" missed="1" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="2"/>
+<counter type="METHOD" missed="1" covered="2"/>
+</class>
+<class name="com/example/Outer" sourcefilename="Worker.kt">
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+<counter type="METHOD" missed="1" covered="0"/>
+</class>
+<class name="com/example/Outer$Inner" sourcefilename="Worker.kt">
+<method name="innerDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="innerOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<counter type="INSTRUCTION" missed="1" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="2"/>
+<counter type="METHOD" missed="1" covered="2"/>
+</class>
+<class name="com/example/Second" sourcefilename="Worker.kt">
+<method name="reflectiveOne" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;init&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<counter type="INSTRUCTION" missed="3" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+<counter type="METHOD" missed="2" covered="0"/>
+</class>
+<class name="com/example/Singleton" sourcefilename="Worker.kt">
+<method name="objDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="objOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<counter type="INSTRUCTION" missed="1" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="1"/>
+<counter type="METHOD" missed="1" covered="1"/>
+</class>
+<class name="com/example/Worker" sourcefilename="Worker.kt">
+<method name="suspendDead" desc="(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;init&gt;" desc="(I)V">
+<counter type="INSTRUCTION" missed="0" covered="17"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="6"/>
+</method>
+<method name="suspendMulti" desc="(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;">
+<counter type="INSTRUCTION" missed="0" covered="4"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="hostDead$localDeadHelper" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="getComputedMulti" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="renamedDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="hostLive" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="internalDead$probe_a" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="withDefaults" desc="(Lcom/example/Worker;II)I">
+<counter type="INSTRUCTION" missed="0" covered="19"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="defaultsDead" desc="(Lcom/example/Worker;I)I">
+<counter type="INSTRUCTION" missed="10" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="isReady" desc="()Z">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="deadMulti" desc="()I">
+<counter type="INSTRUCTION" missed="3" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<method name="extOne" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="extDead" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="run" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="7"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="renamedLive" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="inlineDead" desc="()I">
+<counter type="INSTRUCTION" missed="3" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<method name="setBacked" desc="(I)V">
+<counter type="INSTRUCTION" missed="0" covered="5"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="inlineCalled" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="process" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="2" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="hostLive$localHelper" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="reflectiveMulti" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="5"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="internalMulti$probe_a" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="computeInit" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="reflectiveOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="getComputed" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="lambdaHost" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="6"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="suspendOne" desc="(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="process" desc="(I)I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="getComputedDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="hostDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="inlineReflective" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="2"/>
+</method>
+<method name="internalOne$probe_a" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="deadOne" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;init&gt;" desc="(ILjava/lang/String;)V">
+<counter type="INSTRUCTION" missed="10" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="2" covered="0"/>
+</method>
+<counter type="INSTRUCTION" missed="37" covered="90"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="16" covered="34"/>
+<counter type="METHOD" missed="13" covered="22"/>
+</class>
+<class name="com/example/Worker$Companion" sourcefilename="Worker.kt">
+<method name="companionOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="companionDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<counter type="INSTRUCTION" missed="1" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="1"/>
+<counter type="METHOD" missed="1" covered="1"/>
+</class>
+<class name="com/example/WorkerKt" sourcefilename="Worker.kt">
+<method name="topInternalOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="topDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="&lt;clinit&gt;" desc="()V">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="topExtOne" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="0" covered="4"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="topExtDead" desc="(Ljava/lang/String;)I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="topCompute" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="topOne" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="topInternalDead" desc="()I">
+<counter type="INSTRUCTION" missed="1" covered="0"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="0"/>
+</method>
+<method name="getTopComputed" desc="()I">
+<counter type="INSTRUCTION" missed="0" covered="1"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<method name="topSuspendOne" desc="(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;">
+<counter type="INSTRUCTION" missed="0" covered="2"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="0" covered="1"/>
+</method>
+<counter type="INSTRUCTION" missed="3" covered="12"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="3" covered="7"/>
+<counter type="METHOD" missed="3" covered="7"/>
+</class>
+<sourcefile name="Other.kt">
+<line nr="3" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="4" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="6" mi="1" ci="0" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="1" covered="3"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="1" covered="2"/>
+</sourcefile>
+<sourcefile name="Worker.kt">
+<line nr="3" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="4" mi="0" ci="4" mb="0" cb="0"/>
+<line nr="5" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="7" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="8" mi="0" ci="6" mb="0" cb="0"/>
+<line nr="9" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="11" mi="3" ci="0" mb="0" cb="0"/>
+<line nr="12" mi="7" ci="0" mb="0" cb="0"/>
+<line nr="15" mi="0" ci="7" mb="0" cb="0"/>
+<line nr="17" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="20" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="21" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="24" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="27" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="28" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="31" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="33" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="36" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="37" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="40" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="42" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="44" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="46" mi="0" ci="19" mb="0" cb="0"/>
+<line nr="48" mi="10" ci="0" mb="0" cb="0"/>
+<line nr="50" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="53" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="54" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="57" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="59" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="61" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="63" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="65" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="69" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="70" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="73" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="77" mi="0" ci="5" mb="0" cb="0"/>
+<line nr="81" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="82" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="86" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="87" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="91" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="92" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="96" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="99" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="102" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="103" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="107" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="108" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="112" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="113" mi="0" ci="4" mb="0" cb="0"/>
+<line nr="117" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="119" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="123" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="124" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="127" mi="2" ci="0" mb="0" cb="0"/>
+<line nr="128" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="129" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="131" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="136" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="138" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="141" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="143" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="145" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="147" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="149" mi="0" ci="4" mb="0" cb="0"/>
+<line nr="151" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="153" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="155" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="157" mi="0" ci="1" mb="0" cb="0"/>
+<line nr="159" mi="0" ci="2" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="48" covered="107"/>
+<counter type="BRANCH" missed="0" covered="0"/>
+<counter type="LINE" missed="25" covered="45"/>
+</sourcefile>
+<sourcefile name="Main.kt">
+<line nr="7" mi="0" ci="11" mb="0" cb="0"/>
+<line nr="9" mi="0" ci="7" mb="0" cb="0"/>
+<line nr="10" mi="0" ci="6" mb="0" cb="0"/>
+<line nr="11" mi="1" ci="0" mb="0" cb="0"/>
+<line nr="15" mi="0" ci="2" mb="0" cb="0"/>
+<line nr="16" mi="0" ci="11" mb="0" cb="0"/>
+<line nr="17" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="18" mi="0" ci="13" mb="0" cb="0"/>
+<line nr="19" mi="0" ci="6" mb="0" cb="0"/>
+<line nr="21" mi="0" ci="13" mb="0" cb="0"/>
+<line nr="22" mi="0" ci="9" mb="0" cb="0"/>
+<line nr="23" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="24" mi="0" ci="7" mb="0" cb="0"/>
+<line nr="27" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="28" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="29" mi="0" ci="35" mb="0" cb="0"/>
+<line nr="30" mi="0" ci="35" mb="0" cb="0"/>
+<line nr="31" mi="0" ci="35" mb="0" cb="0"/>
+<line nr="32" mi="0" ci="49" mb="0" cb="0"/>
+<line nr="34" mi="0" ci="37" mb="0" cb="0"/>
+<line nr="35" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="36" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="37" mi="0" ci="37" mb="0" cb="0"/>
+<line nr="38" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="39" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="41" mi="0" ci="38" mb="0" cb="0"/>
+<line nr="42" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="43" mi="0" ci="28" mb="0" cb="0"/>
+<line nr="44" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="45" mi="0" ci="36" mb="0" cb="0"/>
+<line nr="47" mi="0" ci="27" mb="0" cb="0"/>
+<line nr="48" mi="0" ci="2" mb="1" cb="1"/>
+<line nr="49" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="50" mi="0" ci="9" mb="0" cb="0"/>
+<line nr="52" mi="4" ci="0" mb="0" cb="0"/>
+<line nr="55" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="56" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="57" mi="0" ci="24" mb="0" cb="0"/>
+<line nr="59" mi="0" ci="19" mb="0" cb="0"/>
+<line nr="60" mi="0" ci="18" mb="0" cb="0"/>
+<line nr="61" mi="0" ci="18" mb="0" cb="0"/>
+<line nr="62" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="63" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="65" mi="0" ci="19" mb="0" cb="0"/>
+<line nr="66" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="67" mi="0" ci="18" mb="0" cb="0"/>
+<line nr="68" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="69" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="71" mi="0" ci="15" mb="0" cb="0"/>
+<line nr="72" mi="0" ci="18" mb="0" cb="0"/>
+<line nr="73" mi="0" ci="18" mb="0" cb="0"/>
+<line nr="74" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="75" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="77" mi="0" ci="15" mb="0" cb="0"/>
+<line nr="78" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="79" mi="0" ci="18" mb="0" cb="0"/>
+<line nr="80" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="81" mi="0" ci="8" mb="0" cb="0"/>
+<line nr="83" mi="0" ci="15" mb="0" cb="0"/>
+<line nr="84" mi="0" ci="12" mb="0" cb="0"/>
+<line nr="85" mi="0" ci="9" mb="0" cb="0"/>
+<line nr="86" mi="0" ci="3" mb="0" cb="0"/>
+<line nr="87" mi="0" ci="7" mb="0" cb="0"/>
+<line nr="89" mi="0" ci="23" mb="0" cb="0"/>
+<line nr="90" mi="0" ci="38" mb="0" cb="0"/>
+<line nr="91" mi="0" ci="27" mb="0" cb="0"/>
+<line nr="92" mi="0" ci="27" mb="0" cb="0"/>
+<line nr="93" mi="0" ci="38" mb="0" cb="0"/>
+<counter type="INSTRUCTION" missed="5" covered="1087"/>
+<counter type="BRANCH" missed="1" covered="1"/>
+<counter type="LINE" missed="2" covered="67"/>
+</sourcefile>
+<counter type="INSTRUCTION" missed="54" covered="1197"/>
+<counter type="BRANCH" missed="1" covered="1"/>
+<counter type="LINE" missed="28" covered="114"/>
+<counter type="METHOD" missed="24" covered="41"/>
+<counter type="CLASS" missed="2" covered="8"/>
+</package>
+<counter type="INSTRUCTION" missed="54" covered="1197"/>
+<counter type="BRANCH" missed="1" covered="1"/>
+<counter type="LINE" missed="28" covered="114"/>
+<counter type="METHOD" missed="24" covered="41"/>
+<counter type="CLASS" missed="2" covered="8"/>
+</report>

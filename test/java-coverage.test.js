@@ -127,12 +127,13 @@ test('java coverage: JaCoCo XML parses lines (ci>0 covered, partial counts) and 
   assert.equal(entry.linesTotal, 6);
   assert.equal(entry.linesCovered, 4);
   // <init> is stored under the parser's constructor name, with arity.
-  assert.deepEqual(entry.functions.get('3:constructor'), { name: 'constructor', line: 3, hits: 1, arity: 0 });
-  assert.deepEqual(entry.functions.get('8:executedPrivate'), { name: 'executedPrivate', line: 8, hits: 1, arity: 0 });
-  assert.deepEqual(entry.functions.get('13:deadPrivate'), { name: 'deadPrivate', line: 13, hits: 0, arity: 0 });
+  // Records also carry class + descriptor (batch 129).
+  assert.deepEqual(entry.functions.get('3:constructor'), { name: 'constructor', line: 3, hits: 1, arity: 0, className: 'com/example/Worker', desc: '()V' });
+  assert.deepEqual(entry.functions.get('8:executedPrivate'), { name: 'executedPrivate', line: 8, hits: 1, arity: 0, className: 'com/example/Worker', desc: '()I' });
+  assert.deepEqual(entry.functions.get('13:deadPrivate'), { name: 'deadPrivate', line: 13, hits: 0, arity: 0, className: 'com/example/Worker', desc: '()I' });
   // Inner-class methods merge into the outer sourcefile; descriptor
   // arity counts primitives, object types, and arrays.
-  assert.deepEqual(entry.functions.get('9:innerRun'), { name: 'innerRun', line: 9, hits: 1, arity: 3 });
+  assert.deepEqual(entry.functions.get('9:innerRun'), { name: 'innerRun', line: 9, hits: 1, arity: 3, className: 'com/example/Worker$Inner', desc: '(ILjava/lang/String;[I)V' });
   // <clinit> names no definition and is not recorded. A method
   // without a line (Kover's shape, batch 123) is recorded line-less,
   // keyed by class + name + full descriptor.
@@ -140,7 +141,7 @@ test('java coverage: JaCoCo XML parses lines (ci>0 covered, partial counts) and 
     assert.notEqual(rec.name, '<clinit>');
   }
   assert.deepEqual(entry.functions.get('~com/example/Worker:noLine:()V'), {
-    name: 'noLine', line: null, hits: 1, arity: 0, className: 'com/example/Worker',
+    name: 'noLine', line: null, hits: 1, arity: 0, className: 'com/example/Worker', desc: '()V',
   });
 });
 
@@ -192,8 +193,10 @@ test('java coverage: Cobertura for Java resolves source-root-relative filenames'
   const entry = cov.get(worker);
   assert.ok(entry, 'com/example/Worker.java resolves to src/main/java/com/example/Worker.java');
   assert.equal(entry.source, 'cobertura');
-  assert.deepEqual(entry.functions.get('9:executedPrivate'), { name: 'executedPrivate', line: 9, hits: 4, arity: 0 });
-  assert.deepEqual(entry.functions.get('3:constructor'), { name: 'constructor', line: 3, hits: 1, arity: 0 });
+  // Records carry the descriptor too (batch 129): same-arity
+  // overloads separate by descriptor parameter types.
+  assert.deepEqual(entry.functions.get('9:executedPrivate'), { name: 'executedPrivate', line: 9, hits: 4, arity: 0, desc: '()I' });
+  assert.deepEqual(entry.functions.get('3:constructor'), { name: 'constructor', line: 3, hits: 1, arity: 0, desc: '()V' });
   assert.deepEqual([...entry.coveredLines].sort((a, b) => a - b), [9, 10]);
 });
 
@@ -657,10 +660,10 @@ test('java coverage: Kover XML parses line-less method records keyed by class + 
   // No `line` attribute and no METHOD counter: hits come from the
   // INSTRUCTION counter, records are line-less.
   assert.deepEqual(entry.functions.get('~com/example/Worker:reflectiveOneLine:()I'), {
-    name: 'reflectiveOneLine', line: null, hits: 1, arity: 0, className: 'com/example/Worker',
+    name: 'reflectiveOneLine', line: null, hits: 1, arity: 0, className: 'com/example/Worker', desc: '()I',
   });
   assert.deepEqual(entry.functions.get('~com/example/Worker:deadOneLine:()I'), {
-    name: 'deadOneLine', line: null, hits: 0, arity: 0, className: 'com/example/Worker',
+    name: 'deadOneLine', line: null, hits: 0, arity: 0, className: 'com/example/Worker', desc: '()I',
   });
   // Same-arity overloads keep distinct records (full descriptor in
   // the key): keying by arity alone merged them and attributed the
@@ -904,6 +907,14 @@ test('java coverage: Kover end-to-end on the java-kover fixture', () => {
     assert.equal(f.evidence.coverageCorroborated, true, name);
   }
   assert.deepEqual(bySymbol.get('process').map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
+  // Batch 129: same-arity overloads separate by descriptor
+  // parameter types, so process(int) demotes through its
+  // function record (batch 123 fell back to body lines) and
+  // process(String) corroborates through its own 0-hit record.
+  const processInt = bySymbol.get('process').find((f) => f.grade === 'REVIEW');
+  assert.match(processInt.reason, /coverage records show this function was executed/);
+  const processString = bySymbol.get('process').find((f) => f.grade === 'SAFE');
+  assert.equal(processString.evidence.coverageCorroborated, true);
   assert.deepEqual(bySymbol.get('pick').map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
   assert.deepEqual(bySymbol.get('constructor').map((f) => f.grade).sort(), ['REVIEW', 'SAFE']);
   assert.equal(one('bareField').evidence.coverageCorroborated, undefined);

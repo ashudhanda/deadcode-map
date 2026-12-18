@@ -51,8 +51,13 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3086 findings,
-66 SAFE / 2543 REVIEW / 477 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3220 findings,
+66 SAFE / 2666 REVIEW / 488 KEEP, 0 in `src/`); that is expected.
+(Batch 129: the kotlin-kover fixture's packages report 60 / 60 / 7
+standalone; whole-repo they contribute 133 REVIEW/KEEP and 0 SAFE —
+the test files name their symbols as strings, and fixture coverage
+reports are never auto-discovered from the repo root, so the batch-129
+demotions show only in the standalone scans.)
 (Correction: the 921 figure quoted here until batch 72 was stale since
 batch 70 — the batch-71 baseline, measured in the batch-72 run by
 stashing the batch-72 change, was 933 findings, 48 SAFE / 671 REVIEW /
