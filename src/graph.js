@@ -2169,50 +2169,85 @@ function analyze(root, discovery, opts) {
         if (call.arity === def.arity) return true;
         return Boolean(def.varargs && call.arity >= (def.fixedArity || 0));
       };
-      const eligibleMemo = new Map(); // `${caller}|${target}` -> boolean (call-name independent part)
+      const eligibleFullMemo = new Map(); // `${caller}|${target}|${callName}` -> boolean (batch 134)
       const importEligible = (caller, target, callName) => {
-        const cInfo = files.get(caller);
-        const tInfo = files.get(target);
-        const tPkg = tInfo.parsed.packageName;
-        if (cInfo.parsed.packageName === tPkg) return true;
-        const key = `${caller}|${target}`;
-        let base = eligibleMemo.get(key);
-        if (base === undefined) {
-          base = false;
-          const tClasses = classNamesOf.get(target) || new Set();
-          const tFacade = tInfo.parsed.facadeName || null;
-          for (const imp of cInfo.parsed.imports || []) {
-            const src = imp.source || '';
-            if (!src) continue;
-            const star = imp.onDemand || (imp.names || []).some((n) => n.kind === 'namespace');
-            if (star) {
-              if (src === tPkg) { base = true; break; }
-              continue;
-            }
+        const fullKey = `${caller}|${target}|${callName}`;
+        const fullHit = eligibleFullMemo.get(fullKey);
+        if (fullHit !== undefined) return fullHit;
+        const result = importEligibleUncached(caller, target, callName);
+        eligibleFullMemo.set(fullKey, result);
+        return result;
+      };
+      // Per-caller import structures (batch 134): eligibility
+      // used to rescan the caller's whole import list per
+      // (caller, target, name) triple — 73% of junit5's scan
+      // time. The structures below answer the same two
+      // questions by lookup: which packages the caller reaches
+      // (star imports, and per package the first segments and
+      // full rests of imported class names), and which packages
+      // a directly imported top-level name comes from.
+      const callerImportsMemo = new Map(); // caller file -> structures
+      const callerImports = (caller) => {
+        let s = callerImportsMemo.get(caller);
+        if (s) return s;
+        const starPkgs = new Set();
+        const byPkg = new Map(); // pkg -> { firsts:Set, rests:Set }
+        const directNamePkgs = new Map(); // imported name -> Set<pkg>
+        for (const imp of files.get(caller).parsed.imports || []) {
+          const src = imp.source || '';
+          if (!src) continue;
+          const star = imp.onDemand || (imp.names || []).some((n) => n.kind === 'namespace');
+          if (star) {
+            starPkgs.add(src);
+          } else {
             // A Java static import names the member after the class
             // (`import static com.example.Util.help`): the class is
             // everything but the last segment.
             const fqcn = imp.staticImport ? src.split('.').slice(0, -1).join('.') : src;
-            if (!tPkg || !fqcn.startsWith(`${tPkg}.`)) continue;
-            const rest = fqcn.slice(tPkg.length + 1);
-            const first = rest.split('.')[0];
-            if (tClasses.has(first) || (tFacade && rest === tFacade)) { base = true; break; }
+            const segs = fqcn.split('.');
+            for (let i = 1; i < segs.length; i++) {
+              const pkg = segs.slice(0, i).join('.');
+              let entry = byPkg.get(pkg);
+              if (!entry) { entry = { firsts: new Set(), rests: new Set() }; byPkg.set(pkg, entry); }
+              entry.firsts.add(segs[i]);
+              entry.rests.add(segs.slice(i).join('.'));
+            }
           }
-          eligibleMemo.set(key, base);
+          // The direct-name rule reads every non-static import,
+          // star imports included (their last segment is a
+          // package segment, which can still match a called
+          // top-level name in the parent package).
+          if (!imp.staticImport) {
+            const parts = src.split('.');
+            const name = parts[parts.length - 1];
+            if (!directNamePkgs.has(name)) directNamePkgs.set(name, new Set());
+            directNamePkgs.get(name).add(parts.slice(0, -1).join('.'));
+          }
         }
-        if (base) return true;
+        s = { starPkgs, byPkg, directNamePkgs };
+        callerImportsMemo.set(caller, s);
+        return s;
+      };
+      const importEligibleUncached = (caller, target, callName) => {
+        const cInfo = files.get(caller);
+        const tInfo = files.get(target);
+        const tPkg = tInfo.parsed.packageName;
+        if (cInfo.parsed.packageName === tPkg) return true;
+        const s = callerImports(caller);
+        if (s.starPkgs.has(tPkg)) return true;
+        const entry = tPkg ? s.byPkg.get(tPkg) : undefined;
+        if (entry) {
+          const tClasses = classNamesOf.get(target) || new Set();
+          for (const c of tClasses) if (entry.firsts.has(c)) return true;
+          const tFacade = tInfo.parsed.facadeName || null;
+          if (tFacade && entry.rests.has(tFacade)) return true;
+        }
         // A direct import of the called top-level name itself
         // (Kotlin `import com.other.helper`): the import's last
         // segment is the name, its package part the defining
         // file's package.
-        for (const imp of cInfo.parsed.imports || []) {
-          const src = imp.source || '';
-          if (!src || imp.staticImport) continue;
-          const parts = src.split('.');
-          if (parts[parts.length - 1] !== callName) continue;
-          if (parts.slice(0, -1).join('.') === tPkg) return true;
-        }
-        return false;
+        const pkgs = s.directNamePkgs.get(callName);
+        return Boolean(pkgs && pkgs.has(tPkg));
       };
       // Supertype graph by fully-qualified class name, for
       // dispatch-aware credit: a call on a Greeter receiver reaches
@@ -2235,6 +2270,12 @@ function analyze(root, discovery, opts) {
           classFqcnByFileName.set(`${f}|${d.name}`, fqcnOf(f, d));
         }
       }
+      // Every class FQCN defined in the scan: type resolution's
+      // "is this candidate defined anywhere" checks read this set
+      // instead of scanning every JVM file per unique type name
+      // (batch 134 — the per-name file scan was quadratic on
+      // junit5-scale repos).
+      const classFqcnSet = new Set(classFqcnByFileName.values());
       const resolveTypeMemo = new Map();
       const resolveTypeName = (file, simpleName) => {
         const memoKey = `${file}|${simpleName}`;
@@ -2261,17 +2302,12 @@ function analyze(root, discovery, opts) {
             const star = imp.onDemand || (imp.names || []).some((n) => n.imported === '*' || n.kind === 'namespace');
             if (!star || !imp.source) continue;
             const candidate = `${imp.source}.${simpleName}`;
-            for (const f of jvmFiles) {
-              if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) { resolved = candidate; break; }
-            }
-            if (resolved) break;
+            if (classFqcnSet.has(candidate)) { resolved = candidate; break; }
           }
         }
         if (!resolved) {
           const candidate = pkg ? `${pkg}.${simpleName}` : simpleName;
-          for (const f of jvmFiles) {
-            if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) { resolved = candidate; break; }
-          }
+          if (classFqcnSet.has(candidate)) resolved = candidate;
           // A type defined nowhere in the scan (a stdlib type
           // like String, an external library type) resolves to
           // its bare simple name, so both sides of a comparison
@@ -2306,10 +2342,16 @@ function analyze(root, discovery, opts) {
         chainCache.set(fqcn, out);
         return out;
       };
+      const defClassFqcnMemo = new Map(); // def -> fqcn | null (batch 134)
       const defClassFqcn = (cand) => {
-        if (!cand.def.className) return null;
-        return classFqcnByFileName.get(`${cand.file}|${cand.def.className}`)
-          || resolveTypeName(cand.file, cand.def.className);
+        let cf = defClassFqcnMemo.get(cand.def);
+        if (cf === undefined) {
+          cf = !cand.def.className ? null
+            : (classFqcnByFileName.get(`${cand.file}|${cand.def.className}`)
+              || resolveTypeName(cand.file, cand.def.className));
+          defClassFqcnMemo.set(cand.def, cf);
+        }
+        return cf;
       };
       // Precise per-definition credit, beside the name-keyed
       // symbolUsage entry: symbolUsage is keyed by name, so it
@@ -2334,20 +2376,121 @@ function analyze(root, discovery, opts) {
       // reach the target from code the call graph cannot place.
       const jvmScopeDefsByFile = new Map(); // file -> scope defs sorted by start
       const jvmReflectiveFiles = new Set();
+      // Per-file name indexes (batch 134): the credit loops below
+      // used to rescan a file's whole definition list per call,
+      // read and credit site — quadratic in definitions per file
+      // on junit5-scale repos. Each index preserves the scanned
+      // order, so results are identical.
+      const jvmUsesDefsByFile = new Map(); // file -> Map<usedName, def[]>
+      const jvmTopUsesByFile = new Map(); // file -> Set<name>
+      const jvmExpectDefsByFile = new Map(); // file -> Map<name, def[]>
+      const jvmMethodDefsByFile = new Map(); // file -> Map<name, def[]> (non-constructor methods)
+      const jvmVarDefsByFile = new Map(); // file -> Map<name, def[]> (non-local, non-parameter variables)
+      const jvmCompanionsByFile = new Map(); // file -> Companion class defs
+      const pushByName = (map, name, d) => {
+        if (!map.has(name)) map.set(name, []);
+        map.get(name).push(d);
+      };
       for (const f of jvmFiles) {
-        const defs = (files.get(f).parsed.definitions || [])
+        const allDefs = files.get(f).parsed.definitions || [];
+        const defs = allDefs
           .filter((d) => d.range && (d.kind !== 'variable' || d.hasAccessor))
           .sort((a, b) => a.range.startIndex - b.range.startIndex);
         jvmScopeDefsByFile.set(f, defs);
-        if ((files.get(f).parsed.definitions || []).some((d) => d.reflectiveLookup)) jvmReflectiveFiles.add(f);
+        if (allDefs.some((d) => d.reflectiveLookup)) jvmReflectiveFiles.add(f);
+        const usesDefs = new Map();
+        const expectDefs = new Map();
+        const methodDefs = new Map();
+        const varDefs = new Map();
+        const companions = [];
+        for (const d of allDefs) {
+          for (const u of d.uses || []) pushByName(usesDefs, u, d);
+          if (d.expect) pushByName(expectDefs, d.name, d);
+          if (d.kind === 'method' && !d.isConstructor) pushByName(methodDefs, d.name, d);
+          if (d.kind === 'variable' && !d.local && !d.isParameter) pushByName(varDefs, d.name, d);
+          if (d.kind === 'class' && d.name === 'Companion') companions.push(d);
+        }
+        jvmUsesDefsByFile.set(f, usesDefs);
+        jvmTopUsesByFile.set(f, new Set(files.get(f).parsed.topLevelUses || []));
+        jvmExpectDefsByFile.set(f, expectDefs);
+        jvmMethodDefsByFile.set(f, methodDefs);
+        jvmVarDefsByFile.set(f, varDefs);
+        jvmCompanionsByFile.set(f, companions);
+      }
+      // Name -> files / definitions indexes for the loops that
+      // used to scan every JVM file per referenced name (batch
+      // 134): class files for the type-reference channel,
+      // expect/actual variables for the bare-read pairing, and
+      // data-class constructor properties for componentN reads.
+      // All built in jvmFiles order, definitions in file order.
+      const jvmClassFilesByName = new Map(); // class simple name -> [file]
+      const jvmExpectActualVarsByName = new Map(); // name -> [{ file, def }]
+      const jvmDataPropsByClass = new Map(); // className -> Map<file, def[]>
+      for (const f of jvmFiles) {
+        for (const name of classNamesOf.get(f) || []) pushByName(jvmClassFilesByName, name, f);
+        for (const d of files.get(f).parsed.definitions || []) {
+          if (d.kind === 'variable' && !d.local && (d.expect || d.actual)) {
+            pushByName(jvmExpectActualVarsByName, d.name, { file: f, def: d });
+          }
+          if (d.dataClassProperty && d.className) {
+            if (!jvmDataPropsByClass.has(d.className)) jvmDataPropsByClass.set(d.className, new Map());
+            pushByName(jvmDataPropsByClass.get(d.className), f, d);
+          }
+        }
+      }
+      // Scope ranges come from parse-tree nodes, so they nest
+      // cleanly (never partially overlap). When a file's ranges
+      // nest, the innermost enclosing definition is found by
+      // binary search plus a short backward scan: scanning
+      // backward from the last definition starting at or before
+      // the site, the first enclosing definition is innermost,
+      // and the scan can stop at the first definition that ends
+      // at or before the site while starting before the best
+      // found — under nesting, no earlier definition can enclose
+      // the site with a smaller span. A file whose ranges do
+      // not nest (never observed from the parsers) keeps the
+      // original linear min-span scan, so attribution is exact
+      // either way.
+      const jvmScopeNestsByFile = new Map(); // file -> boolean
+      for (const [f, defs] of jvmScopeDefsByFile) {
+        let nests = true;
+        const stack = [];
+        for (const d of defs) {
+          while (stack.length && stack[stack.length - 1].range.endIndex <= d.range.startIndex) stack.pop();
+          if (stack.length && d.range.endIndex > stack[stack.length - 1].range.endIndex) { nests = false; break; }
+          stack.push(d);
+        }
+        jvmScopeNestsByFile.set(f, nests);
       }
       const attributeJvmSite = (g, startIndex) => {
-        let best = null;
-        for (const d of jvmScopeDefsByFile.get(g) || []) {
-          if (d.range.startIndex > startIndex) break;
-          if (startIndex < d.range.endIndex) {
-            if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+        const defs = jvmScopeDefsByFile.get(g) || [];
+        if (!jvmScopeNestsByFile.get(g)) {
+          let best = null;
+          for (const d of defs) {
+            if (d.range.startIndex > startIndex) break;
+            if (startIndex < d.range.endIndex) {
+              if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+            }
           }
+          return best;
+        }
+        let lo = 0;
+        let hi = defs.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (defs[mid].range.startIndex <= startIndex) lo = mid + 1;
+          else hi = mid;
+        }
+        let best = null;
+        for (let i = lo - 1; i >= 0; i--) {
+          const d = defs[i];
+          if (startIndex < d.range.endIndex) {
+            // <= : scanning backward, an equal-span definition
+            // found later sits earlier in the original order and
+            // wins the tie, exactly as the forward scan's
+            // first-wins rule picks it.
+            if (!best || (d.range.endIndex - d.range.startIndex) <= (best.range.endIndex - best.range.startIndex)) best = d;
+          } else if (best && d.range.startIndex < best.range.startIndex) break;
         }
         return best;
       };
@@ -2368,10 +2511,10 @@ function analyze(root, discovery, opts) {
         }
         if (site && site.usesName) {
           let placed = false;
-          for (const d of files.get(g).parsed.definitions || []) {
-            if ((d.uses || []).includes(site.usesName)) { rec.defs.add(d); placed = true; }
+          for (const d of (jvmUsesDefsByFile.get(g) || new Map()).get(site.usesName) || []) {
+            rec.defs.add(d); placed = true;
           }
-          if ((files.get(g).parsed.topLevelUses || []).includes(site.usesName)) { rec.topFiles.add(g); placed = true; }
+          if ((jvmTopUsesByFile.get(g) || new Set()).has(site.usesName)) { rec.topFiles.add(g); placed = true; }
           if (!placed) rec.unattributedFiles.add(g);
           return;
         }
@@ -2421,11 +2564,17 @@ function analyze(root, discovery, opts) {
       // lambda receiver the parser does not track) the filters
       // keep every candidate and the unambiguous-target rule
       // decides, as before.
+      const contextChainMemo = new Map(); // `${file}|${names}` -> Set<fqcn> (batch 134)
       const contextChain = (g, names) => {
-        const chain = new Set();
-        for (const n of names) {
-          if (!n) continue;
-          for (const x of supertypeChain(resolveTypeName(g, n))) chain.add(x);
+        const key = `${g}|${names.filter(Boolean).join('\0')}`;
+        let chain = contextChainMemo.get(key);
+        if (!chain) {
+          chain = new Set();
+          for (const n of names) {
+            if (!n) continue;
+            for (const x of supertypeChain(resolveTypeName(g, n))) chain.add(x);
+          }
+          contextChainMemo.set(key, chain);
         }
         return chain;
       };
@@ -2458,25 +2607,39 @@ function analyze(root, discovery, opts) {
         Iterable: ['Any', 'Object'], Map: ['Any', 'Object'], HashMap: ['Map', 'Object'],
         Comparable: ['Any', 'Object'],
       };
+      const stdlibChainMemo = new Map(); // simple name -> Set (batch 134)
       const stdlibChain = (simple) => {
-        const out = new Set();
-        const queue = [simple];
-        while (queue.length) {
-          const cur = queue.pop();
-          if (!cur || out.has(cur)) continue;
-          out.add(cur);
-          for (const s of STDLIB_SUPERTYPES[cur] || []) queue.push(s);
+        let out = stdlibChainMemo.get(simple);
+        if (!out) {
+          out = new Set();
+          const queue = [simple];
+          while (queue.length) {
+            const cur = queue.pop();
+            if (!cur || out.has(cur)) continue;
+            out.add(cur);
+            for (const s of STDLIB_SUPERTYPES[cur] || []) queue.push(s);
+          }
+          stdlibChainMemo.set(simple, out);
         }
         return out;
       };
       const simpleOf = (fq) => (fq ? fq.split('.').pop() : null);
+      const subtypeMemo = new Map(); // `${sub}|${sup}` -> boolean (batch 134)
       const isSubtypeOrEq = (subFq, supFq) => {
         if (!subFq || !supFq) return false;
-        if (subFq === supFq) return true;
-        if (supertypeChain(subFq).has(supFq)) return true;
-        const supSimple = simpleOf(supFq);
-        if (supSimple === 'Any' || supSimple === 'Object') return true;
-        return stdlibChain(simpleOf(subFq)).has(supSimple);
+        const key = `${subFq}|${supFq}`;
+        let result = subtypeMemo.get(key);
+        if (result === undefined) {
+          if (subFq === supFq) result = true;
+          else if (supertypeChain(subFq).has(supFq)) result = true;
+          else {
+            const supSimple = simpleOf(supFq);
+            result = supSimple === 'Any' || supSimple === 'Object'
+              || stdlibChain(simpleOf(subFq)).has(supSimple);
+          }
+          subtypeMemo.set(key, result);
+        }
+        return result;
       };
       const JAVA_WIDENING = {
         byte: ['short', 'int', 'long', 'float', 'double', 'Byte', 'Number', 'Object'],
@@ -2492,9 +2655,23 @@ function analyze(root, discovery, opts) {
         Float: ['float', 'Number', 'Object'], Double: ['double', 'Number', 'Object'],
         Character: ['char', 'Object'], Boolean: ['boolean', 'Object'],
       };
+      const paramCompatMemo = new Map(); // def -> Map<`${file}|${argShape}`, boolean> (batch 134)
       const paramCompatible = (g, call, cand) => {
         const pts = cand.def.paramTypes;
         if (!pts || !Array.isArray(call.argTypes)) return true;
+        // The verdict depends only on the caller file (type
+        // resolution context), the call's argument shape, and
+        // the candidate's parameter types — memoize per shape so
+        // repeated call shapes skip the pairwise type walk.
+        const shapeKey = `${g}|${JSON.stringify([call.argTypes, call.argNames || null])}`;
+        let byShape = paramCompatMemo.get(cand.def);
+        if (byShape && byShape.has(shapeKey)) return byShape.get(shapeKey);
+        const result = paramCompatibleUncached(g, call, cand, pts);
+        if (!byShape) { byShape = new Map(); paramCompatMemo.set(cand.def, byShape); }
+        byShape.set(shapeKey, result);
+        return result;
+      };
+      const paramCompatibleUncached = (g, call, cand, pts) => {
         const pairs = [];
         const used = new Set();
         call.argTypes.forEach((t, i) => {
@@ -2529,7 +2706,16 @@ function analyze(root, discovery, opts) {
       // declaring class is the dispatch family, not a
       // specificity signal, and dropping the base would break
       // the family credit below.
+      const dominatesMemo = new Map(); // def -> Map<def, boolean> (batch 134)
       const dominates = (a, b) => {
+        let byOther = dominatesMemo.get(a.def);
+        if (byOther && byOther.has(b.def)) return byOther.get(b.def);
+        const result = dominatesUncached(a, b);
+        if (!byOther) { byOther = new Map(); dominatesMemo.set(a.def, byOther); }
+        byOther.set(b.def, result);
+        return result;
+      };
+      const dominatesUncached = (a, b) => {
         const pa = a.def.paramTypes || [];
         const pb = b.def.paramTypes || [];
         if (pa.length !== pb.length) return false;
@@ -2581,8 +2767,16 @@ function analyze(root, discovery, opts) {
         toByte: 'Byte', toShort: 'Short', toInt: 'Int', toLong: 'Long',
         toChar: 'Char', toFloat: 'Float', toDouble: 'Double', toString: 'String',
       };
+      const receiverCallMemo = new Map(); // `${name}|${arity}` -> type | null (batch 134)
       const resolveReceiverCall = (call) => {
         if (!call.receiverCallName) return null;
+        const memoKey = `${call.receiverCallName}|${call.receiverCallArity}`;
+        if (receiverCallMemo.has(memoKey)) return receiverCallMemo.get(memoKey);
+        const result = resolveReceiverCallUncached(call);
+        receiverCallMemo.set(memoKey, result);
+        return result;
+      };
+      const resolveReceiverCallUncached = (call) => {
         const types = new Set();
         for (const cand of jvmMethodsByName.get(call.receiverCallName) || []) {
           if (!cand.def.returnType) continue;
@@ -2593,6 +2787,85 @@ function analyze(root, discovery, opts) {
         if (types.size === 1) return [...types][0];
         if (types.size === 0) return STDLIB_CONVERSIONS[call.receiverCallName] || null;
         return null;
+      };
+      // Candidate resolution by call shape (batch 134): the base
+      // candidate list for a use depends only on the caller
+      // file, the called name and the arity (arity compatibility
+      // reads nothing else of the call), so it is memoized per
+      // (file, name, arity) and each channel applies its own
+      // receiver/context filters on a copy. On junit5 the same
+      // shapes recur thousands of times; rebuilding the list
+      // per call made resolution quadratic in same-name
+      // definitions.
+      const methodCandidatesMemo = new Map();
+      const eligibleMethodCandidates = (g, name, arity) => {
+        const key = `${g}|${name}|${arity}`;
+        let list = methodCandidatesMemo.get(key);
+        if (!list) {
+          list = [];
+          for (const cand of jvmMethodsByName.get(name) || []) {
+            if (cand.file === g) continue;
+            if (!arityCompatible({ arity }, cand.def)) continue;
+            if (!importEligible(g, cand.file, name)) continue;
+            list.push(cand);
+          }
+          methodCandidatesMemo.set(key, list);
+        }
+        return list.slice();
+      };
+      const varCandidatesMemo = new Map();
+      const eligibleVarCandidates = (g, name) => {
+        const key = `${g}|${name}`;
+        let list = varCandidatesMemo.get(key);
+        if (!list) {
+          list = [];
+          for (const cand of jvmVarsByName.get(name) || []) {
+            if (cand.file === g) continue;
+            if (!importEligible(g, cand.file, name)) continue;
+            list.push(cand);
+          }
+          varCandidatesMemo.set(key, list);
+        }
+        return list.slice();
+      };
+      const kotlinVarCandidatesMemo = new Map();
+      const eligibleKotlinVarCandidates = (g, name) => {
+        const key = `${g}|${name}`;
+        let list = kotlinVarCandidatesMemo.get(key);
+        if (!list) {
+          list = eligibleVarCandidates(g, name)
+            .filter((cand) => files.get(cand.file).language === 'kotlin');
+          kotlinVarCandidatesMemo.set(key, list);
+        }
+        return list.slice();
+      };
+      const getterCandidatesMemo = new Map();
+      const eligibleGetterCandidates = (g, getterName) => {
+        const key = `${g}|${getterName}`;
+        let list = getterCandidatesMemo.get(key);
+        if (!list) {
+          list = eligibleMethodCandidates(g, getterName, 0)
+            .filter((cand) => files.get(cand.file).language === 'java');
+          getterCandidatesMemo.set(key, list);
+        }
+        return list.slice();
+      };
+      const ctorCandidatesMemo = new Map();
+      const eligibleCtorCandidates = (g, className, arity) => {
+        const key = `${g}|${className}|${arity}`;
+        let list = ctorCandidatesMemo.get(key);
+        if (!list) {
+          list = [];
+          for (const cand of jvmCtorsByClass.get(className) || []) {
+            if (cand.file === g) continue;
+            if (cand.def.visibility === 'private') continue;
+            if (!arityCompatible({ arity }, cand.def)) continue;
+            if (!importEligible(g, cand.file, className)) continue;
+            list.push(cand);
+          }
+          ctorCandidatesMemo.set(key, list);
+        }
+        return list.slice();
       };
       for (const g of jvmFiles) {
         const gInfo = files.get(g);
@@ -2610,13 +2883,7 @@ function analyze(root, discovery, opts) {
         }
         for (const call of gInfo.parsed.calls || []) {
           if (!call.name || call.name === 'constructor') continue;
-          let candidates = [];
-          for (const cand of jvmMethodsByName.get(call.name) || []) {
-            if (cand.file === g) continue;
-            if (!arityCompatible(call, cand.def)) continue;
-            if (!importEligible(g, cand.file, call.name)) continue;
-            candidates.push(cand);
-          }
+          let candidates = eligibleMethodCandidates(g, call.name, call.arity);
           if (!candidates.length) continue;
           const receiverClass = call.receiverClass || resolveReceiverCall(call);
           let useTiers = false;
@@ -2700,9 +2967,8 @@ function analyze(root, discovery, opts) {
           // another). Cross-file members stay: an override in
           // another file still joins the dispatch family.
           const localShadow = (() => {
-            const defs = gInfo.parsed.definitions || [];
+            const defs = (jvmMethodDefsByFile.get(g) || new Map()).get(call.name) || [];
             const bindsLocally = (d, chain) => {
-              if (d.kind !== 'method' || d.isConstructor || d.name !== call.name) return false;
               if (!arityCompatible(call, d)) return false;
               if (!paramCompatible(g, call, { file: g, def: d })) return false;
               if (d.className && !d.receiverType) {
@@ -2738,7 +3004,8 @@ function analyze(root, discovery, opts) {
           // so it counts toward the pair even though same-file
           // candidates are excluded above.
           const pair = candidates.filter((c) => c.def.expect || c.def.actual);
-          const expectInCaller = (gInfo.parsed.definitions || []).some((d) => d.expect && d.name === call.name && arityCompatible(call, d));
+          const expectInCaller = ((jvmExpectDefsByFile.get(g) || new Map()).get(call.name) || [])
+            .some((d) => arityCompatible(call, d));
           if ((expectInCaller || pair.some((c) => c.def.expect)) && pair.some((c) => c.def.actual)) {
             for (const c of pair) credit(c, g, { startIndex: call.startIndex });
             candidates = candidates.filter((c) => !pair.includes(c));
@@ -2801,18 +3068,10 @@ function analyze(root, discovery, opts) {
         // reads: common code reading the expect val reaches every
         // actual val through the compiler's pairing.
         for (const name of gInfo.parsed.bareReferences || []) {
-          const varCandidates = [];
-          for (const f of jvmFiles) {
-            if (f === g) continue;
-            if (!importEligible(g, f, name)) continue;
-            for (const d of files.get(f).parsed.definitions || []) {
-              if (d.kind === 'variable' && !d.local && d.name === name && (d.expect || d.actual)) {
-                varCandidates.push({ file: f, def: d });
-              }
-            }
-          }
+          const varCandidates = (jvmExpectActualVarsByName.get(name) || [])
+            .filter((c) => c.file !== g && importEligible(g, c.file, name));
           if (!varCandidates.length) continue;
-          const expectInCaller = (gInfo.parsed.definitions || []).some((d) => d.expect && d.name === name);
+          const expectInCaller = ((jvmExpectDefsByFile.get(g) || new Map()).get(name) || []).length > 0;
           if ((expectInCaller || varCandidates.some((c) => c.def.expect)) && varCandidates.some((c) => c.def.actual)) {
             for (const c of varCandidates) credit(c, g, { usesName: name });
           }
@@ -2824,11 +3083,9 @@ function analyze(root, discovery, opts) {
           const m = call.name && call.name.match(/^component(\d+)$/);
           if (!m || !call.receiverClass) continue;
           const idx = parseInt(m[1], 10) - 1;
-          for (const f of jvmFiles) {
+          for (const [f, props] of jvmDataPropsByClass.get(call.receiverClass) || []) {
             if (f === g) continue;
             if (!importEligible(g, f, call.receiverClass)) continue;
-            const props = (files.get(f).parsed.definitions || [])
-              .filter((d) => d.dataClassProperty && d.className === call.receiverClass);
             if (props[idx]) credit({ file: f, def: props[idx] }, g, { startIndex: call.startIndex });
           }
         }
@@ -2847,20 +3104,14 @@ function analyze(root, discovery, opts) {
         // earns no cross-file credit.
         const localVarBinds = (name, enclosingClass, receiverContexts) => {
           const encChain = contextChain(g, [enclosingClass, ...(receiverContexts || [])]);
-          return (gInfo.parsed.definitions || []).some((d) => {
-            if (d.kind !== 'variable' || d.local || d.isParameter || d.name !== name) return false;
+          return ((jvmVarDefsByFile.get(g) || new Map()).get(name) || []).some((d) => {
             if (!d.className) return true;
             const cf = classFqcnByFileName.get(`${g}|${d.className}`);
             return Boolean(cf && encChain.has(cf));
           });
         };
         const memberCandidates = (name, read) => {
-          let candidates = [];
-          for (const cand of jvmVarsByName.get(name) || []) {
-            if (cand.file === g) continue;
-            if (!importEligible(g, cand.file, name)) continue;
-            candidates.push(cand);
-          }
+          let candidates = eligibleVarCandidates(g, name);
           if (read.superAccess) {
             candidates = candidates.filter((c) => superMatches(c, read.enclosingClass, g));
           } else if (read.bare) {
@@ -2908,10 +3159,7 @@ function analyze(root, discovery, opts) {
           // function-typed property with no method rival is
           // read by invoking it.
           if (read.invoked) {
-            const methodRivals = (jvmMethodsByName.get(read.name) || []).filter((cand) => {
-              if (cand.file === g) return false;
-              if (!arityCompatible({ arity: read.arity }, cand.def)) return false;
-              if (!importEligible(g, cand.file, read.name)) return false;
+            const methodRivals = eligibleMethodCandidates(g, read.name, read.arity).filter((cand) => {
               if (read.superAccess) return superMatches(cand, read.enclosingClass, g);
               if (read.receiverClass) return receiverMatches(cand, read.receiverClass, g)
                 || Boolean(cand.def.receiverType && (cand.def.receiverType === read.receiverClass
@@ -2968,11 +3216,7 @@ function analyze(root, discovery, opts) {
           const cap = read.name.charAt(0).toUpperCase() + read.name.slice(1);
           const getters = [];
           for (const getterName of [`get${cap}`, `is${cap}`]) {
-            for (const cand of jvmMethodsByName.get(getterName) || []) {
-              if (cand.file === g) continue;
-              if (files.get(cand.file).language !== 'java') continue;
-              if (!arityCompatible({ arity: 0 }, cand.def)) continue;
-              if (!importEligible(g, cand.file, getterName)) continue;
+            for (const cand of eligibleGetterCandidates(g, getterName)) {
               if (read.superAccess && !superMatches(cand, read.enclosingClass, g)) continue;
               if (read.receiverClass && !receiverMatches(cand, read.receiverClass, g)) continue;
               getters.push(cand);
@@ -3004,10 +3248,7 @@ function analyze(root, discovery, opts) {
             propNames.push(decapitalize(m[1]), `is${m[1]}`);
           }
           if (!propNames.length) continue;
-          const methodCandidates = (jvmMethodsByName.get(call.name) || []).filter((cand) => {
-            if (cand.file === g) return false;
-            if (!arityCompatible(call, cand.def)) return false;
-            if (!importEligible(g, cand.file, call.name)) return false;
+          const methodCandidates = eligibleMethodCandidates(g, call.name, call.arity).filter((cand) => {
             if (call.superAccess) return superMatches(cand, call.enclosingClass, g);
             if (call.receiverClass) return receiverMatches(cand, call.receiverClass, g);
             return true;
@@ -3015,12 +3256,7 @@ function analyze(root, discovery, opts) {
           if (methodCandidates.length) continue;
           const candidates = [];
           for (const propName of propNames) {
-            for (const cand of jvmVarsByName.get(propName) || []) {
-              if (cand.file === g) continue;
-              if (files.get(cand.file).language !== 'kotlin') continue;
-              if (!importEligible(g, cand.file, propName)) continue;
-              candidates.push(cand);
-            }
+            for (const cand of eligibleKotlinVarCandidates(g, propName)) candidates.push(cand);
           }
           const filtered = call.superAccess
             ? candidates.filter((c) => superMatches(c, call.enclosingClass, g))
@@ -3062,13 +3298,7 @@ function analyze(root, discovery, opts) {
           if (!targetNames.length) continue;
           let candidates = [];
           for (const t of targetNames) {
-            for (const cand of jvmCtorsByClass.get(t) || []) {
-              if (cand.file === g) continue;
-              if (cand.def.visibility === 'private') continue;
-              if (!arityCompatible(call, cand.def)) continue;
-              if (!importEligible(g, cand.file, t)) continue;
-              candidates.push(cand);
-            }
+            for (const cand of eligibleCtorCandidates(g, t, call.arity)) candidates.push(cand);
           }
           const exact = candidates.filter((c) => exactArity(call, c.def));
           if (exact.length) candidates = exact;
@@ -3080,11 +3310,8 @@ function analyze(root, discovery, opts) {
           // when no constructor matches, a same-named function
           // candidate is the real target (batch 133).
           else if (candidates.length === 0 && call.forClass) {
-            const fnCandidates = (jvmMethodsByName.get(call.forClass) || []).filter((cand) => {
-              if (cand.file === g || cand.def.isConstructor) return false;
-              if (!arityCompatible(call, cand.def)) return false;
-              return importEligible(g, cand.file, call.forClass);
-            });
+            const fnCandidates = eligibleMethodCandidates(g, call.forClass, call.arity)
+              .filter((cand) => !cand.def.isConstructor);
             const refined = refineCandidates(g, call, fnCandidates, false);
             if (refined.length === 1) credit(refined[0], g, { startIndex: call.startIndex });
           }
@@ -3110,13 +3337,8 @@ function analyze(root, discovery, opts) {
         // constructors stay REVIEW, as in same-file grading.
         for (const name of gInfo.parsed.bareReferences || []) {
           if (!/^[A-Z]/.test(name)) continue;
-          const candidates = [];
-          for (const f of jvmFiles) {
-            if (f === g) continue;
-            if (!(classNamesOf.get(f) || new Set()).has(name)) continue;
-            if (!importEligible(g, f, name)) continue;
-            candidates.push(f);
-          }
+          const candidates = (jvmClassFilesByName.get(name) || [])
+            .filter((f) => f !== g && importEligible(g, f, name));
           if (candidates.length !== 1) continue;
           const classDef = (files.get(candidates[0]).parsed.definitions || [])
             .find((d) => d.kind === 'class' && d.name === name);
@@ -3133,8 +3355,8 @@ function analyze(root, discovery, opts) {
       for (const [def, callers] of [...jvmCredited]) {
         const f = jvmDefFile.get(def);
         if (!f || files.get(f).language !== 'kotlin') continue;
-        for (const d of files.get(f).parsed.definitions || []) {
-          if (d.kind !== 'class' || d.name !== 'Companion' || d.className !== def.className) continue;
+        for (const d of jvmCompanionsByFile.get(f) || []) {
+          if (d.className !== def.className) continue;
           if (def.startLine >= d.startLine && def.endLine <= d.endLine) {
             for (const g of callers) credit({ file: f, def: d }, g);
             // The companion inherits the member's caller-def

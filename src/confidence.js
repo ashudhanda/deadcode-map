@@ -1694,9 +1694,20 @@ function gradeFindings(ctx) {
   // proven-SAFE internal callers already exclude their helpers
   // from those roots, so internal chains lift through the
   // existing arity path.
-  const computeJvmCascade = () => {
-    const result = new Map();
-    if (!jvmCreditedBy || jvmCreditedBy.size === 0) return result;
+  // JVM cascade static structure (batch 134): everything the
+  // cascade needs that does not depend on deadFiles — the
+  // reachability edges, supertype chains, module/library
+  // classification, framework/test/benchmark/service roots and
+  // the public-surface conduits — is built once per scan. The
+  // fixpoint recomputes the cascade per iteration because
+  // deadFiles grows; rebuilding the static structure each time
+  // (supertype chains rescanned per candidate, module walks
+  // per file) dominated junit5-scale scans. Per iteration only
+  // the deadFiles-dependent parts run: top-level targets whose
+  // file is not dead, string-mention roots, the reachability
+  // walk and the result assembly.
+  let jvmCascadeStatic = null;
+  const buildJvmCascadeStatic = () => {
     const infoOf = (f) => files.get(f);
     const isJvm = (f) => {
       const info = infoOf(f);
@@ -1707,13 +1718,21 @@ function gradeFindings(ctx) {
       if (!info.parsed) continue;
       for (const d of info.parsed.definitions || []) defFile.set(d, f);
     }
+    const keepFileMemo = new Map();
     const keepFile = (f) => {
-      const info = infoOf(f);
-      if (!info || !info.parsed) return false;
-      const rel = info.rel;
-      return TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)
-        || (isManualScriptPath(rel) && !info.parsed.isScript)
-        || frameworkKeepFile(rel, packsForFile(f)).length > 0;
+      let keep = keepFileMemo.get(f);
+      if (keep === undefined) {
+        const info = infoOf(f);
+        if (!info || !info.parsed) keep = false;
+        else {
+          const rel = info.rel;
+          keep = TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)
+            || (isManualScriptPath(rel) && !info.parsed.isScript)
+            || frameworkKeepFile(rel, packsForFile(f)).length > 0;
+        }
+        keepFileMemo.set(f, keep);
+      }
+      return keep;
     };
     // JVM test source sets are live roots for the cascade even
     // where the grading keep rules do not KEEP them: Maven
@@ -1743,13 +1762,20 @@ function gradeFindings(ctx) {
         buildDirs.add(path.dirname(f));
       }
     }
+    const moduleDirMemo = new Map();
     const moduleDirOf = (f) => {
       let dir = path.dirname(f);
+      const walked = [];
+      let found;
       for (;;) {
-        if (buildDirs.has(dir)) return dir;
-        if (dir === root || path.dirname(dir) === dir) return root;
+        if (moduleDirMemo.has(dir)) { found = moduleDirMemo.get(dir); break; }
+        walked.push(dir);
+        if (buildDirs.has(dir)) { found = dir; break; }
+        if (dir === root || path.dirname(dir) === dir) { found = root; break; }
         dir = path.dirname(dir);
       }
+      for (const d of walked) moduleDirMemo.set(d, found);
+      return found;
     };
     const entryModules = new Set();
     for (const [f, info] of files) {
@@ -1762,9 +1788,19 @@ function gradeFindings(ctx) {
       const m = moduleDirOf(f);
       return buildDirs.has(m) && !entryModules.has(m);
     };
+    const classDefsByFile = new Map(); // file -> Map<className, def> (first wins)
+    for (const [f, info] of files) {
+      if (!info.parsed) continue;
+      const byName = new Map();
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind === 'class' && !byName.has(d.name)) byName.set(d.name, d);
+      }
+      classDefsByFile.set(f, byName);
+    }
     const classDefOf = (f, d) => {
       if (!d.className) return null;
-      return (infoOf(f).parsed.definitions || []).find((c) => c.kind === 'class' && c.name === d.className) || null;
+      const byName = classDefsByFile.get(f);
+      return (byName && byName.get(d.className)) || null;
     };
     const isPublicSurface = (f, d) => {
       if (d.local || d.isParameter) return false;
@@ -1785,50 +1821,78 @@ function gradeFindings(ctx) {
       if (!reachEdges.has(caller)) reachEdges.set(caller, new Set());
       reachEdges.get(caller).add(target);
     };
-    const topTargets = new Set();
+    // Top-level credit per target, kept unfiltered: whether the
+    // crediting file is dead changes per fixpoint iteration.
+    const creditedTopFiles = new Map(); // targetDef -> [file]
     for (const [target, rec] of jvmCreditedBy) {
       for (const caller of rec.defs) addEdge(caller, target);
-      for (const g of rec.topFiles) if (!deadFiles.has(g)) topTargets.add(target);
+      if (rec.topFiles.size) creditedTopFiles.set(target, [...rec.topFiles]);
     }
     // Same-file edges from the parsers' per-definition scopes:
     // name uses, refined by (name, arity) keys for methods.
     // Over-approximation by name is the fail-open direction.
-    const arityFitsKey = (key, def) => {
+    // Arity keys are parsed once per definition (batch 134):
+    // the fit check then reads the parsed parts instead of
+    // re-running the key regexes per (use, target) pair.
+    const parseArityKey = (key) => {
       const m = key.match(/^(.+)\/(\d+|\*)(?:[@#].*)?$/);
-      if (!m) return false;
-      if (def.isConstructor) {
-        if (m[1] !== 'constructor') return false;
+      if (!m) return null;
+      const parsed = { name: m[1], arity: m[2] === '*' ? '*' : parseInt(m[2], 10), ctorClass: null };
+      if (m[1] === 'constructor') {
         const cm = key.match(/^constructor\/(\d+|\*)@(.+)$/);
-        if (!cm || cm[2] !== def.className) return false;
-        return cm[1] === '*' || parseInt(cm[1], 10) === def.arity
-          || (def.minArity !== undefined && parseInt(cm[1], 10) >= def.minArity && (def.varargs || parseInt(cm[1], 10) <= def.arity));
+        if (cm) parsed.ctorClass = cm[2];
       }
-      if (m[1] !== def.name) return false;
-      if (m[2] === '*') return true;
-      const a = parseInt(m[2], 10);
+      return parsed;
+    };
+    const arityFitsParsed = (parsed, def) => {
+      if (!parsed) return false;
+      if (def.isConstructor) {
+        if (parsed.name !== 'constructor') return false;
+        if (parsed.ctorClass === null || parsed.ctorClass !== def.className) return false;
+        return parsed.arity === '*' || parsed.arity === def.arity
+          || (def.minArity !== undefined && parsed.arity >= def.minArity && (def.varargs || parsed.arity <= def.arity));
+      }
+      if (parsed.name !== def.name) return false;
+      if (parsed.arity === '*') return true;
+      const a = parsed.arity;
       if (def.minArity !== undefined) return a >= def.minArity && (def.varargs || a <= def.arity);
       return a === def.arity || (def.varargs && a >= (def.fixedArity || 0));
     };
+    const staticTopTargets = new Set();
     for (const [f, info] of files) {
       if (!isJvm(f)) continue;
       const defs = info.parsed.definitions || [];
       const byName = new Map();
+      const ctorsByClass = new Map();
       for (const d of defs) {
         if (!byName.has(d.name)) byName.set(d.name, []);
         byName.get(d.name).push(d);
+        if (d.isConstructor) {
+          if (!ctorsByClass.has(d.className)) ctorsByClass.set(d.className, []);
+          ctorsByClass.get(d.className).push(d);
+        }
       }
       for (const d of defs) {
         const arityKeys = [...(d.usesArity || []), ...(d.usesArityScoped || [])];
+        const keysByName = new Map();
+        for (const k of arityKeys) {
+          const parsed = parseArityKey(k);
+          if (!parsed) continue;
+          if (!keysByName.has(parsed.name)) keysByName.set(parsed.name, []);
+          keysByName.get(parsed.name).push(parsed);
+        }
         for (const u of d.uses || []) {
           for (const t of byName.get(u) || []) {
             if (t === d) continue;
-            if (t.kind === 'method' && arityKeys.length > 0 && !arityKeys.some((k) => arityFitsKey(k, t))) continue;
+            if (t.kind === 'method' && arityKeys.length > 0
+              && !(keysByName.get(t.isConstructor ? 'constructor' : t.name) || []).some((p) => arityFitsParsed(p, t))) continue;
             addEdge(d, t);
           }
         }
-        for (const k of arityKeys) {
-          if (!k.startsWith('constructor/')) continue;
-          for (const t of defs) if (t.isConstructor && arityFitsKey(k, t)) addEdge(d, t);
+        for (const p of keysByName.get('constructor') || []) {
+          for (const t of ctorsByClass.get(p.ctorClass) || []) {
+            if (arityFitsParsed(p, t)) addEdge(d, t);
+          }
         }
         // A running member implies its class loaded: class-load
         // contexts (field initializers, static blocks) of a
@@ -1840,26 +1904,35 @@ function gradeFindings(ctx) {
         }
       }
       for (const u of info.parsed.topLevelUses || []) {
-        for (const t of byName.get(u) || []) topTargets.add(t);
+        for (const t of byName.get(u) || []) staticTopTargets.add(t);
       }
     }
     // Dispatch edges: a reachable base/interface method reaches
     // its overrides. Supertype chains resolve by simple name in
     // the same package first, then any package (over-approx).
     const classDefsByName = new Map(); // name -> [{ file, def }]
+    const nestedClassDefsByOuter = new Map(); // outer className -> [{ file, def }]
     for (const [f, info] of files) {
       if (!isJvm(f)) continue;
       for (const d of info.parsed.definitions || []) {
         if (d.kind !== 'class') continue;
         if (!classDefsByName.has(d.name)) classDefsByName.set(d.name, []);
         classDefsByName.get(d.name).push({ file: f, def: d });
+        if (d.className) {
+          if (!nestedClassDefsByOuter.has(d.className)) nestedClassDefsByOuter.set(d.className, []);
+          nestedClassDefsByOuter.get(d.className).push({ file: f, def: d });
+        }
       }
     }
+    const supertypeNamesMemo = new Map(); // `${package}|${className}` -> Set<name>
     const supertypeNamesOf = (f, className) => {
-      const out = new Set();
+      const pkg = infoOf(f).parsed.packageName || '';
+      const memoKey = `${pkg}|${className}`;
+      let out = supertypeNamesMemo.get(memoKey);
+      if (out) return out;
+      out = new Set();
       const seen = new Set();
       const queue = [className];
-      const pkg = infoOf(f).parsed.packageName || '';
       while (queue.length) {
         const cur = queue.pop();
         if (!cur || seen.has(cur)) continue;
@@ -1877,14 +1950,12 @@ function gradeFindings(ctx) {
         // className is ClassJsonAdapter, its dispatch base is
         // JsonAdapter.Factory.create). Their supertypes join
         // cur's chain (batch 133).
-        for (const [, list] of classDefsByName) {
-          for (const c of list) {
-            if (c.def.className !== cur) continue;
-            if ((infoOf(c.file).parsed.packageName || '') !== pkg) continue;
-            for (const s of c.def.supertypes || []) queue.push(s);
-          }
+        for (const c of nestedClassDefsByOuter.get(cur) || []) {
+          if ((infoOf(c.file).parsed.packageName || '') !== pkg) continue;
+          for (const s of c.def.supertypes || []) queue.push(s);
         }
       }
+      supertypeNamesMemo.set(memoKey, out);
       return out;
     };
     const methodsByName = new Map();
@@ -1986,11 +2057,16 @@ function gradeFindings(ctx) {
         }
       } catch { /* unreadable services file: fail open */ }
     }
+    const serviceSimpleNames = new Set();
+    for (const s of serviceClasses) {
+      const idx = Math.max(s.lastIndexOf('.'), s.lastIndexOf('$'));
+      serviceSimpleNames.add(idx >= 0 ? s.slice(idx + 1) : s);
+    }
     const isServiceClass = (f, d) => {
       if (!serviceClasses.size || !d.className) return false;
       const pkg = infoOf(f).parsed.packageName || '';
       return serviceClasses.has(pkg ? `${pkg}.${d.className}` : d.className)
-        || [...serviceClasses].some((s) => s.endsWith(`.${d.className}`) || s.endsWith(`$${d.className}`));
+        || serviceSimpleNames.has(d.className);
     };
     // JUnit extension classes named in @ExtendWith(...) are
     // instantiated and invoked by the test engine by class
@@ -2005,8 +2081,10 @@ function gradeFindings(ctx) {
         for (const u of d.uses || []) if (u !== 'ExtendWith') extensionClasses.add(u);
       }
     }
-    // Roots and conduits.
-    const seeds = new Set(topTargets);
+    // Roots and conduits that do not depend on deadFiles. The
+    // string-mention root (a name mentioned by a non-dead file)
+    // is added per iteration in computeJvmCascade.
+    const staticSeeds = new Set();
     for (const [f, info] of files) {
       if (!isJvm(f)) continue;
       const keep = keepFile(f) || jvmTestSource(info.rel);
@@ -2024,26 +2102,57 @@ function gradeFindings(ctx) {
         if (d.kind === 'class' && (d.annotations || []).includes('Command')) benchClasses.add(d.name);
       }
       for (const d of info.parsed.definitions || []) {
-        if (keep && !d.local) seeds.add(d);
-        if (d.isEntryMain || d.isFrameworkEntry || d.androidComponent) seeds.add(d);
-        if (d.kind === 'method' && ((d.annotations || []).includes('Benchmark') || benchClasses.has(d.className))) seeds.add(d);
-        if (!d.local && isServiceClass(f, d)) seeds.add(d);
-        if (!d.local && d.className && extensionClasses.has(d.className)) seeds.add(d);
-        if (d.kind === 'method' && benchClasses.has(d.className)) seeds.add(d);
-        if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) seeds.add(d);
-        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments).length > 0) seeds.add(d);
-        if (d.expectActual) seeds.add(d);
-        if (d.kind === 'method' && (d.implicitMethodSource || d.observesParameter)) seeds.add(d);
+        if (keep && !d.local) staticSeeds.add(d);
+        if (d.isEntryMain || d.isFrameworkEntry || d.androidComponent) staticSeeds.add(d);
+        if (d.kind === 'method' && ((d.annotations || []).includes('Benchmark') || benchClasses.has(d.className))) staticSeeds.add(d);
+        if (!d.local && isServiceClass(f, d)) staticSeeds.add(d);
+        if (!d.local && d.className && extensionClasses.has(d.className)) staticSeeds.add(d);
+        if (d.kind === 'method' && benchClasses.has(d.className)) staticSeeds.add(d);
+        if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) staticSeeds.add(d);
+        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments).length > 0) staticSeeds.add(d);
+        if (d.expectActual) staticSeeds.add(d);
+        if (d.kind === 'method' && (d.implicitMethodSource || d.observesParameter)) staticSeeds.add(d);
         // Java serialization callbacks are invoked by the
         // serialization runtime via reflection (writeReplace
         // constructs the Ser proxy in kotlinx-datetime): roots
         // regardless of annotations (batch 133).
-        if (d.kind === 'method' && /^(readObject|writeObject|readObjectNoData|readResolve|writeReplace|readExternal|writeExternal)$/.test(d.name)) seeds.add(d);
-        if (d.kind === 'method' && d.visibility === 'private' && (d.annotations || []).length > 0) seeds.add(d);
-        if (d.isConstructor && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) seeds.add(d);
-        if (d.kind === 'class' && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) seeds.add(d);
-        if (library && isPublicSurface(f, d)) seeds.add(d);
-        if (!d.local && [...filesMentioning(d.name)].some((g) => !deadFiles.has(g))) seeds.add(d);
+        if (d.kind === 'method' && /^(readObject|writeObject|readObjectNoData|readResolve|writeReplace|readExternal|writeExternal)$/.test(d.name)) staticSeeds.add(d);
+        if (d.kind === 'method' && d.visibility === 'private' && (d.annotations || []).length > 0) staticSeeds.add(d);
+        if (d.isConstructor && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) staticSeeds.add(d);
+        if (d.kind === 'class' && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) staticSeeds.add(d);
+        if (library && isPublicSurface(f, d)) staticSeeds.add(d);
+      }
+    }
+    return { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, staticSeeds };
+  };
+  const computeJvmCascade = () => {
+    const result = new Map();
+    if (!jvmCreditedBy || jvmCreditedBy.size === 0) return result;
+    if (!jvmCascadeStatic) jvmCascadeStatic = buildJvmCascadeStatic();
+    const { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, staticSeeds } = jvmCascadeStatic;
+    const seeds = new Set(staticSeeds);
+    for (const t of staticTopTargets) seeds.add(t);
+    for (const [target, gs] of creditedTopFiles) {
+      if (gs.some((g) => !deadFiles.has(g))) seeds.add(target);
+    }
+    // A definition whose name is string-mentioned by a file
+    // that is not proven dead is a root (the mention may be a
+    // reflective or framework reference). Memoized per name
+    // for this iteration: deadFiles is fixed during the call.
+    const mentionedLiveMemo = new Map();
+    for (const [f, info] of files) {
+      if (!isJvm(f)) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.local) continue;
+        let live = mentionedLiveMemo.get(d.name);
+        if (live === undefined) {
+          live = false;
+          for (const g of filesMentioning(d.name)) {
+            if (!deadFiles.has(g)) { live = true; break; }
+          }
+          mentionedLiveMemo.set(d.name, live);
+        }
+        if (live) seeds.add(d);
       }
     }
     const reachableDefs = new Set();

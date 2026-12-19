@@ -51,8 +51,26 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3447 findings,
-67 SAFE / 2847 REVIEW / 533 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3456 findings,
+67 SAFE / 2855 REVIEW / 534 KEEP, 0 in `src/`); that is expected.
+(Batch 134: JVM resolution memoization — candidate resolution is
+memoized per (caller file, name, arity), import eligibility reads
+per-caller import structures instead of rescanning import lists
+(it was 73% of junit5's scan time), type resolution checks a
+class-FQCN set instead of scanning every JVM file per name, the
+bare-reference/componentN loops read name indexes, caller-def
+attribution binary-searches nesting scope ranges, and the JVM
+cascade's static structure (edges, supertype chains, roots) is
+built once per scan instead of per fixpoint iteration. Findings
+are byte-identical before/after on the whole bench corpus
+(gson/okio/moshi/kotlinx-datetime/junit5/vue2/flask-sqlalchemy,
+full JSON minus generatedAt); junit5 scans 561s -> 52s and the
+main thread is now parse-bound (71% idle waiting on parse
+workers). The jvm-interop fixture gains f-call-shapes (identical
+call shapes from three packages; bite-checked against a
+caller-less memo key). Limits recorded: memo tables grow with
+distinct call shapes (bounded by the scan's own definitions);
+the web analyzer is untouched.)
 (Batch 133: JVM caller-def cascade — batch 132's caller-def
 anchoring extended to Java/Kotlin (measured first on
 hidden_files/jvm-cascade-measure-2026-12-19/: 11 cascade symbols

@@ -47,6 +47,13 @@ const PACKAGES = {
   // module is proven complete and the dead internals grade SAFE.
   'd-internal': { total: 4, grades: { SAFE: 4 } },
   'e-ambiguity': { total: 10, grades: { REVIEW: 10 } }, // batch 133: 9 before — importedField cascades behind the dead StaticReader.read
+  // Batch 134: identical call shapes (help/0 on a Util receiver)
+  // from three caller files in three packages. Candidate
+  // resolution is memoized per (caller file, name, arity); a
+  // key missing the caller file would hand p2's call p1's
+  // candidate list and leave p2.Util.help uncredited (verified
+  // by breaking the key: 6 findings, p2 help REVIEW).
+  'f-call-shapes': { total: 5, grades: { REVIEW: 5 } },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {
@@ -57,6 +64,18 @@ for (const [pkg, spec] of Object.entries(PACKAGES)) {
     assert.deepEqual(gradeCounts(f), spec.grades, `${pkg} grades`);
   });
 }
+
+test('f-call-shapes: identical call shapes resolve per caller file', () => {
+  const f = findingsFor('f-call-shapes');
+  // help/0 on a Util receiver is called from p1.Main (same
+  // package), p2.Main (same package) and p3.Caller (imports
+  // p1.Util): each call credits its own package's Util.help,
+  // and the help(int) overload credits by arity.
+  assert.equal(bySymbol(f, 'p1/Util.java', 'help'), undefined, 'p1 help must not be flagged');
+  assert.equal(bySymbol(f, 'p2/Util.java', 'help'), undefined, 'p2 help must not be flagged');
+  assert.equal(bySymbol(f, 'p1/Util.java', 'deadHelp').grade, 'REVIEW', 'p1 deadHelp stays REVIEW');
+  assert.equal(bySymbol(f, 'p2/Util.java', 'deadHelp').grade, 'REVIEW', 'p2 deadHelp stays REVIEW');
+});
 
 test('a-kotlin-reads: Kotlin reads credit Kotlin and Java members across files', () => {
   const f = findingsFor('a-kotlin-reads');
