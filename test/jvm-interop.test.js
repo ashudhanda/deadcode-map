@@ -46,7 +46,7 @@ const PACKAGES = {
   // Batch 128: d-internal carries a Kotlin Gradle build, so its
   // module is proven complete and the dead internals grade SAFE.
   'd-internal': { total: 4, grades: { SAFE: 4 } },
-  'e-ambiguity': { total: 9, grades: { REVIEW: 9 } },
+  'e-ambiguity': { total: 10, grades: { REVIEW: 10 } }, // batch 133: 9 before — importedField cascades behind the dead StaticReader.read
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {
@@ -160,7 +160,13 @@ test('e-ambiguity: receiver typing, super reads, and static imports decide', () 
   assert.equal(override.grade, 'REVIEW');
   assert.match(override.reason, /override property/);
   assert.equal(bySymbol(f, 'Holders.kt', 'baseDead').grade, 'REVIEW');
-  // A statically imported field read bare credits its field.
-  assert.equal(bySymbol(f, 'Statics.java', 'importedField'), undefined);
+  // A statically imported field read bare credits its field,
+  // attributed to the reading definition (batch 133): the only
+  // reader, StaticReader.read, has no live caller, so the field
+  // surfaces as a REVIEW cascade naming it.
+  const importedField = bySymbol(f, 'Statics.java', 'importedField');
+  assert.equal(importedField.grade, 'REVIEW');
+  assert.deepEqual(importedField.evidence.cascade.via,
+    ['src/main/java/com/example/StaticReader.java:read']);
   assert.equal(bySymbol(f, 'Statics.java', 'unimportedField').grade, 'REVIEW');
 });

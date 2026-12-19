@@ -1206,7 +1206,7 @@ function parseKotlinTree(filePath, src, root, result) {
     }
     if (initNode && initNode.type === 'call_expression') {
       const callee = namedChildren(initNode)[0];
-      if (callee && callee.type === 'simple_identifier' && /^[A-Z]/.test(identName(callee, src))) {
+      if (callee && callee.type === 'simple_identifier' && /^[^A-Za-z]*[A-Z]/.test(identName(callee, src))) {
         return identName(callee, src);
       }
     }
@@ -1509,12 +1509,12 @@ function parseKotlinTree(filePath, src, root, result) {
       const b = resolveBinding(name, node.startIndex);
       if (b && b.typeName) return b.typeName;
       if (propertyTypes.get(name)) return propertyTypes.get(name);
-      if (/^[A-Z]/.test(name)) return name;
+      if (/^[^A-Za-z]*[A-Z]/.test(name)) return name;
       return null;
     }
     if (node.type === 'call_expression') {
       const callee = namedChildren(node)[0];
-      if (callee && callee.type === 'simple_identifier' && /^[A-Z]/.test(identName(callee, src))) {
+      if (callee && callee.type === 'simple_identifier' && /^[^A-Za-z]*[A-Z]/.test(identName(callee, src))) {
         return identName(callee, src);
       }
       return null;
@@ -1725,10 +1725,12 @@ function parseKotlinTree(filePath, src, root, result) {
           b.def._readCount += 1;
         }
         recordCall(name, name, node, arity, { bare: true, argTypes, argNames }, scoped);
-      } else if (!functionNamesInFile.has(name) && /^[A-Z]/.test(name)) {
+      } else if (!functionNamesInFile.has(name) && /^[^A-Za-z]*[A-Z]/.test(name)) {
         // Constructor call: Kotlin has no distinct node; a
         // capitalized callee with no same-named function in the
-        // file constructs the type.
+        // file constructs the type. The capital test skips
+        // leading punctuation: backticked type names may start
+        // with it (moshi's `-JsonUtf8Reader`, batch 133).
         result.calls.push({ name: 'constructor', full: 'constructor', line: node.startPosition.row + 1, startIndex: node.startIndex, arity, argTypes, argNames, forClass: name, enclosingClass: currentClass().name });
         addArityOcc(`constructor/${arity}@${name}`, node.startIndex);
         addBareRef(name, callee);

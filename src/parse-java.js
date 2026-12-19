@@ -698,11 +698,19 @@ function parseJava(filePath, src) {
   // declaration: the superclass type plus every implemented /
   // extended interface type (last segment of each scoped name).
   // Feeds the dispatch-aware cross-file credit in graph.js.
+  // The grammar wraps the type nodes: the `superclass` field is a
+  // `superclass` node and the `interfaces` field a
+  // `super_interfaces` node, each holding the types one level
+  // down, and an interface's `extends_interfaces` child carries
+  // no field label at all (batch 133: without the wrapper
+  // recursion every Java class recorded `supertypes: []`, so the
+  // dispatch-family credit never fired for Java).
   function supertypesOf(node, srcText) {
     const out = [];
     const collect = (typeNode) => {
       if (!typeNode) return;
-      if (typeNode.type === 'type_list') {
+      if (typeNode.type === 'type_list' || typeNode.type === 'superclass'
+        || typeNode.type === 'super_interfaces' || typeNode.type === 'extends_interfaces') {
         for (let i = 0; i < typeNode.namedChildCount; i++) collect(typeNode.namedChild(i));
         return;
       }
@@ -716,6 +724,10 @@ function parseJava(filePath, src) {
     };
     collect(childByField(node, 'superclass'));
     collect(childByField(node, 'interfaces'));
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (child.type === 'extends_interfaces') collect(child);
+    }
     return out;
   }
 

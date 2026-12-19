@@ -42,7 +42,7 @@ function gradeCounts(findings) {
 }
 
 const PACKAGES = {
-  'a-gradle-single': { total: 38, grades: { SAFE: 13, REVIEW: 22, KEEP: 3 } },
+  'a-gradle-single': { total: 39, grades: { SAFE: 13, REVIEW: 23, KEEP: 3 } }, // batch 133: 38/22 before — refTarget cascades behind the dead useRef
   'b-gradle-multi': { total: 2, grades: { SAFE: 2 } },
   'c-no-build': { total: 3, grades: { SAFE: 1, REVIEW: 2 } },
   'd-maven': { total: 4, grades: { SAFE: 1, REVIEW: 1, KEEP: 2 } },
@@ -52,7 +52,7 @@ const PACKAGES = {
   'h-no-kotlin-signal': { total: 1, grades: { REVIEW: 1 } },
   'i-parse-error': { total: 1, grades: { REVIEW: 1 } },
   'j-expect-actual': { total: 6, grades: { REVIEW: 6 } },
-  'k-extension-context': { total: 7, grades: { SAFE: 6, REVIEW: 1 } },
+  'k-extension-context': { total: 9, grades: { SAFE: 7, REVIEW: 2 } }, // batch 133: 7/6/1 before — Crate.n + Crate cascade behind the dead Crate.bump
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {
@@ -77,11 +77,17 @@ test('a-gradle-single: dead internals grade SAFE in the proven module', () => {
   assert.match(ctor.reason, /internal constructor in a proven-complete module/);
 });
 
-test('a-gradle-single: live internals earn no finding (main, test friend, callable ref)', () => {
+test('a-gradle-single: live internals earn no finding (main, test friend)', () => {
   const f = findingsFor('a-gradle-single');
-  for (const symbol of ['liveInternal', 'liveProp', 'testOnlyInternal', 'refTarget', 'compute']) {
+  for (const symbol of ['liveInternal', 'liveProp', 'testOnlyInternal', 'compute']) {
     assert.equal(bySymbol(f, 'Main.kt', symbol), undefined, `${symbol} must not be flagged`);
   }
+  // Batch 133: the callable reference in useRef credits refTarget
+  // (attributed to useRef), but useRef itself has no live caller,
+  // so refTarget surfaces as a REVIEW cascade naming useRef.
+  const refTarget = bySymbol(f, 'Main.kt', 'refTarget');
+  assert.equal(refTarget.grade, 'REVIEW');
+  assert.deepEqual(refTarget.evidence.cascade.via, ['src/main/kotlin/com/example/Refs.kt:useRef']);
 });
 
 test('a-gradle-single: dispatch, annotation, string and effect guards stay REVIEW/KEEP', () => {
@@ -165,11 +171,15 @@ test('k-extension-context: receiver contexts, overload types and precedence reso
   // through the extension receiver: count and reset are live.
   assert.equal(bySymbol(f, 'Box.kt', 'count'), undefined);
   assert.equal(bySymbol(f, 'Box.kt', 'reset'), undefined);
-  // Crate.n is written only by the dead Crate.bump, but
-  // cross-file credit is file-level (batch 127): the writing
-  // file is live, so n earns no finding. Def-level cascade
-  // across files is a recorded limit (backlog).
-  assert.equal(bySymbol(f, 'Box.kt', 'n'), undefined);
+  // Crate.n is written only by the dead Crate.bump. Batch 127
+  // credited it at file level (the writing file is live); the
+  // batch-133 caller-def cascade attributes the write to
+  // Crate.bump, which is proven SAFE, so n grades SAFE and the
+  // Crate class itself surfaces REVIEW.
+  assert.equal(bySymbol(f, 'Box.kt', 'n').grade, 'SAFE');
+  assert.deepEqual(bySymbol(f, 'Box.kt', 'n').evidence.cascade.via,
+    ['src/main/kotlin/com/example/internal/Ext.kt:bump']);
+  assert.equal(bySymbol(f, 'Box.kt', 'Crate').grade, 'REVIEW');
   // Overloads resolve by argument type: tag(3) credits the Int
   // overload, the String overload is dead.
   const tags = f.filter((x) => x.symbol === 'tag');

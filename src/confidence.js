@@ -354,7 +354,7 @@ function gradeFindings(ctx) {
     }
     return s;
   };
-  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters, jvmCredited } = graph;
+  const { files, importers, importsByFile, reachable, filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExportedFiles, reExporters, jvmCredited, jvmCreditedBy } = graph;
 
   // Java SAFE is OFF by default (batch 9): measured precision on real
   // Java repos is 0.3% (google/gson 0/64, junit-team/junit5 1/589),
@@ -990,8 +990,8 @@ function gradeFindings(ctx) {
   // cannot be attributed to a definition (a member read with no
   // positioned call, a dynamic caller file, a markup-only use)
   // stays live: fail-open, never a new SAFE. JS/TS + Python
-  // only; JVM caller-def anchoring is the next batch (jvmCredited
-  // is still caller-file keyed).
+  // only; JVM caller-def anchoring is computeJvmCascade below
+  // (batch 133).
   const defCascadeEligible = (info, def) => {
     if (!info || !info.parsed || info.parseError) return false;
     const lang = info.parsed.language;
@@ -1662,6 +1662,448 @@ function gradeFindings(ctx) {
     return result;
   };
 
+  // ---- JVM caller-def cascade (batch 133) ----
+  // The JVM step of the def-level cascade: jvmCredited credited a
+  // definition when any live FILE called it, so a helper called
+  // only by dead definitions inside live files stayed invisible
+  // (measured 2026-12-19: 11 method/field/ctor symbols across the
+  // probe packages, 0 false SAFE — the gap is recall). graph.js
+  // now attributes every JVM credit to the caller definition that
+  // makes the use (jvmCreditedBy: caller defs, top-level edges,
+  // unattributed file credit). This pass computes JVM definition
+  // reachability from live roots — entry mains and framework
+  // entries, test/config/manual files, coverage-executed
+  // definitions, framework-kept definitions, string-mentioned
+  // conduits, and the public API of library modules (the JVM
+  // analogue of the JS/Py library-export conduit: a public member
+  // of a public class in a module with a build file and no entry
+  // main is callable from downstream code, so its callees stay
+  // live) — over the attributed cross-file edges, same-file
+  // uses/usesArity edges, member-to-class edges (a running member
+  // implies its class loaded, so class-load contexts of a
+  // reachable class run), dispatch edges (a reachable base method
+  // reaches its overrides), and expect/actual pair edges. A
+  // target with attributed credit but no reachable caller loses
+  // its file-level "used" suppression and grades under the
+  // existing JVM ceilings: public/package/protected REVIEW, a
+  // proven-module internal SAFE only once every caller is proven
+  // SAFE. Unattributed credit (a reflective caller file, a type
+  // reference no definition's uses place) stays live: fail-open,
+  // never a new SAFE. Same-file private helpers of cascade-REVIEW
+  // methods stay live under the FJ-7 non-private-root assumption;
+  // proven-SAFE internal callers already exclude their helpers
+  // from those roots, so internal chains lift through the
+  // existing arity path.
+  const computeJvmCascade = () => {
+    const result = new Map();
+    if (!jvmCreditedBy || jvmCreditedBy.size === 0) return result;
+    const infoOf = (f) => files.get(f);
+    const isJvm = (f) => {
+      const info = infoOf(f);
+      return info && info.parsed && (info.parsed.language === 'java' || info.parsed.language === 'kotlin');
+    };
+    const defFile = new Map();
+    for (const [f, info] of files) {
+      if (!info.parsed) continue;
+      for (const d of info.parsed.definitions || []) defFile.set(d, f);
+    }
+    const keepFile = (f) => {
+      const info = infoOf(f);
+      if (!info || !info.parsed) return false;
+      const rel = info.rel;
+      return TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)
+        || (isManualScriptPath(rel) && !info.parsed.isScript)
+        || frameworkKeepFile(rel, packsForFile(f)).length > 0;
+    };
+    // JVM test source sets are live roots for the cascade even
+    // where the grading keep rules do not KEEP them: Maven
+    // failsafe runs src/it (*IT classes), Gradle runs
+    // testFixtures and JMH source sets, Kotlin multiplatform
+    // runs src/*Test. Their code executes under the test runner,
+    // so a helper only they call is live (batch 133: WorkerIT in
+    // src/it kept Worker.work live; without this the cascade
+    // flagged it through a dead-looking IT method).
+    const jvmTestSource = (rel) => /(^|\/)src\/(it|integration[-_]?[Tt]est|testFixtures|jmh|androidTest)\//.test(rel)
+      || /(^|\/)src\/[A-Za-z]*[Tt]est[A-Za-z]*\//.test(rel)
+      || /(IT|Test|Tests|TestCase)\.(java|kt)$/.test(rel);
+    // JVM module kind: the nearest ancestor directory holding a
+    // pom.xml or a Gradle build file. A module with a build file
+    // and no entry main / framework entry / Android component in
+    // its main sources is a library module: its public API is
+    // downstream-callable. Test files never make a module an app.
+    const buildDirs = new Set();
+    for (const f of discovery.allFiles || []) {
+      const base = path.basename(f);
+      // Gradle build files are not always named build.gradle:
+      // settings can rename them per project (junit5's
+      // junit-jupiter-api.gradle.kts via buildFileName), so any
+      // *.gradle / *.gradle.kts except the settings file marks
+      // a module directory (batch 133).
+      if (base === 'pom.xml' || (/\.gradle(\.kts)?$/.test(base) && !/^settings\.gradle/.test(base))) {
+        buildDirs.add(path.dirname(f));
+      }
+    }
+    const moduleDirOf = (f) => {
+      let dir = path.dirname(f);
+      for (;;) {
+        if (buildDirs.has(dir)) return dir;
+        if (dir === root || path.dirname(dir) === dir) return root;
+        dir = path.dirname(dir);
+      }
+    };
+    const entryModules = new Set();
+    for (const [f, info] of files) {
+      if (!isJvm(f) || keepFile(f) || jvmTestSource(info.rel)) continue;
+      if ((info.parsed.definitions || []).some((d) => d.isEntryMain || d.isFrameworkEntry || d.androidComponent)) {
+        entryModules.add(moduleDirOf(f));
+      }
+    }
+    const isLibraryModule = (f) => {
+      const m = moduleDirOf(f);
+      return buildDirs.has(m) && !entryModules.has(m);
+    };
+    const classDefOf = (f, d) => {
+      if (!d.className) return null;
+      return (infoOf(f).parsed.definitions || []).find((c) => c.kind === 'class' && c.name === d.className) || null;
+    };
+    const isPublicSurface = (f, d) => {
+      if (d.local || d.isParameter) return false;
+      // @PublishedApi internal declarations are part of the
+      // public ABI (binary-compatibility shims like
+      // kotlinx-datetime's parseOrNullJvm): conduits like
+      // public API (batch 133).
+      if ((d.annotations || []).includes('PublishedApi')) return true;
+      if (d.kind === 'class') return d.visibility === 'public';
+      if (d.visibility !== 'public' && d.visibility !== 'protected') return false;
+      if (!d.className) return true; // Kotlin top-level: the file facade is public
+      const cls = classDefOf(f, d);
+      return Boolean(cls && cls.visibility === 'public');
+    };
+    const reachEdges = new Map(); // callerDef -> Set<targetDef>
+    const addEdge = (caller, target) => {
+      if (!caller || !target || caller === target) return;
+      if (!reachEdges.has(caller)) reachEdges.set(caller, new Set());
+      reachEdges.get(caller).add(target);
+    };
+    const topTargets = new Set();
+    for (const [target, rec] of jvmCreditedBy) {
+      for (const caller of rec.defs) addEdge(caller, target);
+      for (const g of rec.topFiles) if (!deadFiles.has(g)) topTargets.add(target);
+    }
+    // Same-file edges from the parsers' per-definition scopes:
+    // name uses, refined by (name, arity) keys for methods.
+    // Over-approximation by name is the fail-open direction.
+    const arityFitsKey = (key, def) => {
+      const m = key.match(/^(.+)\/(\d+|\*)(?:[@#].*)?$/);
+      if (!m) return false;
+      if (def.isConstructor) {
+        if (m[1] !== 'constructor') return false;
+        const cm = key.match(/^constructor\/(\d+|\*)@(.+)$/);
+        if (!cm || cm[2] !== def.className) return false;
+        return cm[1] === '*' || parseInt(cm[1], 10) === def.arity
+          || (def.minArity !== undefined && parseInt(cm[1], 10) >= def.minArity && (def.varargs || parseInt(cm[1], 10) <= def.arity));
+      }
+      if (m[1] !== def.name) return false;
+      if (m[2] === '*') return true;
+      const a = parseInt(m[2], 10);
+      if (def.minArity !== undefined) return a >= def.minArity && (def.varargs || a <= def.arity);
+      return a === def.arity || (def.varargs && a >= (def.fixedArity || 0));
+    };
+    for (const [f, info] of files) {
+      if (!isJvm(f)) continue;
+      const defs = info.parsed.definitions || [];
+      const byName = new Map();
+      for (const d of defs) {
+        if (!byName.has(d.name)) byName.set(d.name, []);
+        byName.get(d.name).push(d);
+      }
+      for (const d of defs) {
+        const arityKeys = [...(d.usesArity || []), ...(d.usesArityScoped || [])];
+        for (const u of d.uses || []) {
+          for (const t of byName.get(u) || []) {
+            if (t === d) continue;
+            if (t.kind === 'method' && arityKeys.length > 0 && !arityKeys.some((k) => arityFitsKey(k, t))) continue;
+            addEdge(d, t);
+          }
+        }
+        for (const k of arityKeys) {
+          if (!k.startsWith('constructor/')) continue;
+          for (const t of defs) if (t.isConstructor && arityFitsKey(k, t)) addEdge(d, t);
+        }
+        // A running member implies its class loaded: class-load
+        // contexts (field initializers, static blocks) of a
+        // reachable class run through the class definition's
+        // attributed edges.
+        if (d.className) {
+          const cls = classDefOf(f, d);
+          if (cls) addEdge(d, cls);
+        }
+      }
+      for (const u of info.parsed.topLevelUses || []) {
+        for (const t of byName.get(u) || []) topTargets.add(t);
+      }
+    }
+    // Dispatch edges: a reachable base/interface method reaches
+    // its overrides. Supertype chains resolve by simple name in
+    // the same package first, then any package (over-approx).
+    const classDefsByName = new Map(); // name -> [{ file, def }]
+    for (const [f, info] of files) {
+      if (!isJvm(f)) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'class') continue;
+        if (!classDefsByName.has(d.name)) classDefsByName.set(d.name, []);
+        classDefsByName.get(d.name).push({ file: f, def: d });
+      }
+    }
+    const supertypeNamesOf = (f, className) => {
+      const out = new Set();
+      const seen = new Set();
+      const queue = [className];
+      const pkg = infoOf(f).parsed.packageName || '';
+      while (queue.length) {
+        const cur = queue.pop();
+        if (!cur || seen.has(cur)) continue;
+        seen.add(cur);
+        out.add(cur);
+        const cands = classDefsByName.get(cur) || [];
+        const samePkg = cands.filter((c) => (infoOf(c.file).parsed.packageName || '') === pkg);
+        for (const c of (samePkg.length ? samePkg : cands)) {
+          for (const s of c.def.supertypes || []) queue.push(s);
+        }
+        // Companion/nested class defs declared inside cur carry
+        // supertypes for members the parser attributes to cur
+        // itself (moshi's `companion object Factory :
+        // JsonAdapter.Factory` inside ClassJsonAdapter: create's
+        // className is ClassJsonAdapter, its dispatch base is
+        // JsonAdapter.Factory.create). Their supertypes join
+        // cur's chain (batch 133).
+        for (const [, list] of classDefsByName) {
+          for (const c of list) {
+            if (c.def.className !== cur) continue;
+            if ((infoOf(c.file).parsed.packageName || '') !== pkg) continue;
+            for (const s of c.def.supertypes || []) queue.push(s);
+          }
+        }
+      }
+      return out;
+    };
+    const methodsByName = new Map();
+    for (const [f, info] of files) {
+      if (!isJvm(f)) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' || d.isConstructor || !d.className) continue;
+        if (!methodsByName.has(d.name)) methodsByName.set(d.name, []);
+        methodsByName.get(d.name).push({ file: f, def: d });
+      }
+    }
+    const arityCompat = (a, b) => {
+      if (a.arity === undefined || b.arity === undefined) return true;
+      const fits = (x, y) => x === y || (b.minArity !== undefined && x >= b.minArity && (b.varargs || x <= b.arity));
+      return fits(a.arity, b.arity) || fits(b.arity, a.arity);
+    };
+    for (const [, cands] of methodsByName) {
+      for (const cand of cands) {
+        const chain = supertypeNamesOf(cand.file, cand.def.className);
+        for (const base of cands) {
+          if (base === cand) continue;
+          if (!arityCompat(base.def, cand.def)) continue;
+          if (base.def.className !== cand.def.className && chain.has(base.def.className)) {
+            addEdge(base.def, cand.def);
+          } else if (base.def.className === cand.def.className && base.file === cand.file
+            && base.def.abstract && cand.def.anonymousClass) {
+            // Enum-constant bodies override the enum's abstract
+            // methods under the enum's own class name (gson
+            // LongSerializationPolicy.typeAdapter): the constant
+            // body is an anonymous subclass, so a credited
+            // abstract reaches it.
+            addEdge(base.def, cand.def);
+          }
+        }
+        // Expect/actual pairs: the compiler matches them across
+        // source sets, so a reachable expect reaches its actuals.
+        if (cand.def.actual) {
+          for (const exp of cands) {
+            if (exp.def.expect && arityCompat(exp.def, cand.def)) addEdge(exp.def, cand.def);
+          }
+        }
+      }
+    }
+    // Property dispatch edges: a credited base property reaches
+    // its overrides the same way (kotlinx-datetime's
+    // builderRepresentation getters call Padding.toKotlinCode;
+    // without the edge the getters look unreachable and the
+    // helper cascades, batch 133).
+    const varsByName = new Map();
+    for (const [f, info] of files) {
+      if (!isJvm(f)) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'variable' || d.local || d.isParameter || !d.className) continue;
+        if (!varsByName.has(d.name)) varsByName.set(d.name, []);
+        varsByName.get(d.name).push({ file: f, def: d });
+      }
+    }
+    for (const [, cands] of varsByName) {
+      for (const cand of cands) {
+        const chain = supertypeNamesOf(cand.file, cand.def.className);
+        for (const base of cands) {
+          if (base === cand || base.def.className === cand.def.className) continue;
+          if (chain.has(base.def.className)) addEdge(base.def, cand.def);
+        }
+      }
+    }
+    // Overrides of external bases (stdlib or dependency
+    // interfaces with no class definition in the scan —
+    // KSerializer.deserialize, Any.toString) are dispatched by
+    // code outside the scan: a reachable class reaches them.
+    // Java has no override flag, so its Object/Comparable
+    // contract names stand in (batch 133).
+    for (const [, cands] of methodsByName) {
+      for (const cand of cands) {
+        const d = cand.def;
+        const isContract = d.override
+          || /^(toString|equals|hashCode|compareTo|compare|run|call)$/.test(d.name);
+        if (!isContract) continue;
+        const chain = supertypeNamesOf(cand.file, d.className);
+        const hasInScanBase = cands.some((b) => b !== cand && b.def.className !== d.className && chain.has(b.def.className));
+        if (hasInScanBase) continue;
+        const cls = (classDefsByName.get(d.className) || []).find((c) => c.file === cand.file)
+          || (classDefsByName.get(d.className) || [])[0];
+        if (cls) addEdge(cls.def, d);
+      }
+    }
+    // ServiceLoader providers (META-INF/services/*) are
+    // instantiated by the platform by name — JupiterTestEngine
+    // and friends are roots even though no code constructs
+    // them (batch 133). Picocli @Command classes are likewise
+    // instantiated and invoked by the CLI framework.
+    const serviceClasses = new Set();
+    for (const f of discovery.allFiles || []) {
+      if (!/\/META-INF\/services\/[^/]+$/.test(f)) continue;
+      try {
+        for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) {
+          const name = line.replace(/#.*$/, '').trim();
+          if (name) serviceClasses.add(name);
+        }
+      } catch { /* unreadable services file: fail open */ }
+    }
+    const isServiceClass = (f, d) => {
+      if (!serviceClasses.size || !d.className) return false;
+      const pkg = infoOf(f).parsed.packageName || '';
+      return serviceClasses.has(pkg ? `${pkg}.${d.className}` : d.className)
+        || [...serviceClasses].some((s) => s.endsWith(`.${d.className}`) || s.endsWith(`$${d.className}`));
+    };
+    // JUnit extension classes named in @ExtendWith(...) are
+    // instantiated and invoked by the test engine by class
+    // literal (ParameterizedTestExtension behind
+    // @ParameterizedTest): roots like ServiceLoader providers
+    // (batch 133).
+    const extensionClasses = new Set();
+    for (const [, info] of files) {
+      if (!info.parsed) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (!(d.annotations || []).includes('ExtendWith')) continue;
+        for (const u of d.uses || []) if (u !== 'ExtendWith') extensionClasses.add(u);
+      }
+    }
+    // Roots and conduits.
+    const seeds = new Set(topTargets);
+    for (const [f, info] of files) {
+      if (!isJvm(f)) continue;
+      const keep = keepFile(f) || jvmTestSource(info.rel);
+      const library = isLibraryModule(f);
+      // Benchmark harnesses invoke methods reflectively: JMH
+      // @Benchmark methods, and Caliper-style classes (a
+      // *Benchmark class whose own main hands the class to a
+      // runner). Their methods are roots, or every helper only
+      // a benchmark calls cascades (gson metrics, batch 133).
+      const benchClasses = new Set();
+      for (const d of info.parsed.definitions || []) {
+        if (d.isEntryMain && /(Benchmark|Benchmarks)$/.test(d.className || '')) benchClasses.add(d.className);
+        // Picocli instantiates @Command classes and invokes
+        // their call/run methods reflectively.
+        if (d.kind === 'class' && (d.annotations || []).includes('Command')) benchClasses.add(d.name);
+      }
+      for (const d of info.parsed.definitions || []) {
+        if (keep && !d.local) seeds.add(d);
+        if (d.isEntryMain || d.isFrameworkEntry || d.androidComponent) seeds.add(d);
+        if (d.kind === 'method' && ((d.annotations || []).includes('Benchmark') || benchClasses.has(d.className))) seeds.add(d);
+        if (!d.local && isServiceClass(f, d)) seeds.add(d);
+        if (!d.local && d.className && extensionClasses.has(d.className)) seeds.add(d);
+        if (d.kind === 'method' && benchClasses.has(d.className)) seeds.add(d);
+        if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) seeds.add(d);
+        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments).length > 0) seeds.add(d);
+        if (d.expectActual) seeds.add(d);
+        if (d.kind === 'method' && (d.implicitMethodSource || d.observesParameter)) seeds.add(d);
+        // Java serialization callbacks are invoked by the
+        // serialization runtime via reflection (writeReplace
+        // constructs the Ser proxy in kotlinx-datetime): roots
+        // regardless of annotations (batch 133).
+        if (d.kind === 'method' && /^(readObject|writeObject|readObjectNoData|readResolve|writeReplace|readExternal|writeExternal)$/.test(d.name)) seeds.add(d);
+        if (d.kind === 'method' && d.visibility === 'private' && (d.annotations || []).length > 0) seeds.add(d);
+        if (d.isConstructor && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) seeds.add(d);
+        if (d.kind === 'class' && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) seeds.add(d);
+        if (library && isPublicSurface(f, d)) seeds.add(d);
+        if (!d.local && [...filesMentioning(d.name)].some((g) => !deadFiles.has(g))) seeds.add(d);
+      }
+    }
+    const reachableDefs = new Set();
+    const queue = [...seeds];
+    while (queue.length) {
+      const cur = queue.pop();
+      if (reachableDefs.has(cur)) continue;
+      reachableDefs.add(cur);
+      for (const nxt of reachEdges.get(cur) || []) if (!reachableDefs.has(nxt)) queue.push(nxt);
+    }
+    const depthMemo = new Map();
+    const depthOf = (d, seen) => {
+      if (depthMemo.has(d)) return depthMemo.get(d);
+      if (seen.has(d)) return 1;
+      seen.add(d);
+      let depth = 1;
+      const rec = jvmCreditedBy.get(d);
+      if (rec) {
+        for (const c of rec.defs) {
+          if (deadFiles.has(defFile.get(c))) continue;
+          depth = Math.max(depth, depthOf(c, seen) + 1);
+        }
+      }
+      seen.delete(d);
+      depthMemo.set(d, depth);
+      return depth;
+    };
+    for (const [target, rec] of jvmCreditedBy) {
+      const tf = defFile.get(target);
+      if (!tf || !isJvm(tf)) continue;
+      const liveCallerFiles = new Set();
+      const deadCallerDefs = [];
+      let hadCredit = false;
+      for (const c of rec.defs) {
+        const cf = defFile.get(c);
+        if (!cf || cf === tf || deadFiles.has(cf)) continue;
+        hadCredit = true;
+        if (reachableDefs.has(c)) liveCallerFiles.add(cf);
+        else deadCallerDefs.push(c);
+      }
+      for (const g of rec.topFiles) {
+        if (g === tf || deadFiles.has(g)) continue;
+        hadCredit = true;
+        liveCallerFiles.add(g);
+      }
+      const unattributed = [...rec.unattributedFiles].some((g) => g !== tf && !deadFiles.has(g));
+      if (unattributed) hadCredit = true;
+      result.set(target, {
+        unattributed,
+        liveCallerFiles,
+        hasLiveCaller: liveCallerFiles.size > 0 || unattributed,
+        deadCallerDefs,
+        deadCallerLabels: deadCallerDefs.map((c) => `${infoOf(defFile.get(c)).rel}:${c.name}`),
+        hadCredit,
+        depth: depthOf(target, new Set()),
+      });
+    }
+    return result;
+  };
+
   // The fixpoint peels one dead-file layer per iteration, so a chain
   // of N dead files needs N iterations to surface: the cap must cover
   // the longest possible chain. Every iteration that adds a dead file
@@ -1709,6 +2151,10 @@ function gradeFindings(ctx) {
     // Def-level cross-file cascade (batch 132): recomputed per
     // iteration because deadFiles (a root/liveness input) grows.
     const defCascade = computeDefCascade();
+    // JVM caller-def cascade (batch 133): same per-iteration
+    // recompute; provenDeadDefs lifts its REVIEW cap as callers
+    // prove SAFE across iterations.
+    const jvmCascade = computeJvmCascade();
     for (const [file, info] of files) {
     const rel = info.rel;
     if (info.parseError) continue; // never flag what we could not parse
@@ -2139,6 +2585,17 @@ function gradeFindings(ctx) {
         }
         for (const d of nameSeeded) liveRootDefs.delete(d);
         for (const d of parsed.definitions) {
+          // Caller-def seeding (batch 133): when the definition's
+          // cross-file credit is fully attributed, it is a live
+          // root only when a reachable caller definition (or a
+          // live top-level edge) uses it — a dead definition in a
+          // live file no longer seeds its cross-file callees.
+          // Unattributed credit keeps the file-level seeding.
+          const cascadeInfo = jvmCascade.get(d);
+          if (cascadeInfo && !cascadeInfo.unattributed) {
+            if (cascadeInfo.hasLiveCaller) liveRootDefs.add(d);
+            continue;
+          }
           const callers = jvmCredited.get(d);
           if (callers && [...callers].some((f) => f !== file && !deadFiles.has(f))) liveRootDefs.add(d);
         }
@@ -2712,9 +3169,18 @@ function gradeFindings(ctx) {
       // JVM definitions the precise map decides; the name-keyed
       // entry still feeds live-root seeding above.
       const isJvmDef = parsed.language === 'java' || parsed.language === 'kotlin';
+      // JVM caller-def credit (batch 133): when the credit is
+      // fully attributed, only reachable caller definitions count
+      // — a dead definition in a live file no longer suppresses
+      // the finding. Unattributed credit keeps the file-level
+      // list (fail-open).
+      const jvmCascadeInfo = isJvmDef ? jvmCascade.get(def) : undefined;
+      const useJvmDefCredit = !isEscapableLocal && jvmCascadeInfo && !jvmCascadeInfo.unattributed;
       const crossFileCallers = isEscapableLocal ? []
         : (isJvmDef && jvmCredited
-          ? [...(jvmCredited.get(def) || [])].filter((f) => f !== file && !deadFiles.has(f))
+          ? (useJvmDefCredit
+            ? [...jvmCascadeInfo.liveCallerFiles]
+            : [...(jvmCredited.get(def) || [])].filter((f) => f !== file && !deadFiles.has(f)))
           : (useDefCredit ? [...cascadeInfo.liveCallerFiles] : calledElsewhere));
       if (crossFileImporters.length === 0 && crossFileCallers.length === 0 && sameFileUseEffective) {
         continue;
@@ -3067,6 +3533,26 @@ function gradeFindings(ctx) {
           add(withCascade({ ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.kind === 'function' ? 'unused local function — never called' : 'unused local variable — never read or written') }));
           continue;
         }
+        // JVM caller-def cascade (batch 133): this definition
+        // held cross-file credit, but every attributed caller is
+        // itself unreachable from live roots — the cascade
+        // removes the "used" suppression and the grade still
+        // comes from the JVM ceilings below (public/package/
+        // protected REVIEW; a proven-module internal SAFE only
+        // once every caller is proven SAFE, else the REVIEW cap).
+        // A string mention keeps the ordinary string reason: the
+        // cascade never outranks it.
+        const jvmCascadeFires = Boolean(jvmCascadeInfo && jvmCascadeInfo.hadCredit
+          && !jvmCascadeInfo.hasLiveCaller && !jvmCascadeInfo.unattributed
+          && stringElsewhere.length === 0);
+        const jvmCascadeWho = jvmCascadeFires
+          ? `only used by definitions no live code reaches (${jvmCascadeInfo.deadCallerLabels.slice(0, 3).join(', ')}${jvmCascadeInfo.deadCallerLabels.length > 3 ? ', ...' : ''})`
+          : '';
+        const jvmCascadeCapReview = jvmCascadeFires
+          && jvmCascadeInfo.deadCallerDefs.some((c) => !provenDeadDefs.has(c));
+        const jvmCascadeEvidence = jvmCascadeFires
+          ? { ...common.evidence, cascade: { via: jvmCascadeInfo.deadCallerLabels, depth: jvmCascadeInfo.depth } }
+          : common.evidence;
         if (def.kind === 'class') {
           // A class holding the entry main is launched by the JVM
           // by name — proven live, never a finding.
@@ -3078,7 +3564,9 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'KEEP', reason: 'AndroidManifest component — instantiated by the Android framework by name' });
             continue;
           }
-          add({ ...common, grade: 'REVIEW', reason: `${langLabel} class — whole dead classes are out of scope for this tool` });
+          add(jvmCascadeFires
+            ? { ...common, grade: 'REVIEW', reason: `${jvmCascadeWho} — no live caller reaches it; whole dead classes are out of scope for this tool`, evidence: jvmCascadeEvidence }
+            : { ...common, grade: 'REVIEW', reason: `${langLabel} class — whole dead classes are out of scope for this tool` });
           continue;
         }
         if (def.kind !== 'method' && def.kind !== 'variable') {
@@ -3098,6 +3586,14 @@ function gradeFindings(ctx) {
         // (Native methods keep their own KEEP rule below.)
         if (def.abstract && !def.native) continue;
         if (def.visibility !== 'private' && !ktInternalEligible(def)) {
+          if (jvmCascadeFires) {
+            const covReasonJvm = coverageDemotionReason(coverage, file, def, parsed);
+            add({
+              ...common, grade: 'REVIEW', evidence: jvmCascadeEvidence,
+              reason: covReasonJvm || `${jvmCascadeWho} — no live caller reaches it; ${def.visibility === 'package' ? 'package-private' : def.visibility} ${langLabel} ${def.isConstructor ? 'constructor' : def.kind === 'method' ? methodNoun : fieldNoun} is reachable from outside this file, so REVIEW at most`,
+            });
+            continue;
+          }
           add({ ...common, grade: 'REVIEW', reason: def.visibility === 'internal'
             ? (def.override
               ? `internal override ${def.kind === 'method' ? methodNoun : fieldNoun} — dispatched through its supertype, so deleting it breaks the override contract`
@@ -3371,7 +3867,15 @@ function gradeFindings(ctx) {
             add({ ...common, grade: 'REVIEW', reason: 'data-class property — generated componentN/copy/equals members and destructuring can read it without naming it' });
             continue;
           }
-          const fieldFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.visibility === 'internal' ? `internal ${fieldNoun} ${ktInternalProofLabel(def)}, never read or written, 0 string mentions` : `private ${fieldNoun}, never read or written, 0 string mentions`) };
+          const fieldFinding = jvmCascadeFires
+            ? {
+              ...common, evidence: jvmCascadeEvidence,
+              grade: jvmCascadeCapReview ? 'REVIEW' : jvmGrade(parsed.language, 'SAFE'),
+              reason: jvmCascadeCapReview
+                ? `${jvmCascadeWho} — a caller is itself only REVIEW, so this caps at REVIEW`
+                : jvmSafeReason(parsed.language, `${jvmCascadeWho} — every caller is proven dead, so no live caller reaches it`),
+            }
+            : { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.visibility === 'internal' ? `internal ${fieldNoun} ${ktInternalProofLabel(def)}, never read or written, 0 string mentions` : `private ${fieldNoun}, never read or written, 0 string mentions`) };
           // 0%-coverage corroboration, SAFE only: the Java SAFE gate
           // demotes this to REVIEW when --java-safe is off, and a
           // REVIEW finding carries no corroboration.
@@ -3436,9 +3940,17 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: 'enclosing class looks up members by reflection with a computed name (getDeclaredMethod / getMethod / getDeclaredField with a non-literal argument) — this member may be invoked reflectively, so it is never auto-deleted' });
           continue;
         }
-        const methodFinding = { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.visibility === 'internal'
-          ? (def.isConstructor ? `internal constructor ${ktInternalProofLabel(def)}, never called with this arity, 0 string mentions` : `internal ${methodNoun} ${ktInternalProofLabel(def)}, no live callers by (name, arity), 0 string mentions`)
-          : (def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : `private ${methodNoun}, no live callers by (name, arity), 0 string mentions`)) };
+        const methodFinding = jvmCascadeFires
+          ? {
+            ...common, evidence: jvmCascadeEvidence,
+            grade: jvmCascadeCapReview ? 'REVIEW' : jvmGrade(parsed.language, 'SAFE'),
+            reason: jvmCascadeCapReview
+              ? `${jvmCascadeWho} — a caller is itself only REVIEW, so this caps at REVIEW`
+              : jvmSafeReason(parsed.language, `${jvmCascadeWho} — every caller is proven dead, so no live caller reaches it`),
+          }
+          : { ...common, grade: jvmGrade(parsed.language, 'SAFE'), reason: jvmSafeReason(parsed.language, def.visibility === 'internal'
+            ? (def.isConstructor ? `internal constructor ${ktInternalProofLabel(def)}, never called with this arity, 0 string mentions` : `internal ${methodNoun} ${ktInternalProofLabel(def)}, no live callers by (name, arity), 0 string mentions`)
+            : (def.isConstructor ? 'private constructor, never called with this arity, 0 string mentions' : `private ${methodNoun}, no live callers by (name, arity), 0 string mentions`)) };
         // 0%-coverage corroboration, SAFE only (see the field site
         // above): a one-line method is corroborable through its
         // function record, a multi-line one through its body lines.

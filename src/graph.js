@@ -2117,6 +2117,16 @@ function analyze(root, discovery, opts) {
   // the supertype graph, with exact-arity preference over varargs
   // and default-argument widening, as overload resolution does).
   const jvmCredited = new Map(); // def -> Set<caller file>
+  // Caller-def attribution (batch 133): the same credit, attributed
+  // to the definition that makes the use — the innermost scope
+  // definition enclosing the call/read site (a class definition
+  // means a class-load context: a field initializer, a static
+  // block, an enum constant), a top-level edge when no definition
+  // encloses the site, or an unattributed file credit when the
+  // site cannot be placed (a type reference with no per-def uses
+  // match, a stale parse). The confidence engine's JVM cascade
+  // reads this map; jvmCredited stays for the name-keyed seeding.
+  const jvmCreditedBy = new Map(); // def -> { defs:Set, topFiles:Set, unattributedFiles:Set }
   {
     const jvmFiles = [];
     const jvmMethodsByName = new Map(); // name -> [{ file, def }]
@@ -2240,6 +2250,24 @@ function analyze(root, discovery, opts) {
           }
         }
         if (!resolved) {
+          // Star imports (`import kotlinx.datetime.internal.
+          // format.*`): the type resolves through the imported
+          // package when a scanned file defines it there
+          // (batch 133 — without this, CachedFormatStructure
+          // resolved to its bare name, its supertype chain was
+          // empty, and the FormatStructure extension call lost
+          // its credit).
+          for (const imp of info.parsed.imports || []) {
+            const star = imp.onDemand || (imp.names || []).some((n) => n.imported === '*' || n.kind === 'namespace');
+            if (!star || !imp.source) continue;
+            const candidate = `${imp.source}.${simpleName}`;
+            for (const f of jvmFiles) {
+              if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) { resolved = candidate; break; }
+            }
+            if (resolved) break;
+          }
+        }
+        if (!resolved) {
           const candidate = pkg ? `${pkg}.${simpleName}` : simpleName;
           for (const f of jvmFiles) {
             if (classFqcnByFileName.get(`${f}|${simpleName}`) === candidate) { resolved = candidate; break; }
@@ -2289,12 +2317,65 @@ function analyze(root, discovery, opts) {
       // UnusedGreeterImpl.greet in the same file. The grader reads
       // this map for JVM definitions; the name-keyed entry stays
       // for live-root seeding.
-      const credit = (cand, g) => {
+      // Caller-def attribution (batch 133): a credit site is
+      // placed in the innermost scope definition enclosing it —
+      // the parsers' own scope rule (variable definitions are not
+      // scopes, except a Kotlin property with an accessor, whose
+      // getter/setter body belongs to the property). A site in a
+      // class definition is a class-load context (field
+      // initializer, static block, enum constant). A site with no
+      // enclosing definition is a top-level edge (a Kotlin script
+      // statement, a top-level property initializer). Type
+      // references and bare expect/actual reads carry no site:
+      // they attribute through the per-definition `uses` channel,
+      // and a name no definition uses stays unattributed. Credit
+      // from a file whose class looks members up by reflection
+      // with a computed name is unattributed: the reflection may
+      // reach the target from code the call graph cannot place.
+      const jvmScopeDefsByFile = new Map(); // file -> scope defs sorted by start
+      const jvmReflectiveFiles = new Set();
+      for (const f of jvmFiles) {
+        const defs = (files.get(f).parsed.definitions || [])
+          .filter((d) => d.range && (d.kind !== 'variable' || d.hasAccessor))
+          .sort((a, b) => a.range.startIndex - b.range.startIndex);
+        jvmScopeDefsByFile.set(f, defs);
+        if ((files.get(f).parsed.definitions || []).some((d) => d.reflectiveLookup)) jvmReflectiveFiles.add(f);
+      }
+      const attributeJvmSite = (g, startIndex) => {
+        let best = null;
+        for (const d of jvmScopeDefsByFile.get(g) || []) {
+          if (d.range.startIndex > startIndex) break;
+          if (startIndex < d.range.endIndex) {
+            if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+          }
+        }
+        return best;
+      };
+      const credit = (cand, g, site) => {
         const map = symbolUsage.get(cand.file);
         const u = map && map.get(cand.def.name);
         if (u) u.calledIn.add(g);
         if (!jvmCredited.has(cand.def)) jvmCredited.set(cand.def, new Set());
         jvmCredited.get(cand.def).add(g);
+        if (!jvmCreditedBy.has(cand.def)) jvmCreditedBy.set(cand.def, { defs: new Set(), topFiles: new Set(), unattributedFiles: new Set() });
+        const rec = jvmCreditedBy.get(cand.def);
+        if (jvmReflectiveFiles.has(g)) { rec.unattributedFiles.add(g); return; }
+        if (site && typeof site.startIndex === 'number' && site.startIndex >= 0) {
+          const caller = attributeJvmSite(g, site.startIndex);
+          if (caller) rec.defs.add(caller);
+          else rec.topFiles.add(g);
+          return;
+        }
+        if (site && site.usesName) {
+          let placed = false;
+          for (const d of files.get(g).parsed.definitions || []) {
+            if ((d.uses || []).includes(site.usesName)) { rec.defs.add(d); placed = true; }
+          }
+          if ((files.get(g).parsed.topLevelUses || []).includes(site.usesName)) { rec.topFiles.add(g); placed = true; }
+          if (!placed) rec.unattributedFiles.add(g);
+          return;
+        }
+        rec.unattributedFiles.add(g);
       };
       // Receiver match for the member channels (batch 127): a
       // member candidate matches a receiver of known type when the
@@ -2659,12 +2740,12 @@ function analyze(root, discovery, opts) {
           const pair = candidates.filter((c) => c.def.expect || c.def.actual);
           const expectInCaller = (gInfo.parsed.definitions || []).some((d) => d.expect && d.name === call.name && arityCompatible(call, d));
           if ((expectInCaller || pair.some((c) => c.def.expect)) && pair.some((c) => c.def.actual)) {
-            for (const c of pair) credit(c, g);
+            for (const c of pair) credit(c, g, { startIndex: call.startIndex });
             candidates = candidates.filter((c) => !pair.includes(c));
             if (!candidates.length) continue;
           }
           if (candidates.length === 1) {
-            credit(candidates[0], g);
+            credit(candidates[0], g, { startIndex: call.startIndex });
             continue;
           }
           // Dispatch family: one base declaration plus overrides in
@@ -2690,7 +2771,22 @@ function analyze(root, discovery, opts) {
             });
           });
           if (chainBases.length === 1) {
-            for (const c of candidates) credit(c, g);
+            for (const c of candidates) credit(c, g, { startIndex: call.startIndex });
+            continue;
+          }
+          // Enum-constant bodies override the enum's abstract
+          // methods under the enum's own class name, so the
+          // chain test (which needs distinct class FQCNs) never
+          // forms their family: one abstract candidate plus
+          // anonymous-class candidates of the same class is a
+          // family too (gson LongSerializationPolicy.typeAdapter,
+          // batch 133 — without this the call credited nothing
+          // and the constant bodies looked dead).
+          const sameClassBases = candidates.filter((c) => c.def.abstract
+            && candidates.every((o) => o === c
+              || (o.def.anonymousClass && defClassFqcn(o) === defClassFqcn(c))));
+          if (sameClassBases.length === 1) {
+            for (const c of candidates) credit(c, g, { startIndex: call.startIndex });
             continue;
           }
           const bases = candidates.filter((c) => !c.def.override);
@@ -2698,7 +2794,7 @@ function analyze(root, discovery, opts) {
             const baseFqcn = defClassFqcn(bases[0]);
             const family = candidates.every((c) => c === bases[0]
               || (c.def.override && baseFqcn && supertypeChain(defClassFqcn(c)).has(baseFqcn)));
-            if (family) for (const c of candidates) credit(c, g);
+            if (family) for (const c of candidates) credit(c, g, { startIndex: call.startIndex });
           }
         }
         // Expect/actual properties pair the same way over bare
@@ -2718,7 +2814,7 @@ function analyze(root, discovery, opts) {
           if (!varCandidates.length) continue;
           const expectInCaller = (gInfo.parsed.definitions || []).some((d) => d.expect && d.name === name);
           if ((expectInCaller || varCandidates.some((c) => c.def.expect)) && varCandidates.some((c) => c.def.actual)) {
-            for (const c of varCandidates) credit(c, g);
+            for (const c of varCandidates) credit(c, g, { usesName: name });
           }
         }
         // Destructuring reads a data class's constructor properties
@@ -2733,7 +2829,7 @@ function analyze(root, discovery, opts) {
             if (!importEligible(g, f, call.receiverClass)) continue;
             const props = (files.get(f).parsed.definitions || [])
               .filter((d) => d.dataClassProperty && d.className === call.receiverClass);
-            if (props[idx]) credit({ file: f, def: props[idx] }, g);
+            if (props[idx]) credit({ file: f, def: props[idx] }, g, { startIndex: call.startIndex });
           }
         }
         // Cross-file member reads and writes (batch 127): a
@@ -2829,7 +2925,7 @@ function analyze(root, discovery, opts) {
           // specificity, as in the call channel (batch 128).
           if (read.receiverClass) candidates = mostSpecific(applyTiers(candidates));
           if (candidates.length === 1) {
-            credit(candidates[0], g);
+            credit(candidates[0], g, { startIndex: read.startIndex });
             continue;
           }
           // Expect/actual properties pair over receiver reads
@@ -2840,7 +2936,26 @@ function analyze(root, discovery, opts) {
             const pair = candidates.filter((c) => c.def.expect || c.def.actual);
             if (pair.length === candidates.length
               && pair.some((c) => c.def.expect) && pair.some((c) => c.def.actual)) {
-              for (const c of pair) credit(c, g);
+              for (const c of pair) credit(c, g, { startIndex: read.startIndex });
+              continue;
+            }
+            // Property dispatch family (batch 133): a read
+            // through the base type reaches the base property
+            // and every override, like the call channel's
+            // family — without it, kotlinx-datetime's
+            // builderRepresentation getters earned no credit
+            // and their callees cascaded.
+            const chainBases = candidates.filter((c) => {
+              const cf = defClassFqcn(c);
+              if (!cf) return false;
+              return candidates.every((o) => {
+                if (o === c) return true;
+                const of = defClassFqcn(o);
+                return Boolean(of && of !== cf && supertypeChain(of).has(cf));
+              });
+            });
+            if (chainBases.length === 1) {
+              for (const c of candidates) credit(c, g, { startIndex: read.startIndex });
             }
             continue;
           }
@@ -2863,7 +2978,7 @@ function analyze(root, discovery, opts) {
               getters.push(cand);
             }
           }
-          if (getters.length === 1) credit(getters[0], g);
+          if (getters.length === 1) credit(getters[0], g, { startIndex: read.startIndex });
         }
         // Java accessor calls onto Kotlin properties (batch 127):
         // `holder.getProp()`, `holder.setProp(v)`,
@@ -2912,7 +3027,7 @@ function analyze(root, discovery, opts) {
             : call.receiverClass
               ? candidates.filter((c) => receiverMatches(c, call.receiverClass, g))
               : candidates;
-          if (filtered.length === 1) credit(filtered[0], g);
+          if (filtered.length === 1) credit(filtered[0], g, { startIndex: call.startIndex });
         }
         // Constructor calls (batch 127): `new Gadget(1)`,
         // `Widget(3)`, `Sub : Base(1)`, `super(7)`, `Gadget::new`
@@ -2958,7 +3073,21 @@ function analyze(root, discovery, opts) {
           const exact = candidates.filter((c) => exactArity(call, c.def));
           if (exact.length) candidates = exact;
           candidates = refineCandidates(g, call, candidates, false);
-          if (candidates.length === 1) credit(candidates[0], g);
+          if (candidates.length === 1) credit(candidates[0], g, { startIndex: call.startIndex });
+          // A capitalized Kotlin callee is recorded as a
+          // constructor call, but Kotlin factory functions are
+          // capitalized too (kotlinx-datetime's ReducedIntParser):
+          // when no constructor matches, a same-named function
+          // candidate is the real target (batch 133).
+          else if (candidates.length === 0 && call.forClass) {
+            const fnCandidates = (jvmMethodsByName.get(call.forClass) || []).filter((cand) => {
+              if (cand.file === g || cand.def.isConstructor) return false;
+              if (!arityCompatible(call, cand.def)) return false;
+              return importEligible(g, cand.file, call.forClass);
+            });
+            const refined = refineCandidates(g, call, fnCandidates, false);
+            if (refined.length === 1) credit(refined[0], g, { startIndex: call.startIndex });
+          }
           // Expect/actual constructors pair like members (batch
           // 128): a construction matching the pair credits the
           // expect constructor and every actual.
@@ -2966,7 +3095,7 @@ function analyze(root, discovery, opts) {
             const pair = candidates.filter((c) => c.def.expect || c.def.actual);
             if (pair.length === candidates.length
               && pair.some((c) => c.def.expect) && pair.some((c) => c.def.actual)) {
-              for (const c of pair) credit(c, g);
+              for (const c of pair) credit(c, g, { startIndex: call.startIndex });
             }
           }
         }
@@ -2991,7 +3120,7 @@ function analyze(root, discovery, opts) {
           if (candidates.length !== 1) continue;
           const classDef = (files.get(candidates[0]).parsed.definitions || [])
             .find((d) => d.kind === 'class' && d.name === name);
-          if (classDef) credit({ file: candidates[0], def: classDef }, g);
+          if (classDef) credit({ file: candidates[0], def: classDef }, g, { usesName: name });
         }
       }
       // A companion object whose member earned cross-file credit
@@ -3008,6 +3137,19 @@ function analyze(root, discovery, opts) {
           if (d.kind !== 'class' || d.name !== 'Companion' || d.className !== def.className) continue;
           if (def.startLine >= d.startLine && def.endLine <= d.endLine) {
             for (const g of callers) credit({ file: f, def: d }, g);
+            // The companion inherits the member's caller-def
+            // attribution (batch 133): the same callers reach it,
+            // so its cascade verdict matches the member's.
+            const memberRec = jvmCreditedBy.get(def);
+            const companionRec = jvmCreditedBy.get(d);
+            if (memberRec && companionRec) {
+              for (const c of memberRec.defs) companionRec.defs.add(c);
+              for (const g of memberRec.topFiles) companionRec.topFiles.add(g);
+              for (const g of memberRec.unattributedFiles) companionRec.unattributedFiles.add(g);
+              for (const g of [...companionRec.unattributedFiles]) {
+                if (!memberRec.unattributedFiles.has(g)) companionRec.unattributedFiles.delete(g);
+              }
+            }
           }
         }
       }
@@ -3084,7 +3226,7 @@ function analyze(root, discovery, opts) {
 
   return {
     files, importers, importsByFile, externalDeps, reachable,
-    filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts, jvmCredited,
+    filesMentioning, filesMentioningDep, filesMentioningFile, symbolUsage, reExports, reExportedFiles, reExporters, classicScripts, jvmCredited, jvmCreditedBy,
   };
 }
 

@@ -102,7 +102,7 @@ function gradeCounts(findings) {
 }
 
 const PACKAGES = {
-  'a-kotlin-app': { total: 62, grades: { SAFE: 27, REVIEW: 30, KEEP: 5 } },
+  'a-kotlin-app': { total: 63, grades: { SAFE: 27, REVIEW: 31, KEEP: 5 } }, // batch 133: 62/30 before — utilUsed cascades behind the dead callUtil
   // Batch 128: b-mixed carries a Kotlin Gradle build, so its
   // module is proven complete and the dead internal grades SAFE.
   'b-mixed': { total: 5, grades: { SAFE: 4, REVIEW: 1 } },
@@ -225,7 +225,6 @@ test('a-kotlin-app: live symbols are never flagged', () => {
     // Members with live callers / readers.
     [A_SERVICE, 'Service'], [A_SERVICE, 'live'], [A_SERVICE, 'helper'],
     [A_SERVICE, 'liveField'],
-    [A_UTIL, 'utilUsed'],
     [A_LAUNCHER, 'Launcher'], [A_LAUNCHER, 'launcherHelper'],
     // Data class: x read + destructured, y destructured only.
     [A_DATA, 'Point'], [A_DATA, 'x'], [A_DATA, 'y'], [A_DATA, 'doubledX'],
@@ -254,6 +253,9 @@ test('a-kotlin-app: visibility ceiling, guards and keeps are never SAFE', () => 
     [A_SERVICE, 'publicDeadMethod'], [A_SERVICE, 'create'], [A_SERVICE, 'Companion'],
     [A_SERVICE, 'OtherService'], [A_SERVICE, 'go'],
     [A_UTIL, 'internalUtil'], [A_CALLER, 'callUtil'],
+    // Batch 133: utilUsed's only caller is the dead callUtil, so
+    // it surfaces as a REVIEW cascade instead of staying live.
+    [A_UTIL, 'utilUsed'],
     [A_DEAD, 'orphanFunction'], [A_DEAD, 'OrphanClass'], [A_DEAD, 'orphanMethod'],
     [A_DATA, 'UnusedData'],
     [A_SHAPES, 'UnusedGreeterImpl'], [A_SHAPES, 'greet'], [A_SHAPES, 'protectedDead'],
@@ -342,8 +344,8 @@ test('kotlin: top-level main and Gradle mainClass register entries', () => {
 
 test('kotlin: SAFE is off by default — Kotlin findings are REVIEW at most', () => {
   const f = scan(path.join(FIXTURE, 'a-kotlin-app'), {}).findings;
-  assert.equal(f.length, 62, 'the gate withholds the verdict, never the finding');
-  assert.deepEqual(gradeCounts(f), { REVIEW: 57, KEEP: 5 });
+  assert.equal(f.length, 63, 'the gate withholds the verdict, never the finding');
+  assert.deepEqual(gradeCounts(f), { REVIEW: 58, KEEP: 5 }); // batch 133: 57 before — utilUsed cascades at REVIEW
   assert.equal(f.filter((x) => x.grade === 'SAFE').length, 0,
     `default scan must find 0 SAFE on the Kotlin fixture, got: ${JSON.stringify(f.filter((x) => x.grade === 'SAFE').map((x) => `${x.file}:${x.symbol || ''}`))}`);
   // The planted dead items are still reported — at REVIEW, with the

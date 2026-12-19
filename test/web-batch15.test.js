@@ -2310,6 +2310,6 @@ test('batch126: web analyzer does not parse Kotlin (pinned divergence)', () => {
   const web = webFindings('kotlin-basic/a-kotlin-app');
   assert.equal(web.length, 0, 'web: no findings on Kotlin sources (no Kotlin parser)');
   const cli = scan(path.join(ROOT, 'fixtures', 'kotlin-basic', 'a-kotlin-app'), { kotlinSafe: true, javaSafe: true }).findings;
-  assert.equal(cli.length, 62, 'CLI: 62 findings on the Kotlin fixture package');
+  assert.equal(cli.length, 63, 'CLI: 63 findings on the Kotlin fixture package (batch 133: utilUsed cascades behind the dead callUtil)');
   assert.equal(cli.filter((f) => f.grade === 'SAFE').length, 27, 'CLI: 27 SAFE with --kotlin-safe');
 });

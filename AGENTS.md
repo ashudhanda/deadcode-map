@@ -51,8 +51,37 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3358 findings,
-67 SAFE / 2762 REVIEW / 529 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3447 findings,
+67 SAFE / 2847 REVIEW / 533 KEEP, 0 in `src/`); that is expected.
+(Batch 133: JVM caller-def cascade — batch 132's caller-def
+anchoring extended to Java/Kotlin (measured first on
+hidden_files/jvm-cascade-measure-2026-12-19/: 11 cascade symbols
+invisible, 0 false SAFE). Roots: entry mains, test/IT source
+sets, benchmark and Java-serialization callbacks, ServiceLoader
+providers, @ExtendWith extension classes, picocli @Command
+classes, framework entries,
+coverage, and library-module public API conduits (nearest
+pom/Gradle module with no entry main; renamed Gradle build
+files count). The probe also found Java supertypes were never
+recorded (tree-sitter wrappers), so dispatch-family credit
+never fired for Java — fixed in both parsers (cache v25; v26
+for backticked Kotlin constructor names). Bench (before =
+batch-132 worktree): gson 3175 -> 3086 (0 added, 89 true
+removals), okio 1331 (0/0), moshi 982 -> 980 (0/2),
+kotlinx-datetime 1599 -> 1515 (0/84, SAFE 15 -> 15), vue2 /
+flask-sqlalchemy / umami byte-identical; junit5 13025 ->
+12589 (27 added REVIEW in engine internals behind
+visitor/executor dispatch chains, 463 removed, SAFE 1 -> 1). The jvm-cascade fixture's 14 packages report
+9 / 3 / 7 / 7 / 6 / 3 / 3 / 4 / 1 / 2 / 13 / 5 / 2 / 4
+standalone; whole-repo they contribute 81 REVIEW/KEEP and
+0 SAFE (test files name their symbols as strings). Limits
+recorded: dispatch-family credit is not construction-aware,
+framework-internal visitor/executor dispatch chains can
+still cascade REVIEW (junit5 engine internals), same-file
+private helpers of cascade-REVIEW methods stay
+live, type-reference attribution is name-based (fail-open),
+and the web analyzer has no JVM cascade (pinned in
+test/web-batch15.test.js, not ported).)
 (Batch 132: def-level cross-file cascade — cross-file credit is
 now attributed to the caller definition that makes the use, so a
 dead chain behind a live file surfaces (measured first on
@@ -65,11 +94,11 @@ SAFE, dead .vue import targets SAFE, a consumer-less Angular
 re-export REVIEW). Bench corpus (gson/junit5/vue2/
 flask-sqlalchemy/axios/typer/umami) is byte-identical
 before/after — 21110 findings, 51 SAFE, 0 added, 0 removed;
-scan time +7% on umami. Limits recorded: JVM caller-def
-anchoring is step 3 (f-java-chain unchanged), methods and
+scan time +7% on umami. Limits recorded: methods and
 locals are not cascade targets, namespace bare-value widening
 uses a crude source scan, and the web analyzer has no cascade
-(pinned in test/web-batch15.test.js, not ported).)
+(pinned in test/web-batch15.test.js, not ported). JVM
+caller-def anchoring was step 3 then; batch 133 closed it.)
 (Batch 131: the kotlin-receiver-credit fixture's packages report
 3 / 8 / 4 / 2 / 3 / 2 / 3 standalone, 0% SAFE false positives;
 whole-repo they contribute 25 REVIEW and 0 SAFE — the test files

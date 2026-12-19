@@ -105,12 +105,16 @@ test('def-cascade: a test caller keeps its chain live', () => {
   assert.deepEqual(keys(findings), [], 'testOnlyFn and its helper stay live through the test file');
 });
 
-test('def-cascade: the JVM chain is unchanged (caller-def anchoring is step 3)', () => {
+test('def-cascade: the JVM chain surfaces (caller-def anchoring landed in batch 133)', () => {
   const findings = findingsFor('f-java-chain');
   assert.deepEqual(keys(findings), [
+    'REVIEW|src/main/java/app/Deep.java|Deep',
+    'REVIEW|src/main/java/app/Deep.java|deep',
+    'REVIEW|src/main/java/app/Helper.java|Helper',
+    'REVIEW|src/main/java/app/Helper.java|helper',
     'REVIEW|src/main/java/app/Service.java|deadPrivate',
     'REVIEW|src/main/java/app/Service.java|deadPublic',
-  ], 'Helper.helper and Deep.deep stay hidden until JVM caller-def anchoring lands');
+  ], 'Helper.helper and Deep.deep surface through the JVM caller-def cascade');
 });
 
 test('def-cascade: a string mention anchors the dead caller, so its callee stays live', () => {
