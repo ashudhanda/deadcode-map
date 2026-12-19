@@ -1751,6 +1751,16 @@ function gradeFindings(ctx) {
               } else {
                 if (def.className === target || def.receiverType === target) return true;
                 if (def.className && target && isAncestorClass(def.className, target)) return true;
+                // An extension function applies bare inside a
+                // member of any subtype of its receiver type:
+                // the implicit receiver `this` is a Directive
+                // inside Year : Directive (batch 131,
+                // kotlinx-datetime's UnicodeFormat.Directive
+                // helpers called from nested subclasses graded
+                // SAFE). A private member of a supertype stays
+                // unreachable from a subclass, so only the
+                // extension receiver widens this way.
+                if (def.receiverType && target && chainHas(target, def.receiverType)) return true;
                 if (!def.className && !def.receiverType) return true;
               }
             }
@@ -2514,6 +2524,17 @@ function gradeFindings(ctx) {
           // below.
           if (def.initHasEffect) {
             add({ ...common, grade: 'REVIEW', reason: `unused ${visLabel} ${fieldNoun}, but its initializer calls a ${methodNoun} or creates an object — the call may have side effects, so deleting the declaration would remove the call` });
+            continue;
+          }
+          // JS-interop keep-alive (batch 131): a property whose
+          // initializer is a bare reference to an external
+          // declaration retains that external module — Kotlin/JS
+          // emits an @JsModule import only for referenced
+          // externals, so deleting the property can drop the
+          // module's registration side effects. REVIEW, never
+          // SAFE: a human decides whether the retention matters.
+          if (def.externalRefInit) {
+            add({ ...common, grade: 'REVIEW', reason: `unused ${visLabel} ${fieldNoun}, but its initializer references an external declaration — the JS-interop keep-alive idiom, so deleting it can drop the external module import` });
             continue;
           }
           // Coverage demotion (batch 27): the same rule as the

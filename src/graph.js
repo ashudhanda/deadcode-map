@@ -2805,6 +2805,25 @@ function analyze(root, discovery, opts) {
         for (const read of gInfo.parsed.memberReads || []) {
           if (!read.name) continue;
           if (read.bare && localVarBinds(read.name, read.enclosingClass, read.receiverContexts)) continue;
+          // An invoked read (`obj.check()`, batch 131) is a call
+          // first: when a real method candidate survives the
+          // call channel's own filters, the call binds the
+          // method and the property earns nothing — only a
+          // function-typed property with no method rival is
+          // read by invoking it.
+          if (read.invoked) {
+            const methodRivals = (jvmMethodsByName.get(read.name) || []).filter((cand) => {
+              if (cand.file === g) return false;
+              if (!arityCompatible({ arity: read.arity }, cand.def)) return false;
+              if (!importEligible(g, cand.file, read.name)) return false;
+              if (read.superAccess) return superMatches(cand, read.enclosingClass, g);
+              if (read.receiverClass) return receiverMatches(cand, read.receiverClass, g)
+                || Boolean(cand.def.receiverType && (cand.def.receiverType === read.receiverClass
+                  || extensionApplies(cand, supertypeChain(resolveTypeName(g, read.receiverClass)))));
+              return true;
+            });
+            if (methodRivals.length) continue;
+          }
           let candidates = memberCandidates(read.name, read);
           // Member-before-extension precedence and extension
           // specificity, as in the call channel (batch 128).

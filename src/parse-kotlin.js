@@ -575,6 +575,20 @@ function parseKotlinTree(filePath, src, root, result) {
       const last = segments[segments.length - 1];
       if (/^[a-z_]/.test(last) || segments.length > 1) kdocMembers.add(last);
     }
+    // Tag targets name types the same way (batch 131, moshi:
+    // `@throws EOFException` was the only use of an import, and
+    // the bracket-only scan graded it SAFE — deleting it breaks
+    // KDoc resolution). @see takes a bracketed target (handled
+    // above) or a plain name; @param names a parameter, never a
+    // type, so it is not a target.
+    for (const m of comment.matchAll(/@(?:throws|exception|see)\s+([A-Za-z_][\w.]*)/g)) {
+      const segments = m[1].split('.');
+      for (const seg of segments) {
+        if (/^[A-Z]/.test(seg)) addDocRef(seg);
+      }
+      const last = segments[segments.length - 1];
+      if (/^[a-z_]/.test(last) || segments.length > 1) kdocMembers.add(last);
+    }
   });
 
   const occurrences = []; // { name, startIndex } — general channel (reads + calls)
@@ -812,6 +826,13 @@ function parseKotlinTree(filePath, src, root, result) {
         actual: mods.actual,
         receiverType: receiverTypeOf(node, src),
         initHasEffect,
+        // A bare-identifier initializer naming an external
+        // declaration is the JS-interop keep-alive idiom
+        // (batch 131, kotlinx-datetime: `private val jsJodaTz
+        // = JsJodaTimeZoneModule` retains the @JsModule import
+        // so timezone data registers). Resolved after pass 1,
+        // when every external declaration is known.
+        initRefName: initNode && initNode.type === 'simple_identifier' ? identName(initNode, src) : null,
         bindingForm: multi ? 'unpack' : null,
         privateMethod: false,
       });
@@ -999,6 +1020,7 @@ function parseKotlinTree(filePath, src, root, result) {
         expectActual: mods.expectActual,
         expect: mods.expect,
         actual: mods.actual,
+        external: mods.external,
         supertypes: supertypesOf(node, src),
         // Members of a companion belong to the outer class for
         // grading (they are reached as Outer.member and share its
@@ -1335,6 +1357,28 @@ function parseKotlinTree(filePath, src, root, result) {
     }
     return null;
   };
+  // Every binding of a name in the innermost scope that binds
+  // it. Local functions can overload: three `fun write_(...)`
+  // locals share one statements scope (batch 131,
+  // kotlinx-datetime's TzdataCompiler), and crediting only the
+  // first binding graded the other two overloads SAFE. A call
+  // picks the arity-compatible overload; a callable reference
+  // has no visible arity, so it credits every overload — the
+  // expected type picks one at compile time, and guessing
+  // would risk a false SAFE.
+  const resolveBindingsAll = (name, pos) => {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const found = scopeStack[i].filter((b) => b.name === name && b.start < pos && pos < b.end
+        && !(b.exclude && b.exclude.some((r) => pos >= r.startIndex && pos < r.endIndex)));
+      if (found.length) return found;
+    }
+    return [];
+  };
+  const localArityFits = (def, arity) => {
+    if (!def || arity === null || arity === undefined) return true;
+    if (def.minArity !== undefined) return arity >= def.minArity && (def.varargs || arity <= def.arity);
+    return arity === def.arity || Boolean(def.varargs && arity >= (def.fixedArity || 0));
+  };
   const SCOPE_NODE_TYPES = new Set([
     'function_declaration', 'anonymous_function', 'lambda_literal',
     'statements', 'for_statement', 'catch_block', 'when_expression',
@@ -1390,8 +1434,19 @@ function parseKotlinTree(filePath, src, root, result) {
   // extension receiver is), so the same-file scoped channel
   // can match a definition reachable through any of them.
   const bareScopedKeys = (name, arity) => {
-    const contexts = receiverContextStack.length ? receiverContextStack : [currentClass().name || ''];
-    return contexts.map((c) => `${name}/${arity}@${c}`);
+    // Implicit receivers stack (batch 131, kotlinx-datetime:
+    // a private member called bare inside a `sequence { }`
+    // lambda graded SAFE — the scoped key carried only the
+    // lambda's SequenceScope receiver, never the enclosing
+    // class whose member it is). Kotlin resolves a bare call
+    // against every implicit receiver in scope, innermost
+    // first, so the enclosing class is always one of the
+    // contexts beside any extension/lambda receivers. The
+    // cost is a possible over-credit when an inner receiver
+    // shadows the class member with a same-name/arity member
+    // of its own — the fail-open direction, never a false SAFE.
+    const contexts = [...receiverContextStack, currentClass().name || ''];
+    return [...new Set(contexts)].map((c) => `${name}/${arity}@${c}`);
   };
   // The receiver a scope-function lambda runs with, when the
   // file proves it: `sequence { }` (SequenceScope), the
@@ -1656,7 +1711,19 @@ function parseKotlinTree(filePath, src, root, result) {
       const b = resolveBinding(name, callee.startIndex);
       if (b && b.def) {
         // Invoking a bound local/parameter/function reads it.
-        b.def._readCount += 1;
+        // Overloaded local functions share one scope: credit
+        // the arity-compatible overload(s), not just the first
+        // binding (batch 131). When no overload fits the arity
+        // (a spread or a default-argument shape the arity
+        // count misreads), credit every overload — fail-open.
+        const overloads = resolveBindingsAll(name, callee.startIndex)
+          .filter((x) => x.def && x.def.kind === 'function');
+        if (overloads.length > 1) {
+          const fitting = overloads.filter((x) => localArityFits(x.def, arity));
+          for (const x of (fitting.length ? fitting : overloads)) x.def._readCount += 1;
+        } else {
+          b.def._readCount += 1;
+        }
         recordCall(name, name, node, arity, { bare: true, argTypes, argNames }, scoped);
       } else if (!functionNamesInFile.has(name) && /^[A-Z]/.test(name)) {
         // Constructor call: Kotlin has no distinct node; a
@@ -1705,9 +1772,29 @@ function parseKotlinTree(filePath, src, root, result) {
         // (`buffer.emitSingleBytes()`): the call reads its binding.
         // (A same-named member would win resolution in Kotlin, so
         // this can over-credit a shadowed local extension — the
-        // fail-open direction, never a false SAFE.)
+        // fail-open direction, never a false SAFE.) Overloaded
+        // local extensions credit the arity-compatible overload,
+        // like bare calls (batch 131).
         const lb = resolveBinding(name, node.startIndex);
-        if (lb && lb.def && lb.def.kind === 'function') lb.def._readCount += 1;
+        if (lb && lb.def && lb.def.kind === 'function') {
+          const overloads = resolveBindingsAll(name, node.startIndex)
+            .filter((x) => x.def && x.def.kind === 'function');
+          if (overloads.length > 1) {
+            const fitting = overloads.filter((x) => localArityFits(x.def, arity));
+            for (const x of (fitting.length ? fitting : overloads)) x.def._readCount += 1;
+          } else {
+            lb.def._readCount += 1;
+          }
+        }
+        // Invoking a function-typed property through a receiver
+        // (`obj.check()` where check is a `T.() -> Boolean`
+        // property, batch 131 kotlinx-datetime) reads the
+        // property: the bare channel decides private properties,
+        // and a navigation call never entered it. The member
+        // read carries the invocation cross-file, where graph.js
+        // lets a real method candidate win over the property.
+        if (propertyNamesInFile.has(name)) addBareRef(name, nameNode);
+        recordMemberRead(name, nameNode, { receiverClass, invoked: true, arity });
         // Reflective lookup with a computed name (mirrors Java).
         if (REFLECTIVE_LOOKUP_METHODS.has(name) && suffix) {
           const args = firstChildOfType(suffix, 'value_arguments');
@@ -1832,6 +1919,19 @@ function parseKotlinTree(filePath, src, root, result) {
             methodRef: true, enclosingClass: currentClass().name, receiverContexts: currentReceiverContexts(), receiverClass,
           });
           addRef(name, nameNode);
+          // A callable reference reads its bound local (batch
+          // 131: `::checkIfAllNegative` and `forEach(::test)`
+          // graded their local functions SAFE — the call
+          // handler credited bindings, this one never did).
+          // Overloads all credit: the expected type picks one.
+          for (const x of resolveBindingsAll(name, node.startIndex)) {
+            if (x.def) x.def._readCount += 1;
+          }
+          // A callable reference to a property (`KTypeProjection::javaType`,
+          // batch 131 moshi) reads the property: private
+          // properties grade on the bare channel, which a
+          // callable reference never entered.
+          if (propertyNamesInFile.has(name)) addBareRef(name, nameNode);
           if (receiverClass) {
             addArityOcc(`${name}/*`, node.startIndex, `${name}/*#${receiverClass}`);
           } else {
@@ -2080,7 +2180,9 @@ function parseKotlinTree(filePath, src, root, result) {
     }
     return false;
   };
+  const externalDeclNames = new Set(result.definitions.filter((d) => d.external).map((d) => d.name));
   for (const d of result.definitions) {
+    d.externalRefInit = Boolean(d.kind === 'variable' && !d.local && d.initRefName && externalDeclNames.has(d.initRefName));
     d.stringMention = (d.kind === 'method' || d.kind === 'variable' || d.kind === 'function') ? stringMention(d.name, d) : false;
     d.javadocMention = (d.kind === 'method' || d.kind === 'variable' || d.kind === 'function') ? kdocMembers.has(d.name) : false;
     d.implicitMethodSource = implicitMethodSourceDefs.has(d);

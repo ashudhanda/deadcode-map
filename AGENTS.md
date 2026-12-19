@@ -51,8 +51,13 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3265 findings,
-66 SAFE / 2670 REVIEW / 529 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3290 findings,
+66 SAFE / 2695 REVIEW / 529 KEEP, 0 in `src/`); that is expected.
+(Batch 131: the kotlin-receiver-credit fixture's packages report
+3 / 8 / 4 / 2 / 3 / 2 / 3 standalone, 0% SAFE false positives;
+whole-repo they contribute 25 REVIEW and 0 SAFE — the test files
+name their symbols as strings, so the standalone SAFEs read
+REVIEW there.)
 (Batch 130: the kotlin-framework fixture's packages report
 22 / 19 / 5 / 2 / 1 / 17 / 12 / 2 / 2 / 8 standalone; whole-repo they
 contribute 90 REVIEW/KEEP and 0 SAFE — test files name their
