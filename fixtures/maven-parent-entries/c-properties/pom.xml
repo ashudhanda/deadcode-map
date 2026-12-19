@@ -1,0 +1,28 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.example</groupId>
+  <artifactId>parent</artifactId>
+  <version>1</version>
+  <packaging>pom</packaging>
+  <properties>
+    <seed.script>automation/prop-seed.js</seed.script>
+    <default.script>automation/parent-default.js</default.script>
+    <basedir.script>${project.basedir}/automation/basedir-seed.js</basedir.script>
+    <app.main>com.example.PropMain</app.main>
+  </properties>  <build>
+    <plugins>
+        <plugin>
+          <groupId>org.codehaus.mojo</groupId>
+          <artifactId>exec-maven-plugin</artifactId>
+          <version>3.1.0</version>
+<executions>
+            <execution><id>prop</id><phase>process-resources</phase><goals><goal>exec</goal></goals>
+              <configuration><executable>node</executable><arguments><argument>${seed.script}</argument></arguments></configuration></execution>
+            <execution><id>defaulted</id><phase>process-resources</phase><goals><goal>exec</goal></goals>
+              <configuration><executable>node</executable><arguments><argument>${default.script}</argument></arguments></configuration></execution>
+          </executions>
+        </plugin>
+    </plugins>
+  </build>
+</project>

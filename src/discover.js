@@ -9077,27 +9077,319 @@ function mavenWrapperMajorVersion(text) {
   return v ? parseInt(v[1], 10) : null;
 }
 
-// Maven entries (batch 121): pom.xml. Plugins under
-// <build><plugins> (and profile builds) run; <pluginManagement>
-// only configures and registers nothing. Read per plugin:
-// exec-maven-plugin commands (executable + arguments /
-// commandlineArgs, workingDirectory, ${property} substitution
-// against <properties> and ${project.basedir}), antrun <exec> /
-// <java> tasks, frontend-maven-plugin goal arguments, and every
-// <mainClass> / <Main-Class> (jar manifest, spring-boot, exec:java,
-// shade transformer). An execution's configuration overrides the
+// Maven entries (batch 121, inheritance batch 135): pom.xml.
+// Plugins under <build><plugins> (and profile builds) run;
+// <pluginManagement> only configures plugins the build actually
+// references. Read per plugin: exec-maven-plugin commands
+// (executable + arguments / commandlineArgs, workingDirectory,
+// ${property} substitution against <properties> and
+// ${project.basedir}), antrun <exec> / <java> tasks,
+// frontend-maven-plugin goal arguments, and every <mainClass> /
+// <Main-Class> (jar manifest, spring-boot, exec:java, shade
+// transformer). An execution's configuration overrides the
 // plugin-level one element by element, as Maven merges them.
-function mavenEntries(dir, text, codeFiles, layers) {
-  const out = [];
-  if (!text) return out;
-  const xml = text
+//
+// Batch 135: a pom is read as its EFFECTIVE model. Children
+// inherit properties, build plugins, executions (merged by id)
+// and plugin configuration from their parent chain; a parent's
+// pluginManagement configures the plugins the child declares.
+// Precedence, highest first: child build, parent build, child
+// pluginManagement, parent pluginManagement; execution config
+// over plugin config. Configuration merges element by element
+// (a child element replaces the parent's;
+// combine.children="append" appends list children;
+// combine.self="override" suppresses the parent element).
+// <inherited>false</inherited> on a plugin or execution stops
+// it passing to children; <phase>none</phase> disables an
+// execution. Parent profile builds count: profiles are not
+// inherited, but the effects of active parent profiles are
+// (profile activation stays unmodelled, fail-open, as before).
+// ${project.basedir} and relative script paths resolve against
+// the CHILD module's directory — the module the effective model
+// belongs to. Measured first on
+// hidden_files/maven-parent-measure-2026-12-20/: 15 live files
+// graded file SAFE before this batch, 2 missing main-class
+// entries, 1 false-keep entry from parent-prefix main-class
+// resolution (now scoped to the module's own tree).
+
+function stripPomXml(text) {
+  return String(text || '')
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+}
+
+function mavenPomProperties(xml) {
   const props = new Map();
   for (const block of xmlBlocks(xml, 'properties')) {
     const re = /<([A-Za-z0-9_.-]+)>([^<]*)<\/\1>/g;
     let m;
     while ((m = re.exec(block.inner))) props.set(m[1], m[2].trim());
+  }
+  return props;
+}
+
+// Cut the named top-level blocks out of an XML fragment, so a
+// header read (plugin coordinates, project coordinates) cannot
+// pick up a same-named tag nested inside them.
+function xmlCutBlocks(xml, tags) {
+  let out = xml;
+  for (const tag of tags) {
+    const blocks = xmlBlocks(out, tag);
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      out = out.slice(0, blocks[i].start) + out.slice(blocks[i].end);
+    }
+  }
+  return out;
+}
+
+// A pom's own coordinates: groupId / artifactId / version
+// outside <parent> and every container that repeats them.
+function mavenPomCoordinates(xml) {
+  const body = xmlCutBlocks(xml, ['parent', 'dependencies', 'dependencyManagement',
+    'build', 'profiles', 'reporting', 'repositories', 'pluginRepositories',
+    'distributionManagement', 'developers', 'contributors', 'licenses', 'modules']);
+  return {
+    groupId: xmlTagText(body, 'groupId'),
+    artifactId: xmlTagText(body, 'artifactId'),
+    version: xmlTagText(body, 'version'),
+  };
+}
+
+// The <parent> reference: coordinates plus relativePath (null
+// when the element is absent, '' when present but empty —
+// Maven skips the file system for an empty relativePath).
+function mavenParentRef(xml) {
+  const block = xmlBlocks(xml, 'parent')[0];
+  if (!block) return null;
+  let relativePath = null;
+  if (/<relativePath\s*\/>/.test(block.inner)) relativePath = '';
+  else {
+    const value = xmlTagText(block.inner, 'relativePath');
+    if (value !== null) relativePath = value;
+  }
+  return {
+    groupId: xmlTagText(block.inner, 'groupId'),
+    artifactId: xmlTagText(block.inner, 'artifactId'),
+    version: xmlTagText(block.inner, 'version'),
+    relativePath,
+  };
+}
+
+// Top-level elements of an XML fragment: [{ name, attrs, inner,
+// raw }], balanced by same-tag depth. Text between elements is
+// dropped — configuration merging is an element operation.
+function parseXmlElements(inner) {
+  const els = [];
+  const open = /<([A-Za-z0-9_.-]+)((?:\s[^>]*?)?)(\/?)>/g;
+  let m;
+  while ((m = open.exec(inner))) {
+    const name = m[1];
+    if (m[3] === '/') {
+      els.push({ name, attrs: m[2] || '', inner: '', raw: m[0] });
+      continue;
+    }
+    const tagRe = new RegExp(`</?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s[^>]*)?>`, 'g');
+    tagRe.lastIndex = open.lastIndex;
+    let depth = 1;
+    let n;
+    let closed = false;
+    while ((n = tagRe.exec(inner))) {
+      if (n[0].startsWith('</')) {
+        depth--;
+        if (depth === 0) {
+          els.push({
+            name,
+            attrs: m[2] || '',
+            inner: inner.slice(open.lastIndex, n.index),
+            raw: inner.slice(m.index, tagRe.lastIndex),
+          });
+          open.lastIndex = tagRe.lastIndex;
+          closed = true;
+          break;
+        }
+      } else if (!n[0].endsWith('/>')) depth++;
+    }
+    if (!closed) break;
+  }
+  return els;
+}
+
+// Maven's configuration merge: element by element, the child's
+// element wins where both declare one; a container element
+// merges its children the same way (so a child's <arguments>
+// replaces the parent's list, while an <archive> keeps the
+// parent's <manifest> values the child does not restate).
+// combine.children="append" concatenates the parent's children
+// before the child's; combine.self="override" suppresses the
+// parent element entirely.
+function mergeXmlConfig(parentInner, childInner) {
+  const parentEls = parseXmlElements(parentInner || '');
+  const childEls = parseXmlElements(childInner || '');
+  if (!parentEls.length) return childInner || '';
+  if (!childEls.length) return parentInner || '';
+  const childNames = new Set(childEls.map((e) => e.name));
+  const parentByName = new Map();
+  for (const e of parentEls) if (!parentByName.has(e.name)) parentByName.set(e.name, e);
+  const out = [];
+  for (const e of parentEls) if (!childNames.has(e.name)) out.push(e.raw);
+  for (const e of childEls) {
+    const p = parentByName.get(e.name);
+    if (!p) { out.push(e.raw); continue; }
+    if (/combine\.self\s*=\s*"override"/.test(e.attrs)) { out.push(e.raw); continue; }
+    if (/combine\.children\s*=\s*"append"/.test(e.attrs)) {
+      out.push(`<${e.name}${e.attrs}>${p.inner}${e.inner}</${e.name}>`);
+      continue;
+    }
+    const pHasEls = parseXmlElements(p.inner).length > 0;
+    const cHasEls = parseXmlElements(e.inner).length > 0;
+    if (pHasEls && cHasEls) out.push(`<${e.name}${e.attrs}>${mergeXmlConfig(p.inner, e.inner)}</${e.name}>`);
+    else out.push(e.raw);
+  }
+  return out.join('');
+}
+
+// One pom's plugins, split into pluginManagement and build
+// declarations, keyed by groupId:artifactId (the default plugin
+// groupId is org.apache.maven.plugins). Duplicate declarations
+// of one plugin merge, later dominant, as Maven merges them.
+function mavenPomPlugins(xml) {
+  const managed = new Map();
+  const build = new Map();
+  const managedSpans = xmlBlocks(xml, 'pluginManagement').map((b) => [b.start, b.end]);
+  for (const plugin of xmlBlocks(xml, 'plugin')) {
+    const isManaged = managedSpans.some(([a, b]) => plugin.start >= a && plugin.start < b);
+    const header = xmlCutBlocks(plugin.inner, ['executions', 'dependencies', 'configuration']);
+    const groupId = xmlTagText(header, 'groupId') || 'org.apache.maven.plugins';
+    const artifactId = xmlTagText(header, 'artifactId') || '';
+    if (!artifactId) continue;
+    const key = `${groupId}:${artifactId}`;
+    const executions = xmlBlocks(plugin.inner, 'execution');
+    const execSpans = executions.map((e) => [e.start, e.end]);
+    const pluginConfigBlock = xmlBlocks(plugin.inner, 'configuration')
+      .find((c) => !execSpans.some(([a, b]) => c.start >= a && c.start < b));
+    const execMap = new Map();
+    executions.forEach((e, execIndex) => {
+      const eHeader = xmlCutBlocks(e.inner, ['configuration']);
+      const id = xmlTagText(eHeader, 'id') || '';
+      const own = xmlBlocks(e.inner, 'configuration')[0];
+      const rec = {
+        id,
+        inherited: xmlTagText(eHeader, 'inherited') !== 'false',
+        phase: xmlTagText(eHeader, 'phase'),
+        goals: xmlTagTexts(eHeader, 'goal'),
+        config: own ? own.inner : '',
+      };
+      // Id-less executions are distinct executions — Maven runs
+      // every one; only executions carrying the same id merge.
+      if (id) execMap.set(id, execMap.has(id) ? mergeExecutionRec(execMap.get(id), rec) : rec);
+      else execMap.set(`\0anon-${execIndex}`, rec);
+    });
+    const rec = {
+      key,
+      groupId,
+      artifactId,
+      inherited: xmlTagText(header, 'inherited') !== 'false',
+      config: pluginConfigBlock ? pluginConfigBlock.inner : '',
+      executions: execMap,
+    };
+    const target = isManaged ? managed : build;
+    // Duplicate declarations of one plugin in a single pom are
+    // read as separate declarations (Maven 3 warns and merges
+    // them, Maven 4 rejects them; the per-declaration reading
+    // keeps a plugin-level-only declaration's command visible).
+    // Merging by coordinates happens across the parent chain
+    // and against pluginManagement, in mavenEffectivePlugins.
+    let mapKey = key;
+    for (let n = 1; target.has(mapKey); n++) mapKey = `${key}#${n}`;
+    target.set(mapKey, rec);
+  }
+  return { managed, build };
+}
+
+function mergeExecutionRec(recessive, dominant) {
+  return {
+    id: dominant.id,
+    inherited: dominant.inherited,
+    phase: dominant.phase !== null && dominant.phase !== undefined ? dominant.phase : recessive.phase,
+    goals: dominant.goals.length ? dominant.goals : recessive.goals,
+    config: mergeXmlConfig(recessive.config, dominant.config),
+  };
+}
+
+function mergePluginRec(recessive, dominant) {
+  const executions = new Map(recessive.executions);
+  for (const [id, e] of dominant.executions) {
+    if (!e.id) {
+      // An id-less execution matches nothing by id: it
+      // accumulates beside the recessive executions.
+      let key = `\0anon-${executions.size}`;
+      while (executions.has(key)) key += 'x';
+      executions.set(key, e);
+    } else {
+      executions.set(id, executions.has(id) ? mergeExecutionRec(executions.get(id), e) : e);
+    }
+  }
+  return {
+    key: dominant.key,
+    groupId: dominant.groupId,
+    artifactId: dominant.artifactId,
+    inherited: dominant.inherited,
+    config: mergeXmlConfig(recessive.config, dominant.config),
+    executions,
+    originDir: dominant.originDir,
+    declaredInOwn: dominant.declaredInOwn,
+  };
+}
+
+function inheritablePluginRec(rec) {
+  const executions = new Map();
+  for (const [id, e] of rec.executions) if (e.inherited) executions.set(id, e);
+  return { ...rec, executions };
+}
+
+// The effective plugin set for the last pom of a root-first
+// ancestor chain [{ dir, xml }]: build declarations fold down
+// the chain (nearer dominant), pluginManagement folds the same
+// way and then applies recessively under the build result. A
+// plugin no build declaration references stays inactive —
+// pluginManagement alone registers nothing. Ancestor plugins
+// and executions marked inherited=false do not pass down.
+function mavenEffectivePlugins(chain) {
+  const build = new Map();
+  const managed = new Map();
+  chain.forEach((pom, idx) => {
+    const isOwn = idx === chain.length - 1;
+    const { managed: m, build: b } = mavenPomPlugins(pom.xml);
+    for (const [key, rec] of m) {
+      if (!isOwn && !rec.inherited) continue;
+      const exported = isOwn ? rec : inheritablePluginRec(rec);
+      managed.set(key, managed.has(key) ? mergePluginRec(managed.get(key), exported) : exported);
+    }
+    for (const [key, rec] of b) {
+      if (!isOwn && !rec.inherited) continue;
+      const exported = isOwn ? rec : inheritablePluginRec(rec);
+      exported.originDir = pom.dir;
+      exported.declaredInOwn = isOwn;
+      build.set(key, build.has(key) ? mergePluginRec(build.get(key), exported) : exported);
+    }
+  });
+  const effective = new Map();
+  for (const [key, rec] of build) {
+    const managedRec = managed.get(rec.key);
+    effective.set(key, managedRec ? mergePluginRec(managedRec, rec) : rec);
+  }
+  return effective;
+}
+
+function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
+  const out = [];
+  if (!text) return out;
+  const chain = [...(ancestors || [])].reverse()
+    .map((a) => ({ dir: a.dir, xml: stripPomXml(a.text) }));
+  chain.push({ dir, xml: stripPomXml(text) });
+  const props = new Map();
+  for (const pom of chain) {
+    for (const [k, v] of mavenPomProperties(pom.xml)) props.set(k, v);
   }
   // Interpolation layers from the .mvn directory (batch 125),
   // in Maven's precedence: user properties (-D in maven.config)
@@ -9130,7 +9422,7 @@ function mavenEntries(dir, text, codeFiles, layers) {
     return v;
   };
   const addMainClass = (fqcn, source) => {
-    for (const file of resolveJavaMainClass(dir, substitute(fqcn), codeFiles)) {
+    for (const file of resolveJavaMainClass(dir, substitute(fqcn), moduleFiles || codeFiles)) {
       out.push({ file, reason: `Maven main class (${source})` });
     }
   };
@@ -9139,33 +9431,30 @@ function mavenEntries(dir, text, codeFiles, layers) {
     shellScriptEntries(dir, cwd, substitute(command), found);
     for (const file of found) out.push({ file, reason: `Maven build command (${source})` });
   };
-  const managed = xmlBlocks(xml, 'pluginManagement').map((b) => [b.start, b.end]);
-  for (const plugin of xmlBlocks(xml, 'plugin')) {
-    if (managed.some(([a, b]) => plugin.start >= a && plugin.start < b)) continue;
-    const artifactId = xmlTagText(plugin.inner, 'artifactId') || '';
-    const executions = xmlBlocks(plugin.inner, 'execution');
-    const execSpans = executions.map((e) => [e.start, e.end]);
-    const pluginConfigBlock = xmlBlocks(plugin.inner, 'configuration')
-      .find((c) => !execSpans.some(([a, b]) => c.start >= a && c.start < b));
-    const pluginConfig = pluginConfigBlock ? pluginConfigBlock.inner : '';
+  for (const plugin of mavenEffectivePlugins(chain).values()) {
+    const { artifactId } = plugin;
+    const pluginConfig = plugin.config;
+    const inheritedNote = plugin.declaredInOwn ? '' : ', inherited from parent POM';
+    const executions = [...plugin.executions.values()];
     const configs = executions.length
-      ? executions.map((e) => {
-        const own = xmlBlocks(e.inner, 'configuration')[0];
-        return { config: own ? own.inner : '', goals: xmlTagTexts(e.inner, 'goal') };
-      })
-      : [{ config: '', goals: [] }];
+      ? executions.map((e) => ({ config: e.config, goals: e.goals, phase: e.phase }))
+      : [{ config: '', goals: [], phase: null }];
     const effective = (cfg, tag) => {
       const own = xmlTagText(cfg.config, tag);
       return own !== null ? own : xmlTagText(pluginConfig, tag);
     };
     for (const cfg of configs) {
       // A skipped execution never runs: <skip>true</skip> (the
-      // exec and frontend plugins' own switch) registers nothing.
+      // exec and frontend plugins' own switch) registers
+      // nothing, and neither does an execution bound to
+      // <phase>none</phase> — the way a child disables an
+      // inherited execution.
       if (effective(cfg, 'skip') === 'true') continue;
+      if (cfg.phase === 'none') continue;
       const mainClass = effective(cfg, 'mainClass');
-      if (mainClass) addMainClass(mainClass, `pom.xml <mainClass> in ${artifactId || 'plugin'}`);
+      if (mainClass) addMainClass(mainClass, `pom.xml <mainClass> in ${artifactId || 'plugin'}${inheritedNote}`);
       const manifestMain = effective(cfg, 'Main-Class');
-      if (manifestMain) addMainClass(manifestMain, `pom.xml <Main-Class> in ${artifactId || 'plugin'}`);
+      if (manifestMain) addMainClass(manifestMain, `pom.xml <Main-Class> in ${artifactId || 'plugin'}${inheritedNote}`);
       if (artifactId === 'exec-maven-plugin') {
         const executable = effective(cfg, 'executable');
         const commandlineArgs = effective(cfg, 'commandlineArgs');
@@ -10094,6 +10383,125 @@ function discover(root, opts) {
   // parseMavenConfig / mavenSettingsProperties.
   const mavenModes = []; // { dir, layers: { user, settings, system }, file }
   const mavenAltPomModes = new Map(); // abs pom file -> mode[]
+  // Maven parent resolution (batch 135): a pom's parent chain
+  // inside the scan. The relativePath (a pom file or a directory
+  // holding pom.xml; default ../pom.xml) is used only when its
+  // coordinates match the <parent> element; otherwise a pom in
+  // the same checkout whose effective coordinates match stands
+  // in for the repository copy a reactor build resolves (the
+  // nearest ancestor directory wins). An empty relativePath
+  // skips the file system, so only the coordinate match
+  // applies. A parent outside the scan root is unreadable and
+  // contributes nothing. Chains are cycle-safe.
+  const mavenPomXmlCache = new Map();
+  const mavenPomXml = (file) => {
+    if (!mavenPomXmlCache.has(file)) mavenPomXmlCache.set(file, stripPomXml(readText(file)));
+    return mavenPomXmlCache.get(file);
+  };
+  const mavenPomFiles = allFiles.filter((f) => path.basename(f) === 'pom.xml');
+  const mavenAllFileSet = new Set(allFiles);
+  const mavenGavCache = new Map();
+  const mavenEffectiveGav = (file, seen) => {
+    if (mavenGavCache.has(file)) return mavenGavCache.get(file);
+    const coords = mavenPomCoordinates(mavenPomXml(file));
+    if ((!coords.groupId || !coords.version) && !seen.has(file)) {
+      const parentFile = mavenResolveParentFile(file, new Set([...seen, file]));
+      if (parentFile) {
+        const parentGav = mavenEffectiveGav(parentFile, new Set([...seen, file]));
+        if (!coords.groupId) coords.groupId = parentGav.groupId;
+        if (!coords.version) coords.version = parentGav.version;
+      }
+    }
+    mavenGavCache.set(file, coords);
+    return coords;
+  };
+  const mavenGavMatches = (file, ref, seen) => {
+    if (!ref.artifactId) return true;
+    const gav = mavenEffectiveGav(file, seen);
+    if (gav.artifactId !== ref.artifactId) return false;
+    if (ref.groupId && gav.groupId !== ref.groupId) return false;
+    if (ref.version && !ref.version.includes('${') && gav.version !== ref.version) return false;
+    return true;
+  };
+  const mavenResolveParentFile = (file, seen) => {
+    const ref = mavenParentRef(mavenPomXml(file));
+    if (!ref) return null;
+    const dir = path.dirname(file);
+    if (ref.relativePath) {
+      const cand = path.resolve(dir, ref.relativePath);
+      let candFile = null;
+      if (mavenAllFileSet.has(cand)) candFile = cand;
+      else if (mavenAllFileSet.has(path.join(cand, 'pom.xml'))) candFile = path.join(cand, 'pom.xml');
+      if (candFile && candFile !== file && !seen.has(candFile) && mavenGavMatches(candFile, ref, seen)) {
+        return candFile;
+      }
+    }
+    if (!ref.artifactId) return null;
+    let best = null;
+    let bestRank = null;
+    for (const cand of mavenPomFiles) {
+      if (cand === file || seen.has(cand)) continue;
+      if (!mavenGavMatches(cand, ref, seen)) continue;
+      const candDir = path.dirname(cand);
+      const isAncestor = dir === candDir || dir.startsWith(candDir + path.sep);
+      const common = (() => {
+        const a = dir.split(path.sep);
+        const b = candDir.split(path.sep);
+        let n = 0;
+        while (n < a.length && n < b.length && a[n] === b[n]) n++;
+        return n;
+      })();
+      const rank = [isAncestor ? 0 : 1, -common, cand.length];
+      if (!bestRank || rank[0] < bestRank[0]
+        || (rank[0] === bestRank[0] && (rank[1] < bestRank[1]
+          || (rank[1] === bestRank[1] && rank[2] < bestRank[2])))) {
+        best = cand;
+        bestRank = rank;
+      }
+    }
+    return best;
+  };
+  const mavenAncestorsCache = new Map();
+  const mavenAncestors = (file) => {
+    if (mavenAncestorsCache.has(file)) return mavenAncestorsCache.get(file);
+    const chain = [];
+    const seen = new Set([file]);
+    let cur = file;
+    for (let depth = 0; depth < 10; depth++) {
+      const parentFile = mavenResolveParentFile(cur, seen);
+      if (!parentFile || seen.has(parentFile)) break;
+      chain.push({ dir: path.dirname(parentFile), text: readText(parentFile) });
+      seen.add(parentFile);
+      cur = parentFile;
+    }
+    mavenAncestorsCache.set(file, chain);
+    return chain;
+  };
+  // Main-class resolution scope (batch 135): a module's own
+  // tree — code files whose nearest pom directory is this
+  // module's. Without it, a parent pom's mainClass resolves by
+  // suffix into child modules' sources and registers a child's
+  // same-named class the child's own effective model replaced.
+  const mavenModuleFilesCache = new Map();
+  const mavenModuleFiles = (pomFile) => {
+    const pomDir = path.dirname(pomFile);
+    if (mavenModuleFilesCache.has(pomDir)) return mavenModuleFilesCache.get(pomDir);
+    const pomDirs = new Set(mavenPomFiles.map((f) => path.dirname(f)));
+    for (const f of mavenAltPomModes.keys()) pomDirs.add(path.dirname(f));
+    const scoped = codeFiles.filter((f) => {
+      let d = path.dirname(f);
+      while (d !== absRoot && d.startsWith(absRoot)) {
+        if (pomDirs.has(d)) return d === pomDir;
+        const parent = path.dirname(d);
+        if (parent === d) break;
+        d = parent;
+      }
+      return pomDirs.has(absRoot) ? absRoot === pomDir : false;
+    });
+    const result = scoped.length ? scoped : codeFiles;
+    mavenModuleFilesCache.set(pomDir, result);
+    return result;
+  };
   {
     const allFileSet = new Set(allFiles);
     const mvnDirs = new Map(); // configDir -> { config, jvm, settings, wrapperProps }
@@ -10161,7 +10569,7 @@ function discover(root, opts) {
     for (const [pomFile, modes] of mavenAltPomModes) {
       if (path.basename(pomFile) === 'pom.xml') continue;
       for (const mode of modes) {
-        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers)) {
+        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) {
           if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
         }
       }
@@ -10258,16 +10666,19 @@ function discover(root, opts) {
       // import. Batch 125: the pom is read once per applicable
       // .mvn mode (its own directory's and ancestors'), each
       // mode's property layers applied, and the entries unioned.
-      // See mavenEntries.
+      // Batch 135: the pom is read as its effective model — the
+      // parent chain's properties and plugins fold in, and main
+      // classes resolve inside this module's own tree. See
+      // mavenEntries / mavenAncestors.
       const modes = mavenModesFor(dir, f);
       const text = readText(f);
       if (!modes.length) {
-        for (const e of mavenEntries(dir, text, codeFiles)) {
+        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f))) {
           if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
         }
       } else {
         for (const mode of modes) {
-          for (const e of mavenEntries(dir, text, codeFiles, mode.layers)) {
+          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f))) {
             if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
           }
         }
@@ -11983,4 +12394,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mergeXmlConfig, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };

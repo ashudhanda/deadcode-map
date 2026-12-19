@@ -51,8 +51,33 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3456 findings,
-67 SAFE / 2855 REVIEW / 534 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3528 findings,
+67 SAFE / 2927 REVIEW / 534 KEEP, 0 in `src/`); that is expected.
+(Batch 135: Maven parent-POM inheritance — a pom is read as its
+effective model: properties, build plugins, executions merged
+by id, and plugin configuration fold down the parent chain,
+pluginManagement configures only referenced plugins
+(precedence child build > parent build > child
+pluginManagement > parent pluginManagement, configuration
+merging element by element with combine.children="append" /
+combine.self="override"), inherited=false and phase=none stop
+an execution, ${project.basedir} and relative paths resolve in
+the child module, parents resolve through relativePath with a
+coordinate check (else a same-checkout coordinate match), and
+main classes resolve inside the module's own tree. Measured
+first on hidden_files/maven-parent-measure-2026-12-20/: 15
+live files graded file SAFE before, 2 missing main-class
+entries, 1 false-keep entry; after, every live file is an
+entry and every control stays SAFE. The maven-parent-entries
+fixture's 13 packages report 7 / 6 / 10 / 11 / 11 / 3 / 1 / 3 /
+3 / 2 / 4 / 2 / 2 standalone; whole-repo they contribute 72
+REVIEW and 0 SAFE. Bench corpus byte-identical (gson/junit5/
+okio/moshi/kotlinx-datetime/vue2/flask-sqlalchemy — no
+in-repo Maven parent in the corpus). Limits recorded:
+lifecycle-bound managed-only plugins (a managed jar-plugin
+manifest mainClass with no build declaration) are not read;
+parent resolution stays inside the scan root; the web
+analyzer reads no build files.)
 (Batch 134: JVM resolution memoization — candidate resolution is
 memoized per (caller file, name, arity), import eligibility reads
 per-caller import structures instead of rescanning import lists

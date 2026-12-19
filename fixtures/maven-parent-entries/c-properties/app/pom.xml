@@ -1,0 +1,41 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>1</version>
+  </parent>
+  <groupId>com.example</groupId>
+  <artifactId>app</artifactId>
+  <version>1</version>
+  <packaging>jar</packaging>
+  <properties>
+    <default.script>automation/child-override.js</default.script>
+  </properties>  <build>
+    <plugins>
+        <plugin>
+          <groupId>org.codehaus.mojo</groupId>
+          <artifactId>exec-maven-plugin</artifactId>
+          <version>3.1.0</version>
+<executions>
+            <execution>
+              <id>basedir</id>
+              <phase>process-resources</phase>
+              <goals><goal>exec</goal></goals>
+
+              <configuration>
+                <executable>node</executable>
+                <arguments><argument>${basedir.script}</argument></arguments>
+              </configuration>
+            </execution>
+          </executions>
+        </plugin><plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-jar-plugin</artifactId>
+          <configuration>
+            <archive><manifest><mainClass>${app.main}</mainClass></manifest></archive>
+          </configuration>
+        </plugin>
+    </plugins>
+  </build>
+</project>

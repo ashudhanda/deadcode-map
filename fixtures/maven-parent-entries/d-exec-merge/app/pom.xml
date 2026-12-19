@@ -1,0 +1,27 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>1</version>
+  </parent>
+  <groupId>com.example</groupId>
+  <artifactId>app</artifactId>
+  <version>1</version>
+  <packaging>jar</packaging>
+  <build>
+    <plugins>
+        <plugin>
+          <groupId>org.codehaus.mojo</groupId>
+          <artifactId>exec-maven-plugin</artifactId>
+          <version>3.1.0</version>
+<executions>
+            <execution><id>seed</id><configuration><arguments><argument>child-seed.js</argument></arguments></configuration></execution>
+            <execution><id>extra</id><phase>process-resources</phase><goals><goal>exec</goal></goals>
+              <configuration><arguments><argument>extra.js</argument></arguments></configuration></execution>
+            <execution><id>disabled</id><phase>none</phase></execution>
+          </executions>
+        </plugin>
+    </plugins>
+  </build>
+</project>
