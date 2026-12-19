@@ -51,8 +51,16 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3220 findings,
-66 SAFE / 2666 REVIEW / 488 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3265 findings,
+66 SAFE / 2670 REVIEW / 529 KEEP, 0 in `src/`); that is expected.
+(Batch 130: the kotlin-framework fixture's packages report
+22 / 19 / 5 / 2 / 1 / 17 / 12 / 2 / 2 / 8 standalone; whole-repo they
+contribute 90 REVIEW/KEEP and 0 SAFE — test files name their
+symbols as strings, and the Ktor/AndroidManifest registrations
+resolve the same way in both scans. The batch-130 Java entry-main
+and annotated-arity-guard changes remove 45 findings from the
+older fixtures' whole-repo contribution, all main/args/class or
+called-annotated REVIEW/KEEPs.)
 (Batch 129: the kotlin-kover fixture's packages report 60 / 60 / 7
 standalone; whole-repo they contribute 133 REVIEW/KEEP and 0 SAFE —
 the test files name their symbols as strings, and fixture coverage

@@ -746,6 +746,7 @@ function parseKotlinTree(filePath, src, root, result) {
         if (!p.name) continue;
         const pDef = addDef(p.name, 'variable', p.node, {
           local: true, isParameter: true, privateMethod: mods.visibility === 'private',
+          entryMainParam: Boolean(def && def.isEntryMain),
           visibility: 'private', annotations: p.annotations, decorators: [],
         });
         if (pDef) p._def = pDef;

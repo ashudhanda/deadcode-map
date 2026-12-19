@@ -727,6 +727,28 @@ function analyze(root, discovery, opts) {
     else if (info.parsed.hasMain) discovery.entries.set(f, 'Kotlin main entry point');
   }
 
+  // Framework entry markings (batch 130): a Ktor module function
+  // named in application.conf is invoked by Ktor at startup, and
+  // an AndroidManifest component class is instantiated by the
+  // Android framework — both by name, from config discovery
+  // resolved to files. Mark the definitions so the grader treats
+  // them as framework entries (never findings for the module
+  // function; KEEP with the manifest as evidence for the class).
+  for (const [f, names] of discovery.ktorModules || []) {
+    const info = files.get(f);
+    if (!info || !info.parsed) continue;
+    for (const d of info.parsed.definitions) {
+      if (d.kind === 'method' && names.has(d.name)) d.isFrameworkEntry = true;
+    }
+  }
+  for (const [f, names] of discovery.androidComponents || []) {
+    const info = files.get(f);
+    if (!info || !info.parsed) continue;
+    for (const d of info.parsed.definitions) {
+      if (d.kind === 'class' && names.has(d.name)) d.androidComponent = true;
+    }
+  }
+
   // Nuxt package lookup + alias resolution (batches 115/116): a
   // file's Nuxt package is its NEAREST package when that package
   // is a Nuxt app — a plain package nested inside a Nuxt repo is

@@ -63,16 +63,19 @@ public class MethodSource {
 `,
   });
   const f = scan(dir, { javaSafe: true }).findings;
-  // Two findings share the symbol: the package-private test method
-  // (REVIEW, reachable) and the private provider (KEEP). Tell them
-  // apart by grade and reason, not by line number.
-  const providerFinding = f.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && x.grade === 'KEEP');
+  // Two findings share the symbol and both grade KEEP (batch 130:
+  // the junit-platform pack keeps the @ParameterizedTest method
+  // itself; before the pack it graded REVIEW as a package-private
+  // method). Tell them apart by reason, not by line number: the
+  // provider's reason names the @MethodSource provider rule, the
+  // test method's names the pack.
+  const providerFinding = f.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && /MethodSource/.test(x.reason));
   assert.ok(providerFinding, 'the provider method must have a finding');
-  assert.match(providerFinding.reason, /MethodSource/, 'the reason must name the @MethodSource provider');
+  assert.equal(providerFinding.grade, 'KEEP', 'the provider must be KEEP, never SAFE');
   assert.equal(bySymbol(f, 'MethodSource.java', 'deadHelper').grade, 'SAFE', 'a genuinely dead method in the same file must still be SAFE');
-  const testFinding = f.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && x.grade === 'REVIEW');
+  const testFinding = f.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && /junit-platform\.json/.test(x.reason));
   assert.ok(testFinding, 'the test method must have a finding');
-  assert.match(testFinding.reason, /package-private/, 'the package-private test method itself stays REVIEW');
+  assert.equal(testFinding.grade, 'KEEP', 'the @ParameterizedTest method itself keeps via the junit-platform pack');
   // Parser shape: the provider carries the flag; the test method and
   // the dead helper do not.
   const parsed = parseTemp(dir, 'MethodSource.java');
@@ -103,9 +106,11 @@ public class EmptyParens {
 `,
   });
   const f = scan(dir, { javaSafe: true }).findings;
-  const providerFinding = f.find((x) => x.file.endsWith('EmptyParens.java') && x.symbol === 'testShape' && x.grade === 'KEEP');
+  // Both testShape findings grade KEEP (batch 130 pack); the
+  // provider is the one whose reason names the provider rule.
+  const providerFinding = f.find((x) => x.file.endsWith('EmptyParens.java') && x.symbol === 'testShape' && /MethodSource/.test(x.reason));
   assert.ok(providerFinding, 'the provider method must have a finding');
-  assert.match(providerFinding.reason, /MethodSource/, '@MethodSource() is the same as bare @MethodSource — the provider must be KEEP');
+  assert.equal(providerFinding.grade, 'KEEP', '@MethodSource() is the same as bare @MethodSource — the provider must be KEEP');
   assert.equal(bySymbol(f, 'EmptyParens.java', 'deadHelper').grade, 'SAFE');
 });
 
@@ -188,9 +193,9 @@ class Helper {
 `,
   });
   const f = scan(dir, { javaSafe: true }).findings;
-  const providerFinding = f.find((x) => x.file.endsWith('OtherClass.java') && x.symbol === 'testColor' && x.grade === 'KEEP');
+  const providerFinding = f.find((x) => x.file.endsWith('OtherClass.java') && x.symbol === 'testColor' && /MethodSource/.test(x.reason));
   assert.ok(providerFinding, 'the provider method must have a finding');
-  assert.match(providerFinding.reason, /MethodSource/, 'the same-class provider must be KEEP');
+  assert.equal(providerFinding.grade, 'KEEP', 'the same-class provider must be KEEP');
   const otherFinding = f.find((x) => x.file.endsWith('OtherClass.java') && x.symbol === 'testColor' && x.grade === 'SAFE');
   assert.ok(otherFinding, 'the other-class method must have a finding');
   assert.match(otherFinding.reason, /no live callers/, 'a same-named method in another class is not the provider — it stays SAFE');

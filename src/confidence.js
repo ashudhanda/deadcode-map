@@ -1429,6 +1429,11 @@ function gradeFindings(ctx) {
           // arity channel and cross-file credit, like a private
           // method's. Unproven internal methods keep the root.
           if (d.kind === 'method' && d.visibility !== 'private' && !ktInternalEligible(d)) liveRootDefs.add(d);
+          // A framework entry function (batch 130: a Ktor module
+          // named in application.conf) is invoked by the framework,
+          // so its callees are live even when it is a proven-module
+          // internal the root rule above excludes.
+          if (d.isFrameworkEntry) liveRootDefs.add(d);
           // Kotlin top-level properties: a non-private top-level
           // val/var may be read from any file in its module (or
           // another), and its initializer runs when the file facade
@@ -2246,6 +2251,11 @@ function gradeFindings(ctx) {
         // reads resolve to the binding, not the name.
         if (def.local) {
           if ((def.readCount || 0) > 0) continue; // read somewhere: live, no finding
+          // An entry main's parameter is part of the launcher
+          // contract (`main(String[] args)` / `main(args: Array<String>)`):
+          // the JVM passes it by signature, so an unread args is
+          // never a finding (batch 130).
+          if (def.entryMainParam) continue;
           // An author suppression marker (@SuppressWarnings("unused")
           // on the line or the line above, batch 81) means the author
           // knows this local is unused and means to keep it — a
@@ -2295,9 +2305,16 @@ function gradeFindings(ctx) {
           continue;
         }
         if (def.kind === 'class') {
-          // A class holding the Kotlin entry main is launched by
-          // the JVM by name — proven live, never a finding.
-          if (isKotlin && parsed.definitions.some((d) => d.isEntryMain && d.className === def.name)) continue;
+          // A class holding the entry main is launched by the JVM
+          // by name — proven live, never a finding.
+          if (parsed.definitions.some((d) => d.isEntryMain && d.className === def.name)) continue;
+          // A class named by AndroidManifest.xml is instantiated
+          // by the Android framework by name (batch 130) — kept,
+          // with the manifest as the evidence.
+          if (def.androidComponent) {
+            add({ ...common, grade: 'KEEP', reason: 'AndroidManifest component — instantiated by the Android framework by name' });
+            continue;
+          }
           add({ ...common, grade: 'REVIEW', reason: `${langLabel} class — whole dead classes are out of scope for this tool` });
           continue;
         }
@@ -2305,10 +2322,13 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: `${langLabel} member — REVIEW at most, never SAFE` });
           continue;
         }
-        // Kotlin's entry main (top-level `fun main`, or a @JvmStatic
-        // main in a companion/object) is launched by the JVM by
-        // name — the entry point itself is never a finding.
-        if (def.isEntryMain) continue;
+        // The entry main (Kotlin top-level `fun main`, a @JvmStatic
+        // main in a companion/object, or Java `public static void
+        // main`) is launched by the JVM by name — the entry point
+        // itself is never a finding. A framework entry function
+        // (batch 130: a Ktor module named in application.conf) is
+        // invoked by the framework the same way.
+        if (def.isEntryMain || def.isFrameworkEntry) continue;
         // An abstract method is a contract declaration: deleting it
         // breaks every implementer, and the enclosing type's
         // finding is the actionable unit — never flagged itself.
@@ -2359,11 +2379,21 @@ function gradeFindings(ctx) {
           add({ ...common, grade: 'REVIEW', reason: `unused ${visLabel} ${def.kind === 'method' ? methodNoun : fieldNoun}, but author-marked intentional (${jvmMarker}) — the author knows this name is unused; review before deleting` });
           continue;
         }
-        if ((def.annotations || []).length > 0) {
+        // The three KEEPs below carry the batch-46 arity guard
+        // (batch 130): a method live code calls gets no finding at
+        // all, however it is annotated — a private @Composable
+        // helper called from a live composable, or a private
+        // @Transactional helper called from a public method, is
+        // used code, not a KEEP. Fields need no guard: they reach
+        // here only when unread from live code. When arity data is
+        // unavailable the method falls through to the "arity data
+        // unavailable" REVIEW below instead.
+        if ((def.annotations || []).length > 0
+          && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'KEEP', reason: `annotated @${otherAnnotations[0] || def.annotations[0]} — framework-invoked, never auto-deleted` });
           continue;
         }
-        if (def.native) {
+        if (def.native && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'KEEP', reason: 'native method — implemented outside Java, never called from Java source' });
           continue;
         }
@@ -2382,7 +2412,8 @@ function gradeFindings(ctx) {
         // Java serialization callbacks (FJ-4): private methods the
         // serialization runtime invokes by reflection. The (name,
         // arity) pair is the contract — see rules/java-policy.js.
-        if (isJavaSerializationCallback(def)) {
+        if (isJavaSerializationCallback(def)
+          && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
           add({ ...common, grade: 'KEEP', reason: `private ${def.name} — Java serialization callback, invoked by the serialization runtime via reflection, never called from source` });
           continue;
         }

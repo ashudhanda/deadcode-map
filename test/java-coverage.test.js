@@ -877,11 +877,13 @@ test('java coverage: Kover end-to-end on the java-kover fixture', () => {
   const result = scan(fixture, { javaSafe: true });
   // Batch 126's JVM cross-file credit proves Main's construction
   // of Worker and its run() call, so the Worker class and run
-  // carry no finding (−2 REVIEW vs batch 125).
-  assert.equal(result.findings.length, 17);
+  // carry no finding (−2 REVIEW vs batch 125). Batch 130: Main's
+  // `args` parameter is part of the launcher contract and no
+  // longer grades (−1 REVIEW).
+  assert.equal(result.findings.length, 16);
   const byGrade = {};
   for (const f of result.findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { REVIEW: 7, SAFE: 7, KEEP: 3 });
+  assert.deepEqual(byGrade, { REVIEW: 6, SAFE: 7, KEEP: 3 });
   const bySymbol = new Map();
   for (const f of result.findings) {
     if (!bySymbol.has(f.symbol)) bySymbol.set(f.symbol, []);

@@ -5,11 +5,13 @@
  * Pre-compiles regexes and Sets once at load time instead of recompiling
  * on every file / symbol during grading.
  *
- * Behaviour is identical to the inline helpers this replaces: decorator
- * matching stays a substring check (`d.includes(kd)`) with the same
- * reason strings — the web-batch15 tests pin
- * `decorator "register"` etc. exactly, and the substring rule is
- * documented there. Only the regex compilation is hoisted.
+ * Behaviour is identical to the inline helpers this replaces, with
+ * the same reason strings — the web-batch15 tests pin
+ * `decorator "register"` etc. exactly. Decorator matching is
+ * boundary-aware since batch 130 (see decoratorMatches): dotted
+ * spellings still match, a pack entry that is merely a substring
+ * of a longer annotation name no longer does. Only the regex
+ * compilation is hoisted.
  */
 
 const fs = require('fs');
@@ -425,6 +427,28 @@ function frameworkKeepFile(rel, packs) {
   return reasons;
 }
 
+// Boundary-aware decorator match (batch 130): the pack entry must
+// occur at a name boundary — preceded by '@' or '.' (or the string
+// start) and followed by the end, '.' or '('. Dotted spellings
+// keep working ("@admin.register" matches "register",
+// "@pytest.fixture" matches "pytest.fixture"), while a pack entry
+// that is merely a substring of a longer annotation name no
+// longer matches: Spring's "Primary" must not keep Room's
+// "@PrimaryKey", and "Scope" must not keep "@ApplicationScoped".
+function decoratorMatches(decorator, kd) {
+  if (!kd) return false;
+  let idx = decorator.indexOf(kd);
+  while (idx !== -1) {
+    const before = idx === 0 ? '' : decorator[idx - 1];
+    const afterIdx = idx + kd.length;
+    const after = afterIdx >= decorator.length ? '' : decorator[afterIdx];
+    if ((before === '' || before === '@' || before === '.')
+      && (after === '' || after === '.' || after === '(')) return true;
+    idx = decorator.indexOf(kd, idx + 1);
+  }
+  return false;
+}
+
 function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) {
   const reasons = [];
   // Same-file framework receivers (batch 47): variable name -> the
@@ -438,8 +462,9 @@ function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) 
     if (name && (c ? c.keepNames.has(name) : (pack.keepNames || []).includes(name))) {
       reasons.push(`framework pack ${pack._file}: name "${name}" is framework-resolved`);
     }
-    // Substring match, as before: a decorator string contains the pack
-    // entry (e.g. "@admin.register" contains "register").
+    // Boundary-aware match (batch 130, see decoratorMatches): a
+    // decorator string contains the pack entry at a name boundary
+    // (e.g. "@admin.register" contains "register").
     const keepDecs = c ? c.keepDecorators : (pack.keepDecorators || []);
     // Constructor -> role for this pack, e.g. fastapi.json maps
     // APIRouter -> router, so `@api.post` with `api = APIRouter()`
@@ -447,7 +472,7 @@ function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) 
     const ctorMap = c ? c.receiverConstructors : (pack.receiverConstructors || {});
     for (const d of decorators || []) {
       for (const kd of keepDecs) {
-        if (d.includes(kd)) reasons.push(`framework pack ${pack._file}: decorator "${kd}"`);
+        if (decoratorMatches(d, kd)) reasons.push(`framework pack ${pack._file}: decorator "${kd}"`);
       }
       // Receiver resolution: only the resolved text is tested here —
       // the raw text above keeps the canonical `@router.post` /
@@ -463,7 +488,7 @@ function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) 
         if (role) {
           const resolved = `@${role}.${m[2]}`;
           for (const kd of keepDecs) {
-            if (resolved.includes(kd)) reasons.push(`framework pack ${pack._file}: decorator "${kd}" (via ${m[1]} = ${ctor}(...))`);
+            if (decoratorMatches(resolved, kd)) reasons.push(`framework pack ${pack._file}: decorator "${kd}" (via ${m[1]} = ${ctor}(...))`);
           }
         }
       }

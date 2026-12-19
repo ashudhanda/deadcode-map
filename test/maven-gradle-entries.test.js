@@ -71,7 +71,7 @@ function symbolFinding(findings, file, symbol) {
 // work method in every package (−2 REVIEW each vs batch 125).
 const PACKAGES = {
   'a-maven': {
-    total: 34, grades: { SAFE: 11, REVIEW: 23 },
+    total: 28, grades: { SAFE: 11, REVIEW: 17 }, // batch 130: 34/23 before Java entry mains stopped grading
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/legacy.js',
@@ -79,7 +79,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Boot.java'],
   },
   'b-gradle': {
-    total: 33, grades: { SAFE: 11, REVIEW: 22 },
+    total: 27, grades: { SAFE: 11, REVIEW: 16 }, // batch 130: 33/22 before
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js', 'automation/legacy.js'],
     controls: ['automation/comment-only.js', 'automation/echo-only.js',
@@ -87,7 +87,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Worker.java'],
   },
   'c-gradle-kts': {
-    total: 34, grades: { SAFE: 12, REVIEW: 22 },
+    total: 28, grades: { SAFE: 12, REVIEW: 16 }, // batch 130: 34/22 before
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/echo-only.js',
@@ -96,7 +96,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Worker.java'],
   },
   'd-plain': {
-    total: 39, grades: { SAFE: 16, REVIEW: 23 },
+    total: 33, grades: { SAFE: 16, REVIEW: 17 }, // batch 130: 39/23 before
     live: [],
     controls: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js', 'automation/legacy.js',
@@ -105,14 +105,14 @@ const PACKAGES = {
     mainClasses: [],
   },
   'e-maven-extra': {
-    total: 10, grades: { SAFE: 2, REVIEW: 8 },
+    total: 7, grades: { SAFE: 2, REVIEW: 5 }, // batch 130: 10/8 before
     live: ['automation/args.js', 'automation/front.js',
       'automation/pluginlevel.js', 'automation/profile.js'],
     controls: ['automation/skipped.js'],
     mainClasses: ['src/main/java/com/example/Main.java'],
   },
   'f-gradle-extra': {
-    total: 15, grades: { SAFE: 3, REVIEW: 12 },
+    total: 12, grades: { SAFE: 3, REVIEW: 9 }, // batch 130: 15/12 before
     live: ['automation/nodetask.js', 'automation/ant.js', 'automation/append.js',
       'automation/setargs.js', 'automation/created.js', 'automation/toplevel.js',
       'automation/withtype.js'],

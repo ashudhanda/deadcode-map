@@ -65,7 +65,7 @@ function symbolFinding(findings, file, symbol) {
 
 const PACKAGES = {
   'a-project-block': {
-    total: 19, grades: { SAFE: 6, REVIEW: 13 },
+    total: 13, grades: { SAFE: 6, REVIEW: 7 }, // batch 130: 19/13 before Java entry mains stopped grading
     live: ['app/automation/seed.js', 'app/automation/bydir.js', 'app/ci/check.js'],
     controls: ['app/automation/disabled.js', 'app/check.js', 'automation/seed.js', 'app/plain-dead.js'],
     deadExports: [['app/automation/seed.js', 'seedDead']],
@@ -83,7 +83,7 @@ const PACKAGES = {
     deadExports: [['automation/gen.js', 'genDead']],
   },
   'd-custom-dir': {
-    total: 7, grades: { SAFE: 2, REVIEW: 5 },
+    total: 4, grades: { SAFE: 2, REVIEW: 2 }, // batch 130: 7/5 before
     live: ['modules/core/automation/seed.js'],
     controls: ['automation/seed.js'],
     deadExports: [['modules/core/automation/seed.js', 'seedDead']],
@@ -101,13 +101,13 @@ const PACKAGES = {
     deadExports: [['libs/util/gen.js', 'genDead']],
   },
   'g-own-build': {
-    total: 5, grades: { SAFE: 1, REVIEW: 4 },
+    total: 2, grades: { SAFE: 1, REVIEW: 1 }, // batch 130: 5/4 before
     live: ['app/automation/seed.js'],
     controls: [],
     deadExports: [['app/automation/seed.js', 'seedDead']],
   },
   'h-plain': {
-    total: 6, grades: { SAFE: 2, REVIEW: 4 },
+    total: 3, grades: { SAFE: 2, REVIEW: 1 }, // batch 130: 6/4 before
     live: [],
     controls: ['app/automation/seed.js'],
     deadExports: [],

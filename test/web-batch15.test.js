@@ -151,8 +151,13 @@ test('batch15 (py): Flask @bp.route("/register") and @login_required views are K
   // Web findings only: the CLI now keeps login / logout too (batch 47
   // receiver resolution — `bp = Blueprint(...)` resolves `@bp.route`
   // to the pack's `blueprint.route` entry). See the batch47 gap test.
+  // Batch 130: decorator matching is boundary-aware, so the web no
+  // longer keeps register by the substring accident ("/register" in
+  // the route path matching django.json "register"); register joins
+  // login/logout in the receiver-resolution gap — the CLI keeps it
+  // via `bp = Blueprint(...)`, the web grades it REVIEW.
   const f = webFindings('py-batch15-framework-keeps');
-  assert.ok(bySymbol(f, 'flask_views.py', 'register', 'KEEP'), 'register is KEEP — "/register" in the route path matches django.json "register"');
+  assert.ok(bySymbol(f, 'flask_views.py', 'register', 'REVIEW'), 'register is REVIEW in the web — boundary-aware matching ends the "/register" substring accident');
   assert.ok(bySymbol(f, 'flask_views.py', 'create', 'KEEP'), 'create is KEEP — @login_required matches django.json "login_required"');
   assert.ok(bySymbol(f, 'flask_views.py', 'dashboard', 'KEEP'), 'dashboard is KEEP — bare @login_required matches');
   assert.ok(bySymbol(f, 'flask_views.py', 'login', 'REVIEW'), 'login stays REVIEW — its route text matches no pack rule');
@@ -233,7 +238,10 @@ test('batch47 (py): known web gap — the CLI resolves framework decorator recei
   // for this fixture: everything else still agrees exactly.
   const web = webFindings('py-batch15-framework-keeps');
   const cli = cliFindings('py-batch15-framework-keeps');
-  for (const symbol of ['login', 'logout']) {
+  // Batch 130 adds register: boundary-aware decorator matching ends
+  // the web's "/register" substring accident, so register is kept
+  // only by the CLI's receiver resolution now, like login/logout.
+  for (const symbol of ['login', 'logout', 'register']) {
     assert.ok(bySymbol(web, 'flask_views.py', symbol, 'REVIEW'), `web: ${symbol} still REVIEW`);
     const kept = bySymbol(cli, 'flask_views.py', symbol, 'KEEP');
     assert.ok(kept, `CLI: ${symbol} KEEP via receiver resolution`);
@@ -250,7 +258,7 @@ test('batch47 (py): known web gap — the CLI resolves framework decorator recei
     'CLI: views/dates.py surfaces as a SAFE dead file once views/ stops being an entry pattern');
   assert.equal(web.find((f) => f.file.endsWith('views/dates.py') && f.category === 'file'), undefined,
     'web: views/dates.py still has no file finding (ungated entry pattern)');
-  const isKnownGap = (f) => (f.file.endsWith('flask_views.py') && (f.symbol === 'login' || f.symbol === 'logout'))
+  const isKnownGap = (f) => (f.file.endsWith('flask_views.py') && (f.symbol === 'login' || f.symbol === 'logout' || f.symbol === 'register'))
     || (f.file.endsWith('views/dates.py') && f.category === 'file');
   agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'py-batch15-framework-keeps (excluding the batch-47 receiver gap and the batch-56 views/ gap)');
 });
@@ -693,6 +701,7 @@ test('batch15 (py): every django.json keepDecorator keeps a definition in the we
     permission_required: '@permission_required("app.view")',
     'admin.action': '@admin.action(description="Do it")',
     'admin.display': '@admin.display(description="Status")',
+    register_lookup: '@Field.register_lookup',
   };
   for (const d of pack.keepDecorators) {
     const deco = example[d];
@@ -2154,7 +2163,7 @@ test('batch121 gap (web): Maven/Gradle build entries are CLI-only', () => {
   const web = webFindings('maven-gradle-entries');
   const cli = cliFindings('maven-gradle-entries');
   assert.equal(web.length, 108, 'web: exactly 108 findings');
-  assert.equal(cli.length, 171, 'CLI: 171 findings');
+  assert.equal(cli.length, 141, 'CLI: 141 findings (171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings)');
   for (const file of [
     'f-gradle-extra/automation/nodetask.js',
     'f-gradle-extra/automation/ant.js',
@@ -2201,7 +2210,7 @@ test('batch124 gap (web): Gradle settings / project-scoped entries are CLI-only'
   const web = webFindings('gradle-settings-entries');
   const cli = cliFindings('gradle-settings-entries');
   assert.equal(web.length, 53, 'web: exactly 53 findings');
-  assert.equal(cli.length, 65, 'CLI: 65 findings');
+  assert.equal(cli.length, 50, 'CLI: 50 findings (65 before batch 130: Java entry mains, their args and main-holding classes are no longer findings)');
   for (const file of [
     'e-buildfilename/runner/automation/run.js',
     'e-buildfilename/automation/root.js',
@@ -2249,7 +2258,7 @@ test('batch125 gap (web): Maven .mvn directory entries are CLI-only', () => {
   const web = webFindings('maven-config-entries');
   const cli = cliFindings('maven-config-entries');
   assert.equal(web.length, 41, 'web: exactly 41 findings');
-  assert.equal(cli.length, 54, 'CLI: 54 findings');
+  assert.equal(cli.length, 37, 'CLI: 37 findings (54 before batch 130: Java entry mains, their args and main-holding classes are no longer findings)');
   for (const file of [
     'a-config-override/automation/live-seed.js',
     'g-project-settings/automation/proj-live.js',

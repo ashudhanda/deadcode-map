@@ -41,8 +41,8 @@ function gradeCounts(findings) {
 
 const PACKAGES = {
   'a-kotlin-reads': { total: 7, grades: { REVIEW: 7 } },
-  'b-java-reads': { total: 9, grades: { REVIEW: 9 } },
-  'c-ctors': { total: 20, grades: { REVIEW: 20 } },
+  'b-java-reads': { total: 6, grades: { REVIEW: 6 } }, // batch 130: 9 before (Reader main/args/class no longer grade)
+  'c-ctors': { total: 17, grades: { REVIEW: 17 } }, // batch 130: 20 before (Factory main/args/class)
   // Batch 128: d-internal carries a Kotlin Gradle build, so its
   // module is proven complete and the dead internals grade SAFE.
   'd-internal': { total: 4, grades: { SAFE: 4 } },

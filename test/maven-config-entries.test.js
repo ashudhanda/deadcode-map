@@ -55,7 +55,7 @@ function symbolFinding(findings, file, symbol) {
 
 const PACKAGES = {
   'a-config-override': {
-    total: 11, grades: { SAFE: 4, REVIEW: 7 },
+    total: 5, grades: { SAFE: 4, REVIEW: 1 }, // batch 130: 11/7 before Java entry mains stopped grading
     live: ['automation/live-seed.js'],
     controls: ['automation/default-seed.js', 'automation/plain-dead.js'],
     deadExports: [['automation/live-seed.js', 'liveSeedDead']],
@@ -63,7 +63,7 @@ const PACKAGES = {
     notMainClasses: ['src/main/java/com/example/DefaultMain.java'],
   },
   'b-alt-pom': {
-    total: 8, grades: { SAFE: 4, REVIEW: 4 },
+    total: 5, grades: { SAFE: 4, REVIEW: 1 }, // batch 130: 8/4 before
     live: ['ci/automation/run.js'],
     controls: ['automation/run.js', 'automation/orphan.js', 'ci/plain-dead.js'],
     deadExports: [['ci/automation/run.js', 'ciRunDead']],
@@ -87,7 +87,7 @@ const PACKAGES = {
     notMainClasses: [],
   },
   'e-wrapper': {
-    total: 4, grades: { SAFE: 2, REVIEW: 2 },
+    total: 2, grades: { SAFE: 2 }, // batch 130: 4/2 before (MavenWrapperDownloader main/class no longer grade)
     live: ['automation/build.js', '.mvn/wrapper/MavenWrapperDownloader.java'],
     controls: ['automation/plain-dead.js'],
     deadExports: [],
@@ -127,7 +127,7 @@ const PACKAGES = {
     notMainClasses: [],
   },
   'j-plain': {
-    total: 9, grades: { SAFE: 3, REVIEW: 6 },
+    total: 3, grades: { SAFE: 3 }, // batch 130: 9/6 before
     live: ['automation/default-seed.js'],
     controls: ['automation/live-seed.js'],
     deadExports: [],

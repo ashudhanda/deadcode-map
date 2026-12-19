@@ -2148,9 +2148,15 @@ public class MethodSource {
 }
 ` }]);
   assert.equal(r.javaSkipped, false);
-  const provider = r.findings.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && x.grade === 'KEEP');
+  // Both testColor findings grade KEEP (batch 130: the
+  // junit-platform pack keeps the @ParameterizedTest method
+  // itself, mirroring the CLI). The provider is the one whose
+  // reason names the @MethodSource provider rule.
+  const provider = r.findings.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && /MethodSource/.test(x.reason));
   assert.ok(provider, 'the bare @MethodSource provider must be KEEP on the web too');
-  assert.match(provider.reason, /MethodSource/, 'the reason must name the @MethodSource provider');
+  assert.equal(provider.grade, 'KEEP', 'the provider must be KEEP, never SAFE');
+  const testMethod = r.findings.find((x) => x.file.endsWith('MethodSource.java') && x.symbol === 'testColor' && /junit-platform\.json/.test(x.reason));
+  assert.ok(testMethod, 'the @ParameterizedTest method itself keeps via the junit-platform pack');
   assert.equal(bySymbol(r.findings, 'MethodSource.java', 'deadHelper').grade, 'SAFE', 'a genuinely dead method must still be SAFE');
 });
 
@@ -2287,10 +2293,12 @@ test('web java: the sync analyzer still skips Java files (back-compat)', () => {
 test('web java: framework stereotype lists match the packs', () => {
   // docs/analyzer.js inlines the union of the hardcoded fallback in
   // src/parse-java.js FRAMEWORK_CLASS_ANNOTATIONS plus the
-  // keepClassAnnotations of frameworks/spring.json and
-  // frameworks/jackson-jpa.json. If a pack gains a stereotype, this
-  // test fails until the inline list is regenerated.
-  const packs = ['spring.json', 'jackson-jpa.json'];
+  // keepClassAnnotations of frameworks/spring.json,
+  // frameworks/jackson-jpa.json, frameworks/cdi-jaxrs.json and
+  // frameworks/android.json (batch 130). If a pack gains a
+  // stereotype, this test fails until the inline list is
+  // regenerated.
+  const packs = ['spring.json', 'jackson-jpa.json', 'cdi-jaxrs.json', 'android.json', 'gradle.json'];
   for (const file of packs) {
     const pack = JSON.parse(fs.readFileSync(path.join(ROOT, 'frameworks', file), 'utf8'));
     for (const ann of pack.keepClassAnnotations || []) {

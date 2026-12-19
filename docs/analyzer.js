@@ -193,15 +193,14 @@ var FRAMEWORK_KEEP_DECORATORS = [
   // Django (frameworks/django.json): template-tag / check / lookup
   // registration, signal receivers, view guards, and admin actions
   // and display callables — all invoked by the framework, never by
-  // in-repo code. The match is a substring over the decorator text,
-  // exactly as the CLI's frameworkKeepSymbol does it
-  // (src/confidence.js): `@register.filter` and
-  // `@Field.register_lookup` both contain "register", and
-  // `@bp.route("/register", ...)` contains it in its route path —
-  // the raw decorator text (decoratorsRaw, see parsePy) is what
-  // carries that, because the stripper blanks string contents.
+  // in-repo code. The match is boundary-aware over the decorator
+  // text, exactly as the CLI's frameworkKeepSymbol does it since
+  // batch 130 (src/rules/frameworks.js): `@register.filter`
+  // matches "register" at a name boundary, and
+  // `@Field.register_lookup` matches its own pack entry.
   'receiver', 'register', 'admin.register', 'login_required',
   'permission_required', 'admin.action', 'admin.display',
+  'register_lookup',
   // Typer / Click CLI entry points and pytest hooks.
   'app.command', 'app.callback', 'app.cli.command', 'click.command', 'click.group',
   'click.pass_context', 'typer.Typer', 'pytest.hookimpl', 'hookimpl',
@@ -247,12 +246,14 @@ function frameworkKeepReason(rel) {
 
 // Java framework stereotypes on an enclosing class: the framework
 // reflects over the class's private members, so members are REVIEW at
-// most, never SAFE. The union of three sources, kept in sync by the
+// most, never SAFE. The union of these sources, kept in sync by the
 // 'web java: framework stereotype lists match the packs' test:
 // - the hardcoded fallback in src/parse-java.js
 //   FRAMEWORK_CLASS_ANNOTATIONS (core stereotypes + Lombok),
 // - frameworks/spring.json keepClassAnnotations,
-// - frameworks/jackson-jpa.json keepClassAnnotations.
+// - frameworks/jackson-jpa.json keepClassAnnotations,
+// - frameworks/cdi-jaxrs.json and frameworks/android.json
+//   keepClassAnnotations (batch 130).
 // A pack-only stereotype such as @ControllerAdvice or
 // @JsonIgnoreProperties keeps members at REVIEW too, with no
 // annotation list hardcoded here for the new packs beyond this union.
@@ -272,6 +273,14 @@ var JAVA_FRAMEWORK_CLASS_ANNOTATIONS = new Set([
   // frameworks/jackson-jpa.json keepClassAnnotations (beyond the core set).
   'Table', 'JsonIgnoreProperties', 'JsonTypeInfo', 'JsonPropertyOrder',
   'Inheritance', 'DiscriminatorColumn',
+  // frameworks/cdi-jaxrs.json keepClassAnnotations (batch 130).
+  'Singleton', 'ApplicationScoped', 'RequestScoped', 'SessionScoped',
+  'ConversationScoped', 'Dependent', 'Path', 'ApplicationPath',
+  'Provider', 'Introspected', 'Serdeable', 'RegisterForReflection',
+  // frameworks/android.json keepClassAnnotations (batch 130).
+  'HiltAndroidApp', 'AndroidEntryPoint', 'Dao', 'Database', 'Module',
+  // frameworks/gradle.json keepClassAnnotations (batch 130).
+  'CacheableTask',
 ]);
 
 // Java serialization callbacks (FJ-4, mirrors src/confidence.js
@@ -289,9 +298,9 @@ var JAVA_SERIALIZATION_CALLBACKS = {
 // from the packs and fails on drift). First pack in filename
 // order wins a key, matching the CLI's first-reason rule in
 // frameworkKeepSymbol (src/confidence.js).
-var JAVA_PACK_KEEP_EXPORTS_LIST = [['config', 'next.json'], ['default', 'next.json'], ['generateMetadata', 'next.json'], ['generateStaticParams', 'next.json'], ['getServerSideProps', 'next.json'], ['getStaticPaths', 'next.json'], ['getStaticProps', 'next.json'], ['middleware', 'next.json']];
-var JAVA_PACK_KEEP_NAMES_LIST = [['__call__', 'fastapi.json'], ['__init__', 'django.json'], ['__str__', 'django.json'], ['clean', 'django.json'], ['get_absolute_url', 'django.json'], ['save', 'django.json'], ['ready', 'django.json']];
-var JAVA_PACK_KEEP_DECORATORS_LIST = [['receiver', 'django.json'], ['register', 'django.json'], ['admin.register', 'django.json'], ['login_required', 'django.json'], ['permission_required', 'django.json'], ['admin.action', 'django.json'], ['admin.display', 'django.json'], ['app.get', 'fastapi.json'], ['app.post', 'fastapi.json'], ['app.put', 'fastapi.json'], ['app.delete', 'fastapi.json'], ['app.patch', 'fastapi.json'], ['app.route', 'fastapi.json'], ['router.get', 'fastapi.json'], ['router.post', 'fastapi.json'], ['router.put', 'fastapi.json'], ['router.delete', 'fastapi.json'], ['router.patch', 'fastapi.json'], ['router.route', 'fastapi.json'], ['app.on_event', 'fastapi.json'], ['app.middleware', 'fastapi.json'], ['app.errorhandler', 'flask.json'], ['app.before_request', 'flask.json'], ['app.after_request', 'flask.json'], ['blueprint.route', 'flask.json'], ['JsonProperty', 'jackson-jpa.json'], ['JsonIgnore', 'jackson-jpa.json'], ['JsonIgnoreProperties', 'jackson-jpa.json'], ['JsonCreator', 'jackson-jpa.json'], ['JsonValue', 'jackson-jpa.json'], ['JsonGetter', 'jackson-jpa.json'], ['JsonSetter', 'jackson-jpa.json'], ['JsonSerialize', 'jackson-jpa.json'], ['JsonDeserialize', 'jackson-jpa.json'], ['JsonInclude', 'jackson-jpa.json'], ['JsonFormat', 'jackson-jpa.json'], ['JsonTypeInfo', 'jackson-jpa.json'], ['JsonSubTypes', 'jackson-jpa.json'], ['JsonTypeName', 'jackson-jpa.json'], ['JsonAnyGetter', 'jackson-jpa.json'], ['JsonAnySetter', 'jackson-jpa.json'], ['JsonAlias', 'jackson-jpa.json'], ['JsonView', 'jackson-jpa.json'], ['JsonPropertyOrder', 'jackson-jpa.json'], ['JsonUnwrapped', 'jackson-jpa.json'], ['JsonRawValue', 'jackson-jpa.json'], ['JsonManagedReference', 'jackson-jpa.json'], ['JsonBackReference', 'jackson-jpa.json'], ['JsonIdentityInfo', 'jackson-jpa.json'], ['Entity', 'jackson-jpa.json'], ['Table', 'jackson-jpa.json'], ['Column', 'jackson-jpa.json'], ['Id', 'jackson-jpa.json'], ['GeneratedValue', 'jackson-jpa.json'], ['Embeddable', 'jackson-jpa.json'], ['Embedded', 'jackson-jpa.json'], ['EmbeddedId', 'jackson-jpa.json'], ['MappedSuperclass', 'jackson-jpa.json'], ['OneToMany', 'jackson-jpa.json'], ['ManyToOne', 'jackson-jpa.json'], ['OneToOne', 'jackson-jpa.json'], ['ManyToMany', 'jackson-jpa.json'], ['JoinColumn', 'jackson-jpa.json'], ['JoinTable', 'jackson-jpa.json'], ['PrePersist', 'jackson-jpa.json'], ['PreUpdate', 'jackson-jpa.json'], ['PostLoad', 'jackson-jpa.json'], ['PostPersist', 'jackson-jpa.json'], ['PostRemove', 'jackson-jpa.json'], ['PostUpdate', 'jackson-jpa.json'], ['Enumerated', 'jackson-jpa.json'], ['Temporal', 'jackson-jpa.json'], ['Transient', 'jackson-jpa.json'], ['Lob', 'jackson-jpa.json'], ['Version', 'jackson-jpa.json'], ['ElementCollection', 'jackson-jpa.json'], ['CollectionTable', 'jackson-jpa.json'], ['OrderBy', 'jackson-jpa.json'], ['DiscriminatorColumn', 'jackson-jpa.json'], ['Inheritance', 'jackson-jpa.json'], ['NamedQuery', 'jackson-jpa.json'], ['NamedQueries', 'jackson-jpa.json'], ['SequenceGenerator', 'jackson-jpa.json'], ['TableGenerator', 'jackson-jpa.json'], ['model_validator', 'pydantic.json'], ['field_validator', 'pydantic.json'], ['computed_field', 'pydantic.json'], ['root_validator', 'pydantic.json'], ['validator', 'pydantic.json'], ['pytest.fixture', 'pytest.json'], ['pytest.mark.parametrize', 'pytest.json'], ['pytest.mark.skip', 'pytest.json'], ['pytest.hookimpl', 'pytest.json'], ['hookimpl', 'pytest.json'], ['Component', 'spring.json'], ['Service', 'spring.json'], ['Repository', 'spring.json'], ['Controller', 'spring.json'], ['RestController', 'spring.json'], ['ControllerAdvice', 'spring.json'], ['RestControllerAdvice', 'spring.json'], ['Configuration', 'spring.json'], ['SpringBootApplication', 'spring.json'], ['SpringBootConfiguration', 'spring.json'], ['EnableAutoConfiguration', 'spring.json'], ['ComponentScan', 'spring.json'], ['EnableFeignClients', 'spring.json'], ['EnableWebMvc', 'spring.json'], ['EnableScheduling', 'spring.json'], ['EnableAsync', 'spring.json'], ['EnableCaching', 'spring.json'], ['EnableTransactionManagement', 'spring.json'], ['Autowired', 'spring.json'], ['Qualifier', 'spring.json'], ['Value', 'spring.json'], ['Bean', 'spring.json'], ['PostConstruct', 'spring.json'], ['PreDestroy', 'spring.json'], ['Primary', 'spring.json'], ['Lazy', 'spring.json'], ['Scope', 'spring.json'], ['Profile', 'spring.json'], ['Conditional', 'spring.json'], ['Import', 'spring.json'], ['PropertySource', 'spring.json'], ['ConfigurationProperties', 'spring.json'], ['EnableConfigurationProperties', 'spring.json'], ['RequestMapping', 'spring.json'], ['GetMapping', 'spring.json'], ['PostMapping', 'spring.json'], ['PutMapping', 'spring.json'], ['DeleteMapping', 'spring.json'], ['PatchMapping', 'spring.json'], ['RequestParam', 'spring.json'], ['PathVariable', 'spring.json'], ['RequestBody', 'spring.json'], ['ResponseBody', 'spring.json'], ['ResponseStatus', 'spring.json'], ['ExceptionHandler', 'spring.json'], ['ModelAttribute', 'spring.json'], ['CrossOrigin', 'spring.json'], ['RequestHeader', 'spring.json'], ['CookieValue', 'spring.json'], ['Scheduled', 'spring.json'], ['Async', 'spring.json'], ['EventListener', 'spring.json'], ['Transactional', 'spring.json'], ['Cacheable', 'spring.json'], ['CacheEvict', 'spring.json'], ['CachePut', 'spring.json'], ['Retryable', 'spring.json'], ['Secured', 'spring.json'], ['PreAuthorize', 'spring.json'], ['PostAuthorize', 'spring.json'], ['FeignClient', 'spring.json'], ['app.command', 'typer.json'], ['app.callback', 'typer.json'], ['app.cli.command', 'typer.json'], ['click.command', 'typer.json'], ['click.group', 'typer.json'], ['click.pass_context', 'typer.json'], ['typer.Typer', 'typer.json'], ['overload', 'typing.json']];
+var JAVA_PACK_KEEP_EXPORTS_LIST = [['default', 'next.json'], ['generateStaticParams', 'next.json'], ['generateMetadata', 'next.json'], ['getStaticProps', 'next.json'], ['getServerSideProps', 'next.json'], ['getStaticPaths', 'next.json'], ['middleware', 'next.json'], ['config', 'next.json']];
+var JAVA_PACK_KEEP_NAMES_LIST = [['__init__', 'django.json'], ['__str__', 'django.json'], ['save', 'django.json'], ['clean', 'django.json'], ['get_absolute_url', 'django.json'], ['ready', 'django.json'], ['__call__', 'fastapi.json']];
+var JAVA_PACK_KEEP_DECORATORS_LIST = [['Preview', 'android.json'], ['Provides', 'android.json'], ['Binds', 'android.json'], ['Module', 'android.json'], ['InstallIn', 'android.json'], ['HiltAndroidApp', 'android.json'], ['AndroidEntryPoint', 'android.json'], ['Dao', 'android.json'], ['Database', 'android.json'], ['Query', 'android.json'], ['Insert', 'android.json'], ['Update', 'android.json'], ['Transaction', 'android.json'], ['PrimaryKey', 'android.json'], ['ColumnInfo', 'android.json'], ['GET', 'cdi-jaxrs.json'], ['POST', 'cdi-jaxrs.json'], ['PUT', 'cdi-jaxrs.json'], ['DELETE', 'cdi-jaxrs.json'], ['PATCH', 'cdi-jaxrs.json'], ['HEAD', 'cdi-jaxrs.json'], ['OPTIONS', 'cdi-jaxrs.json'], ['Path', 'cdi-jaxrs.json'], ['Produces', 'cdi-jaxrs.json'], ['Consumes', 'cdi-jaxrs.json'], ['PathParam', 'cdi-jaxrs.json'], ['QueryParam', 'cdi-jaxrs.json'], ['HeaderParam', 'cdi-jaxrs.json'], ['FormParam', 'cdi-jaxrs.json'], ['CookieParam', 'cdi-jaxrs.json'], ['MatrixParam', 'cdi-jaxrs.json'], ['BeanParam', 'cdi-jaxrs.json'], ['Context', 'cdi-jaxrs.json'], ['Inject', 'cdi-jaxrs.json'], ['Singleton', 'cdi-jaxrs.json'], ['ApplicationScoped', 'cdi-jaxrs.json'], ['RequestScoped', 'cdi-jaxrs.json'], ['SessionScoped', 'cdi-jaxrs.json'], ['Dependent', 'cdi-jaxrs.json'], ['Get', 'cdi-jaxrs.json'], ['Post', 'cdi-jaxrs.json'], ['Put', 'cdi-jaxrs.json'], ['Delete', 'cdi-jaxrs.json'], ['Patch', 'cdi-jaxrs.json'], ['Head', 'cdi-jaxrs.json'], ['Options', 'cdi-jaxrs.json'], ['Route', 'cdi-jaxrs.json'], ['receiver', 'django.json'], ['register', 'django.json'], ['admin.register', 'django.json'], ['login_required', 'django.json'], ['permission_required', 'django.json'], ['admin.action', 'django.json'], ['admin.display', 'django.json'], ['register_lookup', 'django.json'], ['app.get', 'fastapi.json'], ['app.post', 'fastapi.json'], ['app.put', 'fastapi.json'], ['app.delete', 'fastapi.json'], ['app.patch', 'fastapi.json'], ['app.route', 'fastapi.json'], ['router.get', 'fastapi.json'], ['router.post', 'fastapi.json'], ['router.put', 'fastapi.json'], ['router.delete', 'fastapi.json'], ['router.patch', 'fastapi.json'], ['router.route', 'fastapi.json'], ['app.on_event', 'fastapi.json'], ['app.middleware', 'fastapi.json'], ['app.errorhandler', 'flask.json'], ['app.before_request', 'flask.json'], ['app.after_request', 'flask.json'], ['blueprint.route', 'flask.json'], ['CacheableTask', 'gradle.json'], ['TaskAction', 'gradle.json'], ['Input', 'gradle.json'], ['InputFile', 'gradle.json'], ['InputFiles', 'gradle.json'], ['InputDirectory', 'gradle.json'], ['OutputFile', 'gradle.json'], ['OutputFiles', 'gradle.json'], ['OutputDirectory', 'gradle.json'], ['Internal', 'gradle.json'], ['Nested', 'gradle.json'], ['Destroyable', 'gradle.json'], ['LocalState', 'gradle.json'], ['Console', 'gradle.json'], ['JsonProperty', 'jackson-jpa.json'], ['JsonIgnore', 'jackson-jpa.json'], ['JsonIgnoreProperties', 'jackson-jpa.json'], ['JsonCreator', 'jackson-jpa.json'], ['JsonValue', 'jackson-jpa.json'], ['JsonGetter', 'jackson-jpa.json'], ['JsonSetter', 'jackson-jpa.json'], ['JsonSerialize', 'jackson-jpa.json'], ['JsonDeserialize', 'jackson-jpa.json'], ['JsonInclude', 'jackson-jpa.json'], ['JsonFormat', 'jackson-jpa.json'], ['JsonTypeInfo', 'jackson-jpa.json'], ['JsonSubTypes', 'jackson-jpa.json'], ['JsonTypeName', 'jackson-jpa.json'], ['JsonAnyGetter', 'jackson-jpa.json'], ['JsonAnySetter', 'jackson-jpa.json'], ['JsonAlias', 'jackson-jpa.json'], ['JsonView', 'jackson-jpa.json'], ['JsonPropertyOrder', 'jackson-jpa.json'], ['JsonUnwrapped', 'jackson-jpa.json'], ['JsonRawValue', 'jackson-jpa.json'], ['JsonManagedReference', 'jackson-jpa.json'], ['JsonBackReference', 'jackson-jpa.json'], ['JsonIdentityInfo', 'jackson-jpa.json'], ['Entity', 'jackson-jpa.json'], ['Table', 'jackson-jpa.json'], ['Column', 'jackson-jpa.json'], ['Id', 'jackson-jpa.json'], ['GeneratedValue', 'jackson-jpa.json'], ['Embeddable', 'jackson-jpa.json'], ['Embedded', 'jackson-jpa.json'], ['EmbeddedId', 'jackson-jpa.json'], ['MappedSuperclass', 'jackson-jpa.json'], ['OneToMany', 'jackson-jpa.json'], ['ManyToOne', 'jackson-jpa.json'], ['OneToOne', 'jackson-jpa.json'], ['ManyToMany', 'jackson-jpa.json'], ['JoinColumn', 'jackson-jpa.json'], ['JoinTable', 'jackson-jpa.json'], ['PrePersist', 'jackson-jpa.json'], ['PreUpdate', 'jackson-jpa.json'], ['PostLoad', 'jackson-jpa.json'], ['PostPersist', 'jackson-jpa.json'], ['PostRemove', 'jackson-jpa.json'], ['PostUpdate', 'jackson-jpa.json'], ['Enumerated', 'jackson-jpa.json'], ['Temporal', 'jackson-jpa.json'], ['Transient', 'jackson-jpa.json'], ['Lob', 'jackson-jpa.json'], ['Version', 'jackson-jpa.json'], ['ElementCollection', 'jackson-jpa.json'], ['CollectionTable', 'jackson-jpa.json'], ['OrderBy', 'jackson-jpa.json'], ['DiscriminatorColumn', 'jackson-jpa.json'], ['Inheritance', 'jackson-jpa.json'], ['NamedQuery', 'jackson-jpa.json'], ['NamedQueries', 'jackson-jpa.json'], ['SequenceGenerator', 'jackson-jpa.json'], ['TableGenerator', 'jackson-jpa.json'], ['Label', 'jfr.json'], ['Name', 'jfr.json'], ['Description', 'jfr.json'], ['Category', 'jfr.json'], ['StackTrace', 'jfr.json'], ['Threshold', 'jfr.json'], ['Period', 'jfr.json'], ['MetadataDefinition', 'jfr.json'], ['Test', 'junit-platform.json'], ['ParameterizedTest', 'junit-platform.json'], ['RepeatedTest', 'junit-platform.json'], ['TestFactory', 'junit-platform.json'], ['TestTemplate', 'junit-platform.json'], ['BeforeEach', 'junit-platform.json'], ['AfterEach', 'junit-platform.json'], ['BeforeAll', 'junit-platform.json'], ['AfterAll', 'junit-platform.json'], ['DisplayName', 'junit-platform.json'], ['Tag', 'junit-platform.json'], ['Disabled', 'junit-platform.json'], ['Timeout', 'junit-platform.json'], ['TempDir', 'junit-platform.json'], ['RegisterExtension', 'junit-platform.json'], ['ExtendWith', 'junit-platform.json'], ['ValueSource', 'junit-platform.json'], ['MethodSource', 'junit-platform.json'], ['CsvSource', 'junit-platform.json'], ['CsvFileSource', 'junit-platform.json'], ['EnumSource', 'junit-platform.json'], ['ArgumentsSource', 'junit-platform.json'], ['ConfigurationParameter', 'junit-platform.json'], ['model_validator', 'pydantic.json'], ['field_validator', 'pydantic.json'], ['computed_field', 'pydantic.json'], ['root_validator', 'pydantic.json'], ['validator', 'pydantic.json'], ['pytest.fixture', 'pytest.json'], ['pytest.mark.parametrize', 'pytest.json'], ['pytest.mark.skip', 'pytest.json'], ['pytest.hookimpl', 'pytest.json'], ['hookimpl', 'pytest.json'], ['Component', 'spring.json'], ['Service', 'spring.json'], ['Repository', 'spring.json'], ['Controller', 'spring.json'], ['RestController', 'spring.json'], ['ControllerAdvice', 'spring.json'], ['RestControllerAdvice', 'spring.json'], ['Configuration', 'spring.json'], ['SpringBootApplication', 'spring.json'], ['SpringBootConfiguration', 'spring.json'], ['EnableAutoConfiguration', 'spring.json'], ['ComponentScan', 'spring.json'], ['EnableFeignClients', 'spring.json'], ['EnableWebMvc', 'spring.json'], ['EnableScheduling', 'spring.json'], ['EnableAsync', 'spring.json'], ['EnableCaching', 'spring.json'], ['EnableTransactionManagement', 'spring.json'], ['Autowired', 'spring.json'], ['Qualifier', 'spring.json'], ['Value', 'spring.json'], ['Bean', 'spring.json'], ['PostConstruct', 'spring.json'], ['PreDestroy', 'spring.json'], ['Primary', 'spring.json'], ['Lazy', 'spring.json'], ['Scope', 'spring.json'], ['Profile', 'spring.json'], ['Conditional', 'spring.json'], ['Import', 'spring.json'], ['PropertySource', 'spring.json'], ['ConfigurationProperties', 'spring.json'], ['EnableConfigurationProperties', 'spring.json'], ['RequestMapping', 'spring.json'], ['GetMapping', 'spring.json'], ['PostMapping', 'spring.json'], ['PutMapping', 'spring.json'], ['DeleteMapping', 'spring.json'], ['PatchMapping', 'spring.json'], ['RequestParam', 'spring.json'], ['PathVariable', 'spring.json'], ['RequestBody', 'spring.json'], ['ResponseBody', 'spring.json'], ['ResponseStatus', 'spring.json'], ['ExceptionHandler', 'spring.json'], ['ModelAttribute', 'spring.json'], ['CrossOrigin', 'spring.json'], ['RequestHeader', 'spring.json'], ['CookieValue', 'spring.json'], ['Scheduled', 'spring.json'], ['Async', 'spring.json'], ['EventListener', 'spring.json'], ['Transactional', 'spring.json'], ['Cacheable', 'spring.json'], ['CacheEvict', 'spring.json'], ['CachePut', 'spring.json'], ['Retryable', 'spring.json'], ['Secured', 'spring.json'], ['PreAuthorize', 'spring.json'], ['PostAuthorize', 'spring.json'], ['FeignClient', 'spring.json'], ['app.command', 'typer.json'], ['app.callback', 'typer.json'], ['app.cli.command', 'typer.json'], ['click.command', 'typer.json'], ['click.group', 'typer.json'], ['click.pass_context', 'typer.json'], ['typer.Typer', 'typer.json'], ['overload', 'typing.json']];
 
 // Null-prototype lookup maps built from the lists above: symbol names
 // come from user code, so a plain {} would return inherited members
@@ -304,14 +313,37 @@ function javaPackMap(list) {
 var JAVA_PACK_KEEP_EXPORTS = javaPackMap(JAVA_PACK_KEEP_EXPORTS_LIST);
 var JAVA_PACK_KEEP_NAMES = javaPackMap(JAVA_PACK_KEEP_NAMES_LIST);
 
+// Boundary-aware decorator match (port of decoratorMatches in
+// src/rules/frameworks.js, batch 130): the pack entry must occur
+// at a name boundary — preceded by '@' or '.' (or the string
+// start) and followed by the end, '.' or '('. Dotted spellings
+// keep working ("@admin.register" matches "register"), while a
+// pack entry that is merely a substring of a longer annotation
+// name no longer matches (Spring's "Primary" must not keep
+// Room's "@PrimaryKey").
+function decoratorMatches(decorator, kd) {
+  if (!kd) return false;
+  var idx = decorator.indexOf(kd);
+  while (idx !== -1) {
+    var before = idx === 0 ? '' : decorator[idx - 1];
+    var afterIdx = idx + kd.length;
+    var after = afterIdx >= decorator.length ? '' : decorator[afterIdx];
+    if ((before === '' || before === '@' || before === '.')
+      && (after === '' || after === '.' || after === '(')) return true;
+    idx = decorator.indexOf(kd, idx + 1);
+  }
+  return false;
+}
+
 // Framework-pack keep for one definition (port of frameworkKeepSymbol
 // in src/confidence.js, Java scope): the CLI consults every pack for
 // every definition — keepExports / keepNames by exact name, and
-// keepDecorators by substring on the '@Name' decorator. Returns the
-// CLI-style reason, or '' when no pack keeps this definition. The
-// decorator loop iterates the pack list in sorted order (deterministic);
-// the CLI iterates readdir order and takes the first reason, so the
-// named pack can differ when two packs match — the grade is the same.
+// keepDecorators by boundary-aware match on the '@Name' decorator.
+// Returns the CLI-style reason, or '' when no pack keeps this
+// definition. The decorator loop iterates the pack list in sorted
+// order (deterministic); the CLI iterates readdir order and takes
+// the first reason, so the named pack can differ when two packs
+// match — the grade is the same.
 function javaFrameworkKeepSymbol(name, decorators) {
   if (name && JAVA_PACK_KEEP_EXPORTS[name]) return 'framework pack ' + JAVA_PACK_KEEP_EXPORTS[name] + ': export "' + name + '" is framework-resolved';
   if (name && JAVA_PACK_KEEP_NAMES[name]) return 'framework pack ' + JAVA_PACK_KEEP_NAMES[name] + ': name "' + name + '" is framework-resolved';
@@ -319,7 +351,7 @@ function javaFrameworkKeepSymbol(name, decorators) {
     var d = decorators[i];
     for (var j = 0; j < JAVA_PACK_KEEP_DECORATORS_LIST.length; j++) {
       var kd = JAVA_PACK_KEEP_DECORATORS_LIST[j][0];
-      if (d.indexOf(kd) >= 0) return 'framework pack ' + JAVA_PACK_KEEP_DECORATORS_LIST[j][1] + ': decorator "' + kd + '"';
+      if (decoratorMatches(d, kd)) return 'framework pack ' + JAVA_PACK_KEEP_DECORATORS_LIST[j][1] + ': decorator "' + kd + '"';
     }
   }
   return '';
@@ -327,24 +359,23 @@ function javaFrameworkKeepSymbol(name, decorators) {
 
 // True when a framework pack keeps this JS/Python definition by
 // decorator (port of the CLI's frameworkKeepSymbol keepDecorators
-// check, src/confidence.js): a substring match over the decorator
-// text. Both decorator texts are tested — the stripped text and the
-// raw text (parsePy records both as decorators / decoratorsRaw). The
-// raw text keeps the string arguments the stripper blanks, so the
-// CLI's match over the full decorator text is reproduced: the route
-// path in `@bp.route("/register", ...)` contains "register", and a
-// multi-line `@app.command(...)` keeps its name across its
-// continuation lines. The CLI's keepNames check for JS/Python lives
-// next to this one at the call sites (JAVA_PACK_KEEP_NAMES — the
-// union of keepNames is language-agnostic in the CLI, so the web
-// reuses the same pack-derived map).
+// check, src/confidence.js): a boundary-aware match over the
+// decorator text (batch 130, see decoratorMatches). Both decorator
+// texts are tested — the stripped text and the raw text (parsePy
+// records both as decorators / decoratorsRaw). The raw text keeps
+// the string arguments the stripper blanks, so a multi-line
+// `@app.command(...)` keeps its name across its continuation
+// lines. The CLI's keepNames check for JS/Python lives next to
+// this one at the call sites (JAVA_PACK_KEEP_NAMES — the union of
+// keepNames is language-agnostic in the CLI, so the web reuses
+// the same pack-derived map).
 function hasFrameworkKeepDecorator(def) {
   var lists = [def.decorators, def.decoratorsRaw];
   for (var li = 0; li < lists.length; li++) {
     var arr = lists[li] || [];
     for (var i = 0; i < arr.length; i++) {
       for (var j = 0; j < FRAMEWORK_KEEP_DECORATORS.length; j++) {
-        if (arr[i].indexOf(FRAMEWORK_KEEP_DECORATORS[j]) >= 0) return true;
+        if (decoratorMatches(arr[i], FRAMEWORK_KEEP_DECORATORS[j])) return true;
       }
     }
   }
@@ -5590,6 +5621,11 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
         // on the file-level reference set.
         if (def.local) {
           if ((def.readCount || 0) > 0) return; // read somewhere: live, no finding
+          // An entry main's parameter is part of the launcher
+          // contract (`main(String[] args)`): the JVM passes it by
+          // signature, so an unread args is never a finding
+          // (batch 130).
+          if (def.entryMainParam) return;
           if (def.isParameter) {
             add(javaCommon('REVIEW', def.privateMethod ? 'unused parameter of a private method — removing it requires updating its call sites' : 'unused parameter of a non-private method — changing a public/protected signature is an API break, and removing it requires updating its call sites'));
             return;
@@ -5610,6 +5646,10 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
           return;
         }
         if (def.kind === 'class') {
+          // A class holding the entry main is launched by the JVM
+          // by name — proven live, never a finding (batch 130).
+          var holdsEntryMain = (parsed.definitions || []).some(function (d) { return d.isEntryMain && d.className === def.name; });
+          if (holdsEntryMain) return;
           add(javaCommon('REVIEW', 'Java class — whole dead classes are out of scope for this tool'));
           return;
         }
@@ -5617,6 +5657,10 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
           add(javaCommon('REVIEW', 'Java member — REVIEW at most, never SAFE'));
           return;
         }
+        // The entry main (`public static void main`) is launched
+        // by the JVM by name — the entry point itself is never a
+        // finding (batch 130).
+        if (def.isEntryMain) return;
         // An abstract method is a contract declaration: deleting it
         // breaks every implementer, and the enclosing type's
         // finding is the actionable unit — never flagged itself.
@@ -5627,11 +5671,18 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
           return;
         }
         // Private member from here on.
-        if ((def.annotations || []).length > 0) {
+        // The three KEEPs below carry the batch-46 arity guard
+        // (batch 130): a method live code calls gets no finding at
+        // all, however it is annotated. Fields need no guard: they
+        // reach here only when unread from live code. When arity
+        // data is unavailable the method falls through to the
+        // "arity data unavailable" REVIEW below instead.
+        if ((def.annotations || []).length > 0
+          && (def.kind !== 'method' || (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def)))) {
           add(javaCommon('KEEP', 'annotated @' + def.annotations[0] + ' — framework-invoked, never auto-deleted'));
           return;
         }
-        if (def.native) {
+        if (def.native && (def.kind !== 'method' || (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def)))) {
           add(javaCommon('KEEP', 'native method — implemented outside Java, never called from Java source'));
           return;
         }
@@ -5642,7 +5693,8 @@ function analyzeFilesCore(inputFiles, options, javaModule) {
         // Java serialization callbacks (FJ-4): private methods the
         // serialization runtime invokes by reflection. The (name,
         // arity) pair is the contract.
-        if (def.kind === 'method' && !def.isConstructor && JAVA_SERIALIZATION_CALLBACKS[def.name] === def.arity) {
+        if (def.kind === 'method' && !def.isConstructor && JAVA_SERIALIZATION_CALLBACKS[def.name] === def.arity
+          && (javaCtx && javaCtx.javaArityIsLive && !javaCtx.javaArityIsLive(def))) {
           add(javaCommon('KEEP', 'private ' + def.name + ' — Java serialization callback, invoked by the serialization runtime via reflection, never called from source'));
           return;
         }

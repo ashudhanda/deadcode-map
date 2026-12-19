@@ -8789,6 +8789,86 @@ function resolveJavaMainClass(dir, fqcn, codeFiles) {
   return main.length === 1 ? main : matches;
 }
 
+// Ktor module names from an application config (batch 130).
+// HOCON (application.conf): `modules = [ com.example.ApplicationKt.module ]`
+// — quoted or bare entries, comma- or newline-separated, `#`/`//`
+// comments stripped. YAML (application.yaml): a `modules:` list
+// of `- com.example...` items. Returns the fully-qualified names
+// as written; resolution is resolveKtorModule's job.
+function ktorModuleNames(text, base) {
+  const names = [];
+  const push = (raw) => {
+    const name = String(raw || '').trim().replace(/^["']|["']$/g, '');
+    if (/^[\w]+(\.[\w]+)+$/.test(name) && !names.includes(name)) names.push(name);
+  };
+  if (base.endsWith('.conf')) {
+    const clean = text.replace(/#[^\n]*/g, '').replace(/\/\/[^\n]*/g, '');
+    const m = /\bmodules\s*=\s*\[([^\]]*)\]/.exec(clean);
+    if (m) for (const part of m[1].split(/[,\n]/)) push(part);
+    return names;
+  }
+  const lines = text.split('\n');
+  let inModules = false;
+  let modulesIndent = 0;
+  for (const line of lines) {
+    const indent = line.length - line.trimStart().length;
+    const trimmed = line.trim();
+    if (!inModules) {
+      if (/^modules\s*:/.test(trimmed)) { inModules = true; modulesIndent = indent; }
+      continue;
+    }
+    if (trimmed.startsWith('-')) { push(trimmed.slice(1)); continue; }
+    if (trimmed && indent <= modulesIndent) inModules = false;
+  }
+  return names;
+}
+
+// Resolve a Ktor module name (`com.example.ApplicationKt.module`)
+// to its source file and function name: the last segment is the
+// function, the rest the file facade / class — resolved exactly
+// like a main class. When the class part resolves nowhere, the
+// whole name may be a class whose `module` function Ktor invokes
+// (a companion @JvmStatic module) — try that before giving up.
+function resolveKtorModule(dir, fqName, codeFiles) {
+  const parts = String(fqName || '').split('.');
+  if (parts.length < 2) return null;
+  const fn = parts[parts.length - 1];
+  const cls = parts.slice(0, -1).join('.');
+  const byClass = resolveJavaMainClass(dir, cls, codeFiles);
+  if (byClass.length) return { file: byClass[0], fn };
+  const whole = resolveJavaMainClass(dir, fqName, codeFiles);
+  if (whole.length) return { file: whole[0], fn: 'module' };
+  return null;
+}
+
+// Component class names from an AndroidManifest.xml (batch 130):
+// android:name on <application>, <activity>, <service>,
+// <receiver> and <provider>, plus android:targetActivity on
+// <activity-alias>. A leading-dot or bare name is relative to
+// the manifest's package attribute. Returns fully-qualified
+// class names.
+function androidManifestComponents(text) {
+  const out = [];
+  const pkgMatch = /<manifest\b[^>]*\bpackage\s*=\s*"([^"]+)"/.exec(text);
+  const pkg = pkgMatch ? pkgMatch[1] : '';
+  const qualify = (name) => {
+    if (!name) return null;
+    if (name.startsWith('.')) return pkg ? pkg + name : null;
+    if (!name.includes('.')) return pkg ? `${pkg}.${name}` : null;
+    return name;
+  };
+  const tagRe = /<(application|activity|activity-alias|service|receiver|provider)\b([^>]*)>/g;
+  let m;
+  while ((m = tagRe.exec(text))) {
+    const attrs = m[2];
+    const nameMatch = /\bandroid:name\s*=\s*"([^"]+)"/.exec(attrs)
+      || (m[1] === 'activity-alias' ? /\bandroid:targetActivity\s*=\s*"([^"]+)"/.exec(attrs) : null);
+    const fqcn = nameMatch ? qualify(nameMatch[1]) : null;
+    if (fqcn && !out.includes(fqcn)) out.push(fqcn);
+  }
+  return out;
+}
+
 // Depth-counted <tag>...</tag> blocks in an XML text (a <plugin>
 // contains <executions> but never a nested <plugin>, so counting
 // same-tag depth is enough). Returns { start, end, inner } spans.
@@ -11833,7 +11913,47 @@ function discover(root, opts) {
   // its Gradle/Maven module is proven completely scanned, so an
   // internal member with no in-module caller can grade SAFE.
   const kotlinModules = kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds);
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules };
+  // Ktor application modules (batch 130): application.conf /
+  // application.yaml name module functions by fully-qualified name
+  // (`com.example.ApplicationKt.module`); Ktor loads them by
+  // reflection at startup, so the named function is a framework
+  // entry point and its file an entry. ktorModules maps each
+  // resolved file to the function names the config names; graph.js
+  // marks those definitions isFrameworkEntry.
+  const ktorModules = new Map();
+  for (const f of allFiles) {
+    const base = path.basename(f);
+    if (base !== 'application.conf' && base !== 'application.yaml' && base !== 'application.yml') continue;
+    let text;
+    try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+    for (const fqName of ktorModuleNames(text, base)) {
+      const resolved = resolveKtorModule(absRoot, fqName, codeFiles);
+      if (!resolved) continue;
+      if (!entries.has(resolved.file)) entries.set(resolved.file, `Ktor application module (${base})`);
+      if (!ktorModules.has(resolved.file)) ktorModules.set(resolved.file, new Set());
+      ktorModules.get(resolved.file).add(resolved.fn);
+    }
+  }
+  // AndroidManifest components (batch 130): the manifest names the
+  // Application / Activity / Service / Receiver / Provider classes
+  // the Android framework instantiates by name. androidComponents
+  // maps each resolved file to the component class names; the
+  // grader keeps those classes (the manifest is the evidence) and
+  // the file is an entry.
+  const androidComponents = new Map();
+  for (const f of allFiles) {
+    if (path.basename(f) !== 'AndroidManifest.xml') continue;
+    let text;
+    try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+    for (const fqcn of androidManifestComponents(text)) {
+      for (const file of resolveJavaMainClass(absRoot, fqcn, codeFiles)) {
+        if (!entries.has(file)) entries.set(file, 'AndroidManifest component');
+        if (!androidComponents.has(file)) androidComponents.set(file, new Set());
+        androidComponents.get(file).add(fqcn.split('.').pop());
+      }
+    }
+  }
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -11863,4 +11983,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };

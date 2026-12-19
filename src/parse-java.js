@@ -793,6 +793,14 @@ function parseJava(filePath, src) {
         && hasBareAnnotation(node, src, 'MethodSource')) {
         implicitMethodSourceTests.push({ className: cls.name, name, testDef: def });
       }
+      // Entry detection (batch 130): `public static void main` is
+      // launched by the JVM by name — the entry point itself is
+      // never a finding, and its parameter is part of the launcher
+      // contract, not deletable code (mirrors the Kotlin main rule
+      // in parse-kotlin.js).
+      const isEntryMain = !isCtor && name === 'main' && mods.static
+        && hasPublicModifier(node, src);
+      if (isEntryMain && def) def.isEntryMain = true;
       // Formal parameters are definitions only when the method has a
       // body: a native / abstract / interface method's parameters are
       // part of its signature, never deletable. Record components
@@ -809,6 +817,7 @@ function parseJava(filePath, src) {
             if (!pName) continue;
             addDef(text(pName, src), 'variable', p, {
               local: true, isParameter: true, privateMethod: mods.private,
+              entryMainParam: isEntryMain,
               visibility: 'private',
               annotations: [], decorators: [],
             });
