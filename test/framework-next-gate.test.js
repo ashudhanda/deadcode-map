@@ -114,6 +114,9 @@ const GATE_EXPECTED_REVIEW = new Set([
   'app/orphan.py|orphan_fn',
   'app/util.py|dead_fn',
   'app/util.py|dead_var',
+  // Batch 132: live_fn surfaces REVIEW through the def-level
+  // cascade — its only caller main() is itself unimported.
+  'app/util.py|live_fn',
   'instrumentation.ts|register',
   'lib-anon.js|anonDefault',
   'lib-config.js|config',
@@ -141,7 +144,13 @@ test('batch54: a repo with no Next.js signal surfaces every planted dead item, 0
   assert.equal(findings.length, GATE_EXPECTED_SAFE_FILES.size + GATE_EXPECTED_REVIEW.size,
     'no other findings may appear on the gate fixture');
   assert.equal(findings.find((f) => f.symbol === 'liveFn'), undefined, 'the imported liveFn stays live');
-  assert.equal(findings.find((f) => f.symbol === 'live_fn'), undefined, 'the imported live_fn stays live');
+  // Batch 132: live_fn's only caller main() is itself unimported,
+  // so it surfaces REVIEW through the def-level cascade — the
+  // cascade naming main() also proves the import resolved (an
+  // unresolved import would grade util.py file SAFE instead).
+  const liveFn = findings.find((f) => f.symbol === 'live_fn');
+  assert.equal(liveFn.grade, 'REVIEW', 'live_fn grades REVIEW through the cascade');
+  assert.deepEqual(liveFn.evidence.cascade.via, ['app/main.py:main'], 'cascade names main() as the only caller');
 });
 
 // --- End to end: the Next.js control stays KEEP ------------------------
@@ -306,7 +315,14 @@ test('batch55: a nested package without next inside a Next.js app is ordinary co
   const dead = findings.find((x) => x.symbol === 'dead_fn');
   assert.ok(dead, 'dead_fn must have a finding');
   assert.equal(dead.grade, 'REVIEW', `dead_fn must surface as REVIEW, got ${dead.grade}`);
-  assert.equal(findings.find((f) => f.symbol === 'live_fn'), undefined, 'the imported live_fn stays live');
+  // Batch 132: live_fn surfaces REVIEW through the def-level
+  // cascade (only caller main() is unimported) — still proves
+  // the import resolved, since an unresolved import would grade
+  // util.py file SAFE and name no caller.
+  const liveFn = findings.find((f) => f.symbol === 'live_fn');
+  assert.equal(liveFn.grade, 'REVIEW', `live_fn must grade REVIEW through the cascade, got ${liveFn.grade}`);
+  assert.deepEqual(liveFn.evidence.cascade.via, ['packages/lib/app/main.py:main'],
+    'cascade names main() as the only caller');
 });
 
 test('batch55: a next.config.* in one package keeps only that package', () => {

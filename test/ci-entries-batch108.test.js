@@ -35,7 +35,9 @@
  *
  * Fixture `fixtures/ci-entries/`: one package per system, each
  * scanned as its own root — the probe shapes. Exact sets:
- * jenkins 27 (10 SAFE / 17 REVIEW), buildkite 24 (10 / 14),
+ * jenkins 27 (10 SAFE / 17 REVIEW), buildkite 24 (10 / 14)
+ * (batch 132: jenkins 33, buildkite 28, drone 26, woodpecker 20
+ * — each live tool's util surfaces REVIEW through the cascade),
  * drone 23 (10 / 13), woodpecker 18 (8 / 10).
  */
 
@@ -54,28 +56,34 @@ function byFile(findings, file, grade) {
   return findings.find((f) => f.file === file && f.category === 'file' && !f.symbol && (!grade || f.grade === grade));
 }
 
+// Batch 132: each live tool's util now surfaces REVIEW through
+// the def-level cascade — the tool's exported function is itself
+// unimported (REVIEW), so its util has no live caller and caps
+// at REVIEW. Totals grew by the live-tool count per package
+// (jenkins +6, buildkite +4, drone +3, woodpecker +2); the
+// dead controls' utils already graded REVIEW before.
 const PACKAGES = {
   jenkins: {
-    total: 27, grades: { SAFE: 10, REVIEW: 17 },
+    total: 33, grades: { SAFE: 10, REVIEW: 23 },
     live: ['plain-tool.js', 'named-tool.js', 'block-tool.js', 'bat-tool.js',
       'ps-tool.js', 'sub/sub-tool.js'],
     controls: ['comment-tool.js', 'echo-tool.js', 'env-tool.js', 'plain-dead.js',
       'var-tool.js'],
   },
   buildkite: {
-    total: 24, grades: { SAFE: 10, REVIEW: 14 },
+    total: 28, grades: { SAFE: 10, REVIEW: 18 },
     live: ['plain-tool.js', 'list-tool.js', 'block-tool.js', 'group-tool.js'],
     controls: ['echo-tool.js', 'env-tool.js', 'label-tool.js', 'plain-dead.js',
       'plugin-tool.js'],
   },
   drone: {
-    total: 23, grades: { SAFE: 10, REVIEW: 13 },
+    total: 26, grades: { SAFE: 10, REVIEW: 16 },
     live: ['plain-tool.js', 'second-tool.js', 'service-tool.js'],
     controls: ['echo-tool.js', 'env-tool.js', 'plain-dead.js', 'secret-tool.js',
       'settings-tool.js'],
   },
   woodpecker: {
-    total: 18, grades: { SAFE: 8, REVIEW: 10 },
+    total: 20, grades: { SAFE: 8, REVIEW: 12 },
     live: ['plain-tool.js', 'dir-tool.js'],
     controls: ['echo-tool.js', 'env-tool.js', 'list-tool.js', 'plain-dead.js'],
   },
@@ -97,8 +105,13 @@ test('ci-entries batch 108: CI-executed scripts are entries, controls stay SAFE'
       assert.ok(byFile(findings, file, 'SAFE'),
         `${pkg}/${file}: file SAFE (precision control)`);
     }
-    assert.equal(findings.find((f) => f.file === 'plain_toolUtil.js'), undefined,
-      `${pkg}/plain_toolUtil.js: no finding (imported by a live entry)`);
+    const util = findings.find((f) => f.file === 'plain_toolUtil.js' && f.symbol === 'plain_toolUtil');
+    assert.equal(util.grade, 'REVIEW',
+      `${pkg}/plain_toolUtil.js: REVIEW through the def-level cascade (its only caller plain_tool is itself unimported)`);
+    assert.deepEqual(util.evidence.cascade.via, ['plain-tool.js:plain_tool'],
+      `${pkg}/plain_toolUtil.js: cascade names plain_tool as the only caller`);
+    assert.equal(byFile(findings, 'plain_toolUtil.js'), undefined,
+      `${pkg}/plain_toolUtil.js: no file finding (imported by a live entry)`);
   }
   // The same-named root file a dir('sub') step never touches is
   // not kept as an entry (REVIEW only via the string-mention net).

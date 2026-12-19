@@ -428,6 +428,20 @@ function gradeFindings(ctx) {
   };
 
   const findingsById = new Map();
+  // Definitions already graded SAFE in this scan (batch 132, the
+  // def-level cross-file cascade): a cascade target may grade SAFE
+  // only when every definition that uses it is itself proven dead,
+  // so the SAFE set is tracked as findings land and the fixpoint
+  // below repeats while it grows. Keyed by (rel file, rangeStart),
+  // the pair every symbol finding carries.
+  const provenDeadDefs = new Set();
+  const defByRelRange = new Map();
+  for (const [, info] of files) {
+    if (!info.parsed) continue;
+    for (const d of info.parsed.definitions || []) {
+      if (d.range) defByRelRange.set(`${info.rel}\0${d.range.startIndex}`, d);
+    }
+  }
   const add = (f) => {
     // The base id is category:file:symbol:startLine — but two distinct
     // findings can share it (two unreachable statements, two dead
@@ -476,6 +490,11 @@ function gradeFindings(ctx) {
       return prev;
     }
     findingsById.set(id, f);
+    if (f.grade === 'SAFE' && f.rangeStart !== undefined
+      && (f.category === 'function' || f.category === 'class' || f.category === 'variable' || f.category === 'type' || f.category === 'method')) {
+      const d = defByRelRange.get(`${f.file}\0${f.rangeStart}`);
+      if (d) provenDeadDefs.add(d);
+    }
     return f;
   };
 
@@ -949,6 +968,700 @@ function gradeFindings(ctx) {
     }
     return seeds;
   };
+  // ---- Def-level cross-file cascade (batch 132) ----
+  // The file-level cascade above cannot see a symbol whose only
+  // callers are dead definitions inside live files: symbolUsage
+  // credits a name when any live FILE imports or calls it, so a
+  // helper called only by an unused export (and that export's own
+  // callee, transitively) stays invisible (measured 2026-12-19:
+  // 10 missed symbols across JS/Python/Java probe packages, 0
+  // false SAFE today — the gap is recall). This pass attributes
+  // every cross-file credit to the definitions that actually use
+  // the imported binding (per-definition `uses` from the parsers,
+  // top-level uses as root edges), resolves import bindings to
+  // target definitions through aliases and re-export chains, and
+  // computes reachability from live roots once per fixpoint
+  // iteration. A definition with attributed credit but no
+  // reachable caller loses its file-level "used" suppression and
+  // grades on its own evidence under the existing ceilings —
+  // the cascade never invents a grade, and a target whose caller
+  // is itself only REVIEW caps at REVIEW (deleting on a
+  // maybe-live root is how false SAFEs are born). Credit that
+  // cannot be attributed to a definition (a member read with no
+  // positioned call, a dynamic caller file, a markup-only use)
+  // stays live: fail-open, never a new SAFE. JS/TS + Python
+  // only; JVM caller-def anchoring is the next batch (jvmCredited
+  // is still caller-file keyed).
+  const defCascadeEligible = (info, def) => {
+    if (!info || !info.parsed || info.parseError) return false;
+    const lang = info.parsed.language;
+    if (lang !== 'js' && lang !== 'py') return false;
+    if (info.parsed.isSvelteFile || info.parsed.isMdxFile || info.parsed.gjsImportOnly) return false;
+    if (info.rel && info.rel.endsWith('.pyi')) return false;
+    if (!def || def.local || def.kind === 'method' || def.className) return false;
+    if (!Array.isArray(info.parsed.topLevelUses)) return false;
+    return true;
+  };
+  const computeDefCascade = () => {
+    const infoOf = (f) => files.get(f);
+    const defFile = new Map(); // def -> abs file
+    const defsByFileName = new Map(); // file -> Map<name, def[]>
+    const topDefsByFile = new Map(); // file -> Map<name, def[]> (non-local, non-method)
+    const usersByFile = new Map(); // file -> Map<usedName, Set<callerDef>>
+    const topUsesByFile = new Map(); // file -> Set<name>
+    const memberNamesByFile = new Map(); // file -> Set<member name>
+    for (const [f, info] of files) {
+      if (!info.parsed) continue;
+      const byName = new Map();
+      const topByName = new Map();
+      const users = new Map();
+      for (const d of info.parsed.definitions || []) {
+        defFile.set(d, f);
+        if (!byName.has(d.name)) byName.set(d.name, []);
+        byName.get(d.name).push(d);
+        if (!d.local && d.kind !== 'method') {
+          if (!topByName.has(d.name)) topByName.set(d.name, []);
+          topByName.get(d.name).push(d);
+        }
+        for (const u of d.uses || []) {
+          if (!users.has(u)) users.set(u, new Set());
+          users.get(u).add(d);
+        }
+      }
+      defsByFileName.set(f, byName);
+      topDefsByFile.set(f, topByName);
+      usersByFile.set(f, users);
+      topUsesByFile.set(f, new Set(info.parsed.topLevelUses || []));
+      const bare = new Set(Array.isArray(info.parsed.bareReferences) ? info.parsed.bareReferences : []);
+      const members = Array.isArray(info.parsed.memberRefs)
+        ? new Set(info.parsed.memberRefs)
+        : new Set([...(info.parsed.references || [])].filter((n) => !bare.has(n)));
+      for (const n of info.parsed.attributeRefs || []) members.add(n);
+      memberNamesByFile.set(f, members);
+    }
+    const kindOfFile = (f) => (discovery.fileKind ? discovery.fileKind(f) : (isLibrary ? 'library' : 'unknown'));
+    const keepSymbolsFile = (f) => {
+      const info = infoOf(f);
+      if (!info || !info.parsed) return false;
+      const rel = info.rel;
+      return TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)
+        || (isManualScriptPath(rel) && !info.parsed.isScript)
+        || frameworkKeepFile(rel, packsForFile(f)).length > 0;
+    };
+    // Top-level code runs when its file loads, and a file that
+    // is not proven dead may load (an importer loads it, a
+    // library file is imported downstream, a classic script is
+    // loaded by its page) — the same assumption the same-file
+    // cascade makes with topLevelUses. The dead-file fixpoint
+    // removes the credit iteration by iteration as files die.
+    const topFileLive = (f) => !deadFiles.has(f);
+    // Resolve an export name in a file to the definitions it
+    // binds, following aliases, default exports, re-export
+    // chains and import bindings re-exported by name (a Python
+    // __init__ import, a JS import-then-export). Cycles resolve
+    // to nothing (fail-open at the guard below).
+    const resolveMemo = new Map();
+    const resolveExport = (file, exportName, seen) => {
+      const key = `${file}\0${exportName}`;
+      if (resolveMemo.has(key)) return resolveMemo.get(key);
+      if (seen.has(key)) return new Set();
+      seen.add(key);
+      const out = new Set();
+      const info = infoOf(file);
+      if (info && info.parsed) {
+        const top = topDefsByFile.get(file) || new Map();
+        for (const d of top.get(exportName) || []) out.add(d);
+        if (exportName === 'default') {
+          for (const d of info.parsed.definitions || []) if (d.isDefault && !d.local) out.add(d);
+        }
+        for (const e of info.parsed.exports || []) {
+          if (e.reExport || e.name !== exportName || !e.local) continue;
+          for (const d of top.get(e.local) || []) out.add(d);
+          if (out.size === 0) {
+            for (const edge of importsByFile.get(file) || []) {
+              const hit = (edge.names || []).find((n) => n.local === e.local && n.kind !== 'namespace');
+              if (hit) for (const d of resolveExport(edge.target, hit.imported, seen)) out.add(d);
+            }
+          }
+        }
+        for (const edge of importsByFile.get(file) || []) {
+          if (!edge.reExport) continue;
+          for (const n of edge.names || []) {
+            // A plain star re-export (`export * from`) records
+            // kind 'namespace' with local '*': it re-exports
+            // every named export under its own name. An aliased
+            // star (`export * as ns`) re-exports only the
+            // namespace object, never a named export.
+            if (n.imported === '*' && n.local === '*' && exportName !== 'default') {
+              for (const d of resolveExport(edge.target, exportName, seen)) out.add(d);
+              continue;
+            }
+            if (n.kind === 'namespace') continue;
+            if (n.local === exportName) {
+              for (const d of resolveExport(edge.target, n.imported, seen)) out.add(d);
+            }
+          }
+        }
+        if (out.size === 0) {
+          for (const edge of importsByFile.get(file) || []) {
+            if (edge.reExport) continue;
+            const hit = (edge.names || []).find((n) => n.local === exportName && n.kind !== 'namespace');
+            if (hit) for (const d of resolveExport(edge.target, hit.imported, seen)) out.add(d);
+          }
+        }
+      }
+      seen.delete(key);
+      resolveMemo.set(key, out);
+      return out;
+    };
+    const reachEdges = new Map(); // callerDef -> Set<targetDef>
+    const callersOf = new Map(); // targetDef -> { defs:Set, topFiles:Set, ctorFiles:Set }
+    const callerRecord = (target) => {
+      if (!callersOf.has(target)) callersOf.set(target, { defs: new Set(), topFiles: new Set(), ctorFiles: new Set() });
+      return callersOf.get(target);
+    };
+    const addEdge = (caller, target) => {
+      if (!reachEdges.has(caller)) reachEdges.set(caller, new Set());
+      reachEdges.get(caller).add(target);
+      if (defFile.get(caller) !== defFile.get(target)) callerRecord(target).defs.add(caller);
+    };
+    const addTopEdge = (f, target) => {
+      if (f !== defFile.get(target)) callerRecord(target).topFiles.add(f);
+    };
+    const topTargets = new Map(); // file -> Set<targetDef> reached by top-level uses
+    const noteTop = (f, target) => {
+      if (!topTargets.has(f)) topTargets.set(f, new Set());
+      topTargets.get(f).add(target);
+      addTopEdge(f, target);
+    };
+    const enclosingDef = (f, call) => {
+      const info = infoOf(f);
+      if (!info || !info.parsed) return null;
+      let best = null;
+      for (const d of info.parsed.definitions || []) {
+        if (!d.range) continue;
+        const inside = call.startIndex !== undefined
+          ? (d.range.startIndex <= call.startIndex && call.startIndex < d.range.endIndex)
+          : (d.startLine <= call.line && call.line <= d.endLine);
+        if (!inside) continue;
+        if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+      }
+      return best;
+    };
+    const attributeCall = (f, call, target) => {
+      const caller = enclosingDef(f, call);
+      if (caller) addEdge(caller, target);
+      else noteTop(f, target);
+    };
+    // Same-file edges (reachability only) + top-level same-file.
+    for (const [f, info] of files) {
+      if (!info.parsed) continue;
+      const byName = defsByFileName.get(f) || new Map();
+      for (const d of info.parsed.definitions || []) {
+        for (const u of d.uses || []) {
+          for (const t of byName.get(u) || []) if (t !== d) addEdge(d, t);
+        }
+      }
+      for (const u of topUsesByFile.get(f) || []) {
+        for (const t of byName.get(u) || []) noteTop(f, t);
+      }
+    }
+    const isJvmFile = (f) => {
+      const info = infoOf(f);
+      return info && info.parsed && (info.parsed.language === 'java' || info.parsed.language === 'kotlin');
+    };
+    const markupOnlyFile = (f) => {
+      const info = infoOf(f);
+      return info && info.parsed && (info.parsed.isSvelteFile === true);
+    };
+    // Module-object locals per (caller file, target file): a
+    // namespace import, a require/default binding, or a Python
+    // module import — member access through one of these reaches
+    // the target's exports without naming them in an import list.
+    const moduleLocals = new Map(); // `${f}\0${t}` -> Set<local>
+    const noteModuleLocal = (f, t, local) => {
+      const key = `${f}\0${t}`;
+      if (!moduleLocals.has(key)) moduleLocals.set(key, new Set());
+      moduleLocals.get(key).add(local);
+    };
+    const exportedDefsOf = (t) => {
+      const info = infoOf(t);
+      if (!info || !info.parsed) return [];
+      return (info.parsed.definitions || []).filter((d) => !d.local && d.kind !== 'method' && !d.className
+        && (d.exported || info.parsed.language === 'py'));
+    };
+    // Edges for one module-object local (`ns`, a Python module
+    // binding, a require object): a caller that member-calls
+    // through the local (`ns.helper()`) reaches exactly the
+    // called members; a caller that uses the local any other
+    // way (a member read, passing the module as a value) may
+    // reach any export, so it edges to all of them — over-credit
+    // is the fail-open direction, and the member-call precision
+    // is what keeps a sibling export (`mod.liveFn()` beside a
+    // dead `deadFn`) from inheriting the live one's credit.
+    const moduleUseEdges = (f, target, local, bareWidens) => {
+      const finfo = infoOf(f);
+      const users = usersByFile.get(f) || new Map();
+      const topUses = topUsesByFile.get(f) || new Set();
+      const memberCallNames = (caller) => {
+        const names = new Set();
+        for (const call of finfo.parsed.calls || []) {
+          if (!call.full || !call.full.startsWith(`${local}.`)) continue;
+          if (enclosingDef(f, call) === caller) names.add(call.full.slice(local.length + 1).split('.')[0]);
+        }
+        return names;
+      };
+      // A bare (non-member) occurrence of the local — `foo(ns)`,
+      // `{...ns}`, `print(mod)` — passes the module object as a
+      // value, so any export may be reached through it. Member
+      // occurrences (`ns.helper`, `mod.__all__`) reach only the
+      // named members: the called names plus the file's member
+      // reads. The source scan is deliberately crude (fail-open):
+      // any bare occurrence in the caller's range widens to all.
+      const callerText = (caller) => {
+        const src = finfo.src || '';
+        if (caller) return src.slice(caller.range.startIndex, caller.range.endIndex);
+        const chars = src.split('');
+        const blank = (r) => { if (r) for (let i = r.startIndex; i < r.endIndex && i < chars.length; i++) chars[i] = ' '; };
+        for (const d of finfo.parsed.definitions || []) blank(d.range);
+        for (const imp of finfo.parsed.imports || []) blank(imp.range);
+        return chars.join('');
+      };
+      const bareModuleUse = (caller) => {
+        const esc = local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?<![\\w$])${esc}(?![\\w$])(?!\\s*(?:\\.|\\[|\\?\\.))`).test(callerText(caller));
+      };
+      // Member reads attributed to THIS caller only: `local.member`,
+      // `local['member']`, or a destructure `{ member } = local`
+      // inside the caller's range. The file-level member set would
+      // credit every caller with every member (ns.shared in the
+      // live def rescuing ns.helper in the dead one).
+      const memberReadsOf = (caller) => {
+        const text = callerText(caller);
+        const esc = local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const names = new Set();
+        for (const m of text.matchAll(new RegExp(`(?<![\\w$])${esc}\\s*(?:\\.|\\?\\.)\\s*([A-Za-z_$][\\w$]*)`, 'g'))) names.add(m[1]);
+        for (const m of text.matchAll(new RegExp(`(?<![\\w$])${esc}\\s*\\[\\s*['"]([A-Za-z_$][\\w$]*)['"]\\s*\\]`, 'g'))) names.add(m[1]);
+        for (const m of text.matchAll(new RegExp(`\\{([^{}]*)\\}\\s*=\\s*(?:await\\s+)?${esc}(?![\\w$])`, 'g'))) {
+          for (const part of m[1].split(',')) {
+            const name = part.split(':')[0].trim().replace(/^\.\.\./, '');
+            if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+          }
+        }
+        return names;
+      };
+      const edgeFor = (caller, isTop) => {
+        // Bare widening matches graph.js: a namespace import
+        // credits every export, but a require/module object
+        // credits only the members actually read (`Object.keys
+        // (helper)` does not rescue deadFn — prove_safe is the
+        // net for that shape, by design).
+        if (bareWidens && bareModuleUse(caller)) {
+          for (const t of exportedDefsOf(target)) {
+            if (isTop) noteTop(f, t); else addEdge(caller, t);
+          }
+          return;
+        }
+        const names = memberCallNames(caller);
+        for (const n of memberReadsOf(caller)) names.add(n);
+        for (const t of exportedDefsOf(target)) {
+          const aliasNames = [t.name];
+          const tinfo = infoOf(target);
+          for (const ex of (tinfo && tinfo.parsed.exports) || []) {
+            if (!ex.reExport && ex.local === t.name && ex.name) aliasNames.push(ex.name);
+          }
+          if (!aliasNames.some((a) => names.has(a))) continue;
+          if (isTop) noteTop(f, t); else addEdge(caller, t);
+        }
+      };
+      for (const caller of users.get(local) || []) edgeFor(caller, false);
+      const defless = (finfo.parsed.definitions || []).length === 0;
+      if (topUses.has(local) || (defless && finfo.parsed.references && finfo.parsed.references.has(local))) {
+        edgeFor(null, true);
+      }
+    };
+    // Named / namespace / module import edges.
+    for (const [f, edges] of importsByFile) {
+      const finfo = infoOf(f);
+      if (!finfo || !finfo.parsed || isJvmFile(f)) continue;
+      const users = usersByFile.get(f) || new Map();
+      const topUses = topUsesByFile.get(f) || new Set();
+      const defless = (finfo.parsed.definitions || []).length === 0;
+      const callerUses = (local) => {
+        const out = new Set(users.get(local) || []);
+        return out;
+      };
+      const topUsesLocal = (local) => topUses.has(local)
+        || (defless && finfo.parsed.references && finfo.parsed.references.has(local));
+      for (const e of edges) {
+        if (!e.target || e.target === f) continue;
+        if (isJvmFile(e.target)) continue;
+        for (const n of e.names || []) {
+          if (n.kind === 'namespace') {
+            noteModuleLocal(f, e.target, n.local);
+            moduleUseEdges(f, e.target, n.local, true);
+            continue;
+          }
+          const targets = resolveExport(e.target, n.imported, new Set());
+          if (targets.size === 0) {
+            // A module binding (`import mod`, `from pkg import
+            // colors`): the local names the module object itself.
+            noteModuleLocal(f, e.target, n.local);
+            moduleUseEdges(f, e.target, n.local, false);
+            continue;
+          }
+          if (n.imported === 'default' || n.kind === 'default') noteModuleLocal(f, e.target, n.local);
+          if (e.reExport) continue; // consumers resolve through the chain
+          for (const caller of callerUses(n.local)) {
+            for (const t of targets) addEdge(caller, t);
+          }
+          if (topUsesLocal(n.local)) for (const t of targets) noteTop(f, t);
+        }
+      }
+    }
+    // Member-use edges: `x.helper()`, `mod.val`, destructured
+    // dynamic imports — attributed by the positioned call when
+    // one exists, else by a module-local use in the caller.
+    for (const [f, edges] of importsByFile) {
+      const finfo = infoOf(f);
+      if (!finfo || !finfo.parsed || isJvmFile(f)) continue;
+      const members = memberNamesByFile.get(f) || new Set();
+      if (members.size === 0) continue;
+      const users = usersByFile.get(f) || new Map();
+      const topUses = topUsesByFile.get(f) || new Set();
+      const targetsSeen = new Set();
+      for (const e of edges) {
+        if (!e.target || e.target === f || targetsSeen.has(e.target) || isJvmFile(e.target)) continue;
+        targetsSeen.add(e.target);
+        const tinfo = infoOf(e.target);
+        if (!tinfo || !tinfo.parsed) continue;
+        const locals = moduleLocals.get(`${f}\0${e.target}`) || new Set();
+        const moduleUsers = new Set();
+        for (const local of locals) for (const c of users.get(local) || []) moduleUsers.add(c);
+        const moduleTop = [...locals].some((l) => topUses.has(l));
+        for (const t of exportedDefsOf(e.target)) {
+          const aliasNames = [t.name];
+          for (const ex of tinfo.parsed.exports || []) {
+            if (!ex.reExport && ex.local === t.name && ex.name && ex.name !== t.name) aliasNames.push(ex.name);
+          }
+          if (!aliasNames.some((a) => members.has(a))) continue;
+          let attributed = false;
+          for (const call of finfo.parsed.calls || []) {
+            if (!call.full) continue;
+            if (!aliasNames.some((a) => call.full.endsWith(`.${a}`))) continue;
+            attributeCall(f, call, t);
+            attributed = true;
+          }
+          // Per-caller precision: a module user reaches only the
+          // members its own uses name (`ns.shared` in the live def
+          // must not rescue `ns.helper` in the dead one). A member
+          // read no caller names stays unattributed and the guard
+          // below keeps the target live (fail-open).
+          for (const caller of moduleUsers) {
+            if ((caller.uses || []).some((u) => aliasNames.includes(u))) { addEdge(caller, t); attributed = true; }
+          }
+          if (moduleTop && aliasNames.some((a) => topUses.has(a))) { noteTop(f, t); attributed = true; }
+          if (!attributed) {
+            // Destructured dynamic import / require: the binding
+            // name itself is used by the caller definition.
+            for (const caller of users.get(t.name) || []) { addEdge(caller, t); attributed = true; }
+            if (topUses.has(t.name)) { noteTop(f, t); attributed = true; }
+          }
+        }
+      }
+    }
+    // Constructor + classic-script bare-call edges (the two
+    // cross-file calledIn channels in graph.js).
+    for (const [f, finfo] of files) {
+      if (!finfo.parsed || isJvmFile(f)) continue;
+      for (const call of finfo.parsed.calls || []) {
+        if (call.name === 'constructor' && call.forClass) {
+          for (const e of importsByFile.get(f) || []) {
+            const direct = (e.names || []).find((n) => n.local === call.forClass || n.imported === call.forClass);
+            const ns = (e.names || []).some((n) => n.kind === 'namespace');
+            if (!direct && !ns) continue;
+            const exportName = direct ? direct.imported : call.forClass;
+            for (const t of resolveExport(e.target, exportName, new Set())) {
+              attributeCall(f, call, t);
+              callerRecord(t).ctorFiles.add(f);
+              const tinfo = infoOf(defFile.get(t));
+              for (const d of (tinfo && tinfo.parsed.definitions) || []) {
+                if (d.name === 'constructor') { attributeCall(f, call, d); callerRecord(d).ctorFiles.add(f); }
+              }
+            }
+          }
+        }
+      }
+    }
+    // Unattributed-credit guard: every file-level credit a
+    // target holds must be explained by an attributed edge, a
+    // re-export, or a provably unused import. Anything else
+    // (a member read with no positioned call, a dynamic caller,
+    // markup-only use, a stale parse without scopes) keeps the
+    // target live under the old file-level rule.
+    const unattributed = new Set();
+    const reExportFilesOf = new Map(); // targetDef -> Set<re-exporter file>
+    for (const [f, edges] of importsByFile) {
+      for (const e of edges) {
+        if (!e.reExport || !e.target) continue;
+        for (const n of e.names || []) {
+          if (n.kind === 'namespace' && n.local !== '*') continue;
+          const names = n.imported === '*' ? [...(topDefsByFile.get(e.target) || new Map()).keys()] : [n.imported];
+          for (const nm of names) {
+            for (const t of resolveExport(e.target, nm, new Set())) {
+              if (!reExportFilesOf.has(t)) reExportFilesOf.set(t, new Set());
+              reExportFilesOf.get(t).add(f);
+            }
+          }
+        }
+      }
+    }
+    const exportedThrough = (f, target) => {
+      const finfo = infoOf(f);
+      if (!finfo || !finfo.parsed) return false;
+      for (const ex of finfo.parsed.exports || []) {
+        if (!ex.local) continue;
+        for (const edge of importsByFile.get(f) || []) {
+          const hit = (edge.names || []).find((n) => n.local === ex.local && n.kind !== 'namespace');
+          if (hit && resolveExport(edge.target, hit.imported, new Set()).has(target)) return true;
+        }
+      }
+      return false;
+    };
+    for (const [f, info] of files) {
+      if (!info.parsed || !defCascadeEligible(info, (info.parsed.definitions || [])[0] || {})) {
+        // Eligibility is per-definition below; this loop only
+        // needs files that can hold targets at all.
+        if (!info.parsed || (info.parsed.language !== 'js' && info.parsed.language !== 'py')) continue;
+      }
+      const usageMapF = symbolUsage.get(f) || new Map();
+      for (const d of info.parsed.definitions || []) {
+        if (!defCascadeEligible(info, d)) continue;
+        const usage = usageMapF.get(d.name);
+        if (!usage) continue;
+        const rec = callerRecord(d);
+        const attributedFrom = (g) => [...rec.defs].some((c) => defFile.get(c) === g)
+          || rec.topFiles.has(g) || rec.ctorFiles.has(g);
+        for (const g of usage.importedBy) {
+          if (g === f || deadFiles.has(g)) continue;
+          if (attributedFrom(g)) continue;
+          const ginfo = infoOf(g);
+          if (!ginfo || !ginfo.parsed) { unattributed.add(d); continue; }
+          if (markupOnlyFile(g)) { unattributed.add(d); continue; }
+          if (ginfo.parsed.dynamic) { unattributed.add(d); continue; }
+          if (!Array.isArray(ginfo.parsed.topLevelUses)) { unattributed.add(d); continue; }
+          if (reExportFilesOf.get(d) && reExportFilesOf.get(d).has(g)) continue;
+          if (exportedThrough(g, d)) continue;
+          // Provably unused import: the binding is named in an
+          // import of this target and referenced nowhere in g
+          // (the dead-import finding covers g's side).
+          let explained = false;
+          for (const e of importsByFile.get(g) || []) {
+            if (e.target !== f) continue;
+            for (const n of e.names || []) {
+              if (n.kind === 'namespace') {
+                if (!ginfo.parsed.references.has(n.local)) explained = true;
+                continue;
+              }
+              if (!resolveExport(e.target, n.imported, new Set()).has(d)) continue;
+              if (!ginfo.parsed.references.has(n.local)
+                && !(ginfo.parsed.calls || []).some((c) => c.name === n.local)) explained = true;
+            }
+          }
+          if (!explained) unattributed.add(d);
+        }
+        for (const g of usage.calledIn) {
+          if (g === f || deadFiles.has(g)) continue;
+          if (attributedFrom(g)) continue;
+          const ginfo = infoOf(g);
+          if (!ginfo || !ginfo.parsed) { unattributed.add(d); continue; }
+          // Classic-script bare call: attribute by the call site.
+          let explained = false;
+          for (const call of ginfo.parsed.calls || []) {
+            const bare = call.name === d.name && call.full === call.name;
+            const ctor = call.name === 'constructor' && call.forClass === d.name;
+            if (bare || ctor) { attributeCall(g, call, d); explained = true; }
+          }
+          if (!explained) unattributed.add(d);
+        }
+      }
+    }
+    // Roots and conduits.
+    const roots = new Set();
+    const conduits = new Set();
+    for (const [f, targets] of topTargets) {
+      if (!topFileLive(f)) continue;
+      for (const t of targets) roots.add(t);
+    }
+    const overloadedByFile = new Map();
+    for (const [f, info] of files) {
+      if (!info.parsed) continue;
+      const names = new Set();
+      for (const d of info.parsed.definitions || []) {
+        if ((d.decorators || []).some((dec) => /(^|[@.])overload\b/.test(dec))) names.add(d.name);
+      }
+      overloadedByFile.set(f, names);
+    }
+    for (const [f, info] of files) {
+      if (!info.parsed || isJvmFile(f)) continue;
+      const kind = kindOfFile(f);
+      const keepSyms = keepSymbolsFile(f);
+      const gatsbyKind = discovery.gatsbyEntryKinds ? discovery.gatsbyEntryKinds.get(f) : undefined;
+      const gatsbyShadow = discovery.gatsbyShadowExports ? discovery.gatsbyShadowExports.get(f) : undefined;
+      for (const d of info.parsed.definitions || []) {
+        if (keepSyms && !d.local) roots.add(d);
+        if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) roots.add(d);
+        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments).length > 0) conduits.add(d);
+        if (frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null) conduits.add(d);
+        if (d.frameworkField || d.ambient) conduits.add(d);
+        if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
+        if (d.kind === 'method' && d.name.startsWith('__')) conduits.add(d);
+        if ((overloadedByFile.get(f) || new Set()).has(d.name)) conduits.add(d);
+        if (d.exported && kind === 'library') conduits.add(d);
+        if (d.exported && reExportedFiles && reExportedFiles.has(f) && hasLiveReExporter(f)) conduits.add(d);
+        const reFiles = reExportFilesOf.get(d);
+        if (reFiles) {
+          for (const r of reFiles) {
+            if (!deadFiles.has(r) && (discovery.entries.has(r) || kindOfFile(r) === 'library')) conduits.add(d);
+          }
+        }
+        if (!d.local && d.kind !== 'method') {
+          const mentioned = [...filesMentioning(d.name)].some((g) => !deadFiles.has(g));
+          if (mentioned) conduits.add(d);
+        }
+      }
+    }
+    const bfs = (seeds) => {
+      const seen = new Set();
+      const queue = [...seeds];
+      while (queue.length) {
+        const cur = queue.pop();
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        for (const nxt of reachEdges.get(cur) || []) if (!seen.has(nxt)) queue.push(nxt);
+      }
+      return seen;
+    };
+    const live = bfs(roots);
+    // Method conduits, to a fixpoint: a method's callees are
+    // live when its enclosing class is reachable or kept; a
+    // method with no findable enclosing class stays a conduit
+    // (fail-open, the same-file rule).
+    let reachableAll = bfs(new Set([...roots, ...conduits]));
+    for (;;) {
+      let grew = false;
+      for (const [f, info] of files) {
+        if (!info.parsed || isJvmFile(f)) continue;
+        const classDefs = (info.parsed.definitions || []).filter((d) => d.kind === 'class');
+        for (const d of info.parsed.definitions || []) {
+          if (d.kind !== 'method' || conduits.has(d)) continue;
+          let enc = null;
+          for (const c of classDefs) {
+            if (c.range.startIndex <= d.range.startIndex && d.range.endIndex <= c.range.endIndex) {
+              if (!enc || (c.range.endIndex - c.range.startIndex) < (enc.range.endIndex - enc.range.startIndex)) enc = c;
+            }
+          }
+          if (!enc || reachableAll.has(enc) || conduits.has(enc)) { conduits.add(d); grew = true; }
+        }
+      }
+      if (!grew) break;
+      reachableAll = bfs(new Set([...roots, ...conduits]));
+    }
+    const callerLive = (c) => live.has(c) || conduits.has(c) || reachableAll.has(c);
+    const result = new Map(); // def -> cascade info
+    const depthMemo = new Map();
+    const depthOf = (d, seen) => {
+      if (depthMemo.has(d)) return depthMemo.get(d);
+      if (seen.has(d)) return 1;
+      seen.add(d);
+      let depth = 1;
+      for (const c of callerRecord(d).defs) {
+        if (deadFiles.has(defFile.get(c))) continue;
+        depth = Math.max(depth, depthOf(c, seen) + 1);
+      }
+      seen.delete(d);
+      depthMemo.set(d, depth);
+      return depth;
+    };
+    for (const [f, info] of files) {
+      if (!info.parsed) continue;
+      const usageMapF = symbolUsage.get(f) || new Map();
+      for (const d of info.parsed.definitions || []) {
+        if (!defCascadeEligible(info, d)) continue;
+        const rec = callerRecord(d);
+        const usage = usageMapF.get(d.name) || { importedBy: new Set(), calledIn: new Set() };
+        const liveImporterFiles = new Set();
+        const liveCallerFiles = new Set();
+        const deadCallerDefs = [];
+        for (const c of rec.defs) {
+          const cf = defFile.get(c);
+          if (deadFiles.has(cf)) continue;
+          if (callerLive(c)) liveImporterFiles.add(cf);
+          else deadCallerDefs.push(c);
+        }
+        for (const g of rec.topFiles) if (topFileLive(g)) liveImporterFiles.add(g);
+        // A re-export from a package entry or a library barrel
+        // is live public-API credit, not a dead caller: the
+        // entry's export list IS the use (downstream code
+        // imports it from there). A re-export from an app
+        // barrel earns credit only through a consumer, which
+        // the attributed edges already carry.
+        for (const g of reExportFilesOf.get(d) || []) {
+          if (!deadFiles.has(g) && (discovery.entries.has(g) || kindOfFile(g) === 'library')) {
+            liveImporterFiles.add(g);
+          }
+        }
+        // A Python test-namespace import (batch 81) is collected
+        // by the test runner from the test module's namespace —
+        // a TestCase subclass, a test* name, a pytest fixture or
+        // hook — so the import itself is a live use even though
+        // no definition references the binding.
+        for (const g of usage.importedBy) {
+          if (g === f || deadFiles.has(g) || liveImporterFiles.has(g)) continue;
+          const ginfo = infoOf(g);
+          if (!ginfo || !ginfo.parsed || ginfo.parsed.language !== 'py') continue;
+          if (!(TEST_FILE.test(ginfo.rel) || TEST_DIR.test(ginfo.rel))) continue;
+          for (const e of importsByFile.get(g) || []) {
+            if (e.target !== f) continue;
+            for (const n of e.names || []) {
+              if (n.kind === 'namespace') continue;
+              if (!resolveExport(e.target, n.imported, new Set()).has(d)) continue;
+              const imp = (ginfo.parsed.imports || []).find((i) => i.source === e.source
+                && (i.names || []).some((x) => x.local === n.local));
+              if (imp && testNamespaceReason(g, ginfo.rel, imp, n)) liveImporterFiles.add(g);
+            }
+          }
+        }
+        for (const g of rec.ctorFiles) {
+          if (deadFiles.has(g)) continue;
+          const hasLiveCtorCaller = [...rec.defs].some((c) => defFile.get(c) === g && callerLive(c))
+            || (rec.topFiles.has(g) && topFileLive(g));
+          if (hasLiveCtorCaller) liveCallerFiles.add(g);
+        }
+        const hadFileCredit = [...usage.importedBy].some((g) => g !== f && !deadFiles.has(g))
+          || [...usage.calledIn].some((g) => g !== f && !deadFiles.has(g));
+        const spuriousFiles = [];
+        if (hadFileCredit && deadCallerDefs.length === 0 && liveImporterFiles.size === 0 && liveCallerFiles.size === 0) {
+          for (const g of usage.importedBy) if (g !== f && !deadFiles.has(g)) spuriousFiles.push(g);
+          for (const g of usage.calledIn) if (g !== f && !deadFiles.has(g) && !spuriousFiles.includes(g)) spuriousFiles.push(g);
+        }
+        result.set(d, {
+          unattributed: unattributed.has(d),
+          liveImporterFiles,
+          liveCallerFiles,
+          hasLiveCrossCaller: liveImporterFiles.size > 0 || liveCallerFiles.size > 0,
+          deadCallerDefs,
+          deadCallerLabels: deadCallerDefs.map((c) => `${infoOf(defFile.get(c)).rel}:${c.name}`),
+          spuriousFiles,
+          reExportFiles: [...(reExportFilesOf.get(d) || [])].filter((g) => !deadFiles.has(g)),
+          hadFileCredit,
+          depth: depthOf(d, new Set()),
+        });
+      }
+    }
+    return result;
+  };
+
   // The fixpoint peels one dead-file layer per iteration, so a chain
   // of N dead files needs N iterations to surface: the cap must cover
   // the longest possible chain. Every iteration that adds a dead file
@@ -956,10 +1669,20 @@ function gradeFindings(ctx) {
   // so files.size + 1 always suffices, and the loop still terminates.
   // A fixed cap of 6 silently truncated longer chains (batch 27: f7
   // and f8 of an 8-file chain got no finding at all).
-  const MAX_ITERATIONS = files.size + 1;
+  // The def-level cascade (batch 132) adds a second growth
+  // dimension: an iteration that proves a new definition SAFE can
+  // lift the REVIEW cap on its callees, one chain hop per pass in
+  // the worst case — so the cap also covers the definition count,
+  // and the loop continues while provenDeadDefs grows. Every
+  // continuing iteration adds a dead file or a proven-dead
+  // definition, so the loop still terminates.
+  let totalDefs = 0;
+  for (const [, info] of files) if (info.parsed) totalDefs += (info.parsed.definitions || []).length;
+  const MAX_ITERATIONS = files.size + totalDefs + 1;
   let iteration = 0;
   while (iteration < MAX_ITERATIONS) {
     iteration += 1;
+    const provenBefore = provenDeadDefs.size;
     gradeOnce(iteration);
     let addedDead = false;
     for (const f of findingsById.values()) {
@@ -968,7 +1691,7 @@ function gradeFindings(ctx) {
         if (!deadFiles.has(abs)) { deadFiles.add(abs); addedDead = true; }
       }
     }
-    if (addedDead) continue;
+    if (addedDead || provenDeadDefs.size > provenBefore) continue;
     // No new dead file this pass: try to seed a dead import cycle
     // (batch 27). If seeding adds files, loop again so they get
     // their file findings; otherwise the fixpoint is done.
@@ -983,6 +1706,9 @@ function gradeFindings(ctx) {
     // so per-(file, attr) attribute-reader results from the last call
     // are stale — drop them. The memo is rebuilt lazily within this call.
     attrReadMemo = new Map();
+    // Def-level cross-file cascade (batch 132): recomputed per
+    // iteration because deadFiles (a root/liveness input) grows.
+    const defCascade = computeDefCascade();
     for (const [file, info] of files) {
     const rel = info.rel;
     if (info.parseError) continue; // never flag what we could not parse
@@ -1371,6 +2097,24 @@ function gradeFindings(ctx) {
       const liveRootNames = new Set(parsed.topLevelUses || []);
       const isJvmFile = parsed.language === 'java' || parsed.language === 'kotlin';
       for (const [name, u] of usageMap) {
+        // Def-level seeding (batch 132): when every definition
+        // with this name is cascade-eligible and its cross-file
+        // credit is fully attributed, the name is a live root
+        // only when a reachable definition (or live top-level
+        // code) actually uses it — a dead definition in a live
+        // file no longer seeds its cross-file callees as live.
+        // Any unattributed credit, or a same-named method/local
+        // the name-keyed channels cannot tell apart, keeps the
+        // old file-level seeding (fail-open).
+        if (!isJvmFile) {
+          const nameDefs = defsByName.get(name) || [];
+          const eligible = nameDefs.filter((d) => defCascade.has(d));
+          if (nameDefs.length > 0 && eligible.length === nameDefs.length
+            && eligible.every((d) => !defCascade.get(d).unattributed)) {
+            if (eligible.some((d) => defCascade.get(d).hasLiveCrossCaller)) liveRootNames.add(name);
+            continue;
+          }
+        }
         const liveImporters = [...u.importedBy].filter((f) => !deadFiles.has(f));
         const liveCallers = [...u.calledIn].filter((f) => f !== file && !deadFiles.has(f));
         if (liveImporters.length > 0 || liveCallers.length > 0) liveRootNames.add(name);
@@ -1951,7 +2695,16 @@ function gradeFindings(ctx) {
       // local keeps it too: `export { localFn }` names it as public
       // surface, so it is graded as an export.)
       const isEscapableLocal = def.local && !def.exported && def.kind === 'variable';
-      const crossFileImporters = isEscapableLocal ? [] : importedBy;
+      // Def-level cross-file credit (batch 132): when this
+      // definition's credit is fully attributed to caller
+      // definitions, only callers reachable from a live root (or
+      // a conduit) count — credit from a dead definition in a
+      // live file no longer suppresses the finding. Unattributed
+      // credit keeps the file-level lists (fail-open).
+      const cascadeInfo = defCascade.get(def);
+      const useDefCredit = !isEscapableLocal && cascadeInfo && !cascadeInfo.unattributed;
+      const crossFileImporters = isEscapableLocal ? []
+        : (useDefCredit ? [...cascadeInfo.liveImporterFiles] : importedBy);
       // JVM cross-file credit is per-definition (graph.js
       // jvmCredited): symbolUsage is keyed by name, so it cannot
       // tell two same-name definitions in one file apart
@@ -1962,7 +2715,7 @@ function gradeFindings(ctx) {
       const crossFileCallers = isEscapableLocal ? []
         : (isJvmDef && jvmCredited
           ? [...(jvmCredited.get(def) || [])].filter((f) => f !== file && !deadFiles.has(f))
-          : calledElsewhere);
+          : (useDefCredit ? [...cascadeInfo.liveCallerFiles] : calledElsewhere));
       if (crossFileImporters.length === 0 && crossFileCallers.length === 0 && sameFileUseEffective) {
         continue;
       }
@@ -2694,6 +3447,54 @@ function gradeFindings(ctx) {
       }
       if (stringElsewhere.length > 0) {
         add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string elsewhere' });
+        continue;
+      }
+      // Def-level cross-file cascade (batch 132): this
+      // definition held file-level credit (a live file imports
+      // or calls its name) but no reachable definition uses it
+      // — every attributed caller is itself unreachable, or the
+      // import is never used by live code, or a re-export has
+      // no consumer. The cascade removes the "used"
+      // suppression; the grade still comes from the existing
+      // ceilings, and a caller that is itself only REVIEW caps
+      // the target at REVIEW (provenDeadDefs lifts the cap
+      // once every caller grades SAFE).
+      if (cascadeInfo && !cascadeInfo.unattributed && cascadeInfo.hadFileCredit
+        && !cascadeInfo.hasLiveCrossCaller) {
+        const viaDefs = cascadeInfo.deadCallerLabels;
+        const viaFiles = cascadeInfo.spuriousFiles.map((g) => relOf(g));
+        const via = viaDefs.length > 0 ? viaDefs : viaFiles;
+        const capReview = cascadeInfo.deadCallerDefs.some((c) => !provenDeadDefs.has(c));
+        const marker2 = suppressionMarker(srcLinesFor(file), def);
+        const ceilingReview = (def.exported && (kind === 'library' || kind === 'unknown'))
+          || (def.exported && reExportedFiles && reExportedFiles.has(file) && hasLiveReExporter(file))
+          || Boolean(def.bindingForm) || Boolean(marker2) || Boolean(def.typeParams)
+          || (def.kind === 'variable' && def.callInit && !def.exported)
+          || (def.kind === 'variable' && def.typeAnnotation && !def.exported)
+          || capReview;
+        const covReason2 = ceilingReview ? null : coverageDemotionReason(coverage, file, def, parsed);
+        const grade2 = ceilingReview || covReason2 ? 'REVIEW' : 'SAFE';
+        const who = viaDefs.length > 0
+          ? `only used by definitions no live code reaches (${viaDefs.slice(0, 3).join(', ')}${viaDefs.length > 3 ? ', ...' : ''})`
+          : cascadeInfo.reExportFiles.length > 0
+            ? `re-exported by ${cascadeInfo.reExportFiles.map((g) => relOf(g)).slice(0, 3).join(', ')} but no live code imports it through the re-export`
+            : `imported by ${viaFiles.slice(0, 3).join(', ')} but never used by live code there`;
+        const reason2 = covReason2
+          ? covReason2
+          : grade2 === 'SAFE'
+            ? (cascadeInfo.deadCallerDefs.length > 0
+              ? `${who} — every caller is proven dead, so no live caller reaches it`
+              : `${who} — no live caller reaches it`)
+            : capReview && cascadeInfo.deadCallerDefs.length > 0
+              ? `${who} — a caller is itself only REVIEW, so this caps at REVIEW`
+              : `${who} — no live caller reaches it`;
+        const cascadeFinding = {
+          ...common, grade: grade2, reason: reason2,
+          evidence: { ...common.evidence, cascade: { via, depth: cascadeInfo.depth } },
+        };
+        add(grade2 === 'SAFE'
+          ? withCorroboration(cascadeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed)), CORROBORATED_SYMBOL_SUFFIX)
+          : cascadeFinding);
         continue;
       }
       // A module re-exported from a package __init__ (Python

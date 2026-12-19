@@ -51,8 +51,25 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3290 findings,
-66 SAFE / 2695 REVIEW / 529 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3358 findings,
+67 SAFE / 2762 REVIEW / 529 KEEP, 0 in `src/`); that is expected.
+(Batch 132: def-level cross-file cascade — cross-file credit is
+now attributed to the caller definition that makes the use, so a
+dead chain behind a live file surfaces (measured first on
+hidden_files/def-cascade-measure-2026-12-19/: 10 cascade symbols
+invisible, 0 false SAFE). The def-cascade fixture's 15 packages
+report 4 / 3 / 4 / 1 / 0 / 2 / 1 / 3 / 2 / 1 / 2 / 2 / 2 / 0 / 2
+standalone; the cascade also surfaces true findings in the
+entry fixtures (CI tools' utils REVIEW, makefile/command utils
+SAFE, dead .vue import targets SAFE, a consumer-less Angular
+re-export REVIEW). Bench corpus (gson/junit5/vue2/
+flask-sqlalchemy/axios/typer/umami) is byte-identical
+before/after — 21110 findings, 51 SAFE, 0 added, 0 removed;
+scan time +7% on umami. Limits recorded: JVM caller-def
+anchoring is step 3 (f-java-chain unchanged), methods and
+locals are not cascade targets, namespace bare-value widening
+uses a crude source scan, and the web analyzer has no cascade
+(pinned in test/web-batch15.test.js, not ported).)
 (Batch 131: the kotlin-receiver-credit fixture's packages report
 3 / 8 / 4 / 2 / 3 / 2 / 3 standalone, 0% SAFE false positives;
 whole-repo they contribute 25 REVIEW and 0 SAFE — the test files

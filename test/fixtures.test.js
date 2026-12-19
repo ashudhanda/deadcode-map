@@ -131,7 +131,13 @@ test('js-import-multiline: a multi-line destructured require is a dead import, n
   assert.equal(imp.grade, 'SAFE');
   const variable = f.find((x) => x.category === 'variable' && x.file.endsWith('index.js') && x.symbol === 'foo');
   assert.equal(variable, undefined, 'the binding itself is not a dead variable');
-  assert.equal(f.length, 1, 'the dead import is the only finding');
+  // Batch 132: the export behind the dead import surfaces in the
+  // same run — foo is imported by index.js but no live definition
+  // there uses it, so the def-level cascade grades it SAFE
+  // alongside the dead import instead of waiting for a re-scan.
+  const target = bySymbol(f, 'foo.js', 'foo');
+  assert.equal(target.grade, 'SAFE', 'foo surfaces SAFE through the def-level cascade');
+  assert.equal(f.length, 2, 'the dead import and its cascade target are the findings');
 });
 
 test('js-dead-barrel: a barrel nobody imports does not pin its target SAFE (batch 27)', () => {
@@ -1218,7 +1224,14 @@ test('py-nested-imports: a nested package absolute import resolves from its own 
   assert.equal(byCategory(f, 'packages/plain-lib/app/util.py', 'file'), undefined, 'plain-lib util.py is imported by main.py and caller.py — no file finding');
   assert.equal(bySymbol(f, 'packages/plain-lib/app/util.py', 'live_fn'), undefined, 'plain-lib live_fn is imported — no finding');
   assert.equal(byCategory(f, 'packages/plain-js/app/util.py', 'file'), undefined, 'plain-js util.py is imported by main.py — no file finding');
-  assert.equal(bySymbol(f, 'packages/plain-js/app/util.py', 'live_fn'), undefined, 'plain-js live_fn is imported — no finding');
+  // Batch 132: plain-js is not a library, so run() is no public-API
+  // conduit — live_fn's only caller is the unimported run(), and the
+  // def-level cascade surfaces it REVIEW (capped by run's REVIEW).
+  // The cascade via main.py:run is itself the resolution proof:
+  // without the resolved edge, util.py would grade file SAFE.
+  const plainLive = bySymbol(f, 'packages/plain-js/app/util.py', 'live_fn');
+  assert.equal(plainLive.grade, 'REVIEW', 'plain-js live_fn surfaces REVIEW through the def-level cascade');
+  assert.deepEqual(plainLive.evidence.cascade.via, ['packages/plain-js/app/main.py:run'], 'the cascade names run() as the only caller');
   // Controls: the genuinely dead files still surface, in both kinds.
   assert.equal(byCategory(f, 'packages/plain-js/app/dead.py', 'file').grade, 'SAFE', 'plain-js dead.py is genuinely unimported — still SAFE');
   assert.equal(bySymbol(f, 'packages/plain-js/app/dead.py', 'dead_fn').grade, 'REVIEW', 'dead_fn stays REVIEW (exported but never imported)');

@@ -204,6 +204,9 @@ const EXPECTED_SAFE = new Set([
   'SAFE|function|nuxt4-app/app/composables/nested/useNested.ts|useNested',
   // Dead imports inside .vue script blocks surface like JS ones.
   'SAFE|import|nuxt4-app/app/pages/index.vue|unusedPageImport',
+  // Batch 132: the dead import's target now surfaces in the same
+  // run through the def-level cascade (imported but never used).
+  'SAFE|function|nuxt4-app/app/lib/page-helper.ts|unusedPageImport',
   'SAFE|function|nuxt4-app/app/composables/useCounter.ts|deadComposableHelper',
   'SAFE|file|nuxt4-app/app/lib/plain-dead.ts|',
   'SAFE|function|nuxt4-app/app/lib/plain-dead.ts|plainDead',
@@ -265,6 +268,8 @@ const EXPECTED_SAFE = new Set([
   'SAFE|file|plain-vue-app/src/lib/dead-only.ts|',
   'SAFE|function|plain-vue-app/src/lib/dead-only.ts|deadOnlyHelper',
   'SAFE|import|plain-vue-app/src/App.vue|deadImport',
+  // Batch 132: deadImport's target surfaces through the cascade.
+  'SAFE|function|plain-vue-app/src/lib/helpers.ts|deadImport',
   // Batch 117 layers-app controls: the app's own dead util,
   // the config-less layers/noconfig pair (no nuxt.config, so
   // not a layer — the bare useNoconfig() call in app.vue
@@ -374,11 +379,13 @@ const EXPECTED_KEEP = new Set([
   'KEEP|function|modpkg/src/runtime/server/utils/pkg-server-util.ts|pkgServerUtil',
 ]);
 
-test('batch117: the nuxt gate fixture grades exactly (116 findings)', () => {
+test('batch117: the nuxt gate fixture grades exactly (118 findings)', () => {
   const result = scan(path.join(ROOT, 'fixtures/framework-nuxt-gate'), {});
   const keys = keysOf(result);
-  assert.equal(result.findings.length, 116,
-    `exactly 116 findings, got: ${JSON.stringify([...keys].sort())}`);
+  // Batch 132: 116 -> 118 (the two dead .vue imports' targets
+  // surface through the def-level cascade).
+  assert.equal(result.findings.length, 118,
+    `exactly 118 findings, got: ${JSON.stringify([...keys].sort())}`);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('SAFE|'))), EXPECTED_SAFE);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('REVIEW|'))), EXPECTED_REVIEW);
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('KEEP|'))), EXPECTED_KEEP);

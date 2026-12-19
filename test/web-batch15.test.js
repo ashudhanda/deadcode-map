@@ -357,9 +357,13 @@ test('batch54: known web gap — the CLI gates next.json on Next.js detection, t
   assert.ok(bySymbol(cli, 'lib-anon.js', 'anonDefault', 'REVIEW'), 'CLI: anonDefault surfaces as REVIEW');
   const key = (f) => `${f.grade}|${f.category}|${f.file}|${f.symbol || ''}|${f.startLine}`;
   const gatedKey = (f) => gated.some(([file, symbol]) => f.file.endsWith(file) && f.symbol === symbol);
+  // Batch 132: the CLI's def-level cascade surfaces app/util.py
+  // live_fn REVIEW (only caller main() is unimported); the web
+  // analyzer has no cascade, so that finding is CLI-only too.
   const isKnownGap = (f) => gatedKey(f)
     || (f.category === 'file' && ['app/orphan.py', 'pages/about.js', 'middleware.ts', 'proxy.ts', 'src/app/helper.ts', 'instrumentation.ts'].some((file) => f.file.endsWith(file)))
-    || f.symbol === 'anonDefault';
+    || f.symbol === 'anonDefault'
+    || (f.file.endsWith('app/util.py') && f.symbol === 'live_fn');
   agreeExactly(web.filter((f) => !isKnownGap(f)), cli.filter((f) => !isKnownGap(f)), 'framework-next-gate (excluding the batch-54 next.json gate gap)');
 });
 
@@ -463,13 +467,22 @@ test('batch57: known web gap — the CLI resolves nested-package absolute import
   const web = webFindings('py-nested-imports');
   const cli = cliFindings('py-nested-imports');
   // The web still KEEPs live_fn exactly like the dead dead_fn control
-  // (both unimported exports in its model); the CLI reports nothing
-  // for live_fn in either package.
+  // (both unimported exports in its model). Batch 132: the CLI
+  // reports nothing for plain-lib's live_fn (library package —
+  // run() is a public-surface conduit) but surfaces plain-js's
+  // live_fn REVIEW through the def-level cascade (its only caller
+  // run() is itself unimported) — still proof the import resolved,
+  // since an unresolved import would name no caller.
   for (const pkg of ['plain-lib', 'plain-js']) {
     const w = bySymbol(web, `packages/${pkg}/app/util.py`, 'live_fn', 'KEEP');
     assert.ok(w, `web: ${pkg} live_fn still KEEP (nested absolute import unresolved)`);
-    assert.equal(bySymbol(cli, `packages/${pkg}/app/util.py`, 'live_fn'), undefined, `CLI: ${pkg} live_fn has no finding`);
   }
+  assert.equal(bySymbol(cli, 'packages/plain-lib/app/util.py', 'live_fn'), undefined,
+    'CLI: plain-lib live_fn has no finding (library conduit)');
+  const plainJsLive = bySymbol(cli, 'packages/plain-js/app/util.py', 'live_fn', 'REVIEW');
+  assert.ok(plainJsLive, 'CLI: plain-js live_fn REVIEW through the cascade');
+  assert.deepEqual(plainJsLive.evidence.cascade.via, ['packages/plain-js/app/main.py:run'],
+    'CLI: plain-js live_fn cascade names run() as the only caller');
   // The web cannot distinguish the imported file from the dead one:
   // neither gets a file finding, while the CLI flags dead.py and
   // clears util.py.
@@ -1704,7 +1717,7 @@ test('batch95 gap (web): Makefile recipe entries are CLI-only', () => {
   const web = webFindings('makefile-entries');
   const cli = cliFindings('makefile-entries');
   assert.equal(web.length, 67, 'web: exactly 67 findings');
-  assert.equal(cli.length, 44, 'CLI: 44 findings');
+  assert.equal(cli.length, 45, 'CLI: 45 findings'); // batch 132: +1 cascade SAFE (plain-util util)
   for (const file of [
     'plain-live.js', 'ci/check.py', 'semi.js', 'sub2/tool.js',
   ]) {
@@ -1801,7 +1814,7 @@ test('batch100/101/102/103/104/105/110 gap (web): command-file entries are CLI-o
   const web = webFindings('command-entries');
   const cli = cliFindings('command-entries');
   assert.equal(web.length, 765, 'web: exactly 765 findings');
-  assert.equal(cli.length, 600, 'CLI: 600 findings');
+  assert.equal(cli.length, 601, 'CLI: 601 findings'); // batch 132: +1 cascade SAFE (workerUtil)
   for (const file of [
     'vercel/build-root.mjs', 'vercel/dev-server.js',
     'procfile/worker.py', 'procfile/ci/release.js',
@@ -1857,7 +1870,7 @@ test('batch106+108 gap (web): other-CI entries are CLI-only', () => {
   const web = webFindings('ci-entries');
   const cli = cliFindings('ci-entries');
   assert.equal(web.length, 221, 'web: exactly 221 findings');
-  assert.equal(cli.length, 295, 'CLI: 295 findings');
+  assert.equal(cli.length, 296, 'CLI: 296 findings'); // batch 132: +1 cascade finding in the whole-fixture scan
   for (const file of [
     'circle/plain-tool.js', 'azure/plain-tool.js',
     'bitbucket/plain-tool.js', 'travis/plain-tool.js',
@@ -1930,7 +1943,7 @@ test('batch114 gap (web): Nuxt framework-resolved entries are CLI-only', () => {
   const web = webFindings('framework-nuxt-gate');
   const cli = cliFindings('framework-nuxt-gate');
   assert.equal(web.length, 156, 'web: exactly 156 findings');
-  assert.equal(cli.length, 116, 'CLI: 116 findings');
+  assert.equal(cli.length, 118, 'CLI: 118 findings'); // batch 132: +2 cascade SAFEs (dead .vue import targets)
   for (const file of [
     'nuxt4-app/server/middleware/log.ts',
     'nuxt4-app/server/plugins/nitro-setup.ts', 'nuxt4-app/server/tasks/db/seed.ts',
@@ -2053,7 +2066,7 @@ test('batch118 gap (web): Angular workspace entries are CLI-only', () => {
   const web = webFindings('framework-angular-gate');
   const cli = cliFindings('framework-angular-gate');
   assert.equal(web.length, 64, 'web: exactly 64 findings');
-  assert.equal(cli.length, 51, 'CLI: 51 findings');
+  assert.equal(cli.length, 52, 'CLI: 52 findings'); // batch 132: +1 cascade REVIEW (plainWidget)
   for (const file of [
     'legacy/src/assets/legacy-widget.js',
     'nx/apps/web/src/assets/nx-widget.js',

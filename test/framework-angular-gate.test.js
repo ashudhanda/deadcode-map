@@ -261,7 +261,15 @@ const EXPECTED_KEEP = new Set([
 test('batch118: the Angular gate fixture grades exactly', () => {
   const result = scan(path.join(ROOT, 'fixtures', 'framework-angular-gate'), {});
   const keys = keysOf(result);
-  assert.equal(result.findings.length, 51, 'exactly 51 findings');
+  // Batch 132: 52 — plainWidget (plain/src/widget.ts) surfaces
+  // REVIEW through the def-level cascade: star re-exported by
+  // the plain package's public-api.ts, but no consumer imports
+  // it, so the per-symbol re-export credit does not apply.
+  assert.equal(result.findings.length, 52, 'exactly 52 findings');
+  const plainWidget = result.findings.find((f) => f.symbol === 'plainWidget');
+  assert.equal(plainWidget.grade, 'REVIEW', 'plainWidget grades REVIEW through the cascade');
+  assert.deepEqual(plainWidget.evidence.cascade.via, ['plain/src/public-api.ts'],
+    'the cascade names the consumer-less re-export chain');
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('SAFE|'))), EXPECTED_SAFE,
     'the SAFE set is exactly the planted dead code and the gated controls');
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('KEEP|'))), EXPECTED_KEEP,

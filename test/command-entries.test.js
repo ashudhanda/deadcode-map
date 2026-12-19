@@ -106,7 +106,8 @@
  * hidden_files/vercel-experimental-measure-2026-12-16/): 35
  * findings, 29 SAFE; after: 30 findings, 21 SAFE, every live
  * entrypoint KEEP and every control SAFE. Fixture exact set:
- * 600 findings, 444 SAFE / 122 REVIEW / 34 KEEP.
+ * 600 findings, 444 SAFE / 122 REVIEW / 34 KEEP (batch 132: 601,
+ * 445 SAFE — workerUtil surfaces through the def-level cascade).
  */
 
 const test = require('node:test');
@@ -135,10 +136,13 @@ function byFile(findings, file, grade) {
 
 test('command-entries: command files are entries, controls stay SAFE (batch 100)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 600, `exactly 600 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  // Batch 132: +1 — workerUtil (vercel-services-command) surfaces
+  // SAFE through the def-level cascade: its only caller workerMain
+  // is a proven-dead export in the live worker entry file.
+  assert.equal(findings.length, 601, `exactly 601 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 444, REVIEW: 122, KEEP: 34 }, '444 SAFE / 122 REVIEW / 34 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 445, REVIEW: 122, KEEP: 34 }, '445 SAFE / 122 REVIEW / 34 KEEP');
 
   // Every live command-executed file produces no file finding,
   // and the module only vercel/ci/gen.js imports produces no

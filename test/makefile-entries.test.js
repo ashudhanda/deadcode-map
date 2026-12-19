@@ -34,7 +34,8 @@
  * (`$(PYTHON) ci/unknown-var.js`), `$(CURDIR)`, `-`/`+` recipe
  * prefixes, a backslash-continued recipe, a cd-does-not-carry
  * pair, an included `extra.mk`, a `gnu/GNUmakefile`, and an
- * .ONESHELL subdirectory Makefile. Exact set: 44 findings,
+ * .ONESHELL subdirectory Makefile. Exact set: 44 findings
+ * (batch 132: 45 — plain-util util surfaces through the cascade),
  * 42 SAFE / 2 REVIEW / 0 KEEP. Probe after: 35 -> 25 findings,
  * SAFE 33 -> 23.
  */
@@ -59,10 +60,13 @@ function byFile(findings, file, grade) {
 
 test('makefile-entries: recipe files are entries, controls stay SAFE (batch 95)', () => {
   const { findings } = scan(FIXTURE);
-  assert.equal(findings.length, 44, `exactly 44 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
+  // Batch 132: +1 — plain-util's util surfaces SAFE through the
+  // def-level cascade: its only caller main() is a proven-dead
+  // export in the live plain-live.js entry.
+  assert.equal(findings.length, 45, `exactly 45 findings, got: ${JSON.stringify(findings.map((f) => `${f.grade} ${f.file}::${f.symbol || '(file)'}`))}`);
   const byGrade = {};
   for (const f of findings) byGrade[f.grade] = (byGrade[f.grade] || 0) + 1;
-  assert.deepEqual(byGrade, { SAFE: 42, REVIEW: 2 }, '42 SAFE / 2 REVIEW / 0 KEEP');
+  assert.deepEqual(byGrade, { SAFE: 43, REVIEW: 2 }, '43 SAFE / 2 REVIEW / 0 KEEP');
 
   // Every live recipe-executed file produces no file finding, and
   // the module only plain-live.js imports produces no finding.
@@ -76,8 +80,13 @@ test('makefile-entries: recipe files are entries, controls stay SAFE (batch 95)'
   ]) {
     assert.equal(byFile(findings, file), undefined, `${file}: no file finding (live recipe entry)`);
   }
-  assert.equal(findings.find((f) => f.file === 'plain-util.js'), undefined,
-    'plain-util.js: no finding (imported by a live entry)');
+  const util = findings.find((f) => f.file === 'plain-util.js' && f.symbol === 'util');
+  assert.equal(util.grade, 'SAFE',
+    'plain-util.js util: SAFE through the def-level cascade (only caller main() is proven dead)');
+  assert.deepEqual(util.evidence.cascade.via, ['plain-live.js:main'],
+    'plain-util.js util: cascade names main() as the only caller');
+  assert.equal(byFile(findings, 'plain-util.js'), undefined,
+    'plain-util.js: no file finding (imported by a live entry)');
 
   // Entry is not a blanket keep: a dead export inside a live
   // recipe script still surfaces SAFE.
