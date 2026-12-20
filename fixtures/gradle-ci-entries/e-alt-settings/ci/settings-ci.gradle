@@ -1,0 +1,3 @@
+include ':tool'
+project(':tool').buildFileName = 'tool.gradle'
+project(':tool').projectDir = file('../modules/tool')

@@ -1,0 +1,15 @@
+tasks.register('genProps', Exec) {
+    commandLine 'node', findProperty('script.path')
+}
+
+tasks.register('genBare', Exec) {
+    commandLine 'node', barePath
+}
+
+tasks.register('genGstring', Exec) {
+    commandLine 'node', "automation/${scriptName}.js"
+}
+
+tasks.register('genSys', Exec) {
+    commandLine 'node', System.getProperty('sys.path')
+}

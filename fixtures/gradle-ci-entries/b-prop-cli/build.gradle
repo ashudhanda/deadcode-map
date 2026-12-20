@@ -1,0 +1,11 @@
+plugins {
+    id 'application'
+}
+
+application {
+    mainClass = findProperty('main.class') ?: 'com.example.DefaultMain'
+}
+
+tasks.register('gen', Exec) {
+    commandLine 'node', findProperty('script.path') ?: 'automation/default.js'
+}

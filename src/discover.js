@@ -107,6 +107,99 @@ function mavenInvocationFromWords(words, cwd, resolvePath) {
   if (invocation) recordMavenInvocation(invocation);
 }
 
+// Gradle command-line invocations (batch 139), the Gradle twin
+// of the Maven recording above: a CI step, Makefile recipe,
+// package.json script or Azure Gradle task that runs
+// `gradlew -b ci/build-ci.gradle -Pscript.path=... build`
+// selects a build file, a settings file, a start directory
+// and project properties no checked-in file declares. The
+// shell readers record each invocation they see here while
+// discover() runs; discover applies them after the file
+// dispatch, layered over the gradle.properties chain of the
+// build they select. Outside a discover() run the collector
+// is null and recording is a no-op.
+let gradleInvocationCollector = null;
+
+function recordGradleInvocation(invocation) {
+  if (gradleInvocationCollector) gradleInvocationCollector.push(invocation);
+}
+
+// Build one invocation record from parsed Gradle arguments.
+// `resolvePath(cwd, token)` maps a path token to an absolute
+// host path or null when it cannot be resolved (a shell/CI
+// expression). A -b, -c or -p the reader cannot resolve
+// drops the whole invocation — the build it selects is
+// unknown; an unresolvable -I or --include-build drops only
+// that script or build. Property values carrying a shell/CI
+// expression ($VAR, ${{ }}) are dropped, as for Maven.
+function gradleInvocationRecord(cwd, parsed, resolvePath) {
+  const cleanProps = (map) => {
+    const out = new Map();
+    for (const [name, value] of map) {
+      if (value.includes('${{') || /\$(?!\{)/.test(value)) continue;
+      out.set(name, value);
+    }
+    return out;
+  };
+  let buildFile = null;
+  if (parsed.buildFile) {
+    buildFile = resolvePath(cwd, parsed.buildFile);
+    if (!buildFile) return null;
+  }
+  let settingsFile = null;
+  if (parsed.settingsFile) {
+    settingsFile = resolvePath(cwd, parsed.settingsFile);
+    if (!settingsFile) return null;
+  }
+  let projectDir = null;
+  if (parsed.projectDir) {
+    projectDir = resolvePath(cwd, parsed.projectDir);
+    if (!projectDir) return null;
+  }
+  const initScripts = [];
+  for (const token of parsed.initScripts) {
+    const resolved = resolvePath(cwd, token);
+    if (resolved) initScripts.push(resolved);
+  }
+  const includeBuilds = [];
+  for (const token of parsed.includeBuilds) {
+    const resolved = resolvePath(cwd, token);
+    if (resolved) includeBuilds.push(resolved);
+  }
+  return {
+    cwd,
+    buildFile,
+    settingsFile,
+    projectDir,
+    initScripts,
+    includeBuilds,
+    projectProps: cleanProps(parsed.projectProps),
+    systemProps: cleanProps(parsed.systemProps),
+    tasks: parsed.tasks || [],
+  };
+}
+
+// Record a Gradle invocation from one shell command's words,
+// if the command runs gradle/gradlew — the same command-
+// position rule as the Maven recording: leading env
+// assignments and command prefixes may precede the token,
+// nothing else.
+function gradleInvocationFromWords(words, cwd, resolvePath) {
+  if (!gradleInvocationCollector) return;
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', 'then', 'do', 'else', '(']);
+  let idx = -1;
+  for (let i = 0; i < words.length; i++) {
+    const base = path.basename(words[i].replace(/^\(+/, ''));
+    if (/^gradlew?(\.(cmd|bat|exe))?$/i.test(base)) { idx = i; break; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) continue;
+    if (prefixes.has(base)) continue;
+    break;
+  }
+  if (idx === -1) return;
+  const invocation = gradleInvocationRecord(cwd, parseGradleArgs(words.slice(idx + 1)), resolvePath);
+  if (invocation) recordGradleInvocation(invocation);
+}
+
 function isCodeFile(p) {
   // Gradle Kotlin-DSL build scripts (build.gradle.kts,
   // settings.gradle.kts, precompiled script plugins) are build
@@ -338,11 +431,14 @@ function scriptEntries(manifestDir, pkg) {
   if (!pkg || !pkg.scripts) return out;
   for (const script of Object.values(pkg.scripts)) {
     if (typeof script !== 'string') continue;
-    // A script that builds with Maven (batch 136): record the
-    // invocation like a CI step's, resolved from this directory.
+    // A script that builds with Maven (batch 136) or Gradle
+    // (batch 139): record the invocation like a CI step's,
+    // resolved from this directory.
     for (const segment of script.split(/&&|\|\||[;|&]/)) {
-      mavenInvocationFromWords(segment.split(/[\s'"]+/).filter(Boolean), manifestDir,
-        (cwd, token) => (token.includes('$') ? null : path.resolve(cwd, token)));
+      const words = segment.split(/[\s'"]+/).filter(Boolean);
+      const resolveToken = (cwd, token) => (token.includes('$') ? null : path.resolve(cwd, token));
+      mavenInvocationFromWords(words, manifestDir, resolveToken);
+      gradleInvocationFromWords(words, manifestDir, resolveToken);
     }
     for (let token of script.split(/[\s'"]+/)) {
       if (!token) continue;
@@ -627,11 +723,13 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) 
           }
           continue;
         }
-        // A Maven invocation (batch 136): record its -f/-D/-s
-        // arguments for discover() to apply as an invocation
-        // mode; the token scan below still registers any code
-        // file the command names directly.
+        // A Maven invocation (batch 136) or Gradle invocation
+        // (batch 139): record its build-selecting arguments
+        // for discover() to apply as an invocation mode; the
+        // token scan below still registers any code file the
+        // command names directly.
         mavenInvocationFromWords(words, cwd, resolveToken);
+        gradleInvocationFromWords(words, cwd, resolveToken);
         // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
         // via pkg/__init__.py's package) without naming the file.
         for (let w = 0; w + 1 < words.length; w++) {
@@ -4157,6 +4255,27 @@ function azurePipelinesEntries(root, text) {
           const invocation = mavenInvocationRecord(cwd, parsed,
             (base, token) => (token.includes('$') || token.includes('${{') ? null : path.resolve(base, token)));
           if (invocation) recordMavenInvocation(invocation);
+        }
+      }
+      if (/^Gradle@/.test(task)) {
+        // The Azure Gradle task (batch 139) is a structured
+        // gradle invocation: tasks carries the task names,
+        // options the -P/-D/-b arguments, and the inputs'
+        // workingDirectory (or the step's) the start
+        // directory.
+        const inputs = yamlEntries(step.get('inputs'), anchors);
+        if (inputs) {
+          const inputWd = composeScalar(inputs.get('workingDirectory'), anchors) || '';
+          const taskCwd = inputWd ? azureCwd(root, inputWd) : cwd;
+          if (taskCwd) {
+            const tokens = [
+              ...mavenConfigTokens(composeScalar(inputs.get('options'), anchors) || ''),
+              ...mavenConfigTokens(composeScalar(inputs.get('tasks'), anchors) || ''),
+            ];
+            const invocation = gradleInvocationRecord(taskCwd, parseGradleArgs(tokens),
+              (base, token) => (token.includes('$') || token.includes('${{') ? null : path.resolve(base, token)));
+            if (invocation) recordGradleInvocation(invocation);
+          }
         }
       }
       if (/^(?:Bash|PowerShell|CmdLine|PythonScript)@/.test(task)) {
@@ -9144,6 +9263,86 @@ function parseMavenConfig(text) {
   return parseMavenArgs(mavenConfigTokens(text));
 }
 
+// Parse Gradle command-line arguments (batch 139): -b /
+// --build-file, -c / --settings-file, -p / --project-dir
+// (the start directory), -I / --init-script (repeatable),
+// --include-build (repeatable), -P / --project-prop and -D /
+// --system-prop properties (last wins, as on the command
+// line), and the task tokens. Options may appear before or
+// after task names; `--` ends Gradle's own options (the
+// rest are task options, recorded as tasks and unused).
+// Other options register nothing here: -x task exclusion and
+// task-path selection narrow one invocation, and entries
+// union over invocations, so narrowing removes nothing
+// another reading keeps live (the Maven -pl ruling).
+function parseGradleArgs(tokens) {
+  const out = {
+    buildFile: null, settingsFile: null, projectDir: null,
+    initScripts: [], includeBuilds: [],
+    projectProps: new Map(), systemProps: new Map(), tasks: [],
+  };
+  const pair = (text) => {
+    const eq = String(text || '').indexOf('=');
+    const name = (eq === -1 ? String(text || '') : String(text).slice(0, eq)).trim();
+    if (!name || /[\s$]/.test(name)) return null;
+    return [name, eq === -1 ? '' : String(text).slice(eq + 1)];
+  };
+  // Options whose separate value token is not a task.
+  const valueOptions = new Set([
+    '-x', '--exclude-task', '-g', '--gradle-user-home', '--project-cache-dir',
+    '--max-workers', '--console', '--warning-mode', '-F', '--dependency-verification',
+    '-M', '--write-verification-metadata', '--update-locks', '--priority',
+    '--tests', '--group', '--gradle-version', '--distribution-type',
+    '--gradle-distribution-url', '--gradle-distribution-sha256-sum',
+  ]);
+  const takeValue = (token, short, long, i) => {
+    if (long && token.startsWith(`${long}=`)) return [token.slice(long.length + 1), i];
+    if (token === short || token === long) return [tokens[i + 1] || null, i + 1];
+    // An attached short-option value (-Pname=value, -bfoo.gradle);
+    // a long option (--build-cache) never attaches this way.
+    if (short && token[1] !== '-' && token.startsWith(short) && token.length > short.length) {
+      return [token.slice(short.length), i];
+    }
+    return [null, i];
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    let value;
+    if (token === '--') {
+      for (i++; i < tokens.length; i++) out.tasks.push(tokens[i]);
+      break;
+    } else if (valueOptions.has(token)) {
+      i++;
+    } else if (!token.startsWith('-')) {
+      out.tasks.push(token);
+    } else if (token === '-P' || token === '--project-prop' || token.startsWith('--project-prop=') || token.startsWith('-P')) {
+      [value, i] = takeValue(token, '-P', '--project-prop', i);
+      const p = value && pair(value);
+      if (p) out.projectProps.set(p[0], p[1]);
+    } else if (token === '-D' || token === '--system-prop' || token.startsWith('--system-prop=') || token.startsWith('-D')) {
+      [value, i] = takeValue(token, '-D', '--system-prop', i);
+      const p = value && pair(value);
+      if (p) out.systemProps.set(p[0], p[1]);
+    } else if (token === '-b' || token === '--build-file' || token.startsWith('--build-file=') || token.startsWith('-b')) {
+      [value, i] = takeValue(token, '-b', '--build-file', i);
+      if (value) out.buildFile = value;
+    } else if (token === '-c' || token === '--settings-file' || token.startsWith('--settings-file=') || token.startsWith('-c')) {
+      [value, i] = takeValue(token, '-c', '--settings-file', i);
+      if (value) out.settingsFile = value;
+    } else if (token === '-p' || token === '--project-dir' || token.startsWith('--project-dir=') || token.startsWith('-p')) {
+      [value, i] = takeValue(token, '-p', '--project-dir', i);
+      if (value) out.projectDir = value;
+    } else if (token === '-I' || token === '--init-script' || token.startsWith('--init-script=') || token.startsWith('-I')) {
+      [value, i] = takeValue(token, '-I', '--init-script', i);
+      if (value) out.initScripts.push(value);
+    } else if (token === '--include-build' || token.startsWith('--include-build=')) {
+      [value, i] = takeValue(token, null, '--include-build', i);
+      if (value) out.includeBuilds.push(value);
+    }
+  }
+  return out;
+}
+
 // .mvn/jvm.config: JVM options, whitespace-separated; # lines
 // are comments under Maven 4 (Maven 3 rejects them, so no live
 // file uses one as an option). Only -D system properties matter
@@ -9790,10 +9989,13 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
 // Split a Gradle argument list ('a', "b", someVar, file('x')) into
 // argument strings, resolving string literals (with $var /
 // ${var} substitution), bare variables from the build's own
-// def/val/ext assignments, and file('...') wrappers. An item the
+// def/val/ext assignments, file('...') wrappers, and — batch
+// 139 — property expressions (findProperty, providers.
+// gradleProperty, System.getProperty, ?: fallbacks, string
+// concatenation) through the scope's resolver. An item the
 // reader cannot resolve yields null and registers nothing — the
 // shell scan skips it like any unresolvable token.
-function gradleArgList(listText, vars, dir, absRoot) {
+function gradleArgList(listText, vars, dir, absRoot, resolveExpr) {
   const items = [];
   let depth = 0;
   let cur = '';
@@ -9819,7 +10021,14 @@ function gradleArgList(listText, vars, dir, absRoot) {
     const name = braced || bare;
     if (name === 'projectDir') return dir;
     if (name === 'rootDir') return absRoot || dir;
-    return vars.has(name) ? vars.get(name) : whole;
+    if (vars.has(name)) return vars.get(name);
+    // A GString expression ("${findProperty('x')}") resolves
+    // through the property resolver when one is bound.
+    if (braced && resolveExpr) {
+      const resolved = resolveExpr(braced.trim());
+      if (resolved !== null) return resolved;
+    }
+    return whole;
   });
   for (const raw of parts) {
     const item = raw.trim();
@@ -9831,7 +10040,11 @@ function gradleArgList(listText, vars, dir, absRoot) {
     if (fileWrap) { items.push(substitute(fileWrap[2])); continue; }
     if (/^[A-Za-z_]\w*$/.test(item) && vars.has(item)) { items.push(substitute(vars.get(item))); continue; }
     const listWrap = /^(?:listOf|arrayOf)\s*\(([\s\S]*)\)$/.exec(item) || /^\[([\s\S]*)\]$/.exec(item);
-    if (listWrap) { items.push(...gradleArgList(listWrap[1], vars, dir, absRoot)); continue; }
+    if (listWrap) { items.push(...gradleArgList(listWrap[1], vars, dir, absRoot, resolveExpr)); continue; }
+    if (resolveExpr) {
+      const resolved = resolveExpr(item);
+      if (resolved !== null) { items.push(substitute(resolved)); continue; }
+    }
     items.push(null);
   }
   return items;
@@ -9874,12 +10087,12 @@ function gradleCallArgs(block, keyword) {
 // project(':app') {} runs with the subproject as its project
 // directory, so its relative paths and $projectDir mean the
 // subproject's directory, not the root's).
-function gradleExecCommand(block, vars, baseDir, rootDir) {
+function gradleExecCommand(block, vars, baseDir, rootDir, resolveExpr) {
   if (/\benabled\s*=\s*false\b/.test(block) || /\benabled\s+false\b/.test(block)) return null;
   if (/\bonlyIf\s*\{\s*false\s*\}/.test(block)) return null;
   let command = null;
   for (const call of gradleCallArgs(block, 'commandLine')) {
-    command = gradleArgList(call.text, vars, baseDir, rootDir);
+    command = gradleArgList(call.text, vars, baseDir, rootDir, resolveExpr);
   }
   let executable = null;
   const exeM = /\bexecutable\s*(?:=\s*)?(?:\(\s*)?(['"])((?:\\.|[^\\])*?)\1/.exec(block)
@@ -9887,25 +10100,40 @@ function gradleExecCommand(block, vars, baseDir, rootDir) {
   if (exeM) {
     const v = exeM[2] !== undefined ? exeM[2] : exeM[1];
     executable = vars.has(v) ? vars.get(v) : v;
+  } else if (resolveExpr) {
+    // executable = findProperty('exe') ?: 'node' (batch 139)
+    for (const call of gradleCallArgs(block, 'executable')) {
+      const resolved = resolveExpr(call.text.trim());
+      if (resolved !== null) executable = resolved;
+    }
   }
   let args = [];
   for (const call of gradleCallArgs(block, 'args')) {
-    const list = gradleArgList(call.text, vars, baseDir, rootDir);
+    const list = gradleArgList(call.text, vars, baseDir, rootDir, resolveExpr);
     args = call.replace ? list : args.concat(list);
   }
   const setArgs = gradleCallArgs(block, 'setArgs');
-  if (setArgs.length) args = gradleArgList(setArgs[setArgs.length - 1].text, vars, baseDir, rootDir);
+  if (setArgs.length) args = gradleArgList(setArgs[setArgs.length - 1].text, vars, baseDir, rootDir, resolveExpr);
   const parts = (command && command.length ? command : [executable, ...args])
     .filter((a) => a !== null && a !== undefined && a !== '');
   if (!parts.length) return null;
   let cwd = baseDir;
   const wdM = /\bworkingDir\s*(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1\s*\)/.exec(block)
     || /\bworkingDir\s*(?:=\s*)?(['"])((?:\\.|[^\\])*?)\1/.exec(block)
-    || /\bworkingDir\s*=\s*([A-Za-z_]\w*)\b/.exec(block);
+    || /\bworkingDir\s*=\s*([A-Za-z_]\w*)\b(?!\s*\()/.exec(block);
+  let wdValue = null;
   if (wdM) {
     const v = wdM[2] !== undefined ? wdM[2] : wdM[1];
-    const resolved = vars.has(v) ? vars.get(v) : v;
-    cwd = path.resolve(baseDir, resolved
+    wdValue = vars.has(v) ? vars.get(v) : v;
+  } else if (resolveExpr) {
+    // workingDir = file(findProperty('wd') ?: 'sub') (batch 139)
+    for (const call of gradleCallArgs(block, 'workingDir')) {
+      const resolved = resolveExpr(call.text.trim());
+      if (resolved !== null) wdValue = resolved;
+    }
+  }
+  if (wdValue !== null) {
+    cwd = path.resolve(baseDir, wdValue
       .replace(/\$\{projectDir\}|\$projectDir/g, baseDir)
       .replace(/\$\{rootDir\}|\$rootDir/g, rootDir));
   }
@@ -9929,7 +10157,8 @@ function gradleExecCommand(block, vars, baseDir, rootDir) {
 function gradleSettingsProjects(dir, text) {
   const projects = new Map(); // ':a:b' -> { dir, buildFileName }
   let rootBuildFileName = null;
-  if (!text) return { projects, rootBuildFileName };
+  let rootProjectName = null;
+  if (!text) return { projects, rootBuildFileName, rootProjectName };
   const src = blankComments(text);
   const addProject = (rawPath) => {
     const segments = String(rawPath || '').split(':').filter(Boolean);
@@ -9996,7 +10225,12 @@ function gradleSettingsProjects(dir, text) {
   }
   const rootBuildFile = /\brootProject\.buildFileName\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(src);
   if (rootBuildFile && !rootBuildFile[2].includes('$')) rootBuildFileName = rootBuildFile[2];
-  return { projects, rootBuildFileName };
+  // rootProject.name names the root project's default build
+  // file (<name>.gradle) when no build.gradle(.kts) exists
+  // (batch 139).
+  const rootName = /\brootProject\.name\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(src);
+  if (rootName && !rootName[2].includes('$')) rootProjectName = rootName[2];
+  return { projects, rootBuildFileName, rootProjectName };
 }
 
 // Kotlin module boundaries (batch 128): Kotlin `internal` is
@@ -10219,6 +10453,109 @@ function kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds) {
   return proofs;
 }
 
+// gradle.properties (batch 139): the checked-in property
+// layers a build script reads through findProperty /
+// providers.gradleProperty / System.getProperty. Gradle
+// resolves a project property from the command line (-P)
+// first, then org.gradle.project.* system properties, then
+// gradle.properties files — the project's own directory,
+// then its parent projects up to the build root (the
+// nearest file wins). systemProp.* entries set JVM system
+// properties and count only in the root project's file.
+// Files in GRADLE_USER_HOME / GRADLE_HOME sit outside the
+// checkout and are unread (recorded limit). The format is
+// Java properties: key=value (or key:value / key value),
+// # and ! comments, backslash line continuations and
+// escapes.
+function gradlePropertiesUnescape(text) {
+  return String(text || '').replace(/\\(u[0-9a-fA-F]{4}|.)/g, (whole, esc) => {
+    if (esc.startsWith('u')) return String.fromCharCode(parseInt(esc.slice(1), 16));
+    if (esc === 'n') return '\n';
+    if (esc === 't') return '\t';
+    if (esc === 'r') return '\r';
+    if (esc === 'f') return '\f';
+    return esc;
+  });
+}
+
+function parseGradleProperties(text) {
+  const out = new Map();
+  const lines = String(text || '').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].replace(/\r$/, '');
+    // A line ending in an odd number of backslashes continues.
+    while (/(^|[^\\])(\\\\)*\\$/.test(line) && i + 1 < lines.length) {
+      line = line.slice(0, -1) + lines[++i].replace(/\r$/, '').replace(/^\s+/, '');
+    }
+    const trimmed = line.replace(/^\s+/, '');
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
+    // The key runs to the first unescaped separator (=, : or
+    // whitespace); escaped separators stay in the key.
+    let key = '';
+    let j = 0;
+    while (j < trimmed.length) {
+      const c = trimmed[j];
+      if (c === '\\' && j + 1 < trimmed.length) { key += c + trimmed[j + 1]; j += 2; continue; }
+      if (c === '=' || c === ':' || /\s/.test(c)) break;
+      key += c;
+      j++;
+    }
+    while (j < trimmed.length && /\s/.test(trimmed[j])) j++;
+    if (trimmed[j] === '=' || trimmed[j] === ':') j++;
+    while (j < trimmed.length && /\s/.test(trimmed[j])) j++;
+    const name = gradlePropertiesUnescape(key);
+    if (!name) continue;
+    out.set(name, gradlePropertiesUnescape(trimmed.slice(j)));
+  }
+  return out;
+}
+
+// The property layers one project builds under, from the
+// checked-in gradle.properties chain between the build root
+// and the project directory: project properties merge
+// root-to-project (the nearest file wins), system
+// properties come from the root file's systemProp.* entries
+// only, and org.gradle.project.* system properties feed
+// project properties above the chain. Invocation layers
+// (-P / -D) merge over this in discover().
+function gradlePropertyLayersFor(rootDir, projectDir, fileSet) {
+  const project = new Map();
+  const system = new Map();
+  const chain = [];
+  if (projectDir === rootDir || projectDir.startsWith(rootDir + path.sep)) {
+    let cur = projectDir;
+    const dirs = [];
+    for (;;) {
+      dirs.unshift(cur);
+      if (cur === rootDir) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    chain.push(...dirs);
+  } else {
+    chain.push(rootDir, projectDir);
+  }
+  for (const dir of chain) {
+    const file = path.join(dir, 'gradle.properties');
+    if (!fileSet.has(file)) continue;
+    const props = parseGradleProperties(readText(file));
+    for (const [name, value] of props) {
+      if (name.startsWith('systemProp.')) {
+        if (dir === rootDir) system.set(name.slice('systemProp.'.length), value);
+      } else {
+        project.set(name, value);
+      }
+    }
+  }
+  for (const [name, value] of system) {
+    if (name.startsWith('org.gradle.project.')) {
+      project.set(name.slice('org.gradle.project.'.length), value);
+    }
+  }
+  return { project, system };
+}
+
 // Gradle entries (batch 121): build.gradle / build.gradle.kts.
 // Exec tasks in every definition form (register/create/named with
 // Exec, task name(type: Exec), withType), exec {} blocks (doLast
@@ -10245,19 +10582,147 @@ function kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds) {
 // directory under the settings directory. Non-block forms
 // (project(':x').tasks..., configure(project(':x')) {}) are not
 // read.
-function gradleEntries(dir, text, codeFiles, absRoot, build) {
+//
+// Batch 139: build scripts read project properties —
+// findProperty / property, providers.gradleProperty,
+// System.getProperty, bare Groovy property names, Kotlin
+// `by project` delegates — from the layers discover passes
+// in (gradle.properties chain, invocation -P/-D on top).
+// Property expressions resolve per project scope: a
+// subprojects {} block reading findProperty('script.path')
+// resolves each subproject's own layers. `layers` is
+// { project, system } for this file's project, with an
+// optional forProject(baseDir) for scoped blocks.
+function gradleEntries(dir, text, codeFiles, absRoot, build, layers) {
   const out = [];
   if (!text) return out;
   const src = blankComments(text);
   const settingsDir = build && build.settingsDir ? build.settingsDir : null;
   const rootDir = settingsDir || absRoot || dir;
   const projects = build && build.projects ? build.projects : null;
-  const vars = new Map();
+  const layersFor = (baseDir) => {
+    if (!layers) return null;
+    return typeof layers.forProject === 'function' ? layers.forProject(baseDir) : layers;
+  };
+  const localVars = new Map();
+  const extVars = new Map();
+  // Split an expression on a top-level separator (outside
+  // strings and brackets): '?:' fallbacks and '+' string
+  // concatenation.
+  const splitTopLevel = (text, sep) => {
+    const parts = [];
+    let depth = 0;
+    let cur = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === "'" || c === '"') {
+        const q = c;
+        cur += c;
+        i++;
+        while (i < text.length && text[i] !== q) {
+          if (text[i] === '\\') { cur += text[i]; i++; }
+          if (i < text.length) { cur += text[i]; i++; }
+        }
+        if (i < text.length) cur += text[i];
+        continue;
+      }
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth--;
+      if (depth === 0 && text.startsWith(sep, i)) {
+        parts.push(cur);
+        cur = '';
+        i += sep.length - 1;
+        continue;
+      }
+      cur += c;
+    }
+    parts.push(cur);
+    return parts;
+  };
+  // Resolve one build-script string expression against a
+  // project scope's variables and property layers. Returns
+  // the string, or null when the reader cannot resolve it
+  // (the caller registers nothing for that item).
+  const makeResolver = (scopeLayers, scopeVars) => {
+    const projectProps = scopeLayers ? scopeLayers.project : new Map();
+    const systemProps = scopeLayers ? scopeLayers.system : new Map();
+    const findProjectProp = (name) => {
+      if (extVars.has(name)) return extVars.get(name);
+      return projectProps.has(name) ? projectProps.get(name) : null;
+    };
+    const resolveExpr = (rawExpr, depth) => {
+      if (rawExpr === null || rawExpr === undefined || (depth || 0) > 6) return null;
+      let expr = String(rawExpr).trim().replace(/;$/, '').trim();
+      expr = expr.replace(/\s+as\s+String\??$/, '').replace(/\.toString\(\)$/, '');
+      if (!expr) return null;
+      const elvis = splitTopLevel(expr, '?:');
+      if (elvis.length > 1) {
+        const left = resolveExpr(elvis[0], (depth || 0) + 1);
+        if (left) return left;
+        return resolveExpr(elvis.slice(1).join('?:'), (depth || 0) + 1);
+      }
+      const concat = splitTopLevel(expr, '+');
+      if (concat.length > 1) {
+        const parts = concat.map((part) => resolveExpr(part, (depth || 0) + 1));
+        return parts.every((p) => p !== null) ? parts.join('') : null;
+      }
+      if (expr.startsWith('(') && matchingParen(expr, 0) === expr.length - 1) {
+        return resolveExpr(expr.slice(1, -1), (depth || 0) + 1);
+      }
+      const str = /^'((?:\\.|[^'\\])*)'$/.exec(expr) || /^"((?:\\.|[^"\\])*)"$/.exec(expr);
+      if (str) return str[1];
+      const fileWrap = /^(?:project\.)?file\s*\(/.exec(expr) || /^(?:new\s+)?File\s*\(/.exec(expr);
+      if (fileWrap) {
+        const open = expr.indexOf('(');
+        if (matchingParen(expr, open) === expr.length - 1) {
+          const inner = expr.slice(open + 1, -1);
+          const args = splitTopLevel(inner, ',');
+          if (args.length === 2) {
+            const a = resolveExpr(args[0], (depth || 0) + 1);
+            const b = resolveExpr(args[1], (depth || 0) + 1);
+            return a !== null && b !== null ? `${a}/${b}` : null;
+          }
+          return resolveExpr(inner, (depth || 0) + 1);
+        }
+        return null;
+      }
+      let m = /^(?:project\.)?(?:findProperty|property|getProperty)\s*\(\s*(['"])([^'"]+)\1\s*\)$/.exec(expr);
+      if (m) return findProjectProp(m[2]);
+      m = /^(?:providers\.)?(gradleProperty|systemProperty)\s*\(\s*(['"])([^'"]+)\2\s*\)([\s\S]*)$/.exec(expr);
+      if (m) {
+        const table = m[1] === 'gradleProperty' ? projectProps : systemProps;
+        const base = table.has(m[3]) ? table.get(m[3]) : null;
+        const suffix = m[4] || '';
+        const orElse = /\.(?:orElse|getOrElse)\s*\(/.exec(suffix);
+        if (orElse) {
+          if (base) return base;
+          const open = suffix.indexOf('(', orElse.index);
+          const close = matchingParen(suffix, open);
+          return close === -1 ? null : resolveExpr(suffix.slice(open + 1, close), (depth || 0) + 1);
+        }
+        return base;
+      }
+      m = /^System\.getProperty\s*\(\s*(['"])([^'"]+)\1\s*(?:,([\s\S]*))?\)$/.exec(expr);
+      if (m) {
+        if (systemProps.has(m[2])) return systemProps.get(m[2]);
+        return m[3] !== undefined ? resolveExpr(m[3], (depth || 0) + 1) : null;
+      }
+      m = /^project\.([A-Za-z_]\w*)$/.exec(expr);
+      if (m) return findProjectProp(m[1]);
+      if (/^[A-Za-z_]\w*$/.test(expr)) {
+        return scopeVars && scopeVars.has(expr) ? scopeVars.get(expr) : null;
+      }
+      return null;
+    };
+    return resolveExpr;
+  };
+  const fileVars = new Map();
+  const fileResolver = makeResolver(layersFor(dir), fileVars);
   let vm;
   const varRe = /\b(?:def|val|var)\s+([A-Za-z_]\w*)\s*=\s*(?:file\s*\(\s*)?(['"])((?:\\.|[^\\])*?)\2/g;
-  while ((vm = varRe.exec(src))) vars.set(vm[1], vm[3]);
+  while ((vm = varRe.exec(src))) { localVars.set(vm[1], vm[3]); fileVars.set(vm[1], vm[3]); }
   const extRe = /\b(?:project\.)?ext\.([A-Za-z_]\w*)\s*=\s*(['"])((?:\\.|[^\\])*?)\2/g;
-  while ((vm = extRe.exec(src))) vars.set(vm[1], vm[3]);
+  while ((vm = extRe.exec(src))) { extVars.set(vm[1], vm[3]); fileVars.set(vm[1], vm[3]); }
   const extBlock = /\bext\s*\{/g;
   while ((vm = extBlock.exec(src))) {
     const open = src.indexOf('{', vm.index);
@@ -10266,7 +10731,35 @@ function gradleEntries(dir, text, codeFiles, absRoot, build) {
     const inner = src.slice(open + 1, end);
     const assignRe = /\b([A-Za-z_]\w*)\s*=\s*(['"])((?:\\.|[^\\])*?)\2/g;
     let am;
-    while ((am = assignRe.exec(inner))) vars.set(am[1], am[3]);
+    while ((am = assignRe.exec(inner))) { extVars.set(am[1], am[3]); fileVars.set(am[1], am[3]); }
+  }
+  // Property-expression assignments (batch 139): a def/val
+  // or ext bound to findProperty / providers.gradleProperty /
+  // a ?: fallback / a concatenation. Resolved in this file's
+  // own project scope; a def inside a scoped block resolves
+  // the same way (recorded limit — scoped property reads
+  // resolve per project at the use site).
+  const assignExprRe = /\b(?:def|val|var)\s+([A-Za-z_]\w*)(?:\s*:\s*[\w<>?,\s\[\]]+)?\s*=\s*([^\n;]+)/g;
+  while ((vm = assignExprRe.exec(src))) {
+    if (localVars.has(vm[1])) continue;
+    const resolved = fileResolver(vm[2]);
+    if (resolved !== null) { localVars.set(vm[1], resolved); fileVars.set(vm[1], resolved); }
+  }
+  const extExprRe = /\b(?:project\.)?ext\.([A-Za-z_]\w*)\s*=\s*([^\n;]+)/g;
+  while ((vm = extExprRe.exec(src))) {
+    if (extVars.has(vm[1])) continue;
+    const resolved = fileResolver(vm[2]);
+    if (resolved !== null) { extVars.set(vm[1], resolved); fileVars.set(vm[1], resolved); }
+  }
+  // Kotlin `val x: String by project` delegates read the
+  // project property of the same name.
+  const delegateRe = /\bval\s+([A-Za-z_]\w*)\s*:\s*String\s+by\s+project\b/g;
+  const fileLayers = layersFor(dir);
+  while ((vm = delegateRe.exec(src))) {
+    if (fileLayers && fileLayers.project.has(vm[1])) {
+      localVars.set(vm[1], fileLayers.project.get(vm[1]));
+      fileVars.set(vm[1], fileLayers.project.get(vm[1]));
+    }
   }
   const projectDirFor = (rawPath) => {
     const segments = String(rawPath || '').split(':').filter(Boolean);
@@ -10280,6 +10773,19 @@ function gradleEntries(dir, text, codeFiles, absRoot, build) {
   // block) as the project at baseDir: every relative path, main
   // class and $projectDir in it means that project.
   const readScope = (scopeText, baseDir, scopeLabel) => {
+    // This project's variable scope (batch 139): identifier-
+    // shaped project properties seed the bare-name lookup,
+    // ext assignments override them, def/val locals win.
+    const scopeLayers = layersFor(baseDir);
+    const vars = new Map();
+    if (scopeLayers) {
+      for (const [name, value] of scopeLayers.project) {
+        if (/^[A-Za-z_]\w*$/.test(name)) vars.set(name, value);
+      }
+    }
+    for (const [name, value] of extVars) vars.set(name, value);
+    for (const [name, value] of localVars) vars.set(name, value);
+    const resolveExpr = makeResolver(scopeLayers, vars);
     const addCommand = (cmd, source) => {
       if (!cmd) return;
       const found = new Set();
@@ -10310,7 +10816,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build) {
         const block = taskBlock(open);
         if (block === null) continue;
         execSpans.push([m.index, open + block.length]);
-        addCommand(gradleExecCommand(block, vars, baseDir, rootDir), 'Exec task');
+        addCommand(gradleExecCommand(block, vars, baseDir, rootDir, resolveExpr), 'Exec task');
       }
     }
     const execBlockRe = /\bexec\s*\{/g;
@@ -10320,7 +10826,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build) {
       const open = scopeText.indexOf('{', em.index);
       const block = taskBlock(open);
       if (block === null) continue;
-      addCommand(gradleExecCommand(block, vars, baseDir, rootDir), 'exec block');
+      addCommand(gradleExecCommand(block, vars, baseDir, rootDir, resolveExpr), 'exec block');
     }
     const antExecRe = /\bant\.exec\s*\(/g;
     while ((em = antExecRe.exec(scopeText))) {
@@ -10362,17 +10868,55 @@ function gradleEntries(dir, text, codeFiles, absRoot, build) {
         if (/\benabled\s*=\s*false\b/.test(block)) continue;
         const scriptM = /\bscript\s*(?:\.set\s*\(\s*)?(?:=\s*)?(?:project\.)?file\s*\(\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block)
           || /\bscript\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(block);
-        if (!scriptM) continue;
-        const v = scriptM[2] !== undefined ? scriptM[2] : scriptM[1];
+        let v = null;
+        if (scriptM) {
+          v = scriptM[2] !== undefined ? scriptM[2] : scriptM[1];
+        } else {
+          // script = file(findProperty('node.script') ?: 'x.js')
+          for (const call of gradleCallArgs(block, 'script')) {
+            const resolved = resolveExpr(call.text.trim());
+            if (resolved !== null) v = resolved;
+          }
+        }
+        if (v === null) continue;
         const p = path.resolve(baseDir, vars.has(v) ? vars.get(v) : v);
         if (fs.existsSync(p) && fs.statSync(p).isFile()) {
           out.push({ file: p, reason: `Gradle build command (NodeTask script${scopeLabel})` });
         }
       }
     }
+    // mainClass declarations (batch 139): the value is an
+    // expression — a literal, a variable, findProperty with
+    // a ?: fallback, providers.gradleProperty(...).set(...)
+    // — resolved through the scope's property layers. The
+    // legacy `main =` and jar-manifest Main-Class forms keep
+    // their literal reading.
+    const mainClassRe = /\b(?:mainClass|getMainClass\s*\(\s*\))/g;
+    let mm;
+    while ((mm = mainClassRe.exec(scopeText))) {
+      let i = mainClassRe.lastIndex;
+      while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
+      let expr = null;
+      const setM = /^\.(?:set|convention)\s*\(/.exec(scopeText.slice(i));
+      if (setM) {
+        const open = i + setM[0].length - 1;
+        const close = matchingParen(scopeText, open);
+        if (close === -1) continue;
+        expr = scopeText.slice(open + 1, close);
+        mainClassRe.lastIndex = close + 1;
+      } else if (scopeText[i] === '=' && scopeText[i + 1] !== '=') {
+        const lineEnd = scopeText.indexOf('\n', i);
+        expr = scopeText.slice(i + 1, lineEnd === -1 ? scopeText.length : lineEnd);
+        mainClassRe.lastIndex = lineEnd === -1 ? scopeText.length : lineEnd;
+      } else {
+        continue;
+      }
+      const resolved = resolveExpr(expr);
+      if (resolved && /^[\w$]+(\.[\w$]+)+$/.test(resolved.trim())) {
+        addMainClass(resolved.trim(), 'build.gradle mainClass');
+      }
+    }
     const mainClassRes = [
-      /\bmainClass\s*(?:=|\.set\s*\()\s*(['"])([\w$.]+)\1/g,
-      /\bgetMainClass\s*\(\s*\)\s*\.set\s*\(\s*(['"])([\w$.]+)\1/g,
       /\bmain\s*=\s*(['"])([\w$]+(?:\.[\w$]+)+)\1/g,
       /(['"])Main-Class\1\s*(?::|to|=)\s*(['"])([\w$.]+)\2/g,
     ];
@@ -10459,6 +11003,8 @@ function discover(root, opts) {
   // Maven invocations the shell readers record during this run
   // (batch 136), applied after the file dispatch below.
   mavenInvocationCollector = [];
+  // Gradle invocations likewise (batch 139).
+  gradleInvocationCollector = [];
   const includeFixtures = Boolean(opts && opts.includeFixtures);
   const respectGitignore = !(opts && opts.noGitignore);
   let allFiles = walk(absRoot, [], includeFixtures, respectGitignore, []);
@@ -10654,20 +11200,74 @@ function discover(root, opts) {
       cur = parent;
     }
   };
+  const gradleAllFileSet = new Set(allFiles);
+  // The property layers a Gradle project builds under (batch
+  // 139): its gradle.properties chain from the build root,
+  // with forProject resolving scoped blocks per project.
+  const gradleLayersFor = (rootDir, projectDir) => {
+    const layers = gradlePropertyLayersFor(rootDir, projectDir, gradleAllFileSet);
+    layers.forProject = (baseDir) => gradlePropertyLayersFor(rootDir, baseDir, gradleAllFileSet);
+    return layers;
+  };
+  // The build file Gradle loads for one project by default
+  // (batch 139): the settings buildFileName when set, else
+  // build.gradle, then build.gradle.kts, then <project
+  // name>.gradle(.kts) — the root project's name from
+  // rootProject.name or its directory, a subproject's from
+  // its project path. Returns the absolute file or null.
+  const gradleBuildFileIn = (projectDir, build, isRoot, projectKey) => {
+    if (isRoot && build && build.rootBuildFileName) {
+      const named = path.resolve(projectDir, build.rootBuildFileName);
+      return gradleAllFileSet.has(named) ? named : null;
+    }
+    if (!isRoot && build && projectKey && build.projects.has(projectKey)) {
+      const buildFileName = build.projects.get(projectKey).buildFileName;
+      if (buildFileName) {
+        const named = path.resolve(projectDir, buildFileName);
+        return gradleAllFileSet.has(named) ? named : null;
+      }
+    }
+    for (const name of ['build.gradle', 'build.gradle.kts']) {
+      const candidate = path.join(projectDir, name);
+      if (gradleAllFileSet.has(candidate)) return candidate;
+    }
+    const projectName = isRoot
+      ? ((build && build.rootProjectName) || path.basename(projectDir))
+      : ((projectKey ? projectKey.split(':').filter(Boolean).pop() : null) || path.basename(projectDir));
+    for (const name of [`${projectName}.gradle`, `${projectName}.gradle.kts`]) {
+      const candidate = path.join(projectDir, name);
+      if (gradleAllFileSet.has(candidate)) return candidate;
+    }
+    return null;
+  };
   if (gradleBuilds.size) {
-    const allFileSet = new Set(allFiles);
     for (const build of gradleBuilds.values()) {
       const custom = [];
       if (build.rootBuildFileName) custom.push({ dir: build.settingsDir, name: build.rootBuildFileName });
-      for (const p of build.projects.values()) {
+      else {
+        // No buildFileName: a root build file under the
+        // <project name>.gradle default (batch 139) is not
+        // named build.gradle, so the walk never reads it.
+        const named = gradleBuildFileIn(build.settingsDir, build, true, null);
+        if (named && path.basename(named) !== 'build.gradle' && path.basename(named) !== 'build.gradle.kts') {
+          custom.push({ dir: build.settingsDir, name: path.basename(named) });
+        }
+      }
+      for (const [key, p] of build.projects) {
         if (p.buildFileName) custom.push({ dir: p.dir, name: p.buildFileName });
+        else {
+          const named = gradleBuildFileIn(p.dir, build, false, key);
+          if (named && path.basename(named) !== 'build.gradle' && path.basename(named) !== 'build.gradle.kts') {
+            custom.push({ dir: p.dir, name: path.basename(named) });
+          }
+        }
       }
       for (const c of custom) {
         const base = path.basename(c.name);
         if (base === 'build.gradle' || base === 'build.gradle.kts') continue;
         const file = path.resolve(c.dir, c.name);
-        if (!allFileSet.has(file)) continue;
-        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build)) noteBuildEntry(e);
+        if (!gradleAllFileSet.has(file)) continue;
+        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build, gradleLayersFor(build.settingsDir, c.dir))) noteBuildEntry(e);
       }
     }
   }
@@ -10988,8 +11588,37 @@ function discover(root, opts) {
       // (application / JavaExec mainClass, jar Main-Class), are
       // entry points. Batch 124: project-scoped blocks resolve
       // against the owning subproject (the nearest settings
-      // file's map). See gradleEntries.
-      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, gradleBuildFor(dir))) noteBuildEntry(e);
+      // file's map). Batch 139: property expressions resolve
+      // against the project's gradle.properties layers. See
+      // gradleEntries.
+      const build = gradleBuildFor(dir);
+      const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
+      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers)) noteBuildEntry(e);
+    } else if (base === `${path.basename(dir)}.gradle` || base === `${path.basename(dir)}.gradle.kts`) {
+      // A standalone build under Gradle's <project name>.gradle
+      // default build-file name (batch 139): no settings file
+      // names it and no build.gradle(.kts) sits beside it, so
+      // this is the build file Gradle loads for the directory.
+      // A settings buildFileName for this project wins instead
+      // (the custom loop above already read that file).
+      const build = gradleBuildFor(dir);
+      let projectKey = null;
+      if (build) {
+        for (const [key, p] of build.projects) if (p.dir === dir) projectKey = key;
+      }
+      // A directory under a settings build that is not one
+      // of its projects loads no build file in that build,
+      // and Gradle's upward settings search finds the
+      // ancestor settings from there too — so the standalone
+      // <name>.gradle default does not apply (an alternate
+      // -c settings that does include it reads it through
+      // the invocation instead).
+      const isProject = !build || build.settingsDir === dir || projectKey !== null;
+      const expected = isProject ? gradleBuildFileIn(dir, build, !build || build.settingsDir === dir, projectKey) : null;
+      if (expected === f) {
+        const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
+        for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers)) noteBuildEntry(e);
+      }
     } else if (base === 'pyproject.toml') {
       const text = readText(f);
       pyManifests.set(dir, { isLibrary: pyprojectHasProjectName(text) });
@@ -12608,9 +13237,9 @@ function discover(root, opts) {
   // its overridden default stays dead. Applying an invocation
   // can record more (an exec plugin command that itself runs
   // mvn), so the queue drains under a dedupe key.
-  {
-    const appliedInvocations = new Set();
-    mavenModuleFilesCache.clear();
+  const appliedMavenInvocations = new Set();
+  mavenModuleFilesCache.clear();
+  const applyMavenInvocations = () => {
     while (mavenInvocationCollector.length) {
       const invocation = mavenInvocationCollector.shift();
       let pomFile = invocation.fileGiven ? invocation.file : path.join(invocation.cwd, 'pom.xml');
@@ -12643,16 +13272,141 @@ function discover(root, opts) {
       const key = [pomFile, execJavaGoal ? 'exec:java' : '',
         [...user.entries()].sort().map(([k, v]) => `${k}=${v}`).join('&'),
         [...settings.entries()].sort().map(([k, v]) => `${k}=${v}`).join('&')].join('|');
-      if (appliedInvocations.has(key)) continue;
-      appliedInvocations.add(key);
+      if (appliedMavenInvocations.has(key)) continue;
+      appliedMavenInvocations.add(key);
       if (path.basename(pomFile) !== 'pom.xml' && !mavenAltPomModes.has(pomFile)) {
         mavenAltPomModes.set(pomFile, []);
         mavenModuleFilesCache.clear();
       }
       for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) noteBuildEntry(e, `${e.reason} via CI mvn invocation`);
     }
-    mavenInvocationCollector = null;
+  };
+  // Gradle invocation modes (batch 139): each recorded CI /
+  // Makefile / script `gradle` invocation selects its build
+  // the way Gradle does — -c names the settings file (its
+  // directory is the build root), -b names the root build
+  // file (with no -c the settings file is not used and the
+  // build file's directory is the project directory), -p
+  // moves the start directory the settings search begins
+  // from (upward, inside the scan root). The invocation's
+  // -D system properties and -P project properties layer
+  // over the selected build's gradle.properties chain
+  // (-P wins; org.gradle.project.* system properties feed
+  // project properties below -P). Every build file of the
+  // selected build — root and subprojects — is re-read
+  // under those layers, and -I init scripts are read as
+  // build logic for the selected build. Entries union with
+  // the bare readings: a CI -P override keeps its target
+  // live without killing the gradle.properties default a
+  // bare local build still uses, while a build file only
+  // the invocation selects (-b, a -c settings' custom
+  // buildFileName) is read under the invocation alone.
+  // Task-path selection and -x exclusion narrow one
+  // invocation and are not modelled (entries union, so
+  // they could only remove). Applying an invocation can
+  // record more (an Exec task that itself runs gradle or
+  // mvn), so both queues drain together under dedupe keys.
+  const appliedGradleInvocations = new Set();
+  const applyGradleInvocations = () => {
+    while (gradleInvocationCollector.length) {
+      const invocation = gradleInvocationCollector.shift();
+      const startDir = invocation.projectDir || invocation.cwd;
+      let build = null;
+      let rootDir = startDir;
+      if (invocation.settingsFile) {
+        if (!gradleAllFileSet.has(invocation.settingsFile)) continue;
+        rootDir = path.dirname(invocation.settingsFile);
+        build = { settingsDir: rootDir, ...gradleSettingsProjects(rootDir, readText(invocation.settingsFile)) };
+      } else if (invocation.buildFile) {
+        if (!gradleAllFileSet.has(invocation.buildFile)) continue;
+        rootDir = path.dirname(invocation.buildFile);
+      } else {
+        let cur = startDir;
+        for (;;) {
+          if (gradleBuilds.has(cur)) { build = gradleBuilds.get(cur); rootDir = cur; break; }
+          if (cur === absRoot) break;
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+      if (!build) {
+        build = { settingsDir: rootDir, projects: new Map(), rootBuildFileName: null, rootProjectName: null };
+      }
+      const layersForBuild = (buildRoot, projectDir) => {
+        const layers = gradlePropertyLayersFor(buildRoot, projectDir, gradleAllFileSet);
+        for (const [name, value] of invocation.systemProps) layers.system.set(name, value);
+        for (const [name, value] of layers.system) {
+          if (name.startsWith('org.gradle.project.')) {
+            layers.project.set(name.slice('org.gradle.project.'.length), value);
+          }
+        }
+        for (const [name, value] of invocation.projectProps) layers.project.set(name, value);
+        layers.forProject = (baseDir) => layersForBuild(buildRoot, baseDir);
+        return layers;
+      };
+      const propsSignature = [
+        [...invocation.projectProps.entries()].sort().map(([k, v]) => `P:${k}=${v}`).join('&'),
+        [...invocation.systemProps.entries()].sort().map(([k, v]) => `D:${k}=${v}`).join('&'),
+      ].join('|');
+      const reads = [];
+      const collectBuildReads = (buildRoot, buildMap, rootBuildFile) => {
+        if (rootBuildFile) {
+          reads.push({ dir: buildRoot, file: rootBuildFile, build: buildMap, root: buildRoot });
+        } else {
+          const rootFile = gradleBuildFileIn(buildRoot, buildMap, true, null);
+          if (rootFile) reads.push({ dir: buildRoot, file: rootFile, build: buildMap, root: buildRoot });
+        }
+        for (const [key, p] of buildMap.projects) {
+          if (!(p.dir === absRoot || p.dir.startsWith(absRoot + path.sep))) continue;
+          const file = gradleBuildFileIn(p.dir, buildMap, false, key);
+          if (file) reads.push({ dir: p.dir, file, build: buildMap, root: buildRoot });
+        }
+      };
+      collectBuildReads(rootDir, build, invocation.buildFile);
+      for (const includedDir of invocation.includeBuilds) {
+        let incBuild = null;
+        let incRoot = includedDir;
+        let cur = includedDir;
+        for (;;) {
+          if (gradleBuilds.has(cur)) { incBuild = gradleBuilds.get(cur); incRoot = cur; break; }
+          if (cur === absRoot) break;
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+        if (!incBuild) {
+          incBuild = { settingsDir: incRoot, projects: new Map(), rootBuildFileName: null, rootProjectName: null };
+        }
+        collectBuildReads(incRoot, incBuild, null);
+      }
+      for (const read of reads) {
+        const key = [read.file, read.root, propsSignature].join('|');
+        if (appliedGradleInvocations.has(key)) continue;
+        appliedGradleInvocations.add(key);
+        const layers = layersForBuild(read.root, read.dir);
+        for (const e of gradleEntries(read.dir, readText(read.file), codeFiles, absRoot, read.build, layers)) {
+          noteBuildEntry(e, `${e.reason} via CI gradle invocation`);
+        }
+      }
+      for (const initScript of invocation.initScripts) {
+        if (!gradleAllFileSet.has(initScript)) continue;
+        const key = ['init', initScript, rootDir, propsSignature].join('|');
+        if (appliedGradleInvocations.has(key)) continue;
+        appliedGradleInvocations.add(key);
+        const layers = layersForBuild(rootDir, rootDir);
+        for (const e of gradleEntries(rootDir, readText(initScript), codeFiles, absRoot, build, layers)) {
+          noteBuildEntry(e, `${e.reason} via CI gradle init script`);
+        }
+      }
+    }
+  };
+  while (gradleInvocationCollector.length || mavenInvocationCollector.length) {
+    applyGradleInvocations();
+    applyMavenInvocations();
   }
+  gradleInvocationCollector = null;
+  mavenInvocationCollector = null;
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
     const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f), configEntryReasonForFile(f));
@@ -12750,4 +13504,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };

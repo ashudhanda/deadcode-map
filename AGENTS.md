@@ -51,8 +51,71 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3914 findings,
-67 SAFE / 3312 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (4007 findings,
+67 SAFE / 3405 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 139: CI Gradle invocation reading, the Gradle twin of
+batch 136 — a `gradle`/`gradlew` invocation on any shell
+surface the readers scan (CI run steps, Makefile recipes,
+package.json scripts, container and compose commands, an
+Azure Gradle@ task's structured inputs) is recorded with
+its working directory and applied after the file dispatch
+the way Gradle selects a build: -c names the settings file
+(its directory is the build root), -b names the root build
+file (with no -c the settings file is not used and the
+build file's directory is the project directory), -p moves
+the start directory the settings search begins from
+(upward), -I init scripts read as build logic for the
+selected build, --include-build builds read under the
+same layers. The invocation's -P project properties and
+-D system properties layer over the selected build's
+gradle.properties chain (project directory up to the build
+root, nearest wins; systemProp.* only in the root file;
+org.gradle.project.* feeds project properties below -P),
+every build file of the selected build is re-read under
+those layers, and entries union with the bare readings (a
+CI -P override never kills the gradle.properties default a
+bare build uses; a build file only the invocation selects
+is read under the invocation alone). Build scripts resolve
+property expressions per project scope — findProperty /
+property, providers.gradleProperty / systemProperty,
+System.getProperty, bare Groovy property names, Kotlin
+`by project` delegates, ?: fallbacks, concatenation,
+GString expressions, def/val/ext bindings — in Exec
+commandLine / executable / args / workingDir, NodeTask
+scripts and mainClass declarations; subprojects blocks
+resolve each subproject's own layers. A build file under
+Gradle's default <project name>.gradle name
+(rootProject.name, else the directory / path segment) is
+read like build.gradle, except in a directory under a
+settings build that is not one of its projects. Measured
+first on hidden_files/gradle-ci-measure-2026-12-20/ (14
+packages at HEAD 43906a0): 14 live files graded file SAFE,
+13 false REVIEW file findings, 5 main classes without
+entry evidence; after, every live file is an entry and
+every control stays SAFE. The gradle-ci-entries fixture's
+17 packages report 6 / 9 / 6 / 5 / 4 / 3 / 2 / 3 / 7 / 2 /
+3 / 3 / 5 / 3 / 4 / 6 / 6 standalone; whole-repo they
+contribute 93 REVIEW and 0 SAFE (nested workflows register
+nothing there, test files name their symbols as strings).
+Bench corpus byte-identical before/after, findings and
+reasons (gson 3086, junit5 12589, okio 1594, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413).
+Suite 1172 (1171 pass, 1 skipped); dogfood 0;
+--include-fixtures 4007 (67/3405/535), 0 in src/. --fix
+smoke on b-prop-cli removes exactly the 3 planted SAFEs,
+launcher classes and start() intact, re-scan 0 SAFE.
+Limits recorded: task-path selection and -x exclusion are
+not modelled (entries union, so they could only remove);
+GRADLE_USER_HOME / GRADLE_HOME gradle.properties and
+ORG_GRADLE_PROJECT_* environment properties are unread;
+settings-script property reads (computed includes) stay
+unread; a def inside a scoped block resolves its property
+RHS in the file's own project scope; GitHub
+gradle-build-action `arguments:` inputs are unread (run:
+steps cover the common shape); -b/-c are deprecated in
+current Gradle but still select builds under pinned
+older versions; the web analyzer reads no build files
+(batch139 pin in test/web-batch15.test.js).)
 (Batch 138: lifecycle-bound managed-only Maven plugins + the
 registered-launcher class suppression — Maven binds core
 plugins to lifecycle phases by packaging, and a bound plugin's

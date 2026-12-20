@@ -1,0 +1,3 @@
+tasks.register('gen', Exec) {
+    commandLine 'node', 'automation/x.js'
+}

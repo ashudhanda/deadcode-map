@@ -1,0 +1,3 @@
+tasks.register('seed', Exec) {
+    commandLine 'node', 'automation/seed.js'
+}

@@ -1,0 +1,7 @@
+{
+  "name": "n-make-npm",
+  "private": true,
+  "scripts": {
+    "build": "gradle -Pscript.path=automation/npm.js build"
+  }
+}

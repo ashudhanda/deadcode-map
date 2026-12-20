@@ -2325,6 +2325,40 @@ test('batch136 gap (web): CI Maven invocation entries are CLI-only', () => {
     'CLI: alt-default.js stays SAFE (the invocation -D overrides it, no other mode reads that pom)');
 });
 
+test('batch139 gap (web): CI Gradle invocation entries are CLI-only', () => {
+  // Batch 139 is CLI-only: the web analyzer reads no build
+  // files, so on fixtures/gradle-ci-entries/a-alt-build the
+  // script the workflow's `gradlew -b ci/build-ci.gradle`
+  // executes grades file REVIEW there (its string net names
+  // the path) and the bare build's script grades file SAFE,
+  // while the CLI registers both as entries. On
+  // d-prop-override the web agrees the overridden fallback
+  // stays SAFE but keeps the -P override's target at file
+  // REVIEW, where the CLI registers it under the
+  // invocation's layers. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('gradle-ci-entries/a-alt-build');
+  const cli = scan(path.join(ROOT, 'fixtures', 'gradle-ci-entries', 'a-alt-build'), { javaSafe: true }).findings;
+  assert.equal(web.length, 6, 'web: exactly 6 findings');
+  assert.equal(cli.length, 6, 'CLI: 6 findings');
+  assert.ok(web.find((f) => f.file === 'ci/automation/ci.js' && !f.symbol && f.grade === 'REVIEW'),
+    'web: ci.js file REVIEW (no CI gradle reader)');
+  assert.ok(web.find((f) => f.file === 'automation/default.js' && !f.symbol && f.grade === 'SAFE'),
+    'web: default.js file SAFE (no build-file reader at all)');
+  assert.equal(cli.find((f) => f.file === 'ci/automation/ci.js' && f.category === 'file'),
+    undefined, 'CLI: ci.js is a CI Gradle build entry, no file finding');
+  assert.equal(cli.find((f) => f.file === 'automation/default.js' && f.category === 'file'),
+    undefined, 'CLI: default.js is a Gradle build entry, no file finding');
+  const webD = webFindings('gradle-ci-entries/d-prop-override');
+  const cliD = scan(path.join(ROOT, 'fixtures', 'gradle-ci-entries', 'd-prop-override'), { javaSafe: true }).findings;
+  assert.ok(webD.find((f) => f.file === 'automation/ci.js' && !f.symbol && f.grade === 'REVIEW'),
+    'web: ci.js file REVIEW (string net only)');
+  assert.equal(cliD.find((f) => f.file === 'automation/ci.js' && f.category === 'file'),
+    undefined, 'CLI: ci.js is registered under the invocation -P layer');
+  assert.ok(cliD.find((f) => f.file === 'automation/fallback.js' && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: fallback.js stays SAFE (gradle.properties and -P both override it)');
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

@@ -1,0 +1,11 @@
+plugins {
+    id 'application'
+}
+
+application {
+    mainClass = 'com.example.Boot'
+}
+
+tasks.register('genCi', Exec) {
+    commandLine 'node', 'automation/ci.js'
+}

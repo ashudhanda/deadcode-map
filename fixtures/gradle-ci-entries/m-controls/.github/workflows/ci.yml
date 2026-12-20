@@ -1,0 +1,10 @@
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo gradle -Pscript.path=automation/echo.js build
+      - run: ./gradlew -Pscript.path=${{ github.workspace }}/automation/expr.js build
+      - run: ./gradlew -b missing.gradle build

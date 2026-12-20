@@ -1,0 +1,5 @@
+subprojects {
+    tasks.register('gen', Exec) {
+        commandLine 'node', findProperty('script.path') ?: 'automation/default.js'
+    }
+}

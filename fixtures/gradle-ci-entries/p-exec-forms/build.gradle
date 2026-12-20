@@ -1,0 +1,18 @@
+def chosen = findProperty('chosen') ?: 'automation/chosen.js'
+
+tasks.register('genChosen', Exec) {
+    commandLine 'node', chosen
+}
+
+tasks.register('genConcat', Exec) {
+    commandLine 'node', 'automation/' + findProperty('part') + '.js'
+}
+
+tasks.register('checkSub', Exec) {
+    workingDir = file(findProperty('wd') ?: 'automation/sub')
+    commandLine 'node', 'check.js'
+}
+
+tasks.register('genNode', NodeTask) {
+    script = file(findProperty('node.script') ?: 'automation/node.js')
+}

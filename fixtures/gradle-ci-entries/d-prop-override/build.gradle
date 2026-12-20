@@ -1,0 +1,7 @@
+tasks.register('gen', Exec) {
+    commandLine 'node', findProperty('script.path') ?: 'automation/fallback.js'
+}
+
+tasks.register('genSys', Exec) {
+    commandLine 'node', findProperty('sys.path')
+}
