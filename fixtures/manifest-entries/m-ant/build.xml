@@ -1,0 +1,5 @@
+<project name="probe" default="jar">
+  <target name="jar">
+    <jar destfile="app.jar" basedir="classes" manifest="ant-manifest/MANIFEST.MF"/>
+  </target>
+</project>

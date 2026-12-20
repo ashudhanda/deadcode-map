@@ -9094,6 +9094,172 @@ function androidManifestComponents(text) {
   return out;
 }
 
+// Manifest launch attributes (batch 140): the main-section
+// headers that name a class the JVM or a framework instantiates
+// by name — Main-Class (java -jar), Premain-Class / Agent-Class /
+// Launcher-Agent-Class (java.lang.instrument agents), and
+// Bundle-Activator (the OSGi framework instantiates it). A
+// checked-in MANIFEST.MF carrying one of these is a build input
+// no plugin configuration names: Maven Archiver merges a
+// <manifestFile> (and a resources META-INF/MANIFEST.MF) into the
+// archive manifest, Gradle merges manifest.from files, Ant's jar
+// task takes a manifest attribute — so the class it names is a
+// launcher exactly like a pom <mainClass>. Measured first on
+// hidden_files/manifest-measure-2026-12-20/: 18 live launcher
+// classes graded REVIEW with no entry evidence, 0 false SAFE.
+const MANIFEST_LAUNCH_ATTRS = ['Main-Class', 'Premain-Class', 'Agent-Class', 'Launcher-Agent-Class', 'Bundle-Activator'];
+
+// Parse a manifest's main section: `Name: value` headers until
+// the first blank line (per-entry sections follow and launch
+// nothing). A line starting with a single space continues the
+// previous header (the space is dropped); CRLF, LF and lone CR
+// all end a line. Header names are case-insensitive. With
+// `backslash` (bnd instruction files) a trailing backslash
+// continues the line instead, and every header counts — a .bnd
+// file has no sections. Returns a Map of lower-cased name to
+// value (first occurrence wins, as java.util.jar.Manifest
+// rejects duplicates by keeping the first read).
+function parseManifestHeaders(text, backslash) {
+  const headers = new Map();
+  const lines = String(text || '').split(/\r\n|\r|\n/);
+  let current = null;
+  const flush = () => {
+    if (current && !headers.has(current.name)) headers.set(current.name, current.value.trim());
+    current = null;
+  };
+  for (const line of lines) {
+    if (backslash) {
+      if (current && current.continued) {
+        current.value += line.trim();
+        current.continued = /\\\s*$/.test(line);
+        if (current.continued) current.value = current.value.replace(/\\\s*$/, '');
+        continue;
+      }
+    } else if (line.startsWith(' ')) {
+      if (current) current.value += line.slice(1);
+      continue;
+    }
+    if (!line.trim()) {
+      flush();
+      if (!backslash) break; // the main section ends at the first blank line
+      continue;
+    }
+    flush();
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) continue;
+    let value = line.slice(colon + 1).replace(/^\s+/, '');
+    let continued = false;
+    if (backslash && /\\\s*$/.test(value)) {
+      continued = true;
+      value = value.replace(/\\\s*$/, '');
+    }
+    current = { name, value, continued };
+  }
+  flush();
+  return headers;
+}
+
+// The launch classes a manifest text names: [{ attr, fqcn }]
+// with the canonical attribute casing. A Bundle-Activator value
+// may carry OSGi parameters after a semicolon; only the class
+// name launches.
+function manifestLaunchClasses(text, backslash) {
+  const headers = parseManifestHeaders(text, backslash);
+  const out = [];
+  for (const attr of MANIFEST_LAUNCH_ATTRS) {
+    const raw = headers.get(attr.toLowerCase());
+    if (!raw) continue;
+    const fqcn = raw.split(';')[0].trim().split(/\s+/)[0];
+    if (fqcn) out.push({ attr, fqcn });
+  }
+  return out;
+}
+
+// Ant manifest entries (batch 140): a build.xml jar/war/ear task
+// takes a manifest="path" attribute or a nested <manifest>
+// element whose <attribute name="Main-Class" value="..."/>
+// children write the archive manifest; the standalone <manifest>
+// task writes the same attributes to its file. Ant properties
+// (<property name="..." value="..."/>) substitute ${name} in
+// attribute values and manifest paths, and paths resolve from
+// the project basedir. A manifest file the scan does not hold
+// (a build output, a path outside the checkout) registers
+// nothing.
+function antManifestEntries(dir, text, codeFiles, allFileSet) {
+  const out = [];
+  if (!text) return out;
+  const xml = String(text).replace(/<!--[\s\S]*?-->/g, '');
+  const projectM = /<project\b([^>]*)>/.exec(xml);
+  const basedirM = projectM && /\bbasedir\s*=\s*"([^"]*)"/.exec(projectM[1]);
+  const props = new Map();
+  const propRe = /<property\s+([^>]*?)\/>/g;
+  let pm;
+  while ((pm = propRe.exec(xml))) {
+    const name = /\bname\s*=\s*"([^"]*)"/.exec(pm[1]);
+    const value = /\bvalue\s*=\s*"([^"]*)"/.exec(pm[1]);
+    if (name && value && !props.has(name[1])) props.set(name[1], value[1]);
+  }
+  const baseDir = basedirM ? path.resolve(dir, basedirM[1]) : dir;
+  const substitute = (s) => String(s || '').replace(/\$\{([^}]+)\}/g, (whole, name) => {
+    if (name === 'basedir') return baseDir;
+    return props.has(name) ? props.get(name) : whole;
+  });
+  const addMainClass = (fqcn, source) => {
+    const resolved = substitute(fqcn).trim();
+    for (const file of resolveJavaMainClass(baseDir, resolved, codeFiles)) {
+      out.push({ file, reason: `Ant main class (${source})`, mainClass: resolved });
+    }
+  };
+  const addManifestFile = (rawPath, source) => {
+    const resolvedPath = path.resolve(baseDir, substitute(rawPath));
+    const inScan = allFileSet
+      ? allFileSet.has(resolvedPath)
+      : (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile());
+    if (!inScan) return;
+    let mtext = '';
+    try { mtext = fs.readFileSync(resolvedPath, 'utf8'); } catch (_) { return; }
+    for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
+      addMainClass(fqcn, `${path.basename(resolvedPath)} <${attr}> via ${source}`);
+    }
+  };
+  const addManifestAttributes = (inner, source) => {
+    const attrRe = /<attribute\s+([^>]*?)\/>/g;
+    let am;
+    while ((am = attrRe.exec(inner))) {
+      const name = /\bname\s*=\s*"([^"]*)"/.exec(am[1]);
+      const value = /\bvalue\s*=\s*"([^"]*)"/.exec(am[1]);
+      if (!name || !value) continue;
+      const canonical = MANIFEST_LAUNCH_ATTRS.find((a) => a.toLowerCase() === name[1].trim().toLowerCase());
+      if (canonical) addMainClass(value[1].split(';')[0], `<manifest> <${canonical}> in ${source}`);
+    }
+  };
+  for (const task of ['jar', 'war', 'ear']) {
+    for (const block of xmlBlocks(xml, task)) {
+      const openTag = new RegExp(`^<${task}\\b([^>]*)>`)
+        .exec(xml.slice(block.start, xml.indexOf('>', block.start) + 1));
+      const attrs = openTag ? openTag[1] : '';
+      const manifestAttr = /\bmanifest\s*=\s*"([^"]*)"/.exec(attrs);
+      if (manifestAttr) addManifestFile(manifestAttr[1], `build.xml <${task} manifest=>`);
+      for (const manifest of xmlBlocks(block.inner, 'manifest')) {
+        addManifestAttributes(manifest.inner, `build.xml <${task}>`);
+      }
+    }
+    // Self-closing <jar ... manifest="..."/> carries no block.
+    const selfRe = new RegExp(`<${task}\\b([^>]*?)\\/>`, 'g');
+    let sm;
+    while ((sm = selfRe.exec(xml))) {
+      const manifestAttr = /\bmanifest\s*=\s*"([^"]*)"/.exec(sm[1]);
+      if (manifestAttr) addManifestFile(manifestAttr[1], `build.xml <${task} manifest=>`);
+    }
+  }
+  for (const manifest of xmlBlocks(xml, 'manifest')) {
+    addManifestAttributes(manifest.inner, 'build.xml <manifest>');
+  }
+  return out;
+}
+
 // Depth-counted <tag>...</tag> blocks in an XML text (a <plugin>
 // contains <executions> but never a nested <plugin>, so counting
 // same-tag depth is enough). Returns { start, end, inner } spans.
@@ -9848,7 +10014,7 @@ function mavenEffectivePlugins(chain, packaging) {
   return effective;
 }
 
-function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
+function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allFileSet) {
   const out = [];
   if (!text) return out;
   const chain = [...(ancestors || [])].reverse()
@@ -9923,6 +10089,37 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
       if (mainClass) addMainClass(mainClass, `pom.xml <mainClass> in ${artifactId || 'plugin'}${inheritedNote}`);
       const manifestMain = effective(cfg, 'Main-Class');
       if (manifestMain) addMainClass(manifestMain, `pom.xml <Main-Class> in ${artifactId || 'plugin'}${inheritedNote}`);
+      // The other manifest launch attributes (batch 140): an
+      // archiver <manifestEntries> Premain-Class, a bundle
+      // plugin's <Bundle-Activator> instruction — every one
+      // names a class the JVM or the OSGi framework starts by
+      // name, exactly like Main-Class.
+      for (const tag of MANIFEST_LAUNCH_ATTRS.slice(1)) {
+        const launch = effective(cfg, tag);
+        if (launch) addMainClass(launch.split(';')[0], `pom.xml <${tag}> in ${artifactId || 'plugin'}${inheritedNote}`);
+      }
+      // A checked-in manifest file (batch 140): Maven Archiver
+      // merges the <manifestFile> entries into the archive
+      // manifest (the file's entries win) and interpolates
+      // ${...} in them, so a Main-Class only the file names is
+      // a launcher no plugin configuration mentions. A
+      // manifestFile pointing at build output (the bnd shape,
+      // ${project.build.outputDirectory}/META-INF/MANIFEST.MF)
+      // names no checked-in file and registers nothing.
+      const manifestFile = effective(cfg, 'manifestFile');
+      if (manifestFile) {
+        const resolvedPath = path.resolve(dir, substitute(manifestFile));
+        const inScan = allFileSet
+          ? allFileSet.has(resolvedPath)
+          : (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile());
+        if (inScan) {
+          let mtext = '';
+          try { mtext = fs.readFileSync(resolvedPath, 'utf8'); } catch (_) { mtext = ''; }
+          for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
+            addMainClass(fqcn, `${path.basename(resolvedPath)} <${attr}> via pom.xml <manifestFile> in ${artifactId || 'plugin'}${inheritedNote}`);
+          }
+        }
+      }
       if (artifactId === 'exec-maven-plugin') {
         // The exec:java goal's mainClass parameter defaults to
         // the exec.mainClass property (batch 136): a java-goal
@@ -10918,11 +11115,52 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers) {
     }
     const mainClassRes = [
       /\bmain\s*=\s*(['"])([\w$]+(?:\.[\w$]+)+)\1/g,
-      /(['"])Main-Class\1\s*(?::|to|=)\s*(['"])([\w$.]+)\2/g,
+      // Every manifest launch attribute (batch 140), not only
+      // Main-Class: a jar manifest Bundle-Activator or
+      // Premain-Class names a class the framework starts.
+      /(['"])(?:Main-Class|Premain-Class|Agent-Class|Launcher-Agent-Class|Bundle-Activator)\1\s*(?::|to|=)\s*(['"])([\w$.]+)\2/g,
     ];
     for (const re of mainClassRes) {
       let m;
       while ((m = re.exec(scopeText))) addMainClass(m[m.length - 1], 'build.gradle mainClass');
+    }
+    // Checked-in manifest files (batch 140): manifest.from
+    // merges a manifest file into the jar manifest (the merged
+    // file's entries win), so a Main-Class only that file names
+    // is a launcher. Read `from` calls inside manifest blocks
+    // and direct manifest.from(...) calls; paths resolve like
+    // every other build-script path (literals, file(...),
+    // variables, property expressions, $projectDir). A `from`
+    // in a jar copy spec is not a manifest merge and registers
+    // nothing here.
+    const addManifestFile = (rawPath) => {
+      const resolvedPath = path.resolve(baseDir, rawPath);
+      if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) return;
+      let mtext = '';
+      try { mtext = fs.readFileSync(resolvedPath, 'utf8'); } catch (_) { return; }
+      for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
+        addMainClass(fqcn, `${path.basename(resolvedPath)} <${attr}> via build.gradle manifest.from`);
+      }
+    };
+    const readManifestFromArgs = (argsText) => {
+      for (const item of gradleArgList(argsText, vars, baseDir, rootDir, resolveExpr)) {
+        if (item) addManifestFile(item);
+      }
+    };
+    const manifestBlockRe = /\bmanifest\s*\{/g;
+    let mb;
+    while ((mb = manifestBlockRe.exec(scopeText))) {
+      const open = scopeText.indexOf('{', mb.index);
+      const block = taskBlock(open);
+      if (block === null) continue;
+      for (const call of gradleCallArgs(block, 'from')) readManifestFromArgs(call.text);
+    }
+    const manifestFromRe = /\bmanifest\s*\.\s*from\s*\(/g;
+    while ((mb = manifestFromRe.exec(scopeText))) {
+      const open = scopeText.indexOf('(', mb.index);
+      const close = matchingParen(scopeText, open);
+      if (close === -1) continue;
+      readManifestFromArgs(scopeText.slice(open + 1, close));
     }
   };
   // Split a scope into its own text and the project-scoped blocks
@@ -11472,7 +11710,7 @@ function discover(root, opts) {
     for (const [pomFile, modes] of mavenAltPomModes) {
       if (path.basename(pomFile) === 'pom.xml') continue;
       for (const mode of modes) {
-        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) noteBuildEntry(e);
+        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile), mavenAllFileSet)) noteBuildEntry(e);
       }
     }
   }
@@ -11576,12 +11814,19 @@ function discover(root, opts) {
       const modes = mavenModesFor(dir, f);
       const text = readText(f);
       if (!modes.length) {
-        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f))) noteBuildEntry(e);
+        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f), mavenAllFileSet)) noteBuildEntry(e);
       } else {
         for (const mode of modes) {
-          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f))) noteBuildEntry(e);
+          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f), mavenAllFileSet)) noteBuildEntry(e);
         }
       }
+    } else if (base === 'build.xml') {
+      // Ant manifest entries (batch 140): a jar/war/ear task's
+      // manifest="path" attribute and nested <manifest>
+      // <attribute> children name the archive's launch class —
+      // the JVM starts it by name, exactly like a pom
+      // <mainClass>. See antManifestEntries.
+      for (const e of antManifestEntries(dir, readText(f), codeFiles, mavenAllFileSet)) noteBuildEntry(e);
     } else if (base === 'build.gradle' || base === 'build.gradle.kts') {
       // Gradle entries (batch 121): files an Exec task, exec block,
       // ant.exec or NodeTask executes, and the build's main classes
@@ -12968,6 +13213,103 @@ function discover(root, opts) {
     return kind;
   }
 
+  // Checked-in manifest files (batch 140): a MANIFEST.MF the
+  // build ships without any plugin configuration naming it —
+  // under src/main/resources (or src/main/webapp), where the
+  // resources step copies it into the archive and the archiver
+  // merges its entries, or at a module root's META-INF (the
+  // Eclipse/OSGi shape, and the plain `jar cfm` shape at the
+  // scan root). Its launch attributes name classes the JVM or
+  // the OSGi framework starts by name. A manifest anywhere else
+  // (docs, src/test/resources) is not shipped and registers
+  // nothing. Classes resolve inside the manifest's own module
+  // (the nearest pom/Gradle/Ant directory), so one module's
+  // manifest never keeps a sibling module's same-named class.
+  // A Maven module's resources manifest may carry ${...} values
+  // the resources filtering step substitutes, so the module's
+  // effective properties substitute here too (fail-open: a
+  // registration can only hide a REVIEW). A .bnd instruction
+  // file at a module root is the same shape in bnd syntax.
+  {
+    const jvmModuleDirs = new Set();
+    for (const f of allFiles) {
+      const base = path.basename(f);
+      if (base === 'pom.xml' || base === 'build.gradle' || base === 'build.gradle.kts' || base === 'build.xml') {
+        jvmModuleDirs.add(path.dirname(f));
+      }
+    }
+    const nearestJvmModuleDir = (file) => {
+      let dir = path.dirname(file);
+      for (;;) {
+        if (jvmModuleDirs.has(dir)) return dir;
+        if (dir === absRoot || path.dirname(dir) === dir) return null;
+        dir = path.dirname(dir);
+      }
+    };
+    const mavenPropsCache = new Map();
+    const mavenSubstituteFor = (moduleDir) => {
+      if (!mavenPropsCache.has(moduleDir)) {
+        let substitute = (s) => String(s || '');
+        const pomFile = path.join(moduleDir, 'pom.xml');
+        if (mavenAllFileSet.has(pomFile)) {
+          const props = new Map();
+          for (const a of [...mavenAncestors(pomFile)].reverse()) {
+            for (const [k, v] of mavenPomProperties(stripPomXml(a.text))) props.set(k, v);
+          }
+          for (const [k, v] of mavenPomProperties(stripPomXml(readText(pomFile)))) props.set(k, v);
+          substitute = (s) => String(s || '').replace(/\$\{([^}]+)\}/g, (whole, name) => {
+            if (name === 'project.basedir' || name === 'basedir' || name === 'pom.basedir') return moduleDir;
+            return props.has(name) ? props.get(name) : whole;
+          });
+        }
+        mavenPropsCache.set(moduleDir, substitute);
+      }
+      return mavenPropsCache.get(moduleDir);
+    };
+    const registerManifestLaunches = (launches, moduleDir, source) => {
+      if (!launches.length) return;
+      const substitute = mavenSubstituteFor(moduleDir);
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      for (const { attr, fqcn } of launches) {
+        const resolved = substitute(fqcn).trim();
+        for (const file of resolveJavaMainClass(moduleDir, resolved, scoped)) {
+          noteBuildEntry({ file, reason: `${source} <${attr}>`, mainClass: resolved });
+        }
+      }
+    };
+    for (const f of allFiles) {
+      const base = path.basename(f);
+      if (base === 'MANIFEST.MF') {
+        const rel = toPosix(path.relative(absRoot, f));
+        const parts = rel.split('/');
+        let moduleDir = null;
+        let shape = '';
+        for (let i = 0; i + 4 < parts.length; i++) {
+          if (parts[i] === 'src' && parts[i + 1] === 'main'
+            && (parts[i + 2] === 'resources' || parts[i + 2] === 'webapp')
+            && parts[i + 3] === 'META-INF' && i + 4 === parts.length - 1) {
+            moduleDir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
+            shape = `src/main/${parts[i + 2]}`;
+            break;
+          }
+        }
+        if (!moduleDir && path.basename(path.dirname(f)) === 'META-INF') {
+          const grand = path.dirname(path.dirname(f));
+          if (jvmModuleDirs.has(grand) || grand === absRoot) {
+            moduleDir = grand;
+            shape = 'module root';
+          }
+        }
+        if (!moduleDir) continue;
+        registerManifestLaunches(manifestLaunchClasses(readText(f)), moduleDir, `MANIFEST.MF (${shape})`);
+      } else if (base.endsWith('.bnd')) {
+        const dir = path.dirname(f);
+        if (!jvmModuleDirs.has(dir)) continue;
+        registerManifestLaunches(manifestLaunchClasses(readText(f), true), dir, `${base} (bnd instructions)`);
+      }
+    }
+  }
+
   const entries = new Map();
   // A file under pages/ or app/ is a Next.js route (an entry point)
   // only when its nearest package is a Next.js app (batch 55) —
@@ -13278,7 +13620,7 @@ function discover(root, opts) {
         mavenAltPomModes.set(pomFile, []);
         mavenModuleFilesCache.clear();
       }
-      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) noteBuildEntry(e, `${e.reason} via CI mvn invocation`);
+      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile), mavenAllFileSet)) noteBuildEntry(e, `${e.reason} via CI mvn invocation`);
     }
   };
   // Gradle invocation modes (batch 139): each recorded CI /
@@ -13504,4 +13846,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries };

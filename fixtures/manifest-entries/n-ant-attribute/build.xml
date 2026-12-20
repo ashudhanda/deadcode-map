@@ -1,0 +1,9 @@
+<project name="probe" default="jar">
+  <target name="jar">
+    <jar destfile="app.jar" basedir="classes">
+      <manifest>
+        <attribute name="Main-Class" value="com.example.Boot"/>
+      </manifest>
+    </jar>
+  </target>
+</project>

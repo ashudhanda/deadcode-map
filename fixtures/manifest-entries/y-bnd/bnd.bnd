@@ -1,0 +1,4 @@
+Bundle-SymbolicName: com.example.probe
+Bundle-Activator: com.example.\
+    Activator
+Export-Package: com.example

@@ -2359,6 +2359,30 @@ test('batch139 gap (web): CI Gradle invocation entries are CLI-only', () => {
     'CLI: fallback.js stays SAFE (gradle.properties and -P both override it)');
 });
 
+test('batch140 gap (web): manifest launch entries are CLI-only', () => {
+  // Batch 140 is CLI-only: the web analyzer reads no manifests
+  // or build files, so on fixtures/manifest-entries/
+  // a-maven-resources the Boot class the checked-in
+  // src/main/resources/META-INF/MANIFEST.MF names is invisible
+  // there (the web reports no findings on these Java-only
+  // packages at all), while the CLI registers Boot as a
+  // manifest main-class entry and suppresses its class finding.
+  // The same holds for the OSGi Bundle-Activator on g-osgi-root.
+  // Pinned, not ported — web work is deprioritized (1 Dec 2026).
+  const web = webFindings('manifest-entries/a-maven-resources');
+  const cli = scan(path.join(ROOT, 'fixtures', 'manifest-entries', 'a-maven-resources'), { javaSafe: true }).findings;
+  assert.equal(web.length, 0, 'web: no findings (no manifest or build-file reader)');
+  assert.equal(cli.length, 8, 'CLI: 8 findings');
+  assert.equal(cli.find((f) => f.file === 'src/main/java/com/example/Boot.java' && f.symbol === 'Boot'),
+    undefined, 'CLI: the manifest-registered Boot class is never a class finding');
+  const webG = webFindings('manifest-entries/g-osgi-root');
+  const cliG = scan(path.join(ROOT, 'fixtures', 'manifest-entries', 'g-osgi-root'), { javaSafe: true }).findings;
+  assert.equal(webG.length, 0, 'web: no findings on the OSGi package either');
+  assert.equal(cliG.length, 14, 'CLI: 14 findings');
+  assert.equal(cliG.find((f) => f.file === 'src/main/java/com/example/Activator.java' && f.symbol === 'Activator'),
+    undefined, 'CLI: the Bundle-Activator class is never a class finding');
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

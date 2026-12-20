@@ -1,0 +1,9 @@
+plugins { id 'java' }
+
+def mf = file('config/MANIFEST.MF')
+
+jar {
+    manifest {
+        from mf
+    }
+}

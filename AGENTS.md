@@ -51,8 +51,60 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (4007 findings,
-67 SAFE / 3405 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (4337 findings,
+67 SAFE / 3735 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 140: manifest-file Main-Class reading — a checked-in
+MANIFEST.MF is a build input no plugin configuration names:
+Maven Archiver merges a <manifestFile> (and a resources
+META-INF/MANIFEST.MF) into the archive manifest, Gradle merges
+manifest.from files, Ant's jar task takes a manifest attribute
+or nested <manifest> attributes, and an OSGi bundle's
+META-INF/MANIFEST.MF or bnd.bnd names its Bundle-Activator.
+The launch attributes (Main-Class, Premain-Class, Agent-Class,
+Launcher-Agent-Class, Bundle-Activator) now register as
+main-class entries from every shipped shape: src/main/resources
+and src/main/webapp manifests, module-root META-INF manifests
+(scan root included), Maven <manifestFile> (values interpolated
+through the effective model; a manifestFile pointing at
+generated build output — the gson/bnd shape — registers
+nothing), Gradle manifest.from (literals, file(...), variables,
+property expressions, Kotlin DSL), Ant manifest=/<manifest>
+attributes with Ant property substitution, and bnd.bnd
+instruction files; Maven launch tags (<Bundle-Activator>
+bundle-plugin instructions, archiver manifest entries) and
+Gradle manifest launch attributes register directly. Manifest
+parsing follows the JAR specification (main section only,
+single-space continuations, CRLF/LF/CR, case-insensitive names;
+bnd backslash continuations); classes resolve inside the
+manifest's own module, so a child's manifest never keeps a
+sibling's same-named class. Measured first on
+hidden_files/manifest-measure-2026-12-20/ (26 packages at HEAD
+64d258f): 20 live launcher classes graded REVIEW with no entry
+evidence, 0 false SAFE; after, every registering package
+reports the entry and no launcher-class finding and every
+control (generated manifestFile, test-resources and docs
+manifests, per-entry-section Main-Class, no-launch-attribute
+manifest, sibling module) is unchanged. The manifest-entries
+fixture's 26 packages report 8 (21 registering, 5 controls 9;
+g/h/o/p/y 14, q 5, r 21) standalone; whole-repo they
+contribute 330 REVIEW and 0 SAFE (test files name their symbols
+as strings). Bench corpus byte-identical before/after,
+findings and reasons (gson 3086, junit5 12589, okio 1594,
+moshi 1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413 — no bench repo ships a checked-in
+MANIFEST.MF; gson's manifestFile points at bnd build output).
+Suite 1201 (1200 pass, 1 skipped); dogfood 0;
+--include-fixtures 4337 (67/3735/535), 0 in src/. --fix smoke
+on a-maven-resources removes exactly the 3 planted SAFEs,
+launcher class and start() intact, re-scan 0 SAFE. Limits
+recorded: custom resources directories (pom <resources> /
+Gradle sourceSets srcDirs) and Maven assembly descriptors are
+unread; a manifest named only by a `jar cfm` shell command at
+an arbitrary path is unread (module-root and resources shapes
+cover the checked-in forms); Gradle resources-manifest values
+are not property-substituted (processResources expand is
+unmodelled); the web analyzer reads no manifests or build
+files (batch140 pin in test/web-batch15.test.js).)
 (Batch 139: CI Gradle invocation reading, the Gradle twin of
 batch 136 — a `gradle`/`gradlew` invocation on any shell
 surface the readers scan (CI run steps, Makefile recipes,

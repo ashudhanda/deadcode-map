@@ -1,0 +1,4 @@
+Manifest-Version: 1.0
+
+Name: com/example/Boot.class
+Main-Class: com.example.Boot
