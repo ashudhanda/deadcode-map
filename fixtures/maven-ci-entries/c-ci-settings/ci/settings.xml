@@ -1,0 +1,13 @@
+<settings>
+  <profiles>
+    <profile>
+      <id>ci</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties><script.path>automation/from-settings.js</script.path></properties>
+    </profile>
+    <profile>
+      <id>off</id>
+      <properties><script.path>automation/inactive.js</script.path></properties>
+    </profile>
+  </profiles>
+</settings>

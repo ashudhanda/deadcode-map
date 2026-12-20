@@ -39,6 +39,74 @@ function toPosix(p) {
   return String(p || '').replace(/\\/g, '/');
 }
 
+// Maven command-line invocations (batch 136): a CI step, Makefile
+// recipe, package.json script or Azure Maven task that runs
+// `mvn -f ci/pom-ci.xml -Dscript.path=... verify` builds a pom
+// under property layers no checked-in file declares. The shell
+// readers record each invocation they see here while discover()
+// runs; discover applies them after the file dispatch (a workflow
+// file may be dispatched after the pom it builds). Outside a
+// discover() run the collector is null and recording is a no-op,
+// so the exported reader functions keep their pure shape.
+let mavenInvocationCollector = null;
+
+function recordMavenInvocation(invocation) {
+  if (mavenInvocationCollector) mavenInvocationCollector.push(invocation);
+}
+
+// Build one invocation record from parsed Maven arguments.
+// `resolvePath(cwd, token)` maps a path token to an absolute
+// host path or null when it cannot be resolved (a shell/CI
+// expression). A -f the reader cannot resolve drops the whole
+// invocation — the pom it builds is unknown; an unresolvable
+// -s only drops that settings layer. Property values carrying
+// a shell/CI expression ($VAR, ${{ }}) are dropped; a Maven
+// ${...} reference stays, for mavenEntries to interpolate.
+function mavenInvocationRecord(cwd, parsed, resolvePath) {
+  const properties = new Map();
+  for (const [name, value] of parsed.properties) {
+    if (value.includes('${{') || /\$(?!\{)/.test(value)) continue;
+    properties.set(name, value);
+  }
+  let file = null;
+  if (parsed.file) {
+    file = resolvePath(cwd, parsed.file);
+    if (!file) return null;
+  }
+  const settingsFile = parsed.settings ? resolvePath(cwd, parsed.settings) : null;
+  const globalSettingsFile = parsed.globalSettings ? resolvePath(cwd, parsed.globalSettings) : null;
+  return {
+    cwd,
+    file,
+    fileGiven: Boolean(parsed.file),
+    properties,
+    settingsFile,
+    globalSettingsFile,
+    goals: parsed.goals || [],
+  };
+}
+
+// Record a Maven invocation from one shell command's words, if
+// the command runs mvn/mvnw. The Maven token must sit in command
+// position: leading env assignments and command prefixes (env,
+// sudo, sh -c, cmd /c, ...) may precede it, nothing else — a
+// later `mvn` word is an argument to some other command.
+function mavenInvocationFromWords(words, cwd, resolvePath) {
+  if (!mavenInvocationCollector) return;
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', 'then', 'do', 'else', '(']);
+  let idx = -1;
+  for (let i = 0; i < words.length; i++) {
+    const base = path.basename(words[i].replace(/^\(+/, ''));
+    if (/^mvnw?(\.(cmd|bat|exe))?$/i.test(base)) { idx = i; break; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) continue;
+    if (prefixes.has(base)) continue;
+    break;
+  }
+  if (idx === -1) return;
+  const invocation = mavenInvocationRecord(cwd, parseMavenArgs(words.slice(idx + 1)), resolvePath);
+  if (invocation) recordMavenInvocation(invocation);
+}
+
 function isCodeFile(p) {
   // Gradle Kotlin-DSL build scripts (build.gradle.kts,
   // settings.gradle.kts, precompiled script plugins) are build
@@ -270,6 +338,12 @@ function scriptEntries(manifestDir, pkg) {
   if (!pkg || !pkg.scripts) return out;
   for (const script of Object.values(pkg.scripts)) {
     if (typeof script !== 'string') continue;
+    // A script that builds with Maven (batch 136): record the
+    // invocation like a CI step's, resolved from this directory.
+    for (const segment of script.split(/&&|\|\||[;|&]/)) {
+      mavenInvocationFromWords(segment.split(/[\s'"]+/).filter(Boolean), manifestDir,
+        (cwd, token) => (token.includes('$') ? null : path.resolve(cwd, token)));
+    }
     for (let token of script.split(/[\s'"]+/)) {
       if (!token) continue;
       // `--flag=path` forms (knex --knexfile=./knexfile.js,
@@ -519,7 +593,12 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) 
     return path.resolve(base, t);
   };
   {
-    for (const line of String(script || '').split('\n')) {
+    // A backslash-newline is a shell line continuation, not a
+    // command boundary: join it before splitting, so a wrapped
+    // `mvn -f x \` / `-D... verify` reads as one invocation
+    // (batch 136) and a wrapped script path stays one token.
+    const joined = String(script || '').replace(/\\[ \t]*\r?\n/g, ' ');
+    for (const line of joined.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
       // Strip a trailing shell comment (a ` #` outside the command).
@@ -548,6 +627,11 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) 
           }
           continue;
         }
+        // A Maven invocation (batch 136): record its -f/-D/-s
+        // arguments for discover() to apply as an invocation
+        // mode; the token scan below still registers any code
+        // file the command names directly.
+        mavenInvocationFromWords(words, cwd, resolveToken);
         // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
         // via pkg/__init__.py's package) without naming the file.
         for (let w = 0; w + 1 < words.length; w++) {
@@ -4056,6 +4140,25 @@ function azurePipelinesEntries(root, text) {
         }
       }
       const task = composeScalar(step.get('task'), anchors) || '';
+      if (/^Maven@/.test(task)) {
+        // The Azure Maven task (batch 136) is a structured mvn
+        // invocation: mavenPomFile names the pom (default
+        // pom.xml at the step's working directory), goals and
+        // options carry the -D/-s arguments.
+        const inputs = yamlEntries(step.get('inputs'), anchors);
+        if (inputs) {
+          const tokens = [
+            ...mavenConfigTokens(composeScalar(inputs.get('goals'), anchors) || ''),
+            ...mavenConfigTokens(composeScalar(inputs.get('options'), anchors) || ''),
+          ];
+          const parsed = parseMavenArgs(tokens);
+          const pomFile = composeScalar(inputs.get('mavenPomFile'), anchors) || '';
+          if (pomFile) parsed.file = pomFile;
+          const invocation = mavenInvocationRecord(cwd, parsed,
+            (base, token) => (token.includes('$') || token.includes('${{') ? null : path.resolve(base, token)));
+          if (invocation) recordMavenInvocation(invocation);
+        }
+      }
       if (/^(?:Bash|PowerShell|CmdLine|PythonScript)@/.test(task)) {
         const inputs = yamlEntries(step.get('inputs'), anchors);
         if (inputs) {
@@ -8972,15 +9075,18 @@ function mavenPropertyPair(text) {
   return [name, eq === -1 ? 'true' : String(text).slice(eq + 1)];
 }
 
-// Parse .mvn/maven.config arguments: -D/--define user
-// properties (last wins, as on the command line), -f/--file
-// alternate POM, -s/--settings and -gs/--global-settings
-// settings files. Other arguments (goals, -T, -P profiles —
-// profile builds are read unconditionally by mavenEntries)
-// register nothing here.
-function parseMavenConfig(text) {
-  const out = { properties: new Map(), file: null, settings: null, globalSettings: null };
-  const tokens = mavenConfigTokens(text);
+// Parse Maven command-line arguments (a .mvn/maven.config
+// file's tokens, or a CI invocation's words — batch 136):
+// -D/--define user properties (last wins, as on the command
+// line), -f/--file alternate POM, -s/--settings and
+// -gs/--global-settings settings files, and the goal tokens
+// (lifecycle phases and plugin goals like exec:java). Other
+// options register nothing here: -P profiles (profile builds
+// are read unconditionally by mavenEntries), -pl module
+// selection (entries union over invocations, so narrowing one
+// invocation removes nothing another keeps live), -T threads.
+function parseMavenArgs(tokens) {
+  const out = { properties: new Map(), file: null, settings: null, globalSettings: null, goals: [] };
   const takeValue = (token, short, long, i) => {
     if (long && token.startsWith(`${long}=`)) return [token.slice(long.length + 1), i];
     if (token === short || token === long) return [tokens[i + 1] || null, i + 1];
@@ -8995,10 +9101,19 @@ function parseMavenConfig(text) {
     }
     return [null, i];
   };
+  // Options whose separate value token is not a goal.
+  const valueOptions = new Set(['-T', '--threads', '-P', '--activate-profiles', '-pl', '--projects', '-rf', '--resume-from']);
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     let value;
-    if (token === '-D' || token === '--define') {
+    if (token === '--') {
+      for (i++; i < tokens.length; i++) out.goals.push(tokens[i]);
+      break;
+    } else if (valueOptions.has(token)) {
+      i++;
+    } else if (!token.startsWith('-')) {
+      out.goals.push(token);
+    } else if (token === '-D' || token === '--define') {
       value = tokens[++i];
       const pair = value && mavenPropertyPair(value);
       if (pair) out.properties.set(pair[0], pair[1]);
@@ -9020,6 +9135,10 @@ function parseMavenConfig(text) {
     }
   }
   return out;
+}
+
+function parseMavenConfig(text) {
+  return parseMavenArgs(mavenConfigTokens(text));
 }
 
 // .mvn/jvm.config: JVM options, whitespace-separated; # lines
@@ -9456,6 +9575,15 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
       const manifestMain = effective(cfg, 'Main-Class');
       if (manifestMain) addMainClass(manifestMain, `pom.xml <Main-Class> in ${artifactId || 'plugin'}${inheritedNote}`);
       if (artifactId === 'exec-maven-plugin') {
+        // The exec:java goal's mainClass parameter defaults to
+        // the exec.mainClass property (batch 136): a java-goal
+        // execution with no <mainClass> element runs the class
+        // the property names — from the pom, a settings profile
+        // or a CI -Dexec.mainClass.
+        if (!mainClass && cfg.goals.includes('java')) {
+          const propertyMain = lookupProp('exec.mainClass');
+          if (propertyMain) addMainClass(propertyMain, `pom.xml exec-maven-plugin java goal (exec.mainClass property)${inheritedNote}`);
+        }
         const executable = effective(cfg, 'executable');
         const commandlineArgs = effective(cfg, 'commandlineArgs');
         const argsBlock = xmlBlocks(cfg.config, 'arguments')[0] || xmlBlocks(pluginConfig, 'arguments')[0];
@@ -9498,6 +9626,13 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
         if (argsText && goal) addCommand(dir, `${goal} ${argsText}`, 'frontend-maven-plugin');
       }
     }
+  }
+  // A CI invocation's exec:java goal (batch 136) resolves the
+  // exec plugin by prefix even when the pom never declares it:
+  // the class the exec.mainClass property names is the entry.
+  if (layers && layers.execJavaGoal) {
+    const goalMain = lookupProp('exec.mainClass');
+    if (goalMain) addMainClass(goalMain, 'exec:java goal (exec.mainClass property)');
   }
   return out;
 }
@@ -10171,6 +10306,9 @@ function buildPyWorkspacePackages(allFiles, manifestDirs, pyPackageDirs) {
 
 function discover(root, opts) {
   const absRoot = path.resolve(root);
+  // Maven invocations the shell readers record during this run
+  // (batch 136), applied after the file dispatch below.
+  mavenInvocationCollector = [];
   const includeFixtures = Boolean(opts && opts.includeFixtures);
   const respectGitignore = !(opts && opts.noGitignore);
   let allFiles = walk(absRoot, [], includeFixtures, respectGitignore, []);
@@ -12297,6 +12435,67 @@ function discover(root, opts) {
     }
     return '';
   };
+  // Maven invocation modes (batch 136): each recorded CI /
+  // Makefile / script `mvn` invocation builds its pom under its
+  // own property layers — the nearest .mvn mode at or above the
+  // invocation's working directory (the configuration Maven
+  // itself finds walking up from there), with the invocation's
+  // -D properties winning over maven.config's and its -s/-gs
+  // settings merging over the mode's. Entries union with the
+  // bare and .mvn-mode readings above: a CI -D override keeps
+  // its target live without killing the pom default a bare
+  // local build still uses, while an alternate pom only the
+  // invocation builds is read under the invocation alone, so
+  // its overridden default stays dead. Applying an invocation
+  // can record more (an exec plugin command that itself runs
+  // mvn), so the queue drains under a dedupe key.
+  {
+    const appliedInvocations = new Set();
+    mavenModuleFilesCache.clear();
+    while (mavenInvocationCollector.length) {
+      const invocation = mavenInvocationCollector.shift();
+      let pomFile = invocation.fileGiven ? invocation.file : path.join(invocation.cwd, 'pom.xml');
+      try {
+        if (fs.existsSync(pomFile) && fs.statSync(pomFile).isDirectory()) pomFile = path.join(pomFile, 'pom.xml');
+      } catch (_) { continue; }
+      if (!mavenAllFileSet.has(pomFile)) continue;
+      let mode = null;
+      for (const candidate of mavenModes) {
+        if (invocation.cwd === candidate.dir || invocation.cwd.startsWith(candidate.dir + path.sep)) {
+          if (!mode || candidate.dir.length > mode.dir.length) mode = candidate;
+        }
+      }
+      const user = new Map(mode ? mode.layers.user : []);
+      for (const [name, value] of invocation.properties) user.set(name, value);
+      const settings = new Map(mode ? mode.layers.settings : []);
+      for (const settingsFile of [invocation.globalSettingsFile, invocation.settingsFile]) {
+        if (settingsFile && mavenAllFileSet.has(settingsFile)) {
+          for (const [name, value] of mavenSettingsProperties(readText(settingsFile))) settings.set(name, value);
+        }
+      }
+      const execJavaGoal = invocation.goals.some((g) => g === 'exec:java'
+        || /^org\.codehaus\.mojo:exec-maven-plugin(:[^:]*)?:java$/.test(g));
+      const layers = {
+        user,
+        settings,
+        system: mode ? mode.layers.system : new Map(),
+        execJavaGoal,
+      };
+      const key = [pomFile, execJavaGoal ? 'exec:java' : '',
+        [...user.entries()].sort().map(([k, v]) => `${k}=${v}`).join('&'),
+        [...settings.entries()].sort().map(([k, v]) => `${k}=${v}`).join('&')].join('|');
+      if (appliedInvocations.has(key)) continue;
+      appliedInvocations.add(key);
+      if (path.basename(pomFile) !== 'pom.xml' && !mavenAltPomModes.has(pomFile)) {
+        mavenAltPomModes.set(pomFile, []);
+        mavenModuleFilesCache.clear();
+      }
+      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) {
+        if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, `${e.reason} via CI mvn invocation`);
+      }
+    }
+    mavenInvocationCollector = null;
+  }
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
     const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f), configEntryReasonForFile(f));
@@ -12394,4 +12593,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mergeXmlConfig, parseMavenConfig, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };

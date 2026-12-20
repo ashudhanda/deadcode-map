@@ -51,8 +51,39 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3528 findings,
-67 SAFE / 2927 REVIEW / 534 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3598 findings,
+67 SAFE / 2996 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 136: CI Maven invocation reading — a `mvn`/`mvnw`
+invocation on any shell surface the readers scan (CI run
+steps, Makefile recipes, package.json scripts, container and
+compose commands, an Azure Maven@3 task's structured inputs)
+is recorded with its working directory and applied as an
+invocation mode after the file dispatch: -f names the pom
+(an alternate POM not named pom.xml is read under the
+invocation alone, so its overridden default stays SAFE),
+-D properties win over the nearest .mvn mode's maven.config,
+-s/-gs settings merge over that mode's, and entries union
+with the bare/.mvn readings (a CI override never kills the
+pom default a bare build uses). An exec:java goal registers
+the exec.mainClass class even with no exec plugin declared,
+and a java-goal execution with no <mainClass> element runs
+that property's class; shell backslash continuations join
+before segment splitting. Measured first on
+hidden_files/maven-ci-measure-2026-12-20/: 5 live files
+graded file SAFE, 7 false REVIEW file findings, 3 main
+classes without entry evidence; after, every live file is
+an entry and every control stays SAFE. The maven-ci-entries
+fixture's 13 packages report 3 / 7 / 4 / 7 / 3 / 3 / 5 / 6 /
+3 / 3 / 3 / 4 / 4 standalone; whole-repo they contribute 70
+REVIEW and 1 KEEP and 0 SAFE (nested workflows register
+nothing there, test files name their symbols as strings).
+Bench corpus byte-identical (gson/junit5/okio/moshi/
+kotlinx-datetime/vue2/flask-sqlalchemy). Limits recorded:
+-pl module narrowing is not modelled (entries union, so it
+could only remove), MAVEN_OPTS and workflow env: -D values
+are unread, spring-boot:run's main-class property default
+is not registered, and the web analyzer reads no build
+files (batch136 pin in test/web-batch15.test.js).)
 (Batch 135: Maven parent-POM inheritance — a pom is read as its
 effective model: properties, build plugins, executions merged
 by id, and plugin configuration fold down the parent chain,

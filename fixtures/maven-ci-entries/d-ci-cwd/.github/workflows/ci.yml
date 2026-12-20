@@ -1,0 +1,10 @@
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: mvn verify -Dscript.path=automation/sub-ci.js
+        working-directory: sub
+      - run: cd sub2 && mvn -f pom.xml verify -Dscript.path=automation/sub2-ci.js

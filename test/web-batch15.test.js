@@ -2298,6 +2298,33 @@ test('batch125 gap (web): Maven .mvn directory entries are CLI-only', () => {
     'CLI: the dead export in a live build script still surfaces');
 });
 
+test('batch136 gap (web): CI Maven invocation entries are CLI-only', () => {
+  // Batch 136 is CLI-only: the web analyzer reads no CI Maven
+  // invocation, so on fixtures/maven-ci-entries/a-ci-alt-pom
+  // the script the workflow's `mvn -f ci/pom-ci.xml` executes
+  // grades file REVIEW there (its string net names the path),
+  // while the CLI registers it as an entry under the
+  // invocation's mode. On e-ci-alt-override the web also keeps
+  // the alternate pom's overridden default at REVIEW, where
+  // the CLI — reading that pom under the invocation alone —
+  // grades it SAFE. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('maven-ci-entries/a-ci-alt-pom');
+  const cli = scan(path.join(ROOT, 'fixtures', 'maven-ci-entries', 'a-ci-alt-pom')).findings;
+  assert.equal(web.length, 5, 'web: exactly 5 findings');
+  assert.equal(cli.length, 3, 'CLI: 3 findings');
+  assert.ok(web.find((f) => f.file === 'automation/ci-live.js' && !f.symbol && f.grade === 'REVIEW'),
+    'web: ci-live.js file REVIEW (no CI mvn reader)');
+  assert.equal(cli.find((f) => f.file === 'automation/ci-live.js' && f.category === 'file'),
+    undefined, 'CLI: ci-live.js is a CI Maven build entry, no file finding');
+  const webE = webFindings('maven-ci-entries/e-ci-alt-override');
+  const cliE = scan(path.join(ROOT, 'fixtures', 'maven-ci-entries', 'e-ci-alt-override')).findings;
+  assert.ok(webE.find((f) => f.file === 'ci/automation/alt-default.js' && !f.symbol && f.grade === 'REVIEW'),
+    'web: alt-default.js file REVIEW (string net only)');
+  assert.ok(cliE.find((f) => f.file === 'ci/automation/alt-default.js' && f.category === 'file' && f.grade === 'SAFE'),
+    'CLI: alt-default.js stays SAFE (the invocation -D overrides it, no other mode reads that pom)');
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

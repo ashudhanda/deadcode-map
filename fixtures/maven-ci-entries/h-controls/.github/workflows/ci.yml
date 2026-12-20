@@ -1,0 +1,15 @@
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: mvn -f ci/pom-ci.xml verify
+        run: echo "mvn -f ci/pom-ci.xml verify"
+      - run: |
+          # mvn -f ci/pom-ci.xml verify
+          mvn -f missing/pom.xml verify
+          mvn verify -Dscript.path=$SCRIPT_PATH
+      - run: mvn -v
+        working-directory: tools

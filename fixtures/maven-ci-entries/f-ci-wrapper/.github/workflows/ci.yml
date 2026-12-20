@@ -1,0 +1,10 @@
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          ./mvnw -f ci/pom-ci.xml \
+            -Dscript.path=automation/wrapped.js verify

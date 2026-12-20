@@ -1,0 +1,7 @@
+trigger: [main]
+steps:
+  - task: Maven@3
+    inputs:
+      mavenPomFile: 'ci/pom-ci.xml'
+      goals: 'verify'
+      options: '-Dscript.path=automation/azure.js'
