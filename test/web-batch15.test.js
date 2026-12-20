@@ -2383,6 +2383,46 @@ test('batch140 gap (web): manifest launch entries are CLI-only', () => {
     undefined, 'CLI: the Bundle-Activator class is never a class finding');
 });
 
+test('batch141 gap (web): assembly descriptor entries are CLI-only', () => {
+  // Batch 141 is CLI-only: the web analyzer reads no build
+  // files, so on fixtures/assembly-entries/a-file-js the
+  // script the descriptor's <file> ships grades file REVIEW
+  // there (its string net names the path), while the CLI
+  // registers it as an assembly entry. On
+  // d-fileset-noincludes the web grades both shipped bundle
+  // files file SAFE — a web --fix would delete files the
+  // distribution ships — where the CLI registers them through
+  // the fileSet. On j-manifest-meta-inf the web reports
+  // nothing (no Java findings on that package) while the CLI
+  // registers Boot from the shipped META-INF/MANIFEST.MF.
+  // Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  const web = webFindings('assembly-entries/a-file-js');
+  const cli = scan(path.join(ROOT, 'fixtures', 'assembly-entries', 'a-file-js'), { javaSafe: true }).findings;
+  assert.equal(web.length, 6, 'web: exactly 6 findings');
+  assert.equal(cli.length, 13, 'CLI: 13 findings');
+  assert.ok(web.find((f) => f.file === 'payload/run.js' && !f.symbol && f.grade === 'REVIEW'),
+    'web: run.js file REVIEW (no assembly reader)');
+  assert.equal(cli.find((f) => f.file === 'payload/run.js' && f.category === 'file'),
+    undefined, 'CLI: run.js is an assembly <file> entry, no file finding');
+  const webD = webFindings('assembly-entries/d-fileset-noincludes');
+  const cliD = scan(path.join(ROOT, 'fixtures', 'assembly-entries', 'd-fileset-noincludes'), { javaSafe: true }).findings;
+  assert.ok(webD.find((f) => f.file === 'bundle/widget.js' && !f.symbol && f.grade === 'SAFE'),
+    'web: widget.js file SAFE (no fileSet reader)');
+  assert.ok(webD.find((f) => f.file === 'bundle/sub/deep.js' && !f.symbol && f.grade === 'SAFE'),
+    'web: deep.js file SAFE (no fileSet reader)');
+  assert.equal(cliD.find((f) => f.file === 'bundle/widget.js' && f.category === 'file'),
+    undefined, 'CLI: widget.js is shipped by the fileSet');
+  assert.equal(cliD.find((f) => f.file === 'bundle/sub/deep.js' && f.category === 'file'),
+    undefined, 'CLI: deep.js is shipped by the fileSet');
+  const webJ = webFindings('assembly-entries/j-manifest-meta-inf');
+  const cliJ = scan(path.join(ROOT, 'fixtures', 'assembly-entries', 'j-manifest-meta-inf'), { javaSafe: true }).findings;
+  assert.equal(webJ.length, 0, 'web: no findings on the manifest package');
+  assert.equal(cliJ.length, 8, 'CLI: 8 findings');
+  assert.equal(cliJ.find((f) => f.file === 'src/main/java/com/example/Boot.java' && f.symbol === 'Boot'),
+    undefined, 'CLI: the assembly-shipped manifest registers Boot');
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

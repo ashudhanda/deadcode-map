@@ -10014,6 +10014,110 @@ function mavenEffectivePlugins(chain, packaging) {
   return effective;
 }
 
+// Maven assembly descriptors (batch 141): the assembly plugin
+// builds a distribution archive from a descriptor file no other
+// reader opens. A <file> <source> names one checked-in file the
+// build copies into the archive — deleting it fails the build,
+// so it is a build input, never dead. A <fileSet> ships every
+// code file under its <directory> matching its Ant-style
+// <includes>/<excludes> (no <includes> ships the whole tree) —
+// shipped scripts are product surface, exactly like served
+// assets. JVM sources are the exception: a fileSet over
+// src/main/java ships sources for reference (the predefined src
+// descriptor's shape), and a JVM class becomes live through the
+// archive manifest, never by being copied — so .java/.kt files
+// register only through an explicit <file> or a shipped
+// META-INF/MANIFEST.MF whose launch attributes name them.
+// <componentDescriptors> merge shared file/fileSet collections
+// into the assembly (paths relative to the project basedir when
+// the descriptor was found by pathname). The predefined
+// descriptorRefs register nothing: bin and jar-with-dependencies
+// ship no local code files, and src/project ship sources for
+// reference, not execution. <moduleSets> and <dependencySets>
+// name module artifacts and dependencies, never local code
+// files, and register nothing. Measured first on
+// hidden_files/assembly-measure-2026-12-21/: shipped scripts
+// graded file SAFE (a --fix would delete files the distribution
+// ships) and file REVIEW with no entry evidence, 0 of them
+// registered.
+const ASSEMBLY_GOALS = new Set(['single', 'attached', 'assembly', 'directory-single', 'directory']);
+const ASSEMBLY_DEFAULT_EXCLUDE_DIRS = new Set(['.git', '.svn', '.hg', '.bzr', 'CVS']);
+
+// Register the entries one assembly (or component) descriptor
+// text names. ctx: { dir, substitute, codeFiles, codeFileSet,
+// allFileSet, archiveBaseDir, label, allowComponent,
+// addFileEntry, addMainClass }. Component descriptors recurse
+// with a visited set so a component cycle terminates.
+function assemblyDescriptorEntries(text, ctx, visited) {
+  const xml = String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+  const assemblyRoot = xmlBlocks(xml, 'assembly')[0];
+  const root = assemblyRoot || (ctx.allowComponent ? xmlBlocks(xml, 'component')[0] : null);
+  if (!root) return;
+  const inner = root.inner;
+  // fileSets inside <moduleSets> ship module artifacts/sources,
+  // not this module's files — only top-level fileSets count.
+  const moduleSpans = xmlBlocks(inner, 'moduleSets').map((b) => [b.start, b.end]);
+  const outsideModules = (b) => !moduleSpans.some(([a, z]) => b.start >= a && b.start < z);
+  const inScan = (resolved) => (ctx.allFileSet
+    ? ctx.allFileSet.has(resolved)
+    : (fs.existsSync(resolved) && fs.statSync(resolved).isFile()));
+  for (const compRef of xmlTagTexts(inner, 'componentDescriptor')) {
+    const resolved = path.resolve(ctx.dir, ctx.substitute(compRef));
+    if (visited.has(resolved) || !inScan(resolved)) continue;
+    visited.add(resolved);
+    let ctext = '';
+    try { ctext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+    assemblyDescriptorEntries(ctext, { ...ctx, label: path.basename(resolved), allowComponent: true }, visited);
+  }
+  for (const fileBlock of xmlBlocks(inner, 'file').filter(outsideModules)) {
+    const outputDirectory = xmlTagText(fileBlock.inner, 'outputDirectory') || '';
+    const destName = xmlTagText(fileBlock.inner, 'destName') || '';
+    for (const source of xmlTagTexts(fileBlock.inner, 'source')) {
+      const resolved = path.resolve(ctx.dir, ctx.substitute(source));
+      // A MANIFEST.MF shipped into META-INF becomes the archive
+      // manifest: its launch attributes name launcher classes
+      // exactly like a checked-in resources manifest (batch 140).
+      const shipped = `${outputDirectory}/${destName || path.basename(resolved)}`.split('/').filter(Boolean);
+      if (shipped.length >= 2
+        && shipped[shipped.length - 2] === 'META-INF'
+        && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf') {
+        if (!inScan(resolved)) continue;
+        let mtext = '';
+        try { mtext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
+          ctx.addMainClass(fqcn, `MANIFEST.MF <${attr}> via assembly descriptor <file> in ${ctx.label}`);
+        }
+        continue;
+      }
+      if (ctx.codeFileSet.has(resolved)) {
+        ctx.addFileEntry(resolved, `Maven assembly descriptor (${ctx.label} <file> <source>)`);
+      }
+    }
+  }
+  for (const setBlock of xmlBlocks(inner, 'fileSet').filter(outsideModules)) {
+    const directory = xmlTagText(setBlock.inner, 'directory') || '';
+    const includes = xmlTagTexts(setBlock.inner, 'include').map((p) => ctx.substitute(p));
+    const excludes = xmlTagTexts(setBlock.inner, 'exclude').map((p) => ctx.substitute(p));
+    const useDefaultExcludes = xmlTagText(setBlock.inner, 'useDefaultExcludes') !== 'false';
+    // archiveBaseDirectory prepends to every <directory> spec.
+    const dirResolved = path.resolve(ctx.archiveBaseDir || ctx.dir, ctx.substitute(directory));
+    const prefix = `${dirResolved}${path.sep}`;
+    for (const file of ctx.codeFiles) {
+      if (!file.startsWith(prefix)) continue;
+      const ext = path.extname(file).toLowerCase();
+      if (ext === '.java' || ext === '.kt') continue;
+      const rel = toPosix(path.relative(dirResolved, file));
+      if (useDefaultExcludes) {
+        const segs = rel.split('/');
+        if (segs.some((s) => ASSEMBLY_DEFAULT_EXCLUDE_DIRS.has(s)) || segs[segs.length - 1] === '.DS_Store') continue;
+      }
+      if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
+      if (excludes.some((p) => netlifyGlobMatch(p, rel))) continue;
+      ctx.addFileEntry(file, `Maven assembly descriptor (${ctx.label} <fileSet> ${directory || '.'})`);
+    }
+  }
+}
+
 function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allFileSet) {
   const out = [];
   if (!text) return out;
@@ -10085,6 +10189,11 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
       // inherited execution.
       if (effective(cfg, 'skip') === 'true') continue;
       if (cfg.phase === 'none') continue;
+      // A skipped assembly builds no archive: <skipAssembly>
+      // (or the assembly.skipAssembly property a CI -D sets)
+      // registers nothing, archive manifest included.
+      if (artifactId === 'maven-assembly-plugin'
+        && (effective(cfg, 'skipAssembly') === 'true' || lookupProp('assembly.skipAssembly') === 'true')) continue;
       const mainClass = effective(cfg, 'mainClass');
       if (mainClass) addMainClass(mainClass, `pom.xml <mainClass> in ${artifactId || 'plugin'}${inheritedNote}`);
       const manifestMain = effective(cfg, 'Main-Class');
@@ -10120,7 +10229,72 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           }
         }
       }
-      if (artifactId === 'exec-maven-plugin') {
+      if (artifactId === 'maven-assembly-plugin') {
+        // Assembly descriptors (batch 141): <descriptors> names
+        // descriptor files, <descriptorSourceDirectory> scans a
+        // directory for them, and <inlineDescriptors> carries
+        // them inside the pom. The execution config merges over
+        // the plugin config the way Maven merges them (the
+        // common shape puts <descriptors> at plugin level and
+        // goals only in the execution). A descriptor the scan
+        // does not hold (generated, classpath-only) registers
+        // nothing. Descriptor values interpolate through the
+        // effective model, so ${project.basedir} and pom
+        // properties in paths resolve in this module.
+        const goalsOk = !cfg.goals.length || cfg.goals.some((g) => ASSEMBLY_GOALS.has(g));
+        if (goalsOk) {
+          const asmConfig = mergeXmlConfig(pluginConfig, cfg.config);
+          const abd = xmlTagText(asmConfig, 'archiveBaseDirectory');
+          const ctx = {
+            dir,
+            substitute,
+            codeFiles: codeFiles || [],
+            codeFileSet: new Set(codeFiles || []),
+            allFileSet,
+            archiveBaseDir: abd ? path.resolve(dir, substitute(abd)) : null,
+            label: '',
+            allowComponent: false,
+            addFileEntry: (file, reason) => out.push({ file, reason }),
+            addMainClass,
+          };
+          const inScan = (resolved) => (allFileSet
+            ? allFileSet.has(resolved)
+            : (fs.existsSync(resolved) && fs.statSync(resolved).isFile()));
+          const seenDescriptors = new Set();
+          const readDescriptorFile = (resolved) => {
+            if (seenDescriptors.has(resolved) || !inScan(resolved)) return;
+            seenDescriptors.add(resolved);
+            let dtext = '';
+            try { dtext = fs.readFileSync(resolved, 'utf8'); } catch (_) { return; }
+            assemblyDescriptorEntries(dtext, { ...ctx, label: path.basename(resolved) }, new Set([resolved]));
+          };
+          for (const desc of xmlTagTexts(asmConfig, 'descriptor')) {
+            readDescriptorFile(path.resolve(dir, substitute(desc)));
+          }
+          const sourceDir = xmlTagText(asmConfig, 'descriptorSourceDirectory');
+          if (sourceDir && allFileSet) {
+            const dirResolved = path.resolve(dir, substitute(sourceDir));
+            const prefix = `${dirResolved}${path.sep}`;
+            const candidates = [...allFileSet]
+              .filter((f) => f.startsWith(prefix) && !f.slice(prefix.length).includes(path.sep) && f.toLowerCase().endsWith('.xml'))
+              .sort();
+            for (const f of candidates) {
+              if (seenDescriptors.has(f)) continue;
+              let dtext = '';
+              try { dtext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+              // Only assembly descriptors run from the scan
+              // directory; component files and other XML there
+              // ship nothing on their own.
+              if (!/<assembly[\s>]/.test(dtext.replace(/<!--[\s\S]*?-->/g, ''))) continue;
+              seenDescriptors.add(f);
+              assemblyDescriptorEntries(dtext, { ...ctx, label: path.basename(f) }, new Set([f]));
+            }
+          }
+          for (const inline of xmlBlocks(asmConfig, 'inlineDescriptor')) {
+            assemblyDescriptorEntries(inline.inner, { ...ctx, label: 'inline descriptor' }, new Set());
+          }
+        }
+      } else if (artifactId === 'exec-maven-plugin') {
         // The exec:java goal's mainClass parameter defaults to
         // the exec.mainClass property (batch 136): a java-goal
         // execution with no <mainClass> element runs the class

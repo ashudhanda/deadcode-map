@@ -1,0 +1,10 @@
+<assembly xmlns="http://maven.apache.org/plugins/maven-assembly-plugin/assembly/1.1.3">
+  <id>dist</id>
+  <formats><format>zip</format></formats>
+  <fileSets>
+    <fileSet>
+      <directory>payload</directory>
+      <includes><include>*.py</include></includes>
+    </fileSet>
+  </fileSets>
+</assembly>

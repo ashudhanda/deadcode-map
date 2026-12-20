@@ -51,8 +51,63 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (4337 findings,
-67 SAFE / 3735 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (4717 findings,
+67 SAFE / 4115 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 141: Maven assembly descriptor reading — the assembly
+plugin builds a distribution from a descriptor file no other
+reader opened. A <file> <source> names one checked-in file the
+build copies into the archive (deleting it fails the build, so
+it is a build input, never dead); a <fileSet> ships every code
+file under its <directory> matching its Ant-style
+<includes>/<excludes> (no <includes> ships the whole tree;
+*.py top level only, **/*.js every depth, sub/*.js one level),
+and shipped scripts are product surface like served assets.
+JVM sources are the exception: a fileSet over src/main/java
+ships sources for reference, and a JVM class becomes live
+through the archive manifest, never by being copied —
+.java/.kt register only through an explicit <file> or a
+shipped META-INF/MANIFEST.MF (its launch attributes register
+like batch 140). <componentDescriptors> merge shared
+collections (paths relative to basedir),
+<descriptorSourceDirectory> runs every assembly descriptor in
+a directory (component files there ship nothing alone),
+<inlineDescriptors> carries descriptors in the pom,
+archiveBaseDirectory prepends to fileSet directories, and
+descriptor values interpolate through the effective model;
+the execution config merges over the plugin config (the
+common shape puts <descriptors> at plugin level, goals only
+in the execution). The predefined descriptorRefs register
+nothing (bin/jar-with-dependencies ship no local code files;
+src/project ship sources for reference); skipAssembly (or
+-Dassembly.skipAssembly), phase-none and pluginManagement-only
+assemblies register nothing. Measured first on
+hidden_files/assembly-measure-2026-12-21/ (26 packages at
+HEAD 974f63b): shipped scripts graded file SAFE (a --fix
+would delete distribution files) or file REVIEW with no entry
+evidence, 0 registered; the assembly <archive> mainClass
+already registered through the generic reading. After: every
+registering package reports the entry and no shipped-file
+finding, every control unchanged (h-component's stray file
+demotes SAFE -> REVIEW: now-live shipped code string-mentions
+its name). The assembly-entries fixture's 26 packages report
+13/16/14/13/11/11/11/13/8/8/9/13/9/12/12/14/12/11/11/12/10/12/
+14/10/11/12 standalone; whole-repo they contribute 380 REVIEW
+and 0 SAFE. Bench corpus byte-identical before/after,
+findings and reasons (gson 3086, junit5 12589, okio 1594,
+moshi 1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413), and commons-lang (real src/assembly
+bin+src descriptors) byte-identical at 8524 with 0 assembly
+entries — its descriptors ship licenses, target jars and
+Java sources only. Suite 1231 (1230 pass, 1 skipped);
+dogfood 0; --include-fixtures 4717 (67/4115/535), 0 in src/.
+--fix smoke on a-file-js removes exactly the 3 planted Java
+SAFEs, shipped run.js/util.js intact. Limits recorded:
+<moduleSets>/<dependencySets> register nothing (module
+artifacts and dependencies, never local code files);
+classpath descriptorRefs beyond the predefined four are
+unread; descriptorSourceDirectory scans one directory level;
+the web analyzer reads no build files (batch141 pin in
+test/web-batch15.test.js).)
 (Batch 140: manifest-file Main-Class reading — a checked-in
 MANIFEST.MF is a build input no plugin configuration names:
 Maven Archiver merges a <manifestFile> (and a resources
