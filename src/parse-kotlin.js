@@ -50,6 +50,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { snapshotTree } = require('./tree-snapshot');
+const { innermostByStart } = require('./attribute');
 
 const VENDOR_DIR = path.join(__dirname, '..', 'vendor', 'tree-sitter-kotlin');
 
@@ -153,7 +155,7 @@ function hasSyntaxErrors(src) {
   const p = getParser();
   if (!p) return false;
   const tree = parseSource(p, src);
-  const stack = [tree.rootNode];
+  const stack = [snapshotTree(tree.rootNode, src)];
   while (stack.length) {
     const node = stack.pop();
     if (node.type === 'ERROR' || node.isMissing) return true;
@@ -164,7 +166,8 @@ function hasSyntaxErrors(src) {
 
 function walk(node, fn) {
   fn(node);
-  for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i), fn);
+  const kids = node.namedChildren;
+  for (let i = 0; i < kids.length; i++) walk(kids[i], fn);
 }
 
 const COMMENT_TYPES = new Set(['line_comment', 'multiline_comment']);
@@ -481,7 +484,9 @@ function parseKotlin(filePath, src) {
     return result;
   }
   const tree = parseSource(p, src);
-  const root = tree.rootNode;
+  // Plain-object snapshot (tree-snapshot.js, batch 137): one cursor
+  // pass replaces per-pass native node marshalling.
+  const root = snapshotTree(tree.rootNode, src);
   let hasError = false;
   walk(root, (node) => {
     if (node.type === 'ERROR' || node.isMissing) hasError = true;
@@ -2234,13 +2239,24 @@ function parseKotlinTree(filePath, src, root, result) {
   const topLevelUsesArity = new Set();
   const topLevelUsesArityScoped = new Set();
   const topLevelBareUses = new Set();
+  // Sweep attribution (attribute.js, batch 137): amortized O(1)
+  // per occurrence when scope ranges nest; the linear scan below
+  // remains the fallback when they do not.
+  const bestByStart = innermostByStart(
+    scopeEntries.map((e) => ({ startIndex: e.startIndex, endIndex: e.endIndex, ref: e })),
+    [...occurrences, ...arityOccurrences, ...bareOccurrences].map((o) => o.startIndex),
+  );
   const attributeInto = (map, top, startIndex, name) => {
     if (startIndex < 0) { top.add(name); return; }
     let best = null;
-    for (const e of scopeEntries) {
-      if (e.startIndex > startIndex) break;
-      if (startIndex < e.endIndex) {
-        if (!best || (e.endIndex - e.startIndex) < (best.endIndex - best.startIndex)) best = e;
+    if (bestByStart) {
+      best = bestByStart.get(startIndex) || null;
+    } else {
+      for (const e of scopeEntries) {
+        if (e.startIndex > startIndex) break;
+        if (startIndex < e.endIndex) {
+          if (!best || (e.endIndex - e.startIndex) < (best.endIndex - best.startIndex)) best = e;
+        }
       }
     }
     if (best) {

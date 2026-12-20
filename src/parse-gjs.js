@@ -76,6 +76,7 @@
 
 const path = require('path');
 const { parseJsTs, parserFor, parseSource } = require('./parse-js');
+const { snapshotTree } = require('./tree-snapshot');
 
 // --- template spans -------------------------------------------------------
 
@@ -86,9 +87,9 @@ const { parseJsTs, parserFor, parseSource } = require('./parse-js');
 // are balanced within the node, and braces in literal text are not
 // code braces, so skipping the whole node cannot disturb the outer
 // balance).
-function opaqueRanges(tree) {
+function opaqueRanges(root) {
   const out = [];
-  const stack = [tree.rootNode];
+  const stack = [root];
   while (stack.length) {
     const n = stack.pop();
     if (n.type === 'string' || n.type === 'template_string' || n.type === 'comment' || n.type === 'regex') {
@@ -377,7 +378,7 @@ function insideDecorator(node) {
 // call / `new` nodes, plus every string literal (the pass-0
 // fail-open policy in parse-js.js). Definitions and exports are
 // dropped, so the file contributes no finding of its own.
-function salvageParse(file, src, tree) {
+function salvageParse(file, src, root) {
   const result = {
     language: 'js',
     imports: [],
@@ -415,7 +416,7 @@ function salvageParse(file, src, tree) {
   // taken only from error-free subtrees — a template tag, or any
   // other syntax error, never yields a phantom edge or a phantom
   // call.
-  const stack = [tree.rootNode];
+  const stack = [root];
   while (stack.length) {
     const node = stack.pop();
     if (node.type === 'string' || node.type === 'template_string') {
@@ -481,9 +482,9 @@ function salvageParse(file, src, tree) {
 // String literals from the raw parse (code + template markup): the
 // transform drops the markup, so these keep the string net exactly
 // as the batch-71 salvage saw it.
-function collectRawStrings(tree, src) {
+function collectRawStrings(root, src) {
   const out = [];
-  const stack = [tree.rootNode];
+  const stack = [root];
   while (stack.length) {
     const node = stack.pop();
     if (node.type === 'string' || node.type === 'template_string') out.push(textOf(node, src));
@@ -505,7 +506,11 @@ function parseGjs(file, src) {
     // way parse-js.js does (the file is skipped, treated as live).
     return parseJsTs(file, src, jsExt);
   }
-  const opaque = opaqueRanges(tree);
+  // Plain-object snapshot (tree-snapshot.js, batch 137): the raw
+  // tree is walked up to three times below (opaque ranges, raw
+  // strings, salvage), so convert it once.
+  const root = snapshotTree(tree.rootNode, src);
+  const opaque = opaqueRanges(root);
   const spans = findTemplateSpans(src, opaque);
   // No real `<template>` tag: plain JS/TS — full parse, normal
   // grading. (A file that merely mentions the literal string
@@ -527,12 +532,12 @@ function parseGjs(file, src) {
       // exports are real, so file findings and dead-cycle seeding
       // apply to it like any JS/TS file.
       parsed.isGjsFile = true;
-      parsed.strings = [...new Set([...collectRawStrings(tree, src), ...(parsed.strings || [])])];
+      parsed.strings = [...new Set([...collectRawStrings(root, src), ...(parsed.strings || [])])];
       return parsed;
     }
   }
   // The transform could not handle this file: the batch-71 salvage.
-  return salvageParse(file, src, tree);
+  return salvageParse(file, src, root);
 }
 
 module.exports = { parseGjs, transformGjs, findTemplateSpans, classifySpan };

@@ -20,6 +20,8 @@
 const Parser = require('tree-sitter');
 const JavaScript = require('tree-sitter-javascript');
 const TypeScript = require('tree-sitter-typescript');
+const { snapshotTree } = require('./tree-snapshot');
+const { innermostByStart } = require('./attribute');
 
 const parsers = new Map();
 
@@ -79,7 +81,7 @@ function parseSource(parser, src) {
 // including ASI style, produces no ERROR / MISSING nodes.
 function hasSyntaxErrors(src, ext) {
   const tree = parseSource(parserFor(ext), src);
-  const stack = [tree.rootNode];
+  const stack = [snapshotTree(tree.rootNode, src)];
   while (stack.length) {
     const node = stack.pop();
     if (node.type === 'ERROR' || node.isMissing) return true;
@@ -94,7 +96,8 @@ function text(node, src) {
 
 function walk(node, fn) {
   fn(node);
-  for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i), fn);
+  const kids = node.namedChildren;
+  for (let i = 0; i < kids.length; i++) walk(kids[i], fn);
 }
 
 // True when the tree contains an ERROR or MISSING node (the same
@@ -416,18 +419,23 @@ function parseJsTs(filePath, src, ext) {
   // real syntax error: retry with the rewrite, and keep it only when
   // the re-parse is error-free. Files that parse clean the first time
   // never reach the rewrite, so their results are byte-identical.
-  if ((ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') && hasErrorNodes(tree.rootNode)) {
+  // One cursor pass converts the native tree to plain objects
+  // (tree-snapshot.js): every pass below then runs without native
+  // node marshalling, which dominated parse time (batch 137).
+  let root = snapshotTree(tree.rootNode, src);
+  if ((ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') && hasErrorNodes(root)) {
     const rewritten = rewriteImportTypeArgs(src);
     if (rewritten) {
       const retry = parseSource(parser, rewritten);
-      if (!hasErrorNodes(retry.rootNode)) {
+      const retryRoot = snapshotTree(retry.rootNode, rewritten);
+      if (!hasErrorNodes(retryRoot)) {
         tree = retry;
+        root = retryRoot;
         src = rewritten;
         importTypeArgsRewritten = true;
       }
     }
   }
-  const root = tree.rootNode;
 
   // --- JSX-pragma decision (kept identical in src/parse-js.js and
   // docs/analyzer.js — the CLI tree-sitter parser and the web regex
@@ -1439,15 +1447,26 @@ function parseJsTs(filePath, src, ext) {
   // so their bodies still scope to them.
   const scopeDefs = result.definitions.filter((d) => d.kind !== 'variable');
   const defsByStart = [...scopeDefs].sort((a, b) => a.range.startIndex - b.range.startIndex);
+  // Sweep attribution (attribute.js, batch 137): amortized O(1)
+  // per occurrence when definition ranges nest; the linear scan
+  // below remains the fallback when they do not.
+  const bestByStart = innermostByStart(
+    scopeDefs.map((d) => ({ startIndex: d.range.startIndex, endIndex: d.range.endIndex, ref: d })),
+    occurrences.map((o) => o.startIndex),
+  );
   const usesByDef = new Map();
   const topLevelUses = new Set();
   for (const occ of occurrences) {
     if (occ.startIndex < 0) { topLevelUses.add(occ.name); continue; }
     let best = null;
-    for (const d of defsByStart) {
-      if (d.range.startIndex > occ.startIndex) break; // sorted: no later def can contain it
-      if (occ.startIndex < d.range.endIndex) {
-        if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+    if (bestByStart) {
+      best = bestByStart.get(occ.startIndex) || null;
+    } else {
+      for (const d of defsByStart) {
+        if (d.range.startIndex > occ.startIndex) break; // sorted: no later def can contain it
+        if (occ.startIndex < d.range.endIndex) {
+          if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+        }
       }
     }
     if (best) {

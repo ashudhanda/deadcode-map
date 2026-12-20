@@ -9,6 +9,8 @@
 const Parser = require('tree-sitter');
 const Python = require('tree-sitter-python');
 const path = require('path');
+const { snapshotTree } = require('./tree-snapshot');
+const { innermostByStart } = require('./attribute');
 
 let parser = null;
 function getParser() {
@@ -53,7 +55,7 @@ function text(node, src) {
 // ERROR / MISSING nodes.
 function hasSyntaxErrors(src) {
   const tree = parseSource(getParser(), src);
-  const stack = [tree.rootNode];
+  const stack = [snapshotTree(tree.rootNode, src)];
   while (stack.length) {
     const node = stack.pop();
     if (node.type === 'ERROR' || node.isMissing) return true;
@@ -64,7 +66,8 @@ function hasSyntaxErrors(src) {
 
 function walk(node, fn) {
   fn(node);
-  for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i), fn);
+  const kids = node.namedChildren;
+  for (let i = 0; i < kids.length; i++) walk(kids[i], fn);
 }
 
 function childByField(node, field) {
@@ -197,7 +200,9 @@ function collectPyCasePatternTargets(pattern, out) {
 
 function parsePy(filePath, src) {
   const tree = parseSource(getParser(), src);
-  const root = tree.rootNode;
+  // Plain-object snapshot (tree-snapshot.js, batch 137): one cursor
+  // pass replaces per-pass native node marshalling.
+  const root = snapshotTree(tree.rootNode, src);
 
   const result = {
     language: 'py',
@@ -1332,15 +1337,26 @@ function parsePy(filePath, src) {
   // level), never to the variable itself.
   const scopeDefs = result.definitions.filter((d) => d.kind !== 'variable');
   const defsByStart = [...scopeDefs].sort((a, b) => a.range.startIndex - b.range.startIndex);
+  // Sweep attribution (attribute.js, batch 137): amortized O(1)
+  // per occurrence when definition ranges nest; the linear scan
+  // below remains the fallback when they do not.
+  const bestByStart = innermostByStart(
+    scopeDefs.map((d) => ({ startIndex: d.range.startIndex, endIndex: d.range.endIndex, ref: d })),
+    occurrences.map((o) => o.startIndex),
+  );
   const usesByDef = new Map();
   const topLevelUses = new Set();
   for (const occ of occurrences) {
     if (occ.startIndex < 0) { topLevelUses.add(occ.name); continue; }
     let best = null;
-    for (const d of defsByStart) {
-      if (d.range.startIndex > occ.startIndex) break; // sorted: no later def can contain it
-      if (occ.startIndex < d.range.endIndex) {
-        if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+    if (bestByStart) {
+      best = bestByStart.get(occ.startIndex) || null;
+    } else {
+      for (const d of defsByStart) {
+        if (d.range.startIndex > occ.startIndex) break; // sorted: no later def can contain it
+        if (occ.startIndex < d.range.endIndex) {
+          if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+        }
       }
     }
     if (best) {

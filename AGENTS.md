@@ -53,6 +53,36 @@ It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
 `--include-fixtures` the planted fixture data still reports (3598 findings,
 67 SAFE / 2996 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 137: parse-worker throughput — each parser converts its
+tree-sitter tree to plain objects in one cursor pass
+(src/tree-snapshot.js: type, indexes, named/missing flags and
+field names read once per node; positions computed lazily from
+a line-offset table, verified identical to the cursor's points
+on CRLF, lone CR, tabs and multi-byte text), so the five to
+eight per-file passes run with zero native node marshalling,
+which a CPU profile put at ~75% of parse time (get type 28%,
+unmarshalNode 14%, get parent 10%, namedChild 9%) against ~3%
+for the parse itself. Occurrence attribution is a containment
+sweep (src/attribute.js) with the original linear scan as the
+exact fallback when definition ranges do not nest, and the
+parser pool dispatches 24-file batches from a shared queue
+(results folded in as batches land, one retry on a fresh
+worker, content hashes only when a cache session records
+them). Measured on hidden_files/parse-throughput-2026-12-20/
+(1,020 generated files, 25 MiB, 344k definitions): single-
+threaded parse 295s -> 37s (Java 166s -> 21s, JS/TS 62s -> 8s,
+Kotlin 37s -> 6s, Python 30s -> 3s), full corpus scan 4m32s
+-> 1m17s, findings byte-identical (58,614; hash equal minus
+generatedAt); parse outputs byte-identical on 2,638 unchanged
+files (fixtures + src + test + corpus sample). Suite 1119
+(1118 pass, 1 skipped); dogfood 0; --include-fixtures 3598
+(67/2996/535), 0 in src/. Limits recorded: snapshot
+construction is now ~38% of a large file's parse time (cursor
+getters are the floor in this binding; no typeId-to-name table
+is exposed), the web analyzer is untouched, and bench-corpus
+repos were not re-run this batch (execution-risk hold on the
+clones), so the corpus evidence is synthetic plus the full
+fixture suite.)
 (Batch 136: CI Maven invocation reading — a `mvn`/`mvnw`
 invocation on any shell surface the readers scan (CI run
 steps, Makefile recipes, package.json scripts, container and

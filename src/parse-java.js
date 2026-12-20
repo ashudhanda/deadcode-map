@@ -32,6 +32,8 @@
 const Parser = require('tree-sitter');
 const Java = require('tree-sitter-java');
 const path = require('path');
+const { snapshotTree } = require('./tree-snapshot');
+const { innermostByStart } = require('./attribute');
 
 let parser = null;
 function getParser() {
@@ -76,7 +78,7 @@ function text(node, src) {
 // ERROR / MISSING nodes.
 function hasSyntaxErrors(src) {
   const tree = parseSource(getParser(), src);
-  const stack = [tree.rootNode];
+  const stack = [snapshotTree(tree.rootNode, src)];
   while (stack.length) {
     const node = stack.pop();
     if (node.type === 'ERROR' || node.isMissing) return true;
@@ -87,7 +89,8 @@ function hasSyntaxErrors(src) {
 
 function walk(node, fn) {
   fn(node);
-  for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i), fn);
+  const kids = node.namedChildren;
+  for (let i = 0; i < kids.length; i++) walk(kids[i], fn);
 }
 
 function childByField(node, field) {
@@ -459,7 +462,9 @@ function arityOf(node) {
 
 function parseJava(filePath, src) {
   const tree = parseSource(getParser(), src);
-  const root = tree.rootNode;
+  // Plain-object snapshot (tree-snapshot.js, batch 137): one cursor
+  // pass replaces per-pass native node marshalling.
+  const root = snapshotTree(tree.rootNode, src);
 
   const result = {
     language: 'java',
@@ -689,7 +694,8 @@ function parseJava(filePath, src) {
     const anonPushed = opensAnonymousClass(node);
     if (anonPushed) anonDepth++;
     collectMember(node);
-    for (let i = 0; i < node.namedChildCount; i++) traverse(node.namedChild(i));
+    const kids = node.namedChildren;
+    for (let i = 0; i < kids.length; i++) traverse(kids[i]);
     if (anonPushed) anonDepth--;
     if (pushed) classStack.pop();
   }
@@ -1499,7 +1505,8 @@ function parseJava(filePath, src) {
       pushed = true;
     }
     handleNode(node);
-    for (let i = 0; i < node.namedChildCount; i++) walk2(node.namedChild(i));
+    const kids = node.namedChildren;
+    for (let i = 0; i < kids.length; i++) walk2(kids[i]);
     if (pushed) scopeStack.pop();
     if (isClass) classStack.pop();
   }
@@ -1630,17 +1637,28 @@ function parseJava(filePath, src) {
   const topLevelUses = new Set();
   const topLevelUsesArity = new Set();
   // Attribute one occurrence to the innermost definition containing
-  // it, or to the top level when no definition does.
+  // it, or to the top level when no definition does. The sweep in
+  // attribute.js answers in amortized O(1) when definition ranges
+  // nest (they do — tree ranges); the linear scan below remains
+  // the fallback for any file where they do not (batch 137).
+  const bestByStart = innermostByStart(
+    scopeDefs.map((d) => ({ startIndex: d.range.startIndex, endIndex: d.range.endIndex, ref: d })),
+    [...occurrences, ...arityOccurrences, ...bareOccurrences].map((o) => o.startIndex),
+  );
   const attributeInto = (map, top, startIndex, name) => {
     if (startIndex < 0) {
       top.add(name);
       return;
     }
     let best = null;
-    for (const d of defsByStart) {
-      if (d.range.startIndex > startIndex) break;
-      if (startIndex < d.range.endIndex) {
-        if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+    if (bestByStart) {
+      best = bestByStart.get(startIndex) || null;
+    } else {
+      for (const d of defsByStart) {
+        if (d.range.startIndex > startIndex) break;
+        if (startIndex < d.range.endIndex) {
+          if (!best || (d.range.endIndex - d.range.startIndex) < (best.range.endIndex - best.range.startIndex)) best = d;
+        }
       }
     }
     if (best) {

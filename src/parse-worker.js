@@ -21,7 +21,7 @@ const { serializeParsed, computeContentHash } = require('./cache');
 const JS_EXTS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs']);
 const GJS_EXTS = new Set(['.gjs', '.gts']);
 
-function parseOne(file) {
+function parseOne(file, needHash) {
   const ext = path.extname(file).toLowerCase();
   let src;
   try {
@@ -29,7 +29,9 @@ function parseOne(file) {
   } catch (_) {
     return { file, skipped: true };
   }
-  const contentHash = computeContentHash(src);
+  // The hash only feeds the cache's recordMiss; without a cache
+  // session it is computed for nothing (batch 137).
+  const contentHash = needHash ? computeContentHash(src) : null;
   const start = Date.now();
   let parsed = null;
   let parseError = null;
@@ -69,7 +71,7 @@ if (parentPort) {
   parentPort.on('message', (msg) => {
     const results = [];
     for (const file of msg.files || []) {
-      results.push(parseOne(file));
+      results.push(parseOne(file, msg.hash));
     }
     parentPort.postMessage({ id: msg.id, results });
   });
