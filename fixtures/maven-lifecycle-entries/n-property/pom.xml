@@ -1,0 +1,27 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>probe</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <properties>
+    <app.main>com.example.Boot</app.main>
+  </properties>
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-jar-plugin</artifactId>
+          <configuration>
+              <archive>
+                <manifest>
+                  <mainClass>${app.main}</mainClass>
+                </manifest>
+              </archive>
+            </configuration>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>

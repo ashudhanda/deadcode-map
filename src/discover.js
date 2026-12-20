@@ -8840,7 +8840,10 @@ function angularWorkspaceRootFor(dir, absRoot) {
 // Scripts resolve from the build file's directory (the module
 // basedir), or the working directory the build declares. Echo and
 // comment mentions register nothing; a plugin declared only in
-// <pluginManagement> never runs and registers nothing; a disabled
+// <pluginManagement> never runs and registers nothing — unless
+// Maven binds it to the lifecycle by packaging (batch 138: the
+// jar/war plugins and friends run with their managed
+// configuration even with no build declaration); a disabled
 // Gradle task registers nothing. See mavenEntries / gradleEntries.
 
 // Resolve a Java main-class FQCN to its source file(s) under the
@@ -9196,10 +9199,14 @@ function mavenWrapperMajorVersion(text) {
   return v ? parseInt(v[1], 10) : null;
 }
 
-// Maven entries (batch 121, inheritance batch 135): pom.xml.
-// Plugins under <build><plugins> (and profile builds) run;
-// <pluginManagement> only configures plugins the build actually
-// references. Read per plugin: exec-maven-plugin commands
+// Maven entries (batch 121, inheritance batch 135, lifecycle
+// bindings batch 138): pom.xml. Plugins under <build><plugins>
+// (and profile builds) run; <pluginManagement> configures the
+// plugins the build references — and the plugins Maven binds
+// to the lifecycle for the module's packaging, which run with
+// their managed configuration even with no build declaration
+// (see mavenEffectivePlugins). Read per plugin:
+// exec-maven-plugin commands
 // (executable + arguments / commandlineArgs, workingDirectory,
 // ${property} substitution against <properties> and
 // ${project.basedir}), antrun <exec> / <java> tasks,
@@ -9230,6 +9237,23 @@ function mavenWrapperMajorVersion(text) {
 // graded file SAFE before this batch, 2 missing main-class
 // entries, 1 false-keep entry from parent-prefix main-class
 // resolution (now scoped to the module's own tree).
+//
+// Batch 138: plugins Maven binds to the lifecycle by packaging
+// (the jar/war/ear plugins and friends) run with their
+// pluginManagement configuration and executions even when no
+// build declaration references them — a managed jar-plugin
+// manifest mainClass is written into the jar. The module's
+// packaging (own pom only, property-substituted, absent or
+// unresolved = jar) selects the bound set; bound plugins carry
+// their default-<goal> executions, so phase-none on default-jar
+// unbinds jar creation while phase-none on a custom execution
+// leaves the default live. An unknown packaging gets the jar
+// bindings, fail-open. Measured first on
+// hidden_files/maven-lifecycle-measure-2026-12-20/: 8 packages
+// missed a live managed main-class entry and the build-declared
+// control's launcher class still graded REVIEW (class
+// suppression keyed only on a main method); a build-registered
+// main class now suppresses its class finding the same way.
 
 function stripPomXml(text) {
   return String(text || '')
@@ -9466,14 +9490,117 @@ function inheritablePluginRec(rec) {
   return { ...rec, executions };
 }
 
+// Maven's default lifecycle bindings per packaging (batch 138,
+// measured in hidden_files/maven-lifecycle-measure-2026-12-20/):
+// the plugins Maven itself binds to lifecycle phases for each
+// packaging, with the goals each binding runs (the default
+// execution ids are default-<goal>). A lifecycle-bound plugin is
+// part of every build of that packaging, so its pluginManagement
+// configuration and executions take effect with no build
+// declaration — a managed maven-jar-plugin manifest mainClass
+// really is written into the jar. The clean and site lifecycles
+// bind for every packaging. An unknown or custom packaging
+// (bundle, nar, ...) gets the jar bindings, fail-open: its own
+// packaging plugin is not statically resolvable, and registering
+// a main class can only hide a REVIEW, never create a false
+// SAFE. Maven 4 changes phase timing, not the bound set.
+const MAVEN_LIFECYCLE_BINDINGS = {
+  jar: [
+    ['org.apache.maven.plugins:maven-resources-plugin', ['resources', 'testResources']],
+    ['org.apache.maven.plugins:maven-compiler-plugin', ['compile', 'testCompile']],
+    ['org.apache.maven.plugins:maven-surefire-plugin', ['test']],
+    ['org.apache.maven.plugins:maven-jar-plugin', ['jar']],
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+  ejb: [
+    ['org.apache.maven.plugins:maven-resources-plugin', ['resources', 'testResources']],
+    ['org.apache.maven.plugins:maven-compiler-plugin', ['compile', 'testCompile']],
+    ['org.apache.maven.plugins:maven-surefire-plugin', ['test']],
+    ['org.apache.maven.plugins:maven-ejb-plugin', ['ejb']],
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+  war: [
+    ['org.apache.maven.plugins:maven-resources-plugin', ['resources', 'testResources']],
+    ['org.apache.maven.plugins:maven-compiler-plugin', ['compile', 'testCompile']],
+    ['org.apache.maven.plugins:maven-surefire-plugin', ['test']],
+    ['org.apache.maven.plugins:maven-war-plugin', ['war']],
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+  rar: [
+    ['org.apache.maven.plugins:maven-resources-plugin', ['resources', 'testResources']],
+    ['org.apache.maven.plugins:maven-compiler-plugin', ['compile', 'testCompile']],
+    ['org.apache.maven.plugins:maven-surefire-plugin', ['test']],
+    ['org.apache.maven.plugins:maven-rar-plugin', ['rar']],
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+  ear: [
+    ['org.apache.maven.plugins:maven-resources-plugin', ['resources', 'testResources']],
+    ['org.apache.maven.plugins:maven-ear-plugin', ['ear']],
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+  'maven-plugin': [
+    ['org.apache.maven.plugins:maven-resources-plugin', ['resources', 'testResources']],
+    ['org.apache.maven.plugins:maven-compiler-plugin', ['compile', 'testCompile']],
+    ['org.apache.maven.plugins:maven-surefire-plugin', ['test']],
+    ['org.apache.maven.plugins:maven-plugin-plugin', ['descriptor']],
+    ['org.apache.maven.plugins:maven-jar-plugin', ['jar']],
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+  pom: [
+    ['org.apache.maven.plugins:maven-install-plugin', ['install']],
+    ['org.apache.maven.plugins:maven-deploy-plugin', ['deploy']],
+  ],
+};
+const MAVEN_ALWAYS_BOUND = [
+  ['org.apache.maven.plugins:maven-clean-plugin', ['clean']],
+  ['org.apache.maven.plugins:maven-site-plugin', ['site', 'site-deploy']],
+];
+
+function mavenLifecycleBindings(packaging) {
+  const bound = MAVEN_LIFECYCLE_BINDINGS[packaging] || MAVEN_LIFECYCLE_BINDINGS.jar;
+  return new Map([...bound, ...MAVEN_ALWAYS_BOUND]);
+}
+
+// A module's packaging: read from its own pom only (packaging is
+// not inherited), property-substituted through the effective
+// model. Absent means jar (Maven's default); an unresolved
+// property fails open to jar.
+function mavenPackaging(chain, substitute) {
+  const own = chain[chain.length - 1];
+  if (!own) return 'jar';
+  const body = xmlCutBlocks(own.xml, ['parent', 'dependencies', 'dependencyManagement',
+    'build', 'profiles', 'reporting', 'repositories', 'pluginRepositories',
+    'distributionManagement', 'developers', 'contributors', 'licenses', 'modules']);
+  const raw = xmlTagText(body, 'packaging');
+  if (raw === null) return 'jar';
+  const value = substitute(raw).trim().toLowerCase();
+  return value && !value.includes('${') ? value : 'jar';
+}
+
 // The effective plugin set for the last pom of a root-first
 // ancestor chain [{ dir, xml }]: build declarations fold down
 // the chain (nearer dominant), pluginManagement folds the same
 // way and then applies recessively under the build result. A
 // plugin no build declaration references stays inactive —
-// pluginManagement alone registers nothing. Ancestor plugins
-// and executions marked inherited=false do not pass down.
-function mavenEffectivePlugins(chain) {
+// pluginManagement alone registers nothing — except a plugin
+// Maven binds to the lifecycle for the module's packaging
+// (batch 138): its managed configuration and executions take
+// effect with no build declaration, so an effective record is
+// synthesized from the managed one. Every lifecycle-bound
+// effective plugin also carries its default-<goal> executions
+// (merged under same-id declarations), so a <phase>none</phase>
+// on default-jar unbinds jar creation exactly as Maven does,
+// while a phase-none on a custom execution leaves the default
+// execution — and its plugin-level configuration — live.
+// Ancestor plugins and executions marked inherited=false do
+// not pass down.
+function mavenEffectivePlugins(chain, packaging) {
   const build = new Map();
   const managed = new Map();
   chain.forEach((pom, idx) => {
@@ -9482,6 +9609,8 @@ function mavenEffectivePlugins(chain) {
     for (const [key, rec] of m) {
       if (!isOwn && !rec.inherited) continue;
       const exported = isOwn ? rec : inheritablePluginRec(rec);
+      exported.originDir = pom.dir;
+      exported.declaredInOwn = isOwn;
       managed.set(key, managed.has(key) ? mergePluginRec(managed.get(key), exported) : exported);
     }
     for (const [key, rec] of b) {
@@ -9496,6 +9625,26 @@ function mavenEffectivePlugins(chain) {
   for (const [key, rec] of build) {
     const managedRec = managed.get(rec.key);
     effective.set(key, managedRec ? mergePluginRec(managedRec, rec) : rec);
+  }
+  const bindings = mavenLifecycleBindings(packaging || 'jar');
+  for (const pluginKey of bindings.keys()) {
+    if ([...effective.values()].some((rec) => rec.key === pluginKey)) continue;
+    let synthesized = null;
+    for (const rec of managed.values()) {
+      if (rec.key !== pluginKey) continue;
+      synthesized = synthesized ? mergePluginRec(synthesized, rec) : rec;
+    }
+    if (synthesized) effective.set(pluginKey, synthesized);
+  }
+  for (const rec of effective.values()) {
+    const goals = bindings.get(rec.key);
+    if (!goals) continue;
+    for (const goal of goals) {
+      const id = `default-${goal}`;
+      const fallback = { id, inherited: true, phase: null, goals: [goal], config: '' };
+      rec.executions.set(id, rec.executions.has(id)
+        ? mergeExecutionRec(fallback, rec.executions.get(id)) : fallback);
+    }
   }
   return effective;
 }
@@ -9541,8 +9690,9 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
     return v;
   };
   const addMainClass = (fqcn, source) => {
-    for (const file of resolveJavaMainClass(dir, substitute(fqcn), moduleFiles || codeFiles)) {
-      out.push({ file, reason: `Maven main class (${source})` });
+    const resolved = substitute(fqcn);
+    for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles)) {
+      out.push({ file, reason: `Maven main class (${source})`, mainClass: resolved });
     }
   };
   const addCommand = (cwd, command, source) => {
@@ -9550,7 +9700,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles) {
     shellScriptEntries(dir, cwd, substitute(command), found);
     for (const file of found) out.push({ file, reason: `Maven build command (${source})` });
   };
-  for (const plugin of mavenEffectivePlugins(chain).values()) {
+  for (const plugin of mavenEffectivePlugins(chain, mavenPackaging(chain, substitute)).values()) {
     const { artifactId } = plugin;
     const pluginConfig = plugin.config;
     const inheritedNote = plugin.declaredInOwn ? '' : ', inherited from parent POM';
@@ -10138,7 +10288,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build) {
     };
     const addMainClass = (fqcn, source) => {
       for (const file of resolveJavaMainClass(baseDir, fqcn, codeFiles)) {
-        out.push({ file, reason: `Gradle main class (${source}${scopeLabel})` });
+        out.push({ file, reason: `Gradle main class (${source}${scopeLabel})`, mainClass: String(fqcn || '').trim() });
       }
     };
     const taskBlock = (openIdx) => {
@@ -10356,6 +10506,23 @@ function discover(root, opts) {
   // The reason is carried so a workflow entry does not read as a
   // package.json entry in the finding evidence.
   const pkgEntries = new Map();
+  // Main classes a build file registers (batch 138): file -> the
+  // launcher class names the build names (outer and inner simple
+  // names for an Outer$Inner main class). graph.js marks those
+  // class definitions isMainClass, so the grader suppresses the
+  // class finding of a pom/Gradle-registered launcher class the
+  // way it already suppresses an entry-main holding class — a
+  // JavaFX Application subclass has no main method, and entry
+  // registration alone did not stop it reading as an uncalled
+  // public class. Methods still grade normally.
+  const mainClasses = new Map();
+  const noteBuildEntry = (e, reason) => {
+    if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, reason || e.reason);
+    if (!e.mainClass) return;
+    const simple = String(e.mainClass).split('.').pop() || '';
+    if (!mainClasses.has(e.file)) mainClasses.set(e.file, new Set());
+    for (const name of simple.split('$')) if (name) mainClasses.get(e.file).add(name);
+  };
   // Next.js detection for the route-directory entry rule and the
   // next.json pack gate (batch 54 — same rule in both places: a
   // `next` entry in a package.json dependency block, or a
@@ -10500,9 +10667,7 @@ function discover(root, opts) {
         if (base === 'build.gradle' || base === 'build.gradle.kts') continue;
         const file = path.resolve(c.dir, c.name);
         if (!allFileSet.has(file)) continue;
-        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build)) {
-          if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
-        }
+        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build)) noteBuildEntry(e);
       }
     }
   }
@@ -10707,9 +10872,7 @@ function discover(root, opts) {
     for (const [pomFile, modes] of mavenAltPomModes) {
       if (path.basename(pomFile) === 'pom.xml') continue;
       for (const mode of modes) {
-        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) {
-          if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
-        }
+        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) noteBuildEntry(e);
       }
     }
   }
@@ -10806,19 +10969,17 @@ function discover(root, opts) {
       // mode's property layers applied, and the entries unioned.
       // Batch 135: the pom is read as its effective model — the
       // parent chain's properties and plugins fold in, and main
-      // classes resolve inside this module's own tree. See
-      // mavenEntries / mavenAncestors.
+      // classes resolve inside this module's own tree. Batch 138:
+      // plugins Maven binds to the lifecycle for the module's
+      // packaging run with their managed configuration even with
+      // no build declaration. See mavenEntries / mavenAncestors.
       const modes = mavenModesFor(dir, f);
       const text = readText(f);
       if (!modes.length) {
-        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f))) {
-          if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
-        }
+        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f))) noteBuildEntry(e);
       } else {
         for (const mode of modes) {
-          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f))) {
-            if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
-          }
+          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f))) noteBuildEntry(e);
         }
       }
     } else if (base === 'build.gradle' || base === 'build.gradle.kts') {
@@ -10828,9 +10989,7 @@ function discover(root, opts) {
       // entry points. Batch 124: project-scoped blocks resolve
       // against the owning subproject (the nearest settings
       // file's map). See gradleEntries.
-      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, gradleBuildFor(dir))) {
-        if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, e.reason);
-      }
+      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, gradleBuildFor(dir))) noteBuildEntry(e);
     } else if (base === 'pyproject.toml') {
       const text = readText(f);
       pyManifests.set(dir, { isLibrary: pyprojectHasProjectName(text) });
@@ -12490,9 +12649,7 @@ function discover(root, opts) {
         mavenAltPomModes.set(pomFile, []);
         mavenModuleFilesCache.clear();
       }
-      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) {
-        if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, `${e.reason} via CI mvn invocation`);
-      }
+      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile))) noteBuildEntry(e, `${e.reason} via CI mvn invocation`);
     }
     mavenInvocationCollector = null;
   }
@@ -12563,7 +12720,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -12593,4 +12750,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents };

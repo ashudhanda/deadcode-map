@@ -2176,7 +2176,7 @@ test('batch121 gap (web): Maven/Gradle build entries are CLI-only', () => {
   const web = webFindings('maven-gradle-entries');
   const cli = cliFindings('maven-gradle-entries');
   assert.equal(web.length, 108, 'web: exactly 108 findings');
-  assert.equal(cli.length, 141, 'CLI: 141 findings (171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings)');
+  assert.equal(cli.length, 139, 'CLI: 139 findings (171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings; 141 before batch 138: the two JavaExec-registered Worker classes are no longer findings either)');
   for (const file of [
     'f-gradle-extra/automation/nodetask.js',
     'f-gradle-extra/automation/ant.js',

@@ -1780,7 +1780,7 @@ function gradeFindings(ctx) {
     const entryModules = new Set();
     for (const [f, info] of files) {
       if (!isJvm(f) || keepFile(f) || jvmTestSource(info.rel)) continue;
-      if ((info.parsed.definitions || []).some((d) => d.isEntryMain || d.isFrameworkEntry || d.androidComponent)) {
+      if ((info.parsed.definitions || []).some((d) => d.isEntryMain || d.isFrameworkEntry || d.androidComponent || d.isMainClass)) {
         entryModules.add(moduleDirOf(f));
       }
     }
@@ -2103,7 +2103,7 @@ function gradeFindings(ctx) {
       }
       for (const d of info.parsed.definitions || []) {
         if (keep && !d.local) staticSeeds.add(d);
-        if (d.isEntryMain || d.isFrameworkEntry || d.androidComponent) staticSeeds.add(d);
+        if (d.isEntryMain || d.isFrameworkEntry || d.androidComponent || d.isMainClass) staticSeeds.add(d);
         if (d.kind === 'method' && ((d.annotations || []).includes('Benchmark') || benchClasses.has(d.className))) staticSeeds.add(d);
         if (!d.local && isServiceClass(f, d)) staticSeeds.add(d);
         if (!d.local && d.className && extensionClasses.has(d.className)) staticSeeds.add(d);
@@ -3666,6 +3666,11 @@ function gradeFindings(ctx) {
           // A class holding the entry main is launched by the JVM
           // by name — proven live, never a finding.
           if (parsed.definitions.some((d) => d.isEntryMain && d.className === def.name)) continue;
+          // A class a build file registers as its main class
+          // (batch 138) is launched by the JVM by name the same
+          // way, main method or not — never a finding. Its
+          // methods still grade normally below.
+          if (def.isMainClass) continue;
           // A class named by AndroidManifest.xml is instantiated
           // by the Android framework by name (batch 130) — kept,
           // with the manifest as the evidence.

@@ -749,6 +749,20 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // Build-registered main classes (batch 138): a class a pom or
+  // Gradle build names as its main class is launched by the JVM
+  // by name, main method or not (a JavaFX Application subclass
+  // has none). Mark the class definitions so the grader
+  // suppresses their class finding like an entry-main holding
+  // class; their methods still grade normally.
+  for (const [f, names] of discovery.mainClasses || []) {
+    const info = files.get(f);
+    if (!info || !info.parsed) continue;
+    for (const d of info.parsed.definitions) {
+      if (d.kind === 'class' && names.has(d.name)) d.isMainClass = true;
+    }
+  }
+
   // Nuxt package lookup + alias resolution (batches 115/116): a
   // file's Nuxt package is its NEAREST package when that package
   // is a Nuxt app — a plain package nested inside a Nuxt repo is

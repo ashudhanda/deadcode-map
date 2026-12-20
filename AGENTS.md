@@ -51,8 +51,53 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (3598 findings,
-67 SAFE / 2996 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (3914 findings,
+67 SAFE / 3312 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 138: lifecycle-bound managed-only Maven plugins + the
+registered-launcher class suppression — Maven binds core
+plugins to lifecycle phases by packaging, and a bound plugin's
+pluginManagement configuration and executions take effect with
+no build declaration, so a managed maven-jar-plugin manifest
+mainClass is written into the jar. mavenEffectivePlugins now
+synthesizes an effective record from the managed one for every
+plugin the module's packaging binds (packaging read from the
+own pom only, property-substituted, absent/unresolved = jar,
+unknown packaging gets the jar bindings fail-open), and every
+bound plugin carries its default-<goal> executions, so
+phase-none on default-jar unbinds jar creation while a
+phase-none on a custom execution leaves the default live.
+Companion fix: a class a build file registers as its main
+class (Maven or Gradle) suppresses its class finding like an
+entry-main holding class — a JavaFX Application subclass has
+no main method and graded REVIEW even when registered; its
+methods still grade normally, and the class counts as a JVM
+cascade root and an entry-module signal. Measured first on
+hidden_files/maven-lifecycle-measure-2026-12-20/ (17 packages
+at HEAD 4be2e3c): 8 packages missed a live managed main-class
+entry, 1 lost its entry evidence, the build-declared control's
+launcher class graded REVIEW, 0 false SAFE; after, every
+registering package reports the entry and no launcher-class
+finding and every control is unchanged. The
+maven-lifecycle-entries fixture's 24 packages report 10
+(17 registering) / 11 (7 controls) standalone; whole-repo
+they contribute 318 REVIEW and 0 SAFE (the test file names
+their symbols as strings), and the batch-121 web pin drops
+141 -> 139 (the two JavaExec-registered Worker classes).
+Bench corpus byte-identical before/after, findings and
+reasons (gson 3086, junit5 12589, okio 1594, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413);
+junit5 scans in 19s, closing batch 137's bench re-run limit.
+Suite 1147 (1146 pass, 1 skipped); dogfood 0;
+--include-fixtures 3914 (67/3312/535), 0 in src/. --fix smoke
+on a-managed-jar-boot removes exactly the 4 planted SAFEs,
+launcher class and start() intact, re-scan 0 SAFE. Limits
+recorded: custom-packaging lifecycles are not modelled from
+plugin extensions (jar bindings fail-open instead); war/ear
+Main-Class registers for consistency with the build-declared
+reading, though a plain war Main-Class launches nothing
+without a loader; execution ids beyond default-jar/
+default-test are pattern-inferred (no mvn on this VM); the
+web analyzer reads no build files.)
 (Batch 137: parse-worker throughput — each parser converts its
 tree-sitter tree to plain objects in one cursor pass
 (src/tree-snapshot.js: type, indexes, named/missing flags and
