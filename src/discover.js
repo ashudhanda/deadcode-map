@@ -8993,7 +8993,15 @@ function angularWorkspaceRootFor(dir, absRoot) {
 // scanned tree (src/main/java layout and friends). An inner class
 // (Outer$Inner) resolves to the outer file. Several matches prefer
 // the src/main one; a tie registers every match — entry
-// registration is the safe direction.
+// registration is the safe direction. Batch 143: when the caller
+// knows the module's declared main source roots (mainRoots), a
+// match under a declared main root wins over the /src/main/
+// heuristic — a module whose main root moved to code/ compiles
+// code/com/example/Main.java, never the stale src/main/java copy.
+// The preference only narrows to main-root matches when at least
+// one exists; with none it falls back to the heuristic, so
+// partial root knowledge can never lose a registration the
+// heuristic would have made.
 //
 // Kotlin (batch 126): a top-level `fun main` compiles to the file
 // facade class `<File>Kt`, so a mainClass of `com.example.MainKt`
@@ -9003,7 +9011,7 @@ function angularWorkspaceRootFor(dir, absRoot) {
 // that is a Kotlin object or companion (`object App` with a
 // @JvmStatic main) needs no mapping here: the graph registers the
 // file as an entry from the parse itself.
-function resolveJavaMainClass(dir, fqcn, codeFiles) {
+function resolveJavaMainClass(dir, fqcn, codeFiles, mainRoots) {
   const name = String(fqcn || '').trim().split('$')[0];
   if (!/^[\w]+(\.[\w]+)*$/.test(name)) return [];
   const prefix = `${dir}${path.sep}`;
@@ -9033,6 +9041,11 @@ function resolveJavaMainClass(dir, fqcn, codeFiles) {
     if (classRe.test(text)) matches.push(f);
   }
   if (matches.length <= 1) return matches;
+  if (mainRoots && mainRoots.length) {
+    const rooted = matches.filter((f) => mainRoots.some((r) => f === r || f.startsWith(r + path.sep)));
+    if (rooted.length === 1) return rooted;
+    if (rooted.length > 1) return rooted;
+  }
   const main = matches.filter((f) => toPosix(f).includes('/src/main/'));
   return main.length === 1 ? main : matches;
 }
@@ -9077,14 +9090,14 @@ function ktorModuleNames(text, base) {
 // like a main class. When the class part resolves nowhere, the
 // whole name may be a class whose `module` function Ktor invokes
 // (a companion @JvmStatic module) — try that before giving up.
-function resolveKtorModule(dir, fqName, codeFiles) {
+function resolveKtorModule(dir, fqName, codeFiles, mainRoots) {
   const parts = String(fqName || '').split('.');
   if (parts.length < 2) return null;
   const fn = parts[parts.length - 1];
   const cls = parts.slice(0, -1).join('.');
-  const byClass = resolveJavaMainClass(dir, cls, codeFiles);
+  const byClass = resolveJavaMainClass(dir, cls, codeFiles, mainRoots);
   if (byClass.length) return { file: byClass[0], fn };
-  const whole = resolveJavaMainClass(dir, fqName, codeFiles);
+  const whole = resolveJavaMainClass(dir, fqName, codeFiles, mainRoots);
   if (whole.length) return { file: whole[0], fn: 'module' };
   return null;
 }
@@ -10091,6 +10104,50 @@ function mavenPomResourceEntries(xml) {
   return { buildEntries, profileEntries };
 }
 
+// Maven source roots (batch 143): build/sourceDirectory and
+// build/testSourceDirectory declare where the compiler reads
+// main and test sources (defaults src/main/java and
+// src/test/java; declaring one replaces its default). Maven 4
+// replaces both with build/sources: one <source> per root,
+// scoped main or test, the directory defaulting per scope.
+// Only build-level elements count: a <sourceDirectory> inside a
+// plugin's <configuration> is that plugin's input (gson's
+// templating plugin points one at src/main/java-templates),
+// never a compilation root. Profile build values are returned
+// separately and union fail-open, like profile resources:
+// profile activation is unmodelled, and an extra test root can
+// only keep code, never create a false SAFE.
+function mavenPomSourceDirs(xml) {
+  const out = { sourceDirectory: null, testSourceDirectory: null, sources: [], profileMain: [], profileTest: [] };
+  const profileSpans = xmlBlocks(xml, 'profile').map((b) => [b.start, b.end]);
+  const readBuild = (buildInner, inProfile) => {
+    const cut = xmlCutBlocks(buildInner, ['pluginManagement', 'plugins']);
+    const sd = xmlTagText(cut, 'sourceDirectory');
+    const tsd = xmlTagText(cut, 'testSourceDirectory');
+    if (inProfile) {
+      if (sd !== null) out.profileMain.push(sd);
+      if (tsd !== null) out.profileTest.push(tsd);
+    } else {
+      if (sd !== null) out.sourceDirectory = sd;
+      if (tsd !== null) out.testSourceDirectory = tsd;
+    }
+    for (const block of xmlBlocks(cut, 'sources')) {
+      for (const source of xmlBlocks(block.inner, 'source')) {
+        const scope = xmlTagText(source.inner, 'scope');
+        if (scope !== 'main' && scope !== 'test') continue;
+        const entry = { scope, directory: xmlTagText(source.inner, 'directory') };
+        if (inProfile) (scope === 'main' ? out.profileMain : out.profileTest).push(entry.directory === null ? (scope === 'main' ? 'src/main/java' : 'src/test/java') : entry.directory);
+        else out.sources.push(entry);
+      }
+    }
+  };
+  for (const build of xmlBlocks(xml, 'build')) {
+    const inProfile = profileSpans.some(([a, b]) => build.start >= a && build.start < b);
+    readBuild(build.inner, inProfile);
+  }
+  return out;
+}
+
 // Maven assembly descriptors (batch 141): the assembly plugin
 // builds a distribution archive from a descriptor file no other
 // reader opens. A <file> <source> names one checked-in file the
@@ -10195,7 +10252,7 @@ function assemblyDescriptorEntries(text, ctx, visited) {
   }
 }
 
-function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allFileSet) {
+function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allFileSet, sourceSink) {
   const out = [];
   if (!text) return out;
   const chain = [...(ancestors || [])].reverse()
@@ -10235,9 +10292,94 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
     }
     return v;
   };
+  // Source roots (batch 143): the module's effective main and
+  // test compilation roots. build/sourceDirectory and
+  // build/testSourceDirectory fold down the parent chain (the
+  // nearer pom wins, Maven's model merge); Maven 4 <sources>
+  // entries union per scope; profile values union fail-open.
+  // build-helper add-source / add-test-source executions ADD
+  // roots without removing defaults (build-declared only — a
+  // pluginManagement-only build-helper is inert, and
+  // mavenEffectivePlugins already excludes it; a phase-none
+  // execution never runs). A value the reader cannot resolve
+  // (an unresolved property) falls back to the default root:
+  // roots never shrink on unverifiable input. Roots under the
+  // build output (target/) name generated sources and are
+  // skipped — registering them would keep generated code
+  // alive. The roots feed main-class preference below and,
+  // through sourceSink, the scan-wide classification in
+  // discover() (a file under a declared test root is test
+  // code even when its path matches no test regex).
+  const effectivePlugins = mavenEffectivePlugins(chain, mavenPackaging(chain, substitute));
+  const resolveSourceDir = (value, fallback) => {
+    const resolved = substitute(value === null || value === undefined ? fallback : value);
+    if (resolved.includes('${')) return path.resolve(dir, fallback);
+    return path.resolve(dir, resolved);
+  };
+  const underBuildOutput = (abs) => {
+    const target = path.join(dir, 'target');
+    return abs === target || abs.startsWith(target + path.sep);
+  };
+  const sourceRoots = (() => {
+    let mainDir = null;
+    let testDir = null;
+    const sourcesMain = [];
+    const sourcesTest = [];
+    let sawSources = false;
+    const profileMain = [];
+    const profileTest = [];
+    for (const pom of chain) {
+      const r = mavenPomSourceDirs(pom.xml);
+      if (r.sourceDirectory !== null) mainDir = r.sourceDirectory;
+      if (r.testSourceDirectory !== null) testDir = r.testSourceDirectory;
+      if (r.sources.length) sawSources = true;
+      for (const s of r.sources) (s.scope === 'main' ? sourcesMain : sourcesTest).push(s.directory);
+      profileMain.push(...r.profileMain);
+      profileTest.push(...r.profileTest);
+    }
+    const main = [];
+    const test = [];
+    if (sawSources) {
+      for (const d of sourcesMain) main.push(resolveSourceDir(d, 'src/main/java'));
+      for (const d of sourcesTest) test.push(resolveSourceDir(d, 'src/test/java'));
+      if (!sourcesMain.length) main.push(resolveSourceDir(mainDir, 'src/main/java'));
+      if (!sourcesTest.length) test.push(resolveSourceDir(testDir, 'src/test/java'));
+    } else {
+      main.push(resolveSourceDir(mainDir, 'src/main/java'));
+      test.push(resolveSourceDir(testDir, 'src/test/java'));
+    }
+    for (const d of profileMain) main.push(resolveSourceDir(d, 'src/main/java'));
+    for (const d of profileTest) test.push(resolveSourceDir(d, 'src/test/java'));
+    for (const plugin of effectivePlugins.values()) {
+      if (plugin.key !== 'org.codehaus.mojo:build-helper-maven-plugin') continue;
+      for (const e of plugin.executions.values()) {
+        if (e.phase === 'none') continue;
+        const addMain = e.goals.includes('add-source');
+        const addTest = e.goals.includes('add-test-source');
+        if (!addMain && !addTest) continue;
+        const sourcesBlock = xmlBlocks(e.config, 'sources')[0] || xmlBlocks(plugin.config, 'sources')[0];
+        if (!sourcesBlock) continue;
+        for (const value of xmlTagTexts(sourcesBlock.inner, 'source')) {
+          const resolved = substitute(value);
+          if (resolved.includes('${')) continue;
+          const abs = path.resolve(dir, resolved);
+          if (underBuildOutput(abs)) continue;
+          if (addMain) main.push(abs);
+          if (addTest) test.push(abs);
+        }
+      }
+    }
+    return { main: [...new Set(main)], test: [...new Set(test)] };
+  })();
+  if (sourceSink) {
+    let slot = sourceSink.get(dir);
+    if (!slot) { slot = { main: new Set(), test: new Set() }; sourceSink.set(dir, slot); }
+    for (const r of sourceRoots.main) slot.main.add(r);
+    for (const r of sourceRoots.test) slot.test.add(r);
+  }
   const addMainClass = (fqcn, source) => {
     const resolved = substitute(fqcn);
-    for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles)) {
+    for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
       out.push({ file, reason: `Maven main class (${source})`, mainClass: resolved });
     }
   };
@@ -10254,7 +10396,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
   // nothing.
   let resourcesGoalDisabled = false;
   let resourcesGoalLive = false;
-  for (const plugin of mavenEffectivePlugins(chain, mavenPackaging(chain, substitute)).values()) {
+  for (const plugin of effectivePlugins.values()) {
     const { artifactId } = plugin;
     const pluginConfig = plugin.config;
     const inheritedNote = plugin.declaredInOwn ? '' : ', inherited from parent POM';
@@ -10521,7 +10663,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           try { mtext = fs.readFileSync(manifestFile, 'utf8'); } catch (_) { mtext = ''; }
           for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
             const resolved = substitute(fqcn).trim();
-            for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles)) {
+            for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
               out.push({ file, reason: `MANIFEST.MF (${label}) <${attr}>`, mainClass: resolved });
             }
           }
@@ -10540,7 +10682,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           for (const line of stext.split(/\r?\n/)) {
             const name = line.replace(/#.*$/, '').trim();
             if (!name) continue;
-            for (const file of resolveJavaMainClass(dir, name, moduleFiles || codeFiles)) {
+            for (const file of resolveJavaMainClass(dir, name, moduleFiles || codeFiles, sourceRoots.main)) {
               out.push({ file, reason: `ServiceLoader provider (META-INF/services/${svc[1]} in ${label})`, mainClass: name });
             }
           }
@@ -10843,7 +10985,7 @@ const KOTLIN_SIGNAL_RE = /org\.jetbrains\.kotlin|kotlin\s*\(\s*["'](?:jvm|androi
 const KOTLIN_CODEGEN_RE = /com\.google\.devtools\.ksp|org\.jetbrains\.kotlin\.kapt|kotlin-kapt|\bkapt\s*\(|protobuf|sqldelight|plugin\.serialization|kotlinx-serialization/;
 const KOTLIN_FRIEND_RE = /friend-paths|friendPaths|Xfriend-paths/;
 
-function kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds) {
+function kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds, sourceRoots) {
   const proofs = new Map(); // abs file -> { module, proven, reason }
   const allFileSet = new Set(allFiles);
   const insideRoot = (p) => p === absRoot || p.startsWith(absRoot + path.sep);
@@ -11011,16 +11153,41 @@ function kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds) {
     const project = projectFor(file);
     if (!project) continue;
     const rel = toPosix(path.relative(project.dir, file));
-    const inSourceSet = /^src\/[^/]+\/(kotlin|java)\//.test(rel)
-      || project.srcDirs.some((d) => file.startsWith(d + path.sep));
+    // Declared source roots (batch 143) split main from test
+    // where the src/<name> shape cannot: a file under a
+    // declared test root sits in a test source set even when
+    // its path is specs/. The roots only ever ADD files to
+    // the in-source-set union — a file the shape or the
+    // build's own srcDirs already place stays placed, and no
+    // blocker is removed — so no module loses a proof it
+    // had. A test-root file joins on the same basis
+    // src/test/kotlin always has: the test compilation is a
+    // friend of main, every one of its sources is in the
+    // scan, and an internal member's callers can only live
+    // in compilations the scan holds. The role is recorded
+    // for grading evidence; the proof itself is unchanged.
+    const moduleRoots = sourceRoots && sourceRoots.modules ? sourceRoots.modules.get(project.dir) : null;
+    const underRoots = (roots) => Boolean(roots && roots.some((r) => file === r || file.startsWith(r + path.sep)));
+    const inMainRoot = underRoots(moduleRoots && moduleRoots.main)
+      || Boolean(sourceRoots && sourceRoots.mainFiles && sourceRoots.mainFiles.has(file));
+    const inTestRoot = underRoots(moduleRoots && moduleRoots.test)
+      || Boolean(sourceRoots && sourceRoots.testFiles && sourceRoots.testFiles.has(file));
+    const shapeMatch = /^src\/([^/]+)\/(kotlin|java)\//.exec(rel);
+    const inSourceSet = Boolean(shapeMatch)
+      || project.srcDirs.some((d) => file.startsWith(d + path.sep))
+      || inMainRoot || inTestRoot;
+    const sourceSet = inTestRoot && !inMainRoot ? 'test'
+      : inMainRoot ? 'main'
+        : shapeMatch ? (/[Tt]est/.test(shapeMatch[1]) ? 'test' : 'main') : null;
     if (!inSourceSet) {
-      proofs.set(file, { module: project.dir, proven: false, reason: 'the file sits outside the module source sets the build files declare' });
+      proofs.set(file, { module: project.dir, proven: false, reason: 'the file sits outside the module source sets the build files declare', sourceSet });
       continue;
     }
     proofs.set(file, {
       module: project.dir,
       proven: project.blockers.length === 0,
       reason: project.blockers[0] || '',
+      sourceSet,
     });
   }
   return proofs;
@@ -11129,6 +11296,126 @@ function gradlePropertyLayersFor(rootDir, projectDir, fileSet) {
   return { project, system };
 }
 
+// Gradle source roots (batch 143): a source set's java/kotlin
+// SourceDirectorySet decides where the compiler reads that
+// set's sources — srcDirs assignment and setSrcDirs REPLACE
+// the default src/<set>/java (or .../kotlin), srcDir/srcDirs
+// calls and += APPEND. The main set's roots are main roots,
+// the test set's and every JvmTestSuite's are test roots;
+// Android's androidTest/test sets are test roots; Kotlin
+// multiplatform sets split by name (a name containing "Test"
+// is a test set, a name ending in "Main" a main set). A
+// dependsOn edge carries the role with it: a set a main set
+// depends on ships in main compilations (okio's
+// hashFunctions ships as main on non-JVM platforms while
+// jvmTest also reads it), and a set only test sets depend
+// on is test code — main wins when both reach a set, the
+// union rule. A bare custom source set with no role and no
+// dependents is neither: it compiles on demand, and its
+// role policy is a later step — the path regexes still
+// classify its files meanwhile. An unreadable assignment
+// cannot prove the default root gone, so the default ships
+// too (fail-open: roots never shrink on unverifiable input).
+// Roots under the build output (build/, target/) name
+// generated sources and are dropped.
+function applyGradleSourceOps(defaults, ops, projectDir) {
+  let roots = defaults.map((d) => path.resolve(projectDir, d));
+  for (const op of ops || []) {
+    const dirs = op.dirs.map((d) => path.resolve(projectDir, d));
+    if (op.mode === 'set') {
+      roots = dirs;
+      if (op.unreadable) roots.push(...defaults.map((d) => path.resolve(projectDir, d)));
+    } else {
+      roots.push(...dirs);
+    }
+  }
+  return [...new Set(roots)];
+}
+
+function gradleProjectSourceRoots(st, projectDir) {
+  const sets = (st && st.sets) || new Map();
+  const suites = (st && st.suites) || new Map();
+  const deps = (st && st.deps) || new Map();
+  const kmp = Boolean(st && st.kmp);
+  const android = Boolean(st && st.android);
+  const setRoots = (name) => {
+    const s = sets.get(name) || { java: [], kotlin: [] };
+    return [
+      ...applyGradleSourceOps([`src/${name}/java`], s.java, projectDir),
+      ...applyGradleSourceOps([`src/${name}/kotlin`], s.kotlin, projectDir),
+    ];
+  };
+  const roleOf = (name) => {
+    if (name === 'main') return 'main';
+    if (name === 'test') return 'test';
+    if (android && name === 'androidTest') return 'test';
+    if (kmp) {
+      if (/Test/.test(name)) return 'test';
+      if (/Main$/.test(name)) return 'main';
+    }
+    return null;
+  };
+  const mainSets = new Set(['main']);
+  const testSets = new Set(['test']);
+  if (android) testSets.add('androidTest');
+  for (const name of sets.keys()) {
+    const role = roleOf(name);
+    if (role === 'main') mainSets.add(name);
+    else if (role === 'test') testSets.add(name);
+  }
+  // dependsOn propagation: a set a main set depends on is
+  // compiled into main compilations, so its roots are main
+  // roots even when a test set also reads them (main wins,
+  // the union rule); a set only test sets reach is test
+  // code. A set no role reaches stays unclassified.
+  const mainQueue = [...mainSets];
+  while (mainQueue.length) {
+    const cur = mainQueue.pop();
+    for (const dep of deps.get(cur) || []) {
+      if (mainSets.has(dep)) continue;
+      mainSets.add(dep);
+      testSets.delete(dep);
+      mainQueue.push(dep);
+    }
+  }
+  const testQueue = [...testSets];
+  while (testQueue.length) {
+    const cur = testQueue.pop();
+    for (const dep of deps.get(cur) || []) {
+      if (mainSets.has(dep) || testSets.has(dep)) continue;
+      testSets.add(dep);
+      testQueue.push(dep);
+    }
+  }
+  const main = [];
+  const test = [];
+  for (const name of mainSets) main.push(...setRoots(name));
+  for (const name of testSets) test.push(...setRoots(name));
+  for (const [name, s] of suites) {
+    test.push(
+      ...applyGradleSourceOps([`src/${name}/java`], s.java, projectDir),
+      ...applyGradleSourceOps([`src/${name}/kotlin`], s.kotlin, projectDir),
+    );
+  }
+  if (kmp) {
+    // The standard multiplatform sets exist whenever the
+    // plugin is applied, declared or not; their default
+    // roots are inert when the directories do not exist.
+    for (const name of ['commonMain', 'jvmMain']) if (!sets.has(name)) main.push(...setRoots(name));
+    for (const name of ['commonTest', 'jvmTest']) if (!sets.has(name)) test.push(...setRoots(name));
+  }
+  const generated = (abs) => {
+    const build = path.join(projectDir, 'build');
+    const target = path.join(projectDir, 'target');
+    return abs === build || abs.startsWith(build + path.sep)
+      || abs === target || abs.startsWith(target + path.sep);
+  };
+  return {
+    main: [...new Set(main)].filter((r) => !generated(r)),
+    test: [...new Set(test)].filter((r) => !generated(r)),
+  };
+}
+
 // Gradle entries (batch 121): build.gradle / build.gradle.kts.
 // Exec tasks in every definition form (register/create/named with
 // Exec, task name(type: Exec), withType), exec {} blocks (doLast
@@ -11166,7 +11453,7 @@ function gradlePropertyLayersFor(rootDir, projectDir, fileSet) {
 // resolves each subproject's own layers. `layers` is
 // { project, system } for this file's project, with an
 // optional forProject(baseDir) for scoped blocks.
-function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceState) {
+function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceState, sourceState) {
   const out = [];
   if (!text) return out;
   const src = blankComments(text);
@@ -11359,6 +11646,311 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     for (const [name, value] of extVars) vars.set(name, value);
     for (const [name, value] of localVars) vars.set(name, value);
     const resolveExpr = makeResolver(scopeLayers, vars);
+    // Source-root collection runs before the entry readings
+    // below so main-class resolution in this same scope
+    // already sees the project's declared main roots
+    // (batch 143 preference); ops still apply in script
+    // order through their recorded indexes.
+    // Source roots (batch 143): collect this project's
+    // source-set java/kotlin srcDirs operations and its
+    // JvmTestSuite declarations, in script order, into the
+    // per-reading state; gradleProjectSourceRoots applies
+    // them (assignment replaces, calls append) and discover()
+    // unions the readings. Only java/kotlin directory sets
+    // count — a resources set's srcDirs ship files, they do
+    // not compile sources. Bare custom source sets are
+    // recorded but stay unclassified (their role policy is a
+    // later step); suites are test roots by construction.
+    if (sourceState) {
+      let st = sourceState.get(baseDir);
+      if (!st) {
+        st = { sets: new Map(), suites: new Map(), deps: new Map(), android: false, kmp: false };
+        sourceState.set(baseDir, st);
+      }
+      if (/\bkotlin\s*\(\s*['"]multiplatform['"]\s*\)|\bkotlin-multiplatform\b|org\.jetbrains\.kotlin\.multiplatform/.test(scopeText)) st.kmp = true;
+      if (/\bcom\.android\.(?:application|library|test|dynamic-feature)\b|\bandroid\s*\{/.test(scopeText)) st.android = true;
+      const setOps = (name) => {
+        if (!st.sets.has(name)) st.sets.set(name, { java: [], kotlin: [] });
+        return st.sets.get(name);
+      };
+      const suiteOps = (name) => {
+        if (!st.suites.has(name)) st.suites.set(name, { java: [], kotlin: [] });
+        return st.suites.get(name);
+      };
+      const parseDirList = (exprText) => {
+        let t = String(exprText || '').trim();
+        const wrap = /^(?:listOf|setOf|arrayOf|files)\s*\(/.exec(t);
+        if (wrap) {
+          const open = t.indexOf('(');
+          const close = matchingParen(t, open);
+          if (close === t.length - 1) t = t.slice(open + 1, close);
+        }
+        const items = gradleArgList(t, vars, baseDir, rootDir, resolveExpr);
+        return { dirs: items.filter((i) => i !== null), unreadable: items.some((i) => i === null) };
+      };
+      const pending = [];
+      // Record one srcDirs/srcDir/setSrcDirs statement whose
+      // keyword ends at `afterKw` in `text`; the statement
+      // shapes mirror the resources reader above.
+      const recordSourceStatement = (text, kw, afterKw, sink, offset) => {
+        let i = afterKw;
+        while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+        let mode = null;
+        let expr = null;
+        let end = afterKw;
+        if (text[i] === '(') {
+          const close = matchingParen(text, i);
+          if (close === -1) return end;
+          expr = text.slice(i + 1, close);
+          end = close + 1;
+          mode = kw === 'setSrcDirs' ? 'set' : 'append';
+        } else if ((text[i] === '=' && text[i + 1] !== '=') || (text[i] === '+' && text[i + 1] === '=')) {
+          mode = text[i] === '+' ? 'append' : 'set';
+          let j = i + (mode === 'append' ? 2 : 1);
+          while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++;
+          if (text[j] === '[') {
+            const close = matchingBracket(text, j);
+            if (close === -1) return end;
+            expr = text.slice(j + 1, close);
+            end = close + 1;
+          } else {
+            const callOpen = /^[A-Za-z_][\w.]*\s*\(/.exec(text.slice(j));
+            if (callOpen) {
+              const open = j + callOpen[0].length - 1;
+              const close = matchingParen(text, open);
+              if (close === -1) return end;
+              expr = text.slice(j, close + 1);
+              end = close + 1;
+            } else {
+              const lineEnd = text.indexOf('\n', j);
+              expr = text.slice(j, lineEnd === -1 ? text.length : lineEnd);
+              end = lineEnd === -1 ? text.length : lineEnd;
+            }
+          }
+        } else if (text[i] === "'" || text[i] === '"') {
+          const lineEnd = text.indexOf('\n', i);
+          expr = text.slice(i, lineEnd === -1 ? text.length : lineEnd);
+          end = lineEnd === -1 ? text.length : lineEnd;
+          mode = 'append';
+        } else {
+          return end;
+        }
+        const { dirs, unreadable } = parseDirList(expr);
+        pending.push({ index: offset + afterKw, sink, mode, dirs, unreadable });
+        return end;
+      };
+      // Keyword scan over one language set's inner text.
+      const readLangConfig = (text, sink, offset) => {
+        const kwRe = /\b(setSrcDirs|srcDirs|srcDir)\b/g;
+        let km;
+        while ((km = kwRe.exec(text))) {
+          kwRe.lastIndex = Math.max(kwRe.lastIndex, recordSourceStatement(text, km[1], kwRe.lastIndex, sink, offset));
+        }
+      };
+      // One source set's (or suite sources') configuration:
+      // java {} / kotlin {} blocks and java./kotlin. dot
+      // statements configure the language sets; a resources
+      // block configures shipping, never compilation.
+      const readSetConfig = (text, ops, offset) => {
+        const langRe = /\b(java|kotlin)\s*\{/g;
+        let lm;
+        while ((lm = langRe.exec(text))) {
+          const open = text.indexOf('{', lm.index);
+          const close = matchingBrace(text, open);
+          if (close === -1) continue;
+          readLangConfig(text.slice(open + 1, close), ops[lm[1]], offset + open + 1);
+          langRe.lastIndex = close + 1;
+        }
+        const dotRe = /\b(java|kotlin)\s*\.\s*(setSrcDirs|srcDirs|srcDir)\b/g;
+        while ((lm = dotRe.exec(text))) {
+          dotRe.lastIndex = Math.max(dotRe.lastIndex, recordSourceStatement(text, lm[2], dotRe.lastIndex, ops[lm[1]], offset));
+        }
+      };
+      // Top-level brace blocks of a fragment: [{ header,
+      // inner, innerStart }], the header being the text
+      // since the previous block (a set name, a named(...)
+      // call, a val-by-getting delegate).
+      const scanBlocks = (text) => {
+        const blocks = [];
+        let headerStart = 0;
+        let i = 0;
+        while (i < text.length) {
+          if (text[i] === '{') {
+            const close = matchingBrace(text, i);
+            if (close === -1) break;
+            blocks.push({ header: text.slice(headerStart, i), inner: text.slice(i + 1, close), innerStart: i + 1 });
+            i = close + 1;
+            headerStart = i;
+          } else i++;
+        }
+        return blocks;
+      };
+      const blockName = (header) => {
+        let m = /\(\s*(['"])([A-Za-z_]\w*)\1\s*\)\s*$/.exec(header);
+        if (m) return m[2];
+        m = /\bval\s+([A-Za-z_]\w*)\s+by\s+(?:sourceSets\s*\.\s*)?(?:getting|creating)\s*$/.exec(header);
+        if (m) return m[1];
+        m = /([A-Za-z_]\w*)\s*$/.exec(header);
+        return m ? m[1] : null;
+      };
+      // dependsOn edges inside one set's block: the Kotlin
+      // multiplatform hierarchy declaration. Forms:
+      // dependsOn(commonMain), dependsOn(a, b),
+      // dependsOn(sourceSets["x"]), Groovy's bare
+      // dependsOn commonMain. The role propagation lives in
+      // gradleProjectSourceRoots.
+      const recordDeps = (name, text) => {
+        const depRe = /\bdependsOn\b/g;
+        let dm;
+        while ((dm = depRe.exec(text))) {
+          let i = depRe.lastIndex;
+          while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+          const names = [];
+          if (text[i] === '(') {
+            const close = matchingParen(text, i);
+            if (close === -1) continue;
+            for (const part of text.slice(i + 1, close).split(',')) {
+              const pm = /^\s*(?:sourceSets\s*\[\s*(['"])([A-Za-z_]\w*)\1\s*\]|([A-Za-z_]\w*))/.exec(part);
+              const dep = pm && (pm[2] || pm[3]);
+              if (dep && dep !== 'sourceSets') names.push(dep);
+            }
+            depRe.lastIndex = close + 1;
+          } else {
+            const bm = /^([A-Za-z_]\w*)/.exec(text.slice(i));
+            if (bm) names.push(bm[1]);
+          }
+          if (!names.length) continue;
+          if (!st.deps.has(name)) st.deps.set(name, new Set());
+          for (const dep of names) st.deps.get(name).add(dep);
+        }
+      };
+      const readSourceSetsBlock = (inner, offset) => {
+        for (const block of scanBlocks(inner)) {
+          const name = blockName(block.header);
+          if (!name || name === 'configureEach' || name === 'all' || name === 'withType') continue;
+          readSetConfig(block.inner, setOps(name), offset + block.innerStart);
+          recordDeps(name, block.inner);
+        }
+      };
+      const ssRe = /\bsourceSets\s*\{/g;
+      let sm;
+      while ((sm = ssRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readSourceSetsBlock(scopeText.slice(open + 1, close), open + 1);
+        ssRe.lastIndex = close + 1;
+      }
+      // Dot chains: sourceSets.test.java... (also
+      // kotlin.sourceSets.jvmTest... — the \b before
+      // sourceSets matches after the dot).
+      const depChainRe = /\bsourceSets\s*\.\s*([A-Za-z_]\w*)\s*\.\s*dependsOn\b/g;
+      while ((sm = depChainRe.exec(scopeText))) {
+        let i = depChainRe.lastIndex;
+        while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
+        let end = i;
+        if (scopeText[i] === '(') {
+          const close = matchingParen(scopeText, i);
+          if (close === -1) continue;
+          end = close + 1;
+        } else {
+          const lineEnd = scopeText.indexOf('\n', i);
+          end = lineEnd === -1 ? scopeText.length : lineEnd;
+        }
+        recordDeps(sm[1], scopeText.slice(depChainRe.lastIndex - 'dependsOn'.length, end));
+        depChainRe.lastIndex = end;
+      }
+      const chainRe = /\bsourceSets\s*\.\s*([A-Za-z_]\w*)\s*\.\s*(java|kotlin)\b/g;
+      while ((sm = chainRe.exec(scopeText))) {
+        const ops = setOps(sm[1]);
+        let i = chainRe.lastIndex;
+        while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
+        if (scopeText[i] === '{') {
+          const close = matchingBrace(scopeText, i);
+          if (close === -1) continue;
+          readLangConfig(scopeText.slice(i + 1, close), ops[sm[2]], i + 1);
+          chainRe.lastIndex = close + 1;
+        } else if (scopeText[i] === '.') {
+          const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir)\b/.exec(scopeText.slice(i));
+          if (!kw) continue;
+          chainRe.lastIndex = recordSourceStatement(scopeText, kw[1], i + kw[0].length, ops[sm[2]], 0);
+        }
+      }
+      // JvmTestSuite suites: testing { suites { ... } } and
+      // register/create dot forms. A suite's sources block
+      // configures its source set; the suite named test
+      // configures the test set itself.
+      const readSuiteConfig = (text, name, offset) => {
+        const ops = name === 'test' ? setOps('test') : suiteOps(name);
+        const srcRe = /\bsources\s*\{/g;
+        let rm;
+        while ((rm = srcRe.exec(text))) {
+          const open = text.indexOf('{', rm.index);
+          const close = matchingBrace(text, open);
+          if (close === -1) continue;
+          readSetConfig(text.slice(open + 1, close), ops, offset + open + 1);
+          srcRe.lastIndex = close + 1;
+        }
+        const dotRe = /\bsources\s*\.\s*(java|kotlin)\b/g;
+        while ((rm = dotRe.exec(text))) {
+          let i = dotRe.lastIndex;
+          while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+          if (text[i] === '{') {
+            const close = matchingBrace(text, i);
+            if (close === -1) continue;
+            readLangConfig(text.slice(i + 1, close), ops[rm[1]], offset + i + 1);
+            dotRe.lastIndex = close + 1;
+          } else if (text[i] === '.') {
+            const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir)\b/.exec(text.slice(i));
+            if (!kw) continue;
+            dotRe.lastIndex = recordSourceStatement(text, kw[1], i + kw[0].length, ops[rm[1]], offset);
+          }
+        }
+      };
+      const suiteName = (header) => {
+        let m = /([A-Za-z_]\w*)\s*\(\s*JvmTestSuite\s*\)\s*$/.exec(header);
+        if (m) return m[1];
+        m = /\bval\s+([A-Za-z_]\w*)\s+by\s+registering\s*\(\s*JvmTestSuite/.exec(header);
+        if (m) return m[1];
+        m = /(?:register|create)\s*<\s*JvmTestSuite\s*>\s*\(\s*(['"])([A-Za-z_]\w*)\1/.exec(header);
+        if (m) return m[2];
+        m = /(?:register|create)\s*\(\s*(['"])([A-Za-z_]\w*)\1\s*,\s*JvmTestSuite/.exec(header);
+        if (m) return m[2];
+        if (/\btest\s*$/.test(header)) return 'test';
+        return null;
+      };
+      const testingRe = /\btesting\s*\{/g;
+      while ((sm = testingRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        const testingInner = scopeText.slice(open + 1, close);
+        const suitesRe = /\bsuites\s*\{/g;
+        let um;
+        while ((um = suitesRe.exec(testingInner))) {
+          const sOpen = testingInner.indexOf('{', um.index);
+          const sClose = matchingBrace(testingInner, sOpen);
+          if (sClose === -1) continue;
+          for (const block of scanBlocks(testingInner.slice(sOpen + 1, sClose))) {
+            const name = suiteName(block.header);
+            if (!name) continue;
+            readSuiteConfig(block.inner, name, open + 1 + sOpen + 1 + block.innerStart);
+          }
+          suitesRe.lastIndex = sClose + 1;
+        }
+        testingRe.lastIndex = close + 1;
+      }
+      const suiteDotRe = /(?:register|create)\s*<\s*JvmTestSuite\s*>\s*\(\s*(['"])([A-Za-z_]\w*)\1\s*\)\s*\{/g;
+      while ((sm = suiteDotRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readSuiteConfig(scopeText.slice(open + 1, close), sm[2], open + 1);
+        suiteDotRe.lastIndex = close + 1;
+      }
+      pending.sort((a, b) => a.index - b.index);
+      for (const op of pending) op.sink.push({ mode: op.mode, dirs: op.dirs, unreadable: op.unreadable });
+    }
     const addCommand = (cmd, source) => {
       if (!cmd) return;
       const found = new Set();
@@ -11366,7 +11958,15 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       for (const file of found) out.push({ file, reason: `Gradle build command (${source}${scopeLabel})` });
     };
     const addMainClass = (fqcn, source) => {
-      for (const file of resolveJavaMainClass(baseDir, fqcn, codeFiles)) {
+      // Declared main roots win over the /src/main/ heuristic
+      // (batch 143): the roots collected for this project so
+      // far in this reading — a root declared later in the
+      // same script narrows nothing yet, which only keeps the
+      // heuristic's registration (fail-open).
+      const mainRoots = sourceState
+        ? gradleProjectSourceRoots(sourceState.get(baseDir), baseDir).main
+        : undefined;
+      for (const file of resolveJavaMainClass(baseDir, fqcn, codeFiles, mainRoots)) {
         out.push({ file, reason: `Gradle main class (${source}${scopeLabel})`, mainClass: String(fqcn || '').trim() });
       }
     };
@@ -12007,6 +12607,13 @@ function discover(root, opts) {
   // bare reading accumulates here from the first build file
   // read; registerGradleResources applies it after dispatch.
   const bareGradleResourceState = new Map();
+  // Per-reading Gradle source-root state (batch 143), the
+  // source twin of the resource state above; Maven roots
+  // collect into mavenSourceSink from every mavenEntries
+  // reading (bare, .mvn modes, CI invocations).
+  const bareGradleSourceState = new Map();
+  const gradleSourceStateList = [bareGradleSourceState];
+  const mavenSourceSink = new Map();
   // The property layers a Gradle project builds under (batch
   // 139): its gradle.properties chain from the build root,
   // with forProject resolving scoped blocks per project.
@@ -12073,7 +12680,7 @@ function discover(root, opts) {
         if (base === 'build.gradle' || base === 'build.gradle.kts') continue;
         const file = path.resolve(c.dir, c.name);
         if (!gradleAllFileSet.has(file)) continue;
-        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build, gradleLayersFor(build.settingsDir, c.dir), bareGradleResourceState)) noteBuildEntry(e);
+        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build, gradleLayersFor(build.settingsDir, c.dir), bareGradleResourceState, bareGradleSourceState)) noteBuildEntry(e);
       }
     }
   }
@@ -12269,7 +12876,7 @@ function discover(root, opts) {
     }
     return netlifyGlobMatch(p, rel);
   };
-  const registerGradleResources = (state, suffix) => {
+  const registerGradleResources = (state, suffix, sourceState) => {
     const projectDirs = new Set([...gradleProjectDirs, ...state.keys()]);
     for (const projectDir of projectDirs) {
       const st = state.get(projectDir) || { mainOps: [], jvmOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], kmp: false };
@@ -12302,7 +12909,10 @@ function discover(root, opts) {
           if (ships('META-INF/MANIFEST.MF') && gradleAllFileSet.has(manifestFile)) {
             for (const { attr, fqcn } of manifestLaunchClasses(readText(manifestFile))) {
               const resolved = fqcn.trim();
-              for (const file of resolveJavaMainClass(projectDir, resolved, scoped)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const file of resolveJavaMainClass(projectDir, resolved, scoped, mainRoots)) {
                 noteBuildEntry({ file, reason: `MANIFEST.MF (${label}) <${attr}>${suffix}`, mainClass: resolved });
               }
             }
@@ -12316,7 +12926,10 @@ function discover(root, opts) {
             for (const line of readText(f).split(/\r?\n/)) {
               const name = line.replace(/#.*$/, '').trim();
               if (!name) continue;
-              for (const file of resolveJavaMainClass(projectDir, name, scoped)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
                 noteBuildEntry({ file, reason: `ServiceLoader provider (META-INF/services/${svc[1]} in ${label})${suffix}`, mainClass: name });
               }
             }
@@ -12408,7 +13021,7 @@ function discover(root, opts) {
     for (const [pomFile, modes] of mavenAltPomModes) {
       if (path.basename(pomFile) === 'pom.xml') continue;
       for (const mode of modes) {
-        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile), mavenAllFileSet)) noteBuildEntry(e);
+        for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, mode.layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile), mavenAllFileSet, mavenSourceSink)) noteBuildEntry(e);
       }
     }
   }
@@ -12512,10 +13125,10 @@ function discover(root, opts) {
       const modes = mavenModesFor(dir, f);
       const text = readText(f);
       if (!modes.length) {
-        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f), mavenAllFileSet)) noteBuildEntry(e);
+        for (const e of mavenEntries(dir, text, codeFiles, null, mavenAncestors(f), mavenModuleFiles(f), mavenAllFileSet, mavenSourceSink)) noteBuildEntry(e);
       } else {
         for (const mode of modes) {
-          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f), mavenAllFileSet)) noteBuildEntry(e);
+          for (const e of mavenEntries(dir, text, codeFiles, mode.layers, mavenAncestors(f), mavenModuleFiles(f), mavenAllFileSet, mavenSourceSink)) noteBuildEntry(e);
         }
       }
     } else if (base === 'build.xml') {
@@ -12536,7 +13149,7 @@ function discover(root, opts) {
       // gradleEntries.
       const build = gradleBuildFor(dir);
       const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
-      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState)) noteBuildEntry(e);
+      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState, bareGradleSourceState)) noteBuildEntry(e);
     } else if (base === `${path.basename(dir)}.gradle` || base === `${path.basename(dir)}.gradle.kts`) {
       // A standalone build under Gradle's <project name>.gradle
       // default build-file name (batch 139): no settings file
@@ -12560,7 +13173,7 @@ function discover(root, opts) {
       const expected = isProject ? gradleBuildFileIn(dir, build, !build || build.settingsDir === dir, projectKey) : null;
       if (expected === f) {
         const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
-        for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState)) noteBuildEntry(e);
+        for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState, bareGradleSourceState)) noteBuildEntry(e);
       }
     } else if (base === 'pyproject.toml') {
       const text = readText(f);
@@ -13914,7 +14527,26 @@ function discover(root, opts) {
   // Gradle resource roots (batch 142): apply the bare
   // reading's sourceSets operations now that every build
   // file has been read.
-  registerGradleResources(bareGradleResourceState, '');
+  registerGradleResources(bareGradleResourceState, '', bareGradleSourceState);
+  // Declared main roots per module (batch 143), for main-class
+  // preference in the manifest registration below: Maven roots
+  // from every reading so far, Gradle roots from the bare
+  // reading. CI-invocation roots union into the final
+  // classification later; a preference they would add can
+  // only narrow a registration the heuristic already made
+  // (fail-open), so the bare roots suffice here.
+  const bareGradleRoots = new Map();
+  for (const d of new Set([...gradleProjectDirs, ...bareGradleSourceState.keys()])) {
+    bareGradleRoots.set(d, gradleProjectSourceRoots(bareGradleSourceState.get(d), d));
+  }
+  const mainRootsForModule = (moduleDir) => {
+    const roots = [];
+    const ms = mavenSourceSink.get(moduleDir);
+    if (ms) roots.push(...ms.main);
+    const gr = bareGradleRoots.get(moduleDir);
+    if (gr) roots.push(...gr.main);
+    return roots.length ? roots : undefined;
+  };
   // Checked-in manifest files (batch 140): a MANIFEST.MF the
   // build ships without any plugin configuration naming it —
   // under src/main/resources (or src/main/webapp), where the
@@ -13969,7 +14601,7 @@ function discover(root, opts) {
       const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
       for (const { attr, fqcn } of launches) {
         const resolved = substitute(fqcn).trim();
-        for (const file of resolveJavaMainClass(moduleDir, resolved, scoped)) {
+        for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
           noteBuildEntry({ file, reason: `${source} <${attr}>`, mainClass: resolved });
         }
       }
@@ -14321,7 +14953,7 @@ function discover(root, opts) {
         mavenAltPomModes.set(pomFile, []);
         mavenModuleFilesCache.clear();
       }
-      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile), mavenAllFileSet)) noteBuildEntry(e, `${e.reason} via CI mvn invocation`);
+      for (const e of mavenEntries(path.dirname(pomFile), readText(pomFile), codeFiles, layers, mavenAncestors(pomFile), mavenModuleFiles(pomFile), mavenAllFileSet, mavenSourceSink)) noteBuildEntry(e, `${e.reason} via CI mvn invocation`);
     }
   };
   // Gradle invocation modes (batch 139): each recorded CI /
@@ -14428,12 +15060,13 @@ function discover(root, opts) {
       // invocation's reading collects its own state and
       // registers its roots beside the bare reading's.
       const invocationResourceState = new Map();
+      const invocationSourceState = new Map();
       for (const read of reads) {
         const key = [read.file, read.root, propsSignature].join('|');
         if (appliedGradleInvocations.has(key)) continue;
         appliedGradleInvocations.add(key);
         const layers = layersForBuild(read.root, read.dir);
-        for (const e of gradleEntries(read.dir, readText(read.file), codeFiles, absRoot, read.build, layers, invocationResourceState)) {
+        for (const e of gradleEntries(read.dir, readText(read.file), codeFiles, absRoot, read.build, layers, invocationResourceState, invocationSourceState)) {
           noteBuildEntry(e, `${e.reason} via CI gradle invocation`);
         }
       }
@@ -14443,11 +15076,12 @@ function discover(root, opts) {
         if (appliedGradleInvocations.has(key)) continue;
         appliedGradleInvocations.add(key);
         const layers = layersForBuild(rootDir, rootDir);
-        for (const e of gradleEntries(rootDir, readText(initScript), codeFiles, absRoot, build, layers, invocationResourceState)) {
+        for (const e of gradleEntries(rootDir, readText(initScript), codeFiles, absRoot, build, layers, invocationResourceState, invocationSourceState)) {
           noteBuildEntry(e, `${e.reason} via CI gradle init script`);
         }
       }
-      registerGradleResources(invocationResourceState, ' via CI gradle invocation');
+      registerGradleResources(invocationResourceState, ' via CI gradle invocation', invocationSourceState);
+      gradleSourceStateList.push(invocationSourceState);
     }
   };
   while (gradleInvocationCollector.length || mavenInvocationCollector.length) {
@@ -14479,10 +15113,80 @@ function discover(root, opts) {
       }
     } catch (_) {}
   }
+  // Source roots (batch 143): per-module declared main/test
+  // compilation roots, unioned across every reading (bare,
+  // .mvn modes, CI invocations — an override root a CI build
+  // uses classifies beside the bare build's, never instead
+  // of it). Classification unions across modules: a file
+  // under ANY module's main root stays main (okio's
+  // android-test points its srcDirs into sibling modules
+  // whose main roots cover the same files), and a file under
+  // a test root but no main root is test code. Only JVM
+  // sources classify; the path regexes in confidence.js stay
+  // as the fail-open fallback for layouts the roots do not
+  // describe, so a replaced test root never un-tests the
+  // src/test/java files a regex still catches.
+  const sourceModules = new Map();
+  const unionModuleRoots = (dir, roots) => {
+    let slot = sourceModules.get(dir);
+    if (!slot) { slot = { main: new Set(), test: new Set() }; sourceModules.set(dir, slot); }
+    for (const r of roots.main) slot.main.add(r);
+    for (const r of roots.test) slot.test.add(r);
+  };
+  for (const [dir, slot] of mavenSourceSink) {
+    unionModuleRoots(dir, { main: [...slot.main], test: [...slot.test] });
+  }
+  for (const state of gradleSourceStateList) {
+    for (const d of new Set([...gradleProjectDirs, ...state.keys()])) {
+      const roots = gradleProjectSourceRoots(state.get(d), d);
+      const st = state.get(d);
+      if (st && st.kmp) {
+        // Multiplatform target sets the script never names
+        // (iosMain, androidUnitTest, ...) still compile from
+        // src/<set>/(kotlin|java): derive their default
+        // roots from the directories present.
+        const prefix = `${d}${path.sep}src${path.sep}`;
+        const names = new Set();
+        for (const f of codeFiles) {
+          if (!f.startsWith(prefix)) continue;
+          const parts = toPosix(f.slice(prefix.length)).split('/');
+          if (parts.length >= 2 && (parts[1] === 'kotlin' || parts[1] === 'java')) names.add(parts[0]);
+        }
+        for (const name of names) {
+          if (st.sets.has(name)) continue;
+          const dirs = [path.join(d, 'src', name, 'kotlin'), path.join(d, 'src', name, 'java')];
+          if (/Test/.test(name)) roots.test.push(...dirs);
+          else if (/Main$/.test(name)) roots.main.push(...dirs);
+        }
+      }
+      unionModuleRoots(d, roots);
+    }
+  }
+  const flatMainRoots = [];
+  const flatTestRoots = [];
+  for (const slot of sourceModules.values()) {
+    flatMainRoots.push(...slot.main);
+    flatTestRoots.push(...slot.test);
+  }
+  const underAnyRoot = (roots, f) => roots.some((r) => f === r || f.startsWith(r + path.sep));
+  const sourceTestFiles = new Set();
+  const sourceMainFiles = new Set();
+  for (const f of codeFiles) {
+    if (!/\.(java|kt)$/i.test(f)) continue;
+    if (underAnyRoot(flatMainRoots, f)) sourceMainFiles.add(f);
+    else if (underAnyRoot(flatTestRoots, f)) sourceTestFiles.add(f);
+  }
+  const sourceRoots = {
+    modules: new Map([...sourceModules.entries()].map(([d, s]) => [d, { main: [...s.main], test: [...s.test] }])),
+    mainRoots: [...new Set(flatMainRoots)],
+    testRoots: [...new Set(flatTestRoots)],
+    testFiles: sourceTestFiles,
+    mainFiles: sourceMainFiles,
+  };
   // Kotlin module proofs (batch 128): per .kt/.java file, whether
   // its Gradle/Maven module is proven completely scanned, so an
   // internal member with no in-module caller can grade SAFE.
-  const kotlinModules = kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds);
+  const kotlinModules = kotlinModuleProofs(absRoot, allFiles, codeFiles, gradleBuilds, sourceRoots);
   // Ktor application modules (batch 130): application.conf /
   // application.yaml name module functions by fully-qualified name
   // (`com.example.ApplicationKt.module`); Ktor loads them by
@@ -14497,7 +15201,7 @@ function discover(root, opts) {
     let text;
     try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
     for (const fqName of ktorModuleNames(text, base)) {
-      const resolved = resolveKtorModule(absRoot, fqName, codeFiles);
+      const resolved = resolveKtorModule(absRoot, fqName, codeFiles, sourceRoots.mainRoots);
       if (!resolved) continue;
       if (!entries.has(resolved.file)) entries.set(resolved.file, `Ktor application module (${base})`);
       if (!ktorModules.has(resolved.file)) ktorModules.set(resolved.file, new Set());
@@ -14516,14 +15220,14 @@ function discover(root, opts) {
     let text;
     try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
     for (const fqcn of androidManifestComponents(text)) {
-      for (const file of resolveJavaMainClass(absRoot, fqcn, codeFiles)) {
+      for (const file of resolveJavaMainClass(absRoot, fqcn, codeFiles, sourceRoots.mainRoots)) {
         if (!entries.has(file)) entries.set(file, 'AndroidManifest component');
         if (!androidComponents.has(file)) androidComponents.set(file, new Set());
         androidComponents.get(file).add(fqcn.split('.').pop());
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, sourceRoots };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -14553,4 +15257,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries };

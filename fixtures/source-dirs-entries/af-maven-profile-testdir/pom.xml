@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>af-maven-profile-testdir</artifactId>
+  <version>1.0</version>
+  <profiles>
+    <profile>
+      <id>specs-profile</id>
+      <build>
+        <testSourceDirectory>specs</testSourceDirectory>
+      </build>
+    </profile>
+  </profiles>
+</project>

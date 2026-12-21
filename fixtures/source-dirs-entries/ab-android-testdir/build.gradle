@@ -1,0 +1,8 @@
+plugins { id 'com.android.application' }
+android {
+    sourceSets {
+        androidTest {
+            java.srcDirs = ['checks']
+        }
+    }
+}

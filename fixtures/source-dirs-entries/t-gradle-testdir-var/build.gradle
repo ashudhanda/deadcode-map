@@ -1,0 +1,9 @@
+plugins { id 'java' }
+def testDir = 'specs'
+sourceSets {
+    test {
+        java {
+            srcDirs = [testDir]
+        }
+    }
+}

@@ -1,0 +1,11 @@
+plugins {
+    id 'java'
+    id 'jvm-test-suite'
+}
+testing {
+    suites {
+        functionalCheck(JvmTestSuite) {
+            dependencies { implementation project() }
+        }
+    }
+}

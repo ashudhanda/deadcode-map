@@ -71,7 +71,7 @@ function symbolFinding(findings, file, symbol) {
 // work method in every package (−2 REVIEW each vs batch 125).
 const PACKAGES = {
   'a-maven': {
-    total: 28, grades: { SAFE: 11, REVIEW: 17 }, // batch 130: 34/23 before Java entry mains stopped grading
+    total: 29, grades: { SAFE: 9, REVIEW: 13, KEEP: 7 }, // batch 143: the declared src/it test root KEEPs its helpers (28/11/17 before); batch 130: 34/23 before Java entry mains stopped grading
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/legacy.js',
@@ -79,7 +79,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Boot.java'],
   },
   'b-gradle': {
-    total: 27, grades: { SAFE: 11, REVIEW: 16 }, // batch 130: 33/22 before
+    total: 28, grades: { SAFE: 9, REVIEW: 12, KEEP: 7 }, // batch 143: the declared src/it test root KEEPs its helpers (27/11/16 before); batch 130: 33/22 before
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js', 'automation/legacy.js'],
     controls: ['automation/comment-only.js', 'automation/echo-only.js',
@@ -87,7 +87,7 @@ const PACKAGES = {
     mainClasses: ['src/main/java/com/example/Main.java', 'src/main/java/com/example/Worker.java'],
   },
   'c-gradle-kts': {
-    total: 28, grades: { SAFE: 12, REVIEW: 16 }, // batch 130: 34/22 before
+    total: 29, grades: { SAFE: 10, REVIEW: 12, KEEP: 7 }, // batch 143: the declared src/it test root KEEPs its helpers (28/12/16 before); batch 130: 34/22 before
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/echo-only.js',

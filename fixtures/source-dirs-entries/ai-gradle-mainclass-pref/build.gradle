@@ -1,0 +1,11 @@
+plugins { id 'java'; id 'application' }
+application {
+    mainClass = 'com.example.Boot'
+}
+sourceSets {
+    main {
+        java {
+            srcDirs = ['code']
+        }
+    }
+}

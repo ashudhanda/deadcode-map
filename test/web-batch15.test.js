@@ -2176,7 +2176,7 @@ test('batch121 gap (web): Maven/Gradle build entries are CLI-only', () => {
   const web = webFindings('maven-gradle-entries');
   const cli = cliFindings('maven-gradle-entries');
   assert.equal(web.length, 108, 'web: exactly 108 findings');
-  assert.equal(cli.length, 139, 'CLI: 139 findings (171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings; 141 before batch 138: the two JavaExec-registered Worker classes are no longer findings either)');
+  assert.equal(cli.length, 142, 'CLI: 142 findings (139 before batch 143: the three packages\' declared src/it test roots now KEEP their helpers instead of grading them REVIEW/SAFE; 171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings; 141 before batch 138: the two JavaExec-registered Worker classes are no longer findings either)');
   for (const file of [
     'f-gradle-extra/automation/nodetask.js',
     'f-gradle-extra/automation/ant.js',
@@ -2455,6 +2455,31 @@ test('batch142 gap (web): custom resource roots are CLI-only', () => {
   assert.equal(cliT.length, 12, 'CLI: 12 findings');
   assert.equal(cliT.find((f) => f.file === 'src/main/java/com/example/Provider.java' && f.symbol === 'Provider'),
     undefined, 'CLI: the shipped services file registers Provider');
+});
+
+test('batch143 gap (web): declared source roots are CLI-only', () => {
+  // Batch 143 is CLI-only: the web analyzer reads no build
+  // files, so it cannot see a declared test root or a moved
+  // main root. On the Java-only source-dirs packages it
+  // reports nothing, while the CLI KEEPs the moved test
+  // root's FixtureData (b-maven-testdir, d-gradle-testdir)
+  // and registers the declared main root's Boot over the
+  // stale src/main copy (u-maven-mainclass-pref). Pinned,
+  // not ported — web work is deprioritized (1 Dec 2026).
+  for (const pkg of ['b-maven-testdir', 'd-gradle-testdir']) {
+    const web = webFindings(`source-dirs-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'source-dirs-entries', pkg), { javaSafe: true, kotlinSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 9, `CLI: 9 findings on ${pkg}`);
+    assert.ok(cli.find((f) => f.symbol === 'deadFixture' && f.grade === 'KEEP'),
+      `CLI: the moved test root's private helper is KEEP on ${pkg}`);
+  }
+  const webU = webFindings('source-dirs-entries/u-maven-mainclass-pref');
+  const cliU = scan(path.join(ROOT, 'fixtures', 'source-dirs-entries', 'u-maven-mainclass-pref'), { javaSafe: true }).findings;
+  assert.equal(webU.length, 0, 'web: no findings on the main-class preference package');
+  assert.equal(cliU.length, 5, 'CLI: 5 findings');
+  assert.equal(cliU.find((f) => f.file === 'code/com/example/Boot.java' && f.symbol === 'Boot'),
+    undefined, 'CLI: the declared main root\'s Boot registers over the stale copy');
 });
 
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------

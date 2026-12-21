@@ -407,6 +407,21 @@ function gradeFindings(ctx) {
     const voidReason = voidKotlinModules.get(mod.module);
     return voidReason ? { ...mod, proven: false, reason: voidReason } : mod;
   };
+  // Declared JVM test roots (batch 143): discovery computes
+  // per-module main/test source roots from the build files
+  // (Maven sourceDirectory/testSourceDirectory/<sources>/
+  // build-helper, Gradle sourceSets/suites/Android/MPP) and
+  // classifies every JVM file under a test root — but no
+  // module's main root — as test code. A moved test root
+  // (specs/, verification/, a suite's src/functionalCheck)
+  // matches no path regex, so without this its helpers grade
+  // as main code and the main code only they call cascades
+  // REVIEW. The regexes stay as the fail-open fallback: a
+  // root only ever adds test classification, and only JVM
+  // files are in the set, so JS/Py grading cannot change.
+  const sourceRootTestFiles = (ctx.discovery && ctx.discovery.sourceRoots
+    && ctx.discovery.sourceRoots.testFiles) || new Set();
+  const inTestRoot = (f) => sourceRootTestFiles.has(f);
 
   // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
   // (name, decorators, receivers) — the rel argument is unused — but it
@@ -1045,6 +1060,7 @@ function gradeFindings(ctx) {
       if (!info || !info.parsed) return false;
       const rel = info.rel;
       return TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)
+        || inTestRoot(f)
         || (isManualScriptPath(rel) && !info.parsed.isScript)
         || frameworkKeepFile(rel, packsForFile(f)).length > 0;
     };
@@ -1727,6 +1743,7 @@ function gradeFindings(ctx) {
         else {
           const rel = info.rel;
           keep = TEST_FILE.test(rel) || TEST_DIR.test(rel) || CONFIG_FILE.test(rel)
+            || inTestRoot(f)
             || (isManualScriptPath(rel) && !info.parsed.isScript)
             || frameworkKeepFile(rel, packsForFile(f)).length > 0;
         }
@@ -1742,14 +1759,20 @@ function gradeFindings(ctx) {
     // so a helper only they call is live (batch 133: WorkerIT in
     // src/it kept Worker.work live; without this the cascade
     // flagged it through a dead-looking IT method).
-    const jvmTestSource = (rel) => /(^|\/)src\/(it|integration[-_]?[Tt]est|testFixtures|jmh|androidTest)\//.test(rel)
+    const jvmTestSource = (rel, f) => /(^|\/)src\/(it|integration[-_]?[Tt]est|testFixtures|jmh|androidTest)\//.test(rel)
       || /(^|\/)src\/[A-Za-z]*[Tt]est[A-Za-z]*\//.test(rel)
-      || /(IT|Test|Tests|TestCase)\.(java|kt)$/.test(rel);
+      || /(IT|Test|Tests|TestCase)\.(java|kt)$/.test(rel)
+      || inTestRoot(f);
     // JVM module kind: the nearest ancestor directory holding a
     // pom.xml or a Gradle build file. A module with a build file
     // and no entry main / framework entry / Android component in
     // its main sources is a library module: its public API is
-    // downstream-callable. Test files never make a module an app.
+    // downstream-callable. Test files never make a module an
+    // app — including a main method inside a declared test
+    // root (batch 143): keepFile and jvmTestSource both read
+    // the roots, so a moved test root's launcher cannot turn
+    // a library module into an entry module and strip its
+    // public-API conduit.
     const buildDirs = new Set();
     for (const f of discovery.allFiles || []) {
       const base = path.basename(f);
@@ -1779,7 +1802,7 @@ function gradeFindings(ctx) {
     };
     const entryModules = new Set();
     for (const [f, info] of files) {
-      if (!isJvm(f) || keepFile(f) || jvmTestSource(info.rel)) continue;
+      if (!isJvm(f) || keepFile(f) || jvmTestSource(info.rel, f)) continue;
       if ((info.parsed.definitions || []).some((d) => d.isEntryMain || d.isFrameworkEntry || d.androidComponent || d.isMainClass)) {
         entryModules.add(moduleDirOf(f));
       }
@@ -2087,7 +2110,7 @@ function gradeFindings(ctx) {
     const staticSeeds = new Set();
     for (const [f, info] of files) {
       if (!isJvm(f)) continue;
-      const keep = keepFile(f) || jvmTestSource(info.rel);
+      const keep = keepFile(f) || jvmTestSource(info.rel, f);
       const library = isLibraryModule(f);
       // Benchmark harnesses invoke methods reflectively: JMH
       // @Benchmark methods, and Caliper-style classes (a
@@ -2299,7 +2322,8 @@ function gradeFindings(ctx) {
     // file still surfaces.
     const gatsbyKind = discovery.gatsbyEntryKinds ? discovery.gatsbyEntryKinds.get(file) : undefined;
     const gatsbyShadow = discovery.gatsbyShadowExports ? discovery.gatsbyShadowExports.get(file) : undefined;
-    const isTest = TEST_FILE.test(rel) || TEST_DIR.test(rel);
+    const isTest = TEST_FILE.test(rel) || TEST_DIR.test(rel)
+      || ((parsed.language === 'java' || parsed.language === 'kotlin') && inTestRoot(file));
     const isConfig = CONFIG_FILE.test(rel);
     // A Kotlin script (.kts) is code with provable privates, not an
     // operator-invoked shell-style script: it grades through the

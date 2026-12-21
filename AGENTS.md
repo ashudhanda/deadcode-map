@@ -51,8 +51,77 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (5284 findings,
-67 SAFE / 4682 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (5760 findings,
+67 SAFE / 5019 REVIEW / 674 KEEP, 0 in `src/`); that is expected.
+(Batch 143: custom source directories, step 1 — a per-module
+source-root model (discovery.sourceRoots: per-module main/test
+roots, plus the JVM files under them) now feeds main/test
+classification. A JVM file under a declared test root — and
+no module's main root — is test code everywhere the path
+regexes used to decide alone: KEEP, a JVM cascade root, and
+never an entry-module signal (a main method in a test root
+does not make its module an entry module); the regexes stay
+as the fail-open fallback, and a root value the reader
+cannot resolve falls back to the defaults, so roots never
+shrink on unverifiable input. Main-class resolution prefers
+a match under a declared main root over the /src/main/
+heuristic, and Kotlin module proofs split main/test by the
+roots without ever removing a proof blocker (roots never
+make a module proven that was not). Maven: build-level
+<sourceDirectory>/<testSourceDirectory> fold down the parent
+chain (declaring replaces the src/main/java / src/test/java
+default, nearer wins), Maven 4 <sources> by scope, and
+build-helper add-source/add-test-source executions
+(build-declared only — pluginManagement alone and phase-none
+are inert); a <sourceDirectory> inside another plugin's
+<configuration> (gson's templating trap) is never a root,
+profile source dirs union fail-open, an unreadable ${}
+value keeps the default root, and roots under target/ are
+generated and dropped. Gradle: sourceSets java/kotlin
+srcDirs assignment and setSrcDirs replace src/<set>/java,
+srcDir/srcDirs calls and += append (an unreadable set-op
+keeps the default too); JvmTestSuite suites are test roots
+at src/<suite>/java plus their declared srcDirs; Android
+androidTest is a test root only with an Android signal;
+Kotlin multiplatform sets split by name ("Test" test,
+"Main" main, standard commonMain/jvmMain/commonTest/jvmTest
+defaults when the plugin is applied) and dependsOn edges
+carry the role — a set a main set depends on ships as main
+code (okio's hashFunctions), main wins the union; bare
+custom source sets and testFixtures stay unclassified.
+Measured first on hidden_files/source-dirs-measure-2026-12-21/
+(20 packages at HEAD 7756f23): nine moved test roots graded
+their FixtureData as main code (3 REVIEW + a policy-false
+SAFE --fix would delete) and surfaced TestOnlyTarget/target()
+as cascade REVIEW; the suite root regex saved target() but
+not the fixture KEEP. After: every moved root matches the
+src/test/java control (9 findings, FixtureData KEEP x4),
+every control unchanged. The source-dirs-entries fixture's
+36 packages report 9 (16) / 11 (4 step-2/3 pins) / 12 (5
+replaced-root pins) / 13 (3) / 5 (7) / 4 (1 cross-module
+union) standalone; whole-repo they contribute 473 REVIEW/
+KEEP and 0 SAFE (net +476 — the maven-gradle-entries
+packages' declared src/it test roots flip their helpers
+REVIEW/SAFE -> KEEP, moving that fixture's pins to 29/28/29
+and the batch-121 web pin 139 -> 142). Bench: gson 3086,
+junit5 12589, moshi 1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413 and commons-lang 8524 byte-identical;
+okio 1594 -> 1598 (52 rows, all in src/commonTest and
+src/jvmTest: 23 REVIEW -> KEEP plus 4 new KEEP records,
+SAFE 33 unchanged, hashFunctions untouched); guava 43090 ->
+43094 (the guava-tests benchmark trees: 308 REVIEW + 2 SAFE
+-> KEEP, the unused-import SAFEs included). Suite 1318
+(1317 pass, 1 skipped); dogfood 0; --include-fixtures 5760
+(67/5019/674), 0 in src/. --fix smoke on b-maven-testdir
+removes exactly the 3 planted main SAFEs, the test root's
+deadFixture intact, re-scan 0 SAFE. Limits recorded: step 2
+(not-compiled grading for replaced roots and excludes) and
+step 3 (bare custom source-set roles) are pinned unchanged;
+Ant/Bazel/Eclipse roots, Maven kotlin-plugin sourceDirs,
+Gradle configureEach/all sourceSets and
+sourceSets.named().configure{} are unread; the web analyzer
+reads no build files (batch143 pin in
+test/web-batch15.test.js).)
 (Batch 142: custom resources directories — the resources step
 copies every file under each effective resource root into the
 build output, so the roots decide which checked-in files

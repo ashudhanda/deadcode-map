@@ -1,0 +1,15 @@
+plugins {
+    id 'java'
+    id 'jvm-test-suite'
+}
+testing {
+    suites {
+        functionalCheck(JvmTestSuite) {
+            sources {
+                java {
+                    srcDirs = ['checks']
+                }
+            }
+        }
+    }
+}
