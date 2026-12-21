@@ -1,0 +1,12 @@
+plugins { id 'java' }
+sourceSets {
+    functionalCheck {
+        java {
+            srcDirs = ['checks']
+        }
+    }
+}
+tasks.register('functionalCheck', Test) {
+    testClassesDirs = sourceSets.functionalCheck.output.classesDirs
+    classpath = sourceSets.functionalCheck.runtimeClasspath
+}

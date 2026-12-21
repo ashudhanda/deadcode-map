@@ -53,6 +53,31 @@
  * patterns (KotlinCompile patterns void the proof); every
  * declared set compiles, bare custom sets included.
  *
+ * Batch 145 (step 3): bare custom source-set roles. A
+ * declared Gradle set no role reaches is classified by
+ * how the build uses it: the testFixtures set is test
+ * code; a set a Test task is wired to (testClassesDirs
+ * or classpath naming its output — every spelling:
+ * sourceSets.<name>, sourceSets["<name>"], getByName, a
+ * val bound to one) or whose output the test set's
+ * classpath consumes is a test root; a set whose output
+ * the main set consumes ships with main; an Android
+ * build's other declared sets are main variants. Any
+ * other declared set is bare custom: compiled on
+ * demand, never shipped and never test-run, so it
+ * grades main-like (no test KEEP) without the library
+ * public-API conduit (what only its public members call
+ * cascades), and an entry main inside it stays a live
+ * cascade root without making its module an entry
+ * module (the shipped library keeps its conduit).
+ * Main-class resolution prefers a custom-root match over
+ * the /src/main/ heuristic after main roots. A Test task
+ * merely named like a set wires nothing. The reader
+ * also learns top-level Kotlin delegate blocks
+ * (`val checks by sourceSets.creating { ... }`), whose
+ * srcDirs previously never became compiled roots, so
+ * the set's files graded not-compiled SAFE.
+ *
  * Measured before this batch (probe at HEAD 7930d03, each
  * package scanned as its own root, --java-safe --kotlin-safe;
  * hidden_files/source-dirs-measure-2026-12-21/): nine moved
@@ -79,8 +104,8 @@ const FIXTURE = path.join(ROOT, 'fixtures', 'source-dirs-entries');
 // The control shape: Dead REVIEW x2, three private SAFE,
 // FixtureData KEEP x4, TestOnlyTarget/target() live.
 const CTRL = { total: 9, grades: { REVIEW: 2, SAFE: 3, KEEP: 4 } };
-// The moved-root shape before this batch (and the pinned
-// step-3 shape for a bare custom source set): FixtureData
+// The moved-root shape before batch 143, and the bare
+// custom set's main-like shape (batch 145): FixtureData
 // grades as main code and TestOnlyTarget cascades.
 const MOVED = { total: 11, grades: { REVIEW: 7, SAFE: 4 } };
 const REPLACED = { total: 12, grades: { REVIEW: 4, SAFE: 4, KEEP: 4 } };
@@ -117,7 +142,7 @@ const PACKAGES = {
   'o-gradle-exclude': { ...REPLACED_NC, fixture: 'src/test/java/com/example/FixtureData.java', staleNc: 'src/main/java/com/example/Excluded.java', staleClass: 'Excluded' },
   'p-kotlin-testdir': { ...KOTLIN_CTRL, fixture: 'specs/com/example/FixtureData.kt', kotlin: true },
   'q-maven4-sources': { ...CTRL, fixture: 'specs/com/example/FixtureData.java' },
-  'r-gradle-custom-ss': { ...MOVED, moved: 'checks/com/example/FixtureData.java' },
+  'r-gradle-custom-ss': { ...MOVED, custom: 'checks/com/example/FixtureData.java' },
   's-maven-parent-testdir': { ...CTRL, fixture: 'child/specs/com/example/FixtureData.java' },
   't-gradle-testdir-var': { ...CTRL, fixture: 'specs/com/example/FixtureData.java' },
   'u-maven-mainclass-pref': { ...PREF, launcher: 'code/com/example/Boot.java', reason: /Maven main class/ },
@@ -159,6 +184,14 @@ const PACKAGES = {
   'bf-maven-exec-replaces-excludes': { total: 13, grades: { REVIEW: 5, SAFE: 4, KEEP: 4 }, fixture: 'src/test/java/com/example/FixtureData.java', stale: 'src/main/java/com/example/Excluded.java', staleClass: 'Excluded' },
   'bg-gradle-suite-register': { ...CTRL, fixture: 'src/archUnit/java/com/example/FixtureData.java' },
   'bh-gradle-composite-void': { ...REPLACED, fixture: 'src/test/java/com/example/FixtureData.java', stale: 'src/main/java/com/example/Old.java', staleClass: 'Old' },
+  'bi-gradle-custom-library': { total: 10, grades: { REVIEW: 7, SAFE: 3 }, customLibrary: 'tooling/com/example/ToolApi.java' },
+  'bj-gradle-custom-toolmain': { total: 7, grades: { REVIEW: 3, SAFE: 4 }, customToolMain: 'tooling/com/example/ToolMain.java' },
+  'bk-gradle-test-wired': { ...CTRL, fixture: 'checks/com/example/FixtureData.java' },
+  'bl-gradle-test-wired-kts': { ...CTRL, fixture: 'src/integrationTest/java/com/example/FixtureData.java' },
+  'bm-gradle-test-unwired': { ...MOVED, custom: 'checks/com/example/FixtureData.java' },
+  'bn-gradle-testfixtures': { ...CTRL, fixture: 'fixturelib/com/example/FixtureData.java' },
+  'bo-gradle-test-consumed': { ...CTRL, fixture: 'checks/com/example/FixtureData.java' },
+  'bp-kotlin-test-wired': { ...KOTLIN_CTRL, fixture: 'checks/com/example/FixtureData.kt', kotlin: true },
 };
 
 function symbolFinding(findings, file, symbol) {
@@ -197,12 +230,39 @@ for (const [pkg, spec] of Object.entries(PACKAGES)) {
           `${pkg}: the target class only the test root calls stays live`);
       }
     }
-    if (spec.moved) {
-      const f = symbolFinding(result.findings, spec.moved, 'deadFixture');
-      assert.ok(f && f.grade === 'SAFE', `${pkg}: an unclassified root's private helper still grades SAFE (pinned)`);
+    if (spec.custom) {
+      const f = symbolFinding(result.findings, spec.custom, 'deadFixture');
+      assert.ok(f && f.grade === 'SAFE', `${pkg}: a bare custom set grades main-like — its private helper grades SAFE`);
       const t = symbolFinding(result.findings, 'src/main/java/com/example/TestOnlyTarget.java', 'target');
-      assert.ok(t && t.grade === 'REVIEW' && t.evidence.cascade, `${pkg}: the cascade pin holds`);
-      assert.equal(testFiles.has(path.join(dir, spec.moved)), false, `${pkg}: nothing classifies the moved file as test`);
+      assert.ok(t && t.grade === 'REVIEW' && t.evidence.cascade, `${pkg}: what only the custom set calls cascades`);
+      assert.equal(testFiles.has(path.join(dir, spec.custom)), false, `${pkg}: a bare custom set is not a test root`);
+      const customFiles = (discovery.sourceRoots && discovery.sourceRoots.customFiles) || new Set();
+      assert.ok(customFiles.has(path.join(dir, spec.custom)), `${pkg}: discovery classifies the file as bare custom`);
+    }
+    if (spec.customLibrary) {
+      const customFiles = (discovery.sourceRoots && discovery.sourceRoots.customFiles) || new Set();
+      assert.ok(customFiles.has(path.join(dir, spec.customLibrary)), `${pkg}: the tools set is bare custom`);
+      const toolOnly = symbolFinding(result.findings, 'src/main/java/com/example/Helper.java', 'toolOnly');
+      assert.ok(toolOnly && toolOnly.grade === 'REVIEW' && toolOnly.evidence.cascade,
+        `${pkg}: no library conduit for a custom set — what only its public member calls cascades`);
+      assert.equal(symbolFinding(result.findings, 'src/main/java/com/example/Helper.java', 'apiHelper'), undefined,
+        `${pkg}: the shipped library's conduit still protects its own helpers`);
+      const deadTool = symbolFinding(result.findings, spec.customLibrary, 'deadTool');
+      assert.ok(deadTool && deadTool.grade === 'SAFE', `${pkg}: the custom set's dead private grades SAFE`);
+    }
+    if (spec.customToolMain) {
+      const customFiles = (discovery.sourceRoots && discovery.sourceRoots.customFiles) || new Set();
+      assert.ok(customFiles.has(path.join(dir, spec.customToolMain)), `${pkg}: the tools set is bare custom`);
+      assert.equal(symbolFinding(result.findings, 'src/main/java/com/example/Deep.java', 'deep'), undefined,
+        `${pkg}: a tool launcher does not strip the library conduit — the API helper stays live`);
+      assert.equal(symbolFinding(result.findings, 'src/main/java/com/example/Deep.java', 'Deep'), undefined,
+        `${pkg}: the API helper's class stays live through the conduit`);
+      assert.equal(symbolFinding(result.findings, spec.customToolMain, 'ToolMain'), undefined,
+        `${pkg}: the tool launcher itself is a live entry main`);
+      assert.equal(symbolFinding(result.findings, 'src/main/java/com/example/Helper.java', 'help'), undefined,
+        `${pkg}: what the tool launcher calls stays live`);
+      const deadTool = symbolFinding(result.findings, spec.customToolMain, 'deadTool');
+      assert.ok(deadTool && deadTool.grade === 'SAFE', `${pkg}: the tool's dead private grades SAFE`);
     }
     if (spec.stale) {
       const f = symbolFinding(result.findings, spec.stale, spec.staleClass);
@@ -251,6 +311,8 @@ for (const [pkg, spec] of Object.entries(PACKAGES)) {
       assert.equal(nc.has(path.join(dir, spec.createSet)), false, `${pkg}: sourceSets.create declares a compiled set`);
       assert.equal(result.findings.find((f) => f.file === spec.createSet && f.grade === 'SAFE'), undefined,
         `${pkg}: the created set's launcher grades as live code`);
+      const customFiles = (discovery.sourceRoots && discovery.sourceRoots.customFiles) || new Set();
+      assert.ok(customFiles.has(path.join(dir, spec.createSet)), `${pkg}: a created set with no Test wiring is bare custom`);
     }
     if (spec.stringRef) {
       const cls = symbolFinding(result.findings, spec.stringRef, 'Excluded');

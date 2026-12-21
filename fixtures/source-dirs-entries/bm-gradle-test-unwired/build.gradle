@@ -1,0 +1,11 @@
+plugins { id 'java' }
+sourceSets {
+    functionalCheck {
+        java {
+            srcDirs = ['checks']
+        }
+    }
+}
+tasks.register('functionalCheck', Test) {
+    useJUnitPlatform()
+}

@@ -2504,6 +2504,30 @@ test('batch144 gap (web): not-compiled grading is CLI-only', () => {
   }
 });
 
+test('batch145 gap (web): bare custom source-set roles are CLI-only', () => {
+  // Batch 145 is CLI-only: the web analyzer reads no build
+  // files, so it cannot see a Test task's wiring or a bare
+  // custom set. On the Java-only packages it reports
+  // nothing, while the CLI KEEPs the Test-wired set's
+  // FixtureData (bk-gradle-test-wired) and cascades what
+  // only the bare custom set's public member calls
+  // (bi-gradle-custom-library). Pinned, not ported — web
+  // work is deprioritized (1 Dec 2026).
+  const webBk = webFindings('source-dirs-entries/bk-gradle-test-wired');
+  const cliBk = scan(path.join(ROOT, 'fixtures', 'source-dirs-entries', 'bk-gradle-test-wired'), { javaSafe: true, kotlinSafe: true }).findings;
+  assert.equal(webBk.length, 0, 'web: no findings on the Test-wired package');
+  assert.equal(cliBk.length, 9, 'CLI: 9 findings on the Test-wired package');
+  assert.ok(cliBk.find((f) => f.symbol === 'deadFixture' && f.grade === 'KEEP'),
+    'CLI: the Test-wired set\'s private helper is KEEP');
+  const webBi = webFindings('source-dirs-entries/bi-gradle-custom-library');
+  const cliBi = scan(path.join(ROOT, 'fixtures', 'source-dirs-entries', 'bi-gradle-custom-library'), { javaSafe: true, kotlinSafe: true }).findings;
+  assert.equal(webBi.length, 0, 'web: no findings on the bare custom set package');
+  assert.equal(cliBi.length, 10, 'CLI: 10 findings on the bare custom set package');
+  const toolOnly = cliBi.find((f) => f.symbol === 'toolOnly');
+  assert.ok(toolOnly && toolOnly.grade === 'REVIEW' && toolOnly.evidence.cascade,
+    'CLI: no library conduit for a bare custom set — toolOnly cascades');
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

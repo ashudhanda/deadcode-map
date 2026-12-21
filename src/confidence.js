@@ -422,6 +422,19 @@ function gradeFindings(ctx) {
   const sourceRootTestFiles = (ctx.discovery && ctx.discovery.sourceRoots
     && ctx.discovery.sourceRoots.testFiles) || new Set();
   const inTestRoot = (f) => sourceRootTestFiles.has(f);
+  // Bare custom source sets (batch 145, step 3): a Gradle
+  // set no role reached — not shipped in the artifact,
+  // not run by the test runner, compiled on demand. Its
+  // files grade main-like (no test KEEP), but its public
+  // surface is not downstream-callable API, so it gets
+  // no library conduit, and an entry main inside it (a
+  // tool launcher) does not turn the module into an
+  // entry module and strip the shipped library's
+  // conduit. The launcher itself stays a cascade root
+  // through its entry main, so what it calls stays live.
+  const sourceRootCustomFiles = (ctx.discovery && ctx.discovery.sourceRoots
+    && ctx.discovery.sourceRoots.customFiles) || new Set();
+  const inCustomRoot = (f) => sourceRootCustomFiles.has(f);
   // Not-compiled JVM files (batch 144): discovery proves
   // which JVM files no declared root compiles (replaced
   // roots, compiler/source-set excludes) when every build
@@ -1819,7 +1832,10 @@ function gradeFindings(ctx) {
     };
     const entryModules = new Set();
     for (const [f, info] of files) {
-      if (!isJvm(f) || notCompiled.has(f) || keepFile(f) || jvmTestSource(info.rel, f)) continue;
+      // A bare custom set's launcher is a tool entry, not
+      // the shipped artifact's entry point: it never
+      // makes its module an entry module (batch 145).
+      if (!isJvm(f) || notCompiled.has(f) || keepFile(f) || jvmTestSource(info.rel, f) || inCustomRoot(f)) continue;
       if ((info.parsed.definitions || []).some((d) => d.isEntryMain || d.isFrameworkEntry || d.androidComponent || d.isMainClass)) {
         entryModules.add(moduleDirOf(f));
       }
@@ -2188,7 +2204,11 @@ function gradeFindings(ctx) {
         if (d.kind === 'method' && d.visibility === 'private' && (d.annotations || []).length > 0) staticSeeds.add(d);
         if (d.isConstructor && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) staticSeeds.add(d);
         if (d.kind === 'class' && (d.classKind === 'enum_declaration' || d.classKind === 'enum_class')) staticSeeds.add(d);
-        if (library && isPublicSurface(f, d)) staticSeeds.add(d);
+        // The library conduit protects the shipped main
+        // surface only: a bare custom set's public
+        // members are not downstream-callable API, so
+        // what only they call cascades (batch 145).
+        if (library && isPublicSurface(f, d) && !inCustomRoot(f)) staticSeeds.add(d);
       }
     }
     return { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, topTargetsByFile, staticSeeds };

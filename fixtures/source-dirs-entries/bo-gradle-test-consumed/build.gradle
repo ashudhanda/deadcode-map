@@ -1,0 +1,12 @@
+plugins { id 'java' }
+sourceSets {
+    checks {
+        java {
+            srcDirs = ['checks']
+        }
+    }
+    test {
+        compileClasspath += sourceSets.checks.output
+        runtimeClasspath += sourceSets.checks.output
+    }
+}

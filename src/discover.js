@@ -9011,7 +9011,7 @@ function angularWorkspaceRootFor(dir, absRoot) {
 // that is a Kotlin object or companion (`object App` with a
 // @JvmStatic main) needs no mapping here: the graph registers the
 // file as an entry from the parse itself.
-function resolveJavaMainClass(dir, fqcn, codeFiles, mainRoots) {
+function resolveJavaMainClass(dir, fqcn, codeFiles, mainRoots, customRoots) {
   const name = String(fqcn || '').trim().split('$')[0];
   if (!/^[\w]+(\.[\w]+)*$/.test(name)) return [];
   const prefix = `${dir}${path.sep}`;
@@ -9045,6 +9045,14 @@ function resolveJavaMainClass(dir, fqcn, codeFiles, mainRoots) {
     const rooted = matches.filter((f) => mainRoots.some((r) => f === r || f.startsWith(r + path.sep)));
     if (rooted.length === 1) return rooted;
     if (rooted.length > 1) return rooted;
+  }
+  // A bare custom source set's copy is compiled code a
+  // launcher can name (a JavaExec tool main), so it wins
+  // over the /src/main/ heuristic the same way a main
+  // root does (batch 145).
+  if (customRoots && customRoots.length) {
+    const rooted = matches.filter((f) => customRoots.some((r) => f === r || f.startsWith(r + path.sep)));
+    if (rooted.length) return rooted;
   }
   const main = matches.filter((f) => toPosix(f).includes('/src/main/'));
   return main.length === 1 ? main : matches;
@@ -11479,12 +11487,25 @@ function gradlePropertyLayersFor(rootDir, projectDir, fileSet) {
 // hashFunctions ships as main on non-JVM platforms while
 // jvmTest also reads it), and a set only test sets depend
 // on is test code — main wins when both reach a set, the
-// union rule. A bare custom source set with no role and no
-// dependents is neither: it compiles on demand, and its
-// role policy is a later step — the path regexes still
-// classify its files meanwhile. An unreadable assignment
-// cannot prove the default root gone, so the default ships
-// too (fail-open: roots never shrink on unverifiable input).
+// union rule. Step 3 (batch 145) gives every remaining
+// declared set a role: the testFixtures set is test code
+// (the java-test-fixtures plugin compiles it for other
+// modules' tests); a set a Test task is wired to
+// (testClassesDirs / classpath naming the set's output)
+// or whose output the test set consumes is a test root —
+// the test runner executes it; a set whose output the
+// main set consumes ships with main. Any other declared
+// set is a bare custom set: compiled on demand, never
+// shipped in the artifact and never run by the test
+// runner, so it grades main-like (no test KEEP) but
+// without the library public-API conduit, and its entry
+// mains do not turn the module into an entry module —
+// grading applies both rules through customFiles. An
+// Android build's other declared sets are main variants
+// (flavors and build types compile the main code), so
+// they stay main. An unreadable assignment cannot prove
+// the default root gone, so the default ships too
+// (fail-open: roots never shrink on unverifiable input).
 // Roots under the build output (build/, target/) name
 // generated sources and are dropped.
 function applyGradleSourceOps(defaults, ops, projectDir) {
@@ -11516,8 +11537,9 @@ function gradleProjectSourceRoots(st, projectDir) {
   };
   const roleOf = (name) => {
     if (name === 'main') return 'main';
-    if (name === 'test') return 'test';
+    if (name === 'test' || name === 'testFixtures') return 'test';
     if (android && name === 'androidTest') return 'test';
+    if (android && /Test/.test(name)) return 'test';
     if (kmp) {
       if (/Test/.test(name)) return 'test';
       if (/Main$/.test(name)) return 'main';
@@ -11532,11 +11554,16 @@ function gradleProjectSourceRoots(st, projectDir) {
     if (role === 'main') mainSets.add(name);
     else if (role === 'test') testSets.add(name);
   }
+  // A set whose output the main set consumes ships with
+  // main (batch 145): main wins over any test wiring.
+  for (const name of (st && st.mainConsumed) || []) {
+    if (sets.has(name)) { mainSets.add(name); testSets.delete(name); }
+  }
   // dependsOn propagation: a set a main set depends on is
   // compiled into main compilations, so its roots are main
   // roots even when a test set also reads them (main wins,
   // the union rule); a set only test sets reach is test
-  // code. A set no role reaches stays unclassified.
+  // code.
   const mainQueue = [...mainSets];
   while (mainQueue.length) {
     const cur = mainQueue.pop();
@@ -11546,6 +11573,14 @@ function gradleProjectSourceRoots(st, projectDir) {
       testSets.delete(dep);
       mainQueue.push(dep);
     }
+  }
+  // Test wiring (batch 145): a set a Test task runs
+  // (testClassesDirs / classpath naming its output) or
+  // whose output the test set consumes is executed by
+  // the test runner, so it is a test root — unless a
+  // main set already claimed it above.
+  for (const name of [...((st && st.testWired) || []), ...((st && st.testConsumed) || [])]) {
+    if (sets.has(name) && !mainSets.has(name)) testSets.add(name);
   }
   const testQueue = [...testSets];
   while (testQueue.length) {
@@ -11558,8 +11593,20 @@ function gradleProjectSourceRoots(st, projectDir) {
   }
   const main = [];
   const test = [];
+  const custom = [];
   for (const name of mainSets) main.push(...setRoots(name));
   for (const name of testSets) test.push(...setRoots(name));
+  // Bare custom sets (batch 145): declared sets no role
+  // reached. An Android build's remaining declared sets
+  // are main variants (flavors / build types), so they
+  // keep the main role; everywhere else a bare custom
+  // set compiles on demand and is neither shipped nor
+  // test-run.
+  for (const name of sets.keys()) {
+    if (mainSets.has(name) || testSets.has(name) || suites.has(name)) continue;
+    if (android) main.push(...setRoots(name));
+    else custom.push(...setRoots(name));
+  }
   for (const [name, s] of suites) {
     test.push(
       ...applyGradleSourceOps([`src/${name}/java`], s.java, projectDir),
@@ -11582,6 +11629,7 @@ function gradleProjectSourceRoots(st, projectDir) {
   return {
     main: [...new Set(main)].filter((r) => !generated(r)),
     test: [...new Set(test)].filter((r) => !generated(r)),
+    custom: [...new Set(custom)].filter((r) => !generated(r)),
   };
 }
 
@@ -11593,8 +11641,9 @@ function gradleProjectSourceRoots(st, projectDir) {
 // PatternFilterable include/exclude patterns of its
 // java/kotlin directory sets and of its JavaCompile task.
 // A bare custom set compiles on demand, so its files are
-// compiled here even though their main/test role stays
-// unclassified (step 3). `complete` is false when any
+// compiled here; gradleProjectSourceRoots assigns the
+// main/test/custom role (step 3, batch 145). `complete`
+// is false when any
 // srcDirs operation is unreadable (the set could point
 // anywhere), a replacing pattern operation is unreadable,
 // or bulk configuration the reader cannot apply per set
@@ -11955,7 +12004,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     if (sourceState) {
       let st = sourceState.get(baseDir);
       if (!st) {
-        st = { sets: new Map(), suites: new Map(), deps: new Map(), android: false, kmp: false, testFixtures: false, unreadable: false, taskPatterns: new Map(), allJavaTaskPatterns: [] };
+        st = { sets: new Map(), suites: new Map(), deps: new Map(), android: false, kmp: false, testFixtures: false, unreadable: false, taskPatterns: new Map(), allJavaTaskPatterns: [], testWired: new Set(), mainConsumed: new Set(), testConsumed: new Set() };
         sourceState.set(baseDir, st);
       }
       if (/\bkotlin\s*\(\s*['"]multiplatform['"]\s*\)|\bkotlin-multiplatform\b|org\.jetbrains\.kotlin\.multiplatform/.test(scopeText)) st.kmp = true;
@@ -12398,6 +12447,101 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         if (/\b(exclude|include|setExcludes|setIncludes)\b/.test(scopeText.slice(open + 1, close))) st.unreadable = true;
         kotlinTaskRe.lastIndex = close + 1;
       }
+      // Top-level Kotlin delegate blocks (batch 145): a
+      // `val checks by sourceSets.creating { ... }` (or
+      // getting) outside a sourceSets block configures
+      // the named set the same way a block inside does —
+      // unread, its srcDirs never became compiled roots
+      // and the set's files graded not-compiled.
+      const valBlockRe = /\bval\s+([A-Za-z_]\w*)\s+by\s+(?:sourceSets\s*\.\s*)?(?:getting|creating)\s*\{/g;
+      while ((sm = valBlockRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readSetConfig(scopeText.slice(open + 1, close), setOps(sm[1]), open + 1);
+        recordDeps(sm[1], scopeText.slice(open + 1, close));
+        valBlockRe.lastIndex = close + 1;
+      }
+      // Custom source-set roles (batch 145, step 3): a
+      // Test task wired to a set (testClassesDirs or
+      // classpath naming the set's output) runs that
+      // set's classes, and a set whose output another
+      // set's compile/runtime classpath consumes ships
+      // with the consuming set. Set references come in
+      // every spelling: sourceSets.<name>,
+      // sourceSets["<name>"], getByName("<name>"), and a
+      // val bound to one of those (val checks =
+      // sourceSets["checks"], val checks by
+      // sourceSets.getting). A Test task merely named
+      // like a set wires nothing — only the output
+      // reference counts.
+      const setVarOf = new Map();
+      for (const vm of scopeText.matchAll(/\b(?:val|var|def)\s+([A-Za-z_]\w*)\s*(?:by\s+(?:sourceSets\s*\.\s*)?(?:getting|creating)\b|=\s*sourceSets\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*(['"])([A-Za-z_]\w*)\3\s*\]|(?:getByName|named)\s*\(\s*(['"])([A-Za-z_]\w*)\5\s*\)))/g)) {
+        setVarOf.set(vm[1], vm[2] || vm[4] || vm[6] || vm[1]);
+      }
+      const setsReferencedIn = (text) => {
+        const names = new Set();
+        for (const rm of text.matchAll(/\bsourceSets\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*(['"])([A-Za-z_]\w*)\2\s*\]|(?:getByName|named)\s*\(\s*(['"])([A-Za-z_]\w*)\4\s*\))/g)) {
+          const name = rm[1] || rm[3] || rm[5];
+          if (name && name !== 'configureEach' && name !== 'all') names.add(name);
+        }
+        for (const [v, name] of setVarOf) {
+          if (new RegExp(`\\b${v}\\s*\\.\\s*(?:output|runtimeClasspath|compileClasspath)\\b`).test(text)) names.add(name);
+        }
+        return names;
+      };
+      const recordWiring = (blockText) => {
+        for (const line of blockText.split('\n')) {
+          if (!/\b(testClassesDirs|classpath)\b/.test(line)) continue;
+          for (const name of setsReferencedIn(line)) st.testWired.add(name);
+        }
+      };
+      const testTaskRes = [
+        /\btasks\s*\.\s*(?:register|create|named)\s*(?:<\s*Test\s*>|\(\s*(['"])[^'"]*\1\s*,\s*Test\s*\)|<\s*Test\s*>\s*\(\s*(['"])[^'"]*\2\s*\))\s*(?:\.\s*configure\s*)?\{/g,
+        /\btasks\s*\.\s*(?:register|create|named)\s*\(\s*(['"])[^'"]*\1\s*,\s*Test\s*\)\s*\{/g,
+        /\btask\s+(?:[A-Za-z_]\w*\s*\(\s*type\s*:\s*Test\s*\)|\(\s*(['"])[^'"]*\1\s*,\s*type\s*:\s*Test\s*\))\s*\{/g,
+        /\bval\s+[A-Za-z_]\w*\s+by\s+tasks\s*\.\s*(?:registering|getting)\s*(?:<\s*Test\s*>|\(\s*Test::class\s*\))\s*\{/g,
+        /\btasks\s*\.\s*(?:named|getByName)\s*\(\s*(['"])test\1\s*\)\s*(?:\.\s*configure\s*)?\{/g,
+        /\b(?:tasks\s*\.\s*)?test\s*\{/g,
+        /\bwithType\s*(?:<\s*Test\s*>|\(\s*Test\s*\))\s*(?:\.\s*configureEach\s*)?\{/g,
+      ];
+      for (const re of testTaskRes) {
+        while ((sm = re.exec(scopeText))) {
+          const open = scopeText.indexOf('{', sm.index);
+          const close = matchingBrace(scopeText, open);
+          if (close === -1) continue;
+          recordWiring(scopeText.slice(open + 1, close));
+          re.lastIndex = close + 1;
+        }
+      }
+      // Classpath consumption: `compileClasspath +=
+      // sourceSets.checks.output` inside the test (or
+      // main) set's block, and dependency declarations
+      // on a set's output (testImplementation
+      // sourceSets.checks.output) — the consumed set
+      // ships with the consumer.
+      const consumedFrom = (text, sink) => {
+        for (const line of text.split('\n')) {
+          if (!/\b(compileClasspath|runtimeClasspath)\b/.test(line)) continue;
+          for (const name of setsReferencedIn(line)) sink.add(name);
+        }
+      };
+      for (const sm2 of scopeText.matchAll(/\bsourceSets\s*\{/g)) {
+        const open = scopeText.indexOf('{', sm2.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        for (const block of scanBlocks(scopeText.slice(open + 1, close))) {
+          const name = blockName(block.header);
+          if (name === 'test') consumedFrom(block.inner, st.testConsumed);
+          else if (name === 'main') consumedFrom(block.inner, st.mainConsumed);
+        }
+      }
+      for (const dm of scopeText.matchAll(/\b(testImplementation|testCompileOnly|testRuntimeOnly|testCompile|implementation|api|compileOnly|runtimeOnly|compile)\b[^\n;]*?\bsourceSets\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*(['"])([A-Za-z_]\w*)\3\s*\])/g)) {
+        const name = dm[2] || dm[4];
+        if (!name) continue;
+        if (/^test/.test(dm[1])) st.testConsumed.add(name);
+        else st.mainConsumed.add(name);
+      }
       pending.sort((a, b) => a.index - b.index);
       for (const op of pending) {
         if (op.pattern) op.patternSink.push({ kind: op.kind, list: op.list, patterns: op.patterns, unreadable: op.unreadable });
@@ -12416,10 +12560,10 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       // far in this reading — a root declared later in the
       // same script narrows nothing yet, which only keeps the
       // heuristic's registration (fail-open).
-      const mainRoots = sourceState
-        ? gradleProjectSourceRoots(sourceState.get(baseDir), baseDir).main
-        : undefined;
-      for (const file of resolveJavaMainClass(baseDir, fqcn, codeFiles, mainRoots)) {
+      const roots = sourceState
+        ? gradleProjectSourceRoots(sourceState.get(baseDir), baseDir)
+        : null;
+      for (const file of resolveJavaMainClass(baseDir, fqcn, codeFiles, roots && roots.main, roots && roots.custom)) {
         out.push({ file, reason: `Gradle main class (${source}${scopeLabel})`, mainClass: String(fqcn || '').trim() });
       }
     };
@@ -15582,7 +15726,10 @@ function discover(root, opts) {
   // under ANY module's main root stays main (okio's
   // android-test points its srcDirs into sibling modules
   // whose main roots cover the same files), and a file under
-  // a test root but no main root is test code. Only JVM
+  // a test root but no main root is test code. A file only
+  // a bare custom set's root covers is custom code (batch
+  // 145): main-like grading without the library conduit.
+  // Only JVM
   // sources classify; the path regexes in confidence.js stay
   // as the fail-open fallback for layouts the roots do not
   // describe, so a replaced test root never un-tests the
@@ -15590,9 +15737,10 @@ function discover(root, opts) {
   const sourceModules = new Map();
   const unionModuleRoots = (dir, roots) => {
     let slot = sourceModules.get(dir);
-    if (!slot) { slot = { main: new Set(), test: new Set() }; sourceModules.set(dir, slot); }
+    if (!slot) { slot = { main: new Set(), test: new Set(), custom: new Set() }; sourceModules.set(dir, slot); }
     for (const r of roots.main) slot.main.add(r);
     for (const r of roots.test) slot.test.add(r);
+    for (const r of roots.custom || []) slot.custom.add(r);
   };
   for (const [dir, slot] of mavenSourceSink) {
     unionModuleRoots(dir, { main: [...slot.main], test: [...slot.test] });
@@ -15625,17 +15773,21 @@ function discover(root, opts) {
   }
   const flatMainRoots = [];
   const flatTestRoots = [];
+  const flatCustomRoots = [];
   for (const slot of sourceModules.values()) {
     flatMainRoots.push(...slot.main);
     flatTestRoots.push(...slot.test);
+    flatCustomRoots.push(...slot.custom);
   }
   const underAnyRoot = (roots, f) => roots.some((r) => f === r || f.startsWith(r + path.sep));
   const sourceTestFiles = new Set();
   const sourceMainFiles = new Set();
+  const sourceCustomFiles = new Set();
   for (const f of codeFiles) {
     if (!/\.(java|kt)$/i.test(f)) continue;
     if (underAnyRoot(flatMainRoots, f)) sourceMainFiles.add(f);
     else if (underAnyRoot(flatTestRoots, f)) sourceTestFiles.add(f);
+    else if (underAnyRoot(flatCustomRoots, f)) sourceCustomFiles.add(f);
   }
   // Not-compiled JVM files (batch 144, step 2): a JVM file
   // in a module whose declared build compiles it through
@@ -15842,11 +15994,13 @@ function discover(root, opts) {
     return out;
   })();
   const sourceRoots = {
-    modules: new Map([...sourceModules.entries()].map(([d, s]) => [d, { main: [...s.main], test: [...s.test] }])),
+    modules: new Map([...sourceModules.entries()].map(([d, s]) => [d, { main: [...s.main], test: [...s.test], custom: [...s.custom] }])),
     mainRoots: [...new Set(flatMainRoots)],
     testRoots: [...new Set(flatTestRoots)],
+    customRoots: [...new Set(flatCustomRoots)],
     testFiles: sourceTestFiles,
     mainFiles: sourceMainFiles,
+    customFiles: sourceCustomFiles,
     notCompiled,
   };
   // Kotlin module proofs (batch 128): per .kt/.java file, whether

@@ -51,8 +51,74 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (6163 findings,
-74 SAFE / 5316 REVIEW / 773 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (6264 findings,
+74 SAFE / 5397 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+(Batch 145: custom source directories, step 3 — bare custom
+source-set roles. A declared Gradle set beyond main/test is
+classified by how the build uses it: testFixtures is test
+code; a set a Test task is wired to (testClassesDirs or
+classpath naming its output, in every spelling —
+sourceSets.<name>, sourceSets["<name>"], getByName, a val
+bound to one) or whose output the test set's classpath
+consumes is a test root; a set whose output the main set
+consumes ships with main (main wins); an Android build's
+other declared sets are main variants. Any other declared
+set is bare custom (discovery.sourceRoots.customFiles):
+compiled on demand, never shipped, never test-run — it
+grades main-like (no test KEEP, private SAFE eligible) but
+its public surface gets no library conduit, so what only
+its public members call cascades REVIEW, and an entry main
+inside it stays a cascade root without making its module
+an entry module, so the shipped library keeps its conduit.
+Main-class resolution prefers a custom-root match over the
+/src/main/ heuristic after main roots. A Test task merely
+named like a set wires nothing. The reader also learns
+top-level Kotlin delegate blocks (`val checks by
+sourceSets.creating { ... }`): their srcDirs previously
+never became compiled roots, so the set's files graded
+not-compiled SAFE. Measured first on the batch-143 probe
+shape plus eight new packages (probe-output-before.txt in
+hidden_files/custom-sets-2026-12-21/): the Test-wired,
+test-consumed and testFixtures packages graded their
+FixtureData as main code (11 findings, a policy-false
+SAFE), the Kotlin wired package graded its fixture file
+not-compiled SAFE, the library+tools package hid a
+tool-only helper behind the conduit, and the tool-main
+package stripped the library conduit (Deep cascade
+REVIEW). After: every wired/consumed/testFixtures package
+matches the src/test/java control (9 findings, FixtureData
+KEEP x4), the Kotlin package is 5 (KEEP x4 + deadHelper
+SAFE), the library package surfaces Helper.toolOnly as
+cascade REVIEW (10 findings), the tool-main package keeps
+Deep live (7 findings), and the unwired-Test-task control
+stays main-like with customFiles classification. The
+source-dirs-entries fixture's 67 packages report 9 (23) /
+13 (10) / 12 (12) / 14 (6) / 5 (6) / 11 (3) / 6, 10 (2
+each) / 4, 7, 8 (1 each) standalone; whole-repo they
+contribute +101
+findings over batch 144 (81 REVIEW / 20 KEEP, SAFE
+unchanged — test files name their symbols as strings).
+10 tests bite-checked failing pre-fix (8 new packages plus
+the r/bb custom-classification assertions). Suite 1351
+(1350 pass, 1 skipped); dogfood 0; --include-fixtures 6264
+(74/5397/793), 0 in src/. --fix smoke on
+bk-gradle-test-wired removes exactly the 3 planted main
+SAFEs, the wired set's deadFixture intact, re-scan 0 SAFE.
+Bench corpus byte-identical before/after (gson 3086,
+junit5 12589, okio 1598, moshi 1676, kotlinx-datetime
+1515, vue2 1116, flask-sqlalchemy 413, commons-lang 8524,
+guava 43094). Limits recorded: junit5's documentation
+build file is still unread — its settings includeProject
+helper is unparsed, so the renamed documentation.gradle
+.kts never dispatches and its tools set classifies only
+through the manual-script pattern (settings computed
+includes are the next ranked item); a custom set wired
+only through a convention plugin or a computed task
+configuration stays bare custom; a Kotlin custom set's
+internal members keep the unproven-module REVIEW ceiling
+(cross-set friend visibility is not modelled per set);
+the web analyzer reads no build files (batch145 pin in
+test/web-batch15.test.js).)
 (Batch 144: custom source directories, step 2 — not-compiled
 grading. A JVM file in a module with declared roots that no
 compiled root covers (outside every root, or filtered out by
