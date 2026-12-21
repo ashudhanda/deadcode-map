@@ -51,8 +51,81 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (5760 findings,
-67 SAFE / 5019 REVIEW / 674 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (6163 findings,
+74 SAFE / 5316 REVIEW / 773 KEEP, 0 in `src/`); that is expected.
+(Batch 144: custom source directories, step 2 — not-compiled
+grading. A JVM file in a module with declared roots that no
+compiled root covers (outside every root, or filtered out by
+a compiler include/exclude pattern) is not compiled by the
+build. Discovery computes the candidates under a completeness
+proof — every build system present in the module must agree
+on the root union (roots union across Maven+Gradle, readings
+and sibling modules), and the proof voids on an unresolved
+Maven parent, an unreadable root or replacing-pattern value,
+tycho, bulk sourceSets configuration, KotlinCompile
+patterns, a buildSrc/composite build, an unread module-root
+.gradle script, an Ant/Bazel build beside the file, a GWT
+module or antrun javac/copy, or a build-registered launcher
+(module-info.java is never a candidate: builds compile it
+separately). Grading decides liveness through the JVM
+cascade: a candidate live code reaches is implicitly
+compiled (javac compiles a referenced excluded source) and
+grades normally, while an unreferenced candidate's file and
+members grade SAFE on the build proof — bypassing the JVM
+ceilings, test KEEPs and the --java-safe/--kotlin-safe
+gates — demoted to REVIEW by a live string mention, coverage
+or an author suppression marker; a registered launcher
+class's non-private methods are cascade roots, so what only
+they call stays live. Maven patterns come from the
+non-profile effective model (per-goal sets; an execution
+list replaces the plugin list unless
+combine.children="append"); Maven 4 per-source
+includes/excludes filter their root; the kotlin, gmavenplus
+and scala plugins add their roots (joint compilation also
+compiles .kt files in the java dirs, both build systems).
+Gradle reads per-set include/exclude ops in script order,
+JavaCompile task patterns, sourceSets.create/register and
+testing.suites.register("name", JvmTestSuite::class); every
+declared set compiles, bare custom sets included. Measured
+on the batch-143 probe (probe-output-after-step2.txt): the
+five replaced-root/exclude packages' stale files flip from
+REVIEW-like-live-code to file+class+methods SAFE, the
+gson-trap/build-helper moved fixtures grade not-compiled,
+every control unchanged. The source-dirs-entries fixture's
+59 packages report 9 (19) / 12 (12) / 13 (10) / 14 (6) /
+5 (5) / 6 (2) / 11 (2) / 4, 8, 10 (1 each) standalone;
+whole-repo they contribute 865 findings (644 REVIEW /
+217 KEEP / 4 SAFE — two StaleData methods whose names no
+test file mentions as strings). Two older pins move on
+verified truths: maven-gradle-entries a-maven 29 -> 31 (its
+build-helper execution declares no goals, so src-gen is
+never a source root and Generated.java is not compiled;
+the batch-121 web pin 142 -> 144), and the plugin-less
+Kotlin poms in manifest-entries q-kotlin (5 -> 8) and
+maven-lifecycle-entries x-kotlin-launcher (10 -> 13) grade
+their unreferenced .kt files not-compiled. Bench corpus
+byte-identical before/after (gson 3086, junit5 12589, okio
+1598, moshi 1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413, commons-lang 8524, guava 43094) —
+the first bench pass caught four false-SAFE classes, all
+fixed and fixture-pinned: gson's module-info (ModiTect
+compiles it separately), moshi's .kt files under
+src/main/java (Kotlin joint compilation), junit5's
+documentation tools set (sourceSets.create in a renamed
+build file the settings loop names; the composite build
+voids the proof there), and guava-gwt's super-source trees
+(antrun copies them into the build output; GWT modules
+void). Suite 1342 (1341 pass, 1 skipped); dogfood 0; --include-fixtures
+6163 (74/5316/773), 0 in src/. --fix smoke on
+i-maven-maindir-replace unlinks Old.java and removes the 3
+planted main SAFEs, re-scan 0 SAFE. Limits recorded: step 3
+(bare custom source-set role policy) is still pinned;
+KotlinCompile patterns void rather than model; Gradle
+convention-plugin source sets void via the composite/
+buildSrc rule; annotation-processor generated sources are
+not modelled (a generated file under target/ is skipped);
+the web analyzer reads no build files (batch144 pin in
+test/web-batch15.test.js).)
 (Batch 143: custom source directories, step 1 — a per-module
 source-root model (discovery.sourceRoots: per-module main/test
 roots, plus the JVM files under them) now feeds main/test

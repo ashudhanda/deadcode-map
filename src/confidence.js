@@ -422,6 +422,19 @@ function gradeFindings(ctx) {
   const sourceRootTestFiles = (ctx.discovery && ctx.discovery.sourceRoots
     && ctx.discovery.sourceRoots.testFiles) || new Set();
   const inTestRoot = (f) => sourceRootTestFiles.has(f);
+  // Not-compiled JVM files (batch 144): discovery proves
+  // which JVM files no declared root compiles (replaced
+  // roots, compiler/source-set excludes) when every build
+  // system in the module agrees and was completely read.
+  // A candidate is only dead when no live code reaches
+  // it: javac implicitly compiles a referenced excluded
+  // source, so the JVM cascade below decides liveness —
+  // candidates seed nothing (no entry main, no framework
+  // keep, no library conduit: the build never loads
+  // them), and a candidate a live caller reaches is
+  // implicitly compiled and grades normally.
+  const notCompiled = (ctx.discovery && ctx.discovery.sourceRoots
+    && ctx.discovery.sourceRoots.notCompiled) || new Map();
 
   // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
   // (name, decorators, receivers) — the rel argument is unused — but it
@@ -1747,6 +1760,10 @@ function gradeFindings(ctx) {
             || (isManualScriptPath(rel) && !info.parsed.isScript)
             || frameworkKeepFile(rel, packsForFile(f)).length > 0;
         }
+        // A not-compiled candidate is never a keep root:
+        // the test runner and the framework only load
+        // compiled classes (batch 144).
+        if (notCompiled.has(f)) keep = false;
         keepFileMemo.set(f, keep);
       }
       return keep;
@@ -1759,10 +1776,10 @@ function gradeFindings(ctx) {
     // so a helper only they call is live (batch 133: WorkerIT in
     // src/it kept Worker.work live; without this the cascade
     // flagged it through a dead-looking IT method).
-    const jvmTestSource = (rel, f) => /(^|\/)src\/(it|integration[-_]?[Tt]est|testFixtures|jmh|androidTest)\//.test(rel)
+    const jvmTestSource = (rel, f) => !notCompiled.has(f) && (/(^|\/)src\/(it|integration[-_]?[Tt]est|testFixtures|jmh|androidTest)\//.test(rel)
       || /(^|\/)src\/[A-Za-z]*[Tt]est[A-Za-z]*\//.test(rel)
       || /(IT|Test|Tests|TestCase)\.(java|kt)$/.test(rel)
-      || inTestRoot(f);
+      || inTestRoot(f));
     // JVM module kind: the nearest ancestor directory holding a
     // pom.xml or a Gradle build file. A module with a build file
     // and no entry main / framework entry / Android component in
@@ -1802,7 +1819,7 @@ function gradeFindings(ctx) {
     };
     const entryModules = new Set();
     for (const [f, info] of files) {
-      if (!isJvm(f) || keepFile(f) || jvmTestSource(info.rel, f)) continue;
+      if (!isJvm(f) || notCompiled.has(f) || keepFile(f) || jvmTestSource(info.rel, f)) continue;
       if ((info.parsed.definitions || []).some((d) => d.isEntryMain || d.isFrameworkEntry || d.androidComponent || d.isMainClass)) {
         entryModules.add(moduleDirOf(f));
       }
@@ -1882,6 +1899,7 @@ function gradeFindings(ctx) {
       return a === def.arity || (def.varargs && a >= (def.fixedArity || 0));
     };
     const staticTopTargets = new Set();
+    const topTargetsByFile = new Map(); // file -> Set<def> its top-level code uses
     for (const [f, info] of files) {
       if (!isJvm(f)) continue;
       const defs = info.parsed.definitions || [];
@@ -1927,7 +1945,14 @@ function gradeFindings(ctx) {
         }
       }
       for (const u of info.parsed.topLevelUses || []) {
-        for (const t of byName.get(u) || []) staticTopTargets.add(t);
+        for (const t of byName.get(u) || []) {
+          if (!topTargetsByFile.has(f)) topTargetsByFile.set(f, new Set());
+          topTargetsByFile.get(f).add(t);
+          // Top-level code in a not-compiled file never
+          // runs; it seeds only once the file proves live
+          // (implicit compilation, batch 144).
+          if (!notCompiled.has(f)) staticTopTargets.add(t);
+        }
       }
     }
     // Dispatch edges: a reachable base/interface method reaches
@@ -2118,15 +2143,35 @@ function gradeFindings(ctx) {
       // runner). Their methods are roots, or every helper only
       // a benchmark calls cascades (gson metrics, batch 133).
       const benchClasses = new Set();
+      const mainClassNames = new Set();
       for (const d of info.parsed.definitions || []) {
         if (d.isEntryMain && /(Benchmark|Benchmarks)$/.test(d.className || '')) benchClasses.add(d.className);
         // Picocli instantiates @Command classes and invokes
         // their call/run methods reflectively.
         if (d.kind === 'class' && (d.annotations || []).includes('Command')) benchClasses.add(d.name);
+        if (d.isMainClass) mainClassNames.add(d.name);
       }
       for (const d of info.parsed.definitions || []) {
+        // A not-compiled candidate seeds nothing but
+        // coverage: no entry main launches, no framework
+        // loads it, and its public surface is not in the
+        // artifact (batch 144). Coverage still seeds — an
+        // executed candidate contradicts the proof and
+        // fails open to normal grading.
+        if (notCompiled.has(f)) {
+          if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) staticSeeds.add(d);
+          continue;
+        }
         if (keep && !d.local) staticSeeds.add(d);
         if (d.isEntryMain || d.isFrameworkEntry || d.androidComponent || d.isMainClass) staticSeeds.add(d);
+        // A registered launcher class is instantiated by
+        // the JVM or its framework, which invokes its
+        // non-private methods (a JavaFX start(), an agent
+        // premain): they are roots, so what only they call
+        // stays live (batch 144 — a not-compiled helper
+        // only a launcher method calls is implicitly
+        // compiled). Private methods seed nothing.
+        if (d.kind === 'method' && d.visibility !== 'private' && d.className && mainClassNames.has(d.className)) staticSeeds.add(d);
         if (d.kind === 'method' && ((d.annotations || []).includes('Benchmark') || benchClasses.has(d.className))) staticSeeds.add(d);
         if (!d.local && isServiceClass(f, d)) staticSeeds.add(d);
         if (!d.local && d.className && extensionClasses.has(d.className)) staticSeeds.add(d);
@@ -2146,46 +2191,94 @@ function gradeFindings(ctx) {
         if (library && isPublicSurface(f, d)) staticSeeds.add(d);
       }
     }
-    return { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, staticSeeds };
+    return { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, topTargetsByFile, staticSeeds };
   };
   const computeJvmCascade = () => {
     const result = new Map();
-    if (!jvmCreditedBy || jvmCreditedBy.size === 0) return result;
+    result.reachableDefs = new Set();
+    result.liveCandidateFiles = new Set();
+    if ((!jvmCreditedBy || jvmCreditedBy.size === 0) && notCompiled.size === 0) return result;
     if (!jvmCascadeStatic) jvmCascadeStatic = buildJvmCascadeStatic();
-    const { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, staticSeeds } = jvmCascadeStatic;
-    const seeds = new Set(staticSeeds);
-    for (const t of staticTopTargets) seeds.add(t);
-    for (const [target, gs] of creditedTopFiles) {
-      if (gs.some((g) => !deadFiles.has(g))) seeds.add(target);
-    }
-    // A definition whose name is string-mentioned by a file
-    // that is not proven dead is a root (the mention may be a
-    // reflective or framework reference). Memoized per name
-    // for this iteration: deadFiles is fixed during the call.
-    const mentionedLiveMemo = new Map();
-    for (const [f, info] of files) {
-      if (!isJvm(f)) continue;
-      for (const d of info.parsed.definitions || []) {
-        if (d.local) continue;
-        let live = mentionedLiveMemo.get(d.name);
-        if (live === undefined) {
-          live = false;
-          for (const g of filesMentioning(d.name)) {
-            if (!deadFiles.has(g)) { live = true; break; }
-          }
-          mentionedLiveMemo.set(d.name, live);
-        }
-        if (live) seeds.add(d);
+    const { infoOf, isJvm, defFile, reachEdges, creditedTopFiles, staticTopTargets, topTargetsByFile, staticSeeds } = jvmCascadeStatic;
+    // Not-compiled liveness (batch 144): a candidate file
+    // is live when live code reaches one of its
+    // definitions (javac implicitly compiles a referenced
+    // excluded source) or a live file imports it (javac
+    // needs the imported type). A live candidate's own
+    // top-level code, string mentions and credits then
+    // count like any compiled file's — iterate to a
+    // fixpoint, since candidate liveness is monotonic.
+    const liveCandidateFiles = new Set();
+    const fileLive = (g) => !deadFiles.has(g) && (!notCompiled.has(g) || liveCandidateFiles.has(g));
+    let reachableDefs = new Set();
+    for (;;) {
+      const seeds = new Set(staticSeeds);
+      for (const t of staticTopTargets) seeds.add(t);
+      for (const f of liveCandidateFiles) {
+        for (const t of topTargetsByFile.get(f) || []) seeds.add(t);
       }
+      for (const [target, gs] of creditedTopFiles) {
+        if (gs.some((g) => fileLive(g))) seeds.add(target);
+      }
+      // Unattributed (reflective) credit from a live file
+      // seeds a candidate target: the reflective caller
+      // may load it, which implicitly compiles it.
+      for (const [target, rec] of jvmCreditedBy || []) {
+        if (!notCompiled.has(defFile.get(target))) continue;
+        if ([...rec.unattributedFiles].some((g) => fileLive(g))) seeds.add(target);
+      }
+      // A definition whose name is string-mentioned by a
+      // live file is a root (the mention may be a
+      // reflective or framework reference). Memoized per
+      // name for this round: file liveness is fixed
+      // during the round. A not-compiled candidate's
+      // definitions are never seeded by a mention: a
+      // reflective load of an uncompiled class fails at
+      // runtime (or resolves to a dependency's class,
+      // which deleting this source cannot change), so
+      // the mention demotes the candidate's findings to
+      // REVIEW in grading instead of making it live —
+      // and the exclude pattern naming the file in a
+      // build file is the proof itself, never a
+      // reference (batch 144).
+      const mentionedLiveMemo = new Map();
+      for (const [f, info] of files) {
+        if (!isJvm(f) || notCompiled.has(f)) continue;
+        for (const d of info.parsed.definitions || []) {
+          if (d.local) continue;
+          let live = mentionedLiveMemo.get(d.name);
+          if (live === undefined) {
+            live = false;
+            for (const g of filesMentioning(d.name)) {
+              if (fileLive(g)) { live = true; break; }
+            }
+            mentionedLiveMemo.set(d.name, live);
+          }
+          if (live) seeds.add(d);
+        }
+      }
+      reachableDefs = new Set();
+      const queue = [...seeds];
+      while (queue.length) {
+        const cur = queue.pop();
+        if (reachableDefs.has(cur)) continue;
+        reachableDefs.add(cur);
+        for (const nxt of reachEdges.get(cur) || []) if (!reachableDefs.has(nxt)) queue.push(nxt);
+      }
+      let grew = false;
+      for (const f of notCompiled.keys()) {
+        if (liveCandidateFiles.has(f) || deadFiles.has(f)) continue;
+        const info = infoOf(f);
+        const hasReachable = Boolean(info && info.parsed
+          && (info.parsed.definitions || []).some((d) => reachableDefs.has(d)));
+        const hasLiveImporter = [...(importers.get(f) || new Set())]
+          .some((g) => g !== f && fileLive(g));
+        if (hasReachable || hasLiveImporter) { liveCandidateFiles.add(f); grew = true; }
+      }
+      if (!grew) break;
     }
-    const reachableDefs = new Set();
-    const queue = [...seeds];
-    while (queue.length) {
-      const cur = queue.pop();
-      if (reachableDefs.has(cur)) continue;
-      reachableDefs.add(cur);
-      for (const nxt of reachEdges.get(cur) || []) if (!reachableDefs.has(nxt)) queue.push(nxt);
-    }
+    result.reachableDefs = reachableDefs;
+    result.liveCandidateFiles = liveCandidateFiles;
     const depthMemo = new Map();
     const depthOf = (d, seen) => {
       if (depthMemo.has(d)) return depthMemo.get(d);
@@ -2219,9 +2312,9 @@ function gradeFindings(ctx) {
       for (const g of rec.topFiles) {
         if (g === tf || deadFiles.has(g)) continue;
         hadCredit = true;
-        liveCallerFiles.add(g);
+        if (fileLive(g)) liveCallerFiles.add(g);
       }
-      const unattributed = [...rec.unattributedFiles].some((g) => g !== tf && !deadFiles.has(g));
+      const unattributed = [...rec.unattributedFiles].some((g) => g !== tf && fileLive(g));
       if (unattributed) hadCredit = true;
       result.set(target, {
         unattributed,
@@ -2383,6 +2476,28 @@ function gradeFindings(ctx) {
     // count normally.
     const liveImporters = [...(importers.get(file) || new Set())].filter((f) => f !== file && !deadFiles.has(f));
     const importerCount = liveImporters.length;
+    // Not-compiled verdict for this file (batch 144): a
+    // candidate the cascade could not reach from live
+    // code and no live file imports is dead on the build
+    // proof alone.
+    const ncInfo = notCompiled.get(file) || null;
+    const ncDeadFile = Boolean(ncInfo && !jvmCascade.liveCandidateFiles.has(file));
+    const ncLiveStringRefs = () => {
+      const refs = new Set();
+      // A build file's mention (the exclude pattern, a
+      // launcher name) is not a reflective reference to a
+      // not-compiled file (batch 144).
+      const liveRef = (g) => g !== file && !deadFiles.has(g)
+        && !(notCompiled.has(g) && !jvmCascade.liveCandidateFiles.has(g))
+        && !(path.basename(g) === 'pom.xml' || /\.gradle(\.kts)?$/.test(path.basename(g)));
+      for (const g of filesMentioningFile(file)) if (liveRef(g)) refs.add(relOf(g));
+      for (const d of parsed.definitions) {
+        if (d.local || d.kind === 'method') continue;
+        if (d.className && d.className !== d.name) continue;
+        for (const g of filesMentioning(d.name)) if (liveRef(g)) refs.add(relOf(g));
+      }
+      return [...refs];
+    };
     // JVM files are never dead-file candidates: imports name
     // packages, not files, and same-package references need no
     // import at all, so no Java/Kotlin file can be proven
@@ -2426,6 +2541,34 @@ function gradeFindings(ctx) {
     // the public API surface of shipped compiled code. Its symbols
     // still grade below, floored at REVIEW.
     const isPyiFile = file.endsWith('.pyi');
+    // A not-compiled JVM file is the one JVM file that
+    // CAN be proven dead as a file (batch 144): the proof
+    // is the build's root model, not the import graph.
+    // Coverage, a live string mention, or an author
+    // suppression marker demote it to REVIEW.
+    if (isJavaFile && ncDeadFile) {
+      const refs = ncLiveStringRefs();
+      const covered = covFile && covFile.pct > 0;
+      const hasMarker = parsed.definitions.some((d) => suppressionMarker(srcLinesFor(file), d, true));
+      const grade = refs.length || covered || hasMarker ? 'REVIEW' : 'SAFE';
+      add({
+        category: 'file', file: rel, symbol: null, grade,
+        startLine: 1, endLine: null, size: info.size,
+        reason: covered
+          ? `not compiled: ${ncInfo.detail} — but ${covFile.pct}% of its lines are covered by tests, so something may execute it`
+          : hasMarker
+            ? `not compiled: ${ncInfo.detail} — but a member is author-marked intentional; review before deleting`
+            : refs.length
+              ? `not compiled: ${ncInfo.detail} — but referenced by name as a string elsewhere`
+              : `not compiled: ${ncInfo.detail} — no live code references it, so deleting it cannot change the build`,
+        evidence: {
+          importers: 0, reachable: false, stringRefs: refs,
+          notCompiled: { module: ncInfo.module, kind: ncInfo.kind, detail: ncInfo.detail },
+          ...evidenceBase,
+        },
+        deleteDiff: `delete ${rel} (${info.size} bytes)`,
+      });
+    }
     if (!isJavaFile && !isSvelteFile && !isMdxFile && !gjsImportOnly && !isPyiFile && !reachable.has(file) && importerCount === 0) {
       if (keepFile) {
         // KEEP findings are recorded but hidden by default.
@@ -3302,6 +3445,12 @@ function gradeFindings(ctx) {
       // JVM definitions the precise map decides; the name-keyed
       // entry still feeds live-root seeding above.
       const isJvmDef = parsed.language === 'java' || parsed.language === 'kotlin';
+      // An importer that is itself a dead not-compiled
+      // candidate never runs, so its import keeps nothing
+      // alive (batch 144).
+      const crossFileImportersLive = isJvmDef
+        ? crossFileImporters.filter((g) => !(notCompiled.has(g) && !jvmCascade.liveCandidateFiles.has(g)))
+        : crossFileImporters;
       // JVM caller-def credit (batch 133): when the credit is
       // fully attributed, only reachable caller definitions count
       // — a dead definition in a live file no longer suppresses
@@ -3315,10 +3464,10 @@ function gradeFindings(ctx) {
             ? [...jvmCascadeInfo.liveCallerFiles]
             : [...(jvmCredited.get(def) || [])].filter((f) => f !== file && !deadFiles.has(f)))
           : (useDefCredit ? [...cascadeInfo.liveCallerFiles] : calledElsewhere));
-      if (crossFileImporters.length === 0 && crossFileCallers.length === 0 && sameFileUseEffective) {
+      if (crossFileImportersLive.length === 0 && crossFileCallers.length === 0 && sameFileUseEffective && !ncDeadFile) {
         continue;
       }
-      const isUsed = crossFileImporters.length > 0 || crossFileCallers.length > 0;
+      const isUsed = crossFileImportersLive.length > 0 || crossFileCallers.length > 0;
       if (isUsed) continue;
 
       // One pass (batch 34), not two filters plus a map: stringElsewhere
@@ -3348,7 +3497,7 @@ function gradeFindings(ctx) {
           // symbol pct below must win for a symbol finding (the old
           // order silently showed the file pct for every symbol).
           ...evidenceBase,
-          importers: crossFileImporters.length, callers: crossFileCallers.length,
+          importers: crossFileImportersLive.length, callers: crossFileCallers.length,
           stringRefs: stringElsewhere,
           exported: def.exported, coveragePct: cov ? cov.pct : null,
         },
@@ -3365,6 +3514,41 @@ function gradeFindings(ctx) {
         }
         return finding;
       };
+
+      // Not-compiled JVM file (batch 144): the declared
+      // build never compiles this file and no live code
+      // reaches it, so its members have no downstream
+      // caller, no framework to invoke them, and no test
+      // runner to keep them — the JVM ceilings and keeps
+      // below do not apply. SAFE on the build proof,
+      // demoted only by a live string mention (possible
+      // reflection), coverage, or an author suppression
+      // marker. Locals keep their binding-resolved
+      // grading in the JVM branch below.
+      if (ncDeadFile && isJvmDef && !def.local) {
+        const ncRefs = [];
+        for (const g of filesMentioning(def.name)) {
+          if (g !== file && !deadFiles.has(g)
+            && !(notCompiled.has(g) && !jvmCascade.liveCandidateFiles.has(g))
+            && !(path.basename(g) === 'pom.xml' || /\.gradle(\.kts)?$/.test(path.basename(g)))) ncRefs.push(relOf(g));
+        }
+        const ncCov = coverageDemotionReason(coverage, file, def, parsed);
+        const ncMarker = suppressionMarker(srcLinesFor(file), def, true);
+        const ncEvidence = {
+          ...common.evidence, stringRefs: ncRefs,
+          notCompiled: { module: ncInfo.module, kind: ncInfo.kind, detail: ncInfo.detail },
+        };
+        if (ncMarker) {
+          add({ ...common, grade: 'REVIEW', evidence: ncEvidence, reason: `not compiled: ${ncInfo.detail} — but author-marked intentional (${ncMarker}); review before deleting` });
+        } else if (ncCov) {
+          add({ ...common, grade: 'REVIEW', evidence: ncEvidence, reason: `not compiled: ${ncInfo.detail} — but ${ncCov}` });
+        } else if (ncRefs.length) {
+          add({ ...common, grade: 'REVIEW', evidence: ncEvidence, reason: `not compiled: ${ncInfo.detail} — but referenced by name as a string elsewhere` });
+        } else {
+          add(withCascade({ ...common, grade: 'SAFE', evidence: ncEvidence, reason: `not compiled: ${ncInfo.detail} — no live code references it, so deleting it cannot change the build` }));
+        }
+        continue;
+      }
 
       // KEEP: framework / decorator / dunder / entry-file symbols.
       // Framework checks here are per-symbol: only THIS definition's own

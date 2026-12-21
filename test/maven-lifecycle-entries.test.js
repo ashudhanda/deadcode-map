@@ -90,7 +90,11 @@ const PACKAGES = {
   'u-packaging-property': { registers: true },
   'v-groupless': { registers: true },
   'w-gradle-mainclass': { registers: true },
-  'x-kotlin-launcher': { registers: true, kotlin: true },
+  // Batch 144: this pom declares no kotlin-maven-plugin,
+  // so nothing compiles its .kt files — Boot stays live
+  // through its main-class registration, while the
+  // unreferenced Dead.kt / Main.kt grade not-compiled.
+  'x-kotlin-launcher': { registers: true, kotlin: true, nc: true },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {
@@ -104,8 +108,8 @@ for (const [pkg, spec] of Object.entries(PACKAGES)) {
     const grades = {};
     for (const f of result.findings) grades[f.grade] = (grades[f.grade] || 0) + 1;
     if (spec.registers) {
-      assert.equal(result.findings.length, 10, `${pkg} total`);
-      assert.deepEqual(grades, { REVIEW: 6, SAFE: 4 }, `${pkg} grades`);
+      assert.equal(result.findings.length, spec.nc ? 13 : 10, `${pkg} total`);
+      assert.deepEqual(grades, spec.nc ? { REVIEW: 4, SAFE: 9 } : { REVIEW: 6, SAFE: 4 }, `${pkg} grades`);
       assert.equal(symbolFinding(result.findings, boot, 'Boot'), undefined,
         `${pkg}: the registered launcher class is never a finding`);
     } else {
@@ -125,7 +129,12 @@ for (const [pkg, spec] of Object.entries(PACKAGES)) {
     const deadPrivate = symbolFinding(result.findings, boot, 'deadPrivate');
     assert.ok(deadPrivate && deadPrivate.grade === 'SAFE', `${pkg}: Boot.deadPrivate stays SAFE`);
     const dead = symbolFinding(result.findings, `${prefix}${langDir}/Dead.${ext}`, 'Dead');
-    assert.ok(dead && dead.grade === 'REVIEW', `${pkg}: Dead class control stays REVIEW`);
+    if (spec.nc) {
+      assert.ok(dead && dead.grade === 'SAFE' && /not compiled/.test(dead.reason),
+        `${pkg}: Dead.kt is not compiled by a pom with no Kotlin plugin`);
+    } else {
+      assert.ok(dead && dead.grade === 'REVIEW', `${pkg}: Dead class control stays REVIEW`);
+    }
     const deadHelp = symbolFinding(result.findings, `${prefix}${langDir}/Helper.${ext}`, 'deadHelp');
     assert.ok(deadHelp && deadHelp.grade === 'SAFE', `${pkg}: Helper.deadHelp control stays SAFE`);
     const discovery = discover(dir, {});

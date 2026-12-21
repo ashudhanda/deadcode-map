@@ -2176,7 +2176,7 @@ test('batch121 gap (web): Maven/Gradle build entries are CLI-only', () => {
   const web = webFindings('maven-gradle-entries');
   const cli = cliFindings('maven-gradle-entries');
   assert.equal(web.length, 108, 'web: exactly 108 findings');
-  assert.equal(cli.length, 142, 'CLI: 142 findings (139 before batch 143: the three packages\' declared src/it test roots now KEEP their helpers instead of grading them REVIEW/SAFE; 171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings; 141 before batch 138: the two JavaExec-registered Worker classes are no longer findings either)');
+  assert.equal(cli.length, 144, 'CLI: 144 findings (142 before batch 144: a-maven\'s build-helper execution declares no goals, so src-gen is never added as a source root and its Generated.java now grades not-compiled SAFE with a file finding; 139 before batch 143: the three packages\' declared src/it test roots now KEEP their helpers instead of grading them REVIEW/SAFE; 171 before batch 130: Java entry mains, their args and main-holding classes are no longer findings; 141 before batch 138: the two JavaExec-registered Worker classes are no longer findings either)');
   for (const file of [
     'f-gradle-extra/automation/nodetask.js',
     'f-gradle-extra/automation/ant.js',
@@ -2477,9 +2477,31 @@ test('batch143 gap (web): declared source roots are CLI-only', () => {
   const webU = webFindings('source-dirs-entries/u-maven-mainclass-pref');
   const cliU = scan(path.join(ROOT, 'fixtures', 'source-dirs-entries', 'u-maven-mainclass-pref'), { javaSafe: true }).findings;
   assert.equal(webU.length, 0, 'web: no findings on the main-class preference package');
-  assert.equal(cliU.length, 5, 'CLI: 5 findings');
+  assert.equal(cliU.length, 6, 'CLI: 6 findings (batch 144 adds the stale copy\'s not-compiled file finding)');
   assert.equal(cliU.find((f) => f.file === 'code/com/example/Boot.java' && f.symbol === 'Boot'),
     undefined, 'CLI: the declared main root\'s Boot registers over the stale copy');
+});
+
+test('batch144 gap (web): not-compiled grading is CLI-only', () => {
+  // Batch 144 is CLI-only: the web analyzer reads no build
+  // files, so it cannot prove a file not compiled. On the
+  // replaced-root and exclude packages it reports nothing,
+  // while the CLI grades the stale Old.java / excluded
+  // Excluded.java SAFE on the build proof (file finding
+  // included). Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  for (const [pkg, stale] of [
+    ['i-maven-maindir-replace', 'src/main/java/com/example/Old.java'],
+    ['n-maven-exclude', 'src/main/java/com/example/Excluded.java'],
+  ]) {
+    const web = webFindings(`source-dirs-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'source-dirs-entries', pkg), { javaSafe: true, kotlinSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 13, `CLI: 13 findings on ${pkg}`);
+    const fileF = cli.find((f) => f.file === stale && f.category === 'file');
+    assert.ok(fileF && fileF.grade === 'SAFE' && /not compiled/.test(fileF.reason),
+      `CLI: the not-compiled file grades SAFE on ${pkg}`);
+  }
 });
 
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.1.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>ao-maven4-source-excludes</artifactId>
+  <version>1.0</version>
+  <build>
+    <sources>
+      <source>
+        <scope>main</scope>
+        <excludes><exclude>**/Excluded.java</exclude></excludes>
+      </source>
+      <source>
+        <scope>test</scope>
+      </source>
+    </sources>
+  </build>
+</project>

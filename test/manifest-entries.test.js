@@ -73,7 +73,11 @@ const PACKAGES = {
   'n-ant-attribute': { total: 8, grades: { REVIEW: 5, SAFE: 3 }, launcher: BOOT, symbol: 'Boot', reason: /Ant main class \(<manifest> <Main-Class> in build\.xml <jar>\)/ },
   'o-maven-bundle-pom': { total: 14, grades: { REVIEW: 10, SAFE: 4 }, launcher: ACTIVATOR, symbol: 'Activator', reason: /pom\.xml <Bundle-Activator> in maven-bundle-plugin/ },
   'p-gradle-bundle-attr': { total: 14, grades: { REVIEW: 10, SAFE: 4 }, launcher: ACTIVATOR, symbol: 'Activator', reason: /Gradle main class/ },
-  'q-kotlin': { total: 5, grades: { REVIEW: 5 }, launcher: 'src/main/kotlin/com/example/Boot.kt', symbol: 'Boot', reason: /MANIFEST\.MF \(src\/main\/resources\) <Main-Class>/ },
+  // Batch 144: the pom declares no kotlin-maven-plugin,
+  // so Dead.kt / Main.kt are not compiled and grade SAFE
+  // on the build proof; Boot stays live through the
+  // manifest registration and Helper through Boot.start.
+  'q-kotlin': { total: 8, grades: { REVIEW: 3, SAFE: 5 }, launcher: 'src/main/kotlin/com/example/Boot.kt', symbol: 'Boot', reason: /MANIFEST\.MF \(src\/main\/resources\) <Main-Class>/ },
   'r-multi-module': { total: 21, grades: { REVIEW: 15, SAFE: 6 }, launcher: 'child/src/main/java/com/example/Boot.java', symbol: 'Boot', reason: /MANIFEST\.MF \(src\/main\/resources\) <Main-Class>/ },
   's-no-mainclass': { total: 9, grades: { REVIEW: 6, SAFE: 3 } },
   't-gradle-kts-from': { total: 8, grades: { REVIEW: 5, SAFE: 3 }, launcher: BOOT, symbol: 'Boot', reason: /manifest\.from/ },

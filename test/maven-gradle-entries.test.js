@@ -71,7 +71,7 @@ function symbolFinding(findings, file, symbol) {
 // work method in every package (−2 REVIEW each vs batch 125).
 const PACKAGES = {
   'a-maven': {
-    total: 29, grades: { SAFE: 9, REVIEW: 13, KEEP: 7 }, // batch 143: the declared src/it test root KEEPs its helpers (28/11/17 before); batch 130: 34/23 before Java entry mains stopped grading
+    total: 31, grades: { SAFE: 13, REVIEW: 11, KEEP: 7 }, // batch 144: the build-helper execution declares no goals, so src-gen is never added as a source root and Generated.java grades not-compiled SAFE with a file finding (29 before); batch 143: the declared src/it test root KEEPs its helpers (28/11/17 before); batch 130: 34/23 before Java entry mains stopped grading
     live: ['automation/gen-assets.js', 'automation/asset-util.js',
       'automation/seed_db.py', 'automation/sub/check.js'],
     controls: ['automation/comment-only.js', 'automation/legacy.js',

@@ -10135,7 +10135,16 @@ function mavenPomSourceDirs(xml) {
       for (const source of xmlBlocks(block.inner, 'source')) {
         const scope = xmlTagText(source.inner, 'scope');
         if (scope !== 'main' && scope !== 'test') continue;
-        const entry = { scope, directory: xmlTagText(source.inner, 'directory') };
+        // Maven 4 per-source <includes>/<excludes> filter
+        // the files that source root compiles (batch 144).
+        const includesBlock = xmlBlocks(source.inner, 'includes')[0];
+        const excludesBlock = xmlBlocks(source.inner, 'excludes')[0];
+        const entry = {
+          scope,
+          directory: xmlTagText(source.inner, 'directory'),
+          includes: includesBlock ? xmlTagTexts(includesBlock.inner, 'include') : [],
+          excludes: excludesBlock ? xmlTagTexts(excludesBlock.inner, 'exclude') : [],
+        };
         if (inProfile) (scope === 'main' ? out.profileMain : out.profileTest).push(entry.directory === null ? (scope === 'main' ? 'src/main/java' : 'src/test/java') : entry.directory);
         else out.sources.push(entry);
       }
@@ -10311,16 +10320,111 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
   // discover() (a file under a declared test root is test
   // code even when its path matches no test regex).
   const effectivePlugins = mavenEffectivePlugins(chain, mavenPackaging(chain, substitute));
-  const resolveSourceDir = (value, fallback) => {
-    const resolved = substitute(value === null || value === undefined ? fallback : value);
-    if (resolved.includes('${')) return path.resolve(dir, fallback);
-    return path.resolve(dir, resolved);
-  };
   const underBuildOutput = (abs) => {
     const target = path.join(dir, 'target');
     return abs === target || abs.startsWith(target + path.sep);
   };
+  // Compiled roots (batch 144): the same roots, kept with
+  // the filters that decide which files under them the
+  // compiler actually reads — maven-compiler-plugin
+  // <includes>/<excludes> (testIncludes/testExcludes for
+  // testCompile), Maven 4 per-source patterns, and the
+  // Kotlin/Groovy/Scala joint-compilation roots. A JVM file
+  // no root compiles is not compiled by the declared build
+  // (step 2: replaced roots and excludes). `complete`
+  // records whether this reading can prove a negative: an
+  // unresolved <parent> (its build-helper executions and
+  // source dirs are unseen), an unresolved root value, or
+  // a replacement compiler (tycho) voids the proof —
+  // roots still classify fail-open, they just never prove
+  // a file uncompiled.
   const sourceRoots = (() => {
+    let complete = true;
+    const topPom = chain[0];
+    if (topPom && /<parent>/.test(topPom.xml)) complete = false;
+    const resolveSourceDir = (value, fallback) => {
+      const resolved = substitute(value === null || value === undefined ? fallback : value);
+      if (resolved.includes('${')) { complete = false; return path.resolve(dir, fallback); }
+      return path.resolve(dir, resolved);
+    };
+    const cleanPatterns = (patterns) => {
+      const out = [];
+      let unreadable = false;
+      for (const raw of patterns || []) {
+        const p = substitute(raw).trim();
+        if (!p || p.includes('${')) { unreadable = true; continue; }
+        out.push(p);
+      }
+      return { patterns: out, unreadable };
+    };
+    // Compiler pattern sets per goal, from the non-profile
+    // effective model (a profile compiler plugin's excludes
+    // apply only while the profile is active, so they never
+    // prove a file uncompiled). Execution config merges
+    // over plugin config the way Maven's plexus merge does:
+    // an execution list replaces the plugin list, unless
+    // the execution element carries
+    // combine.children="append". A file compiles when any
+    // live execution's set passes it; no live execution
+    // (default-compile bound to phase none) compiles
+    // nothing.
+    const cutChain = chain.map((pom) => ({ dir: pom.dir, xml: xmlCutBlocks(pom.xml, ['profile']) }));
+    const compilerRec = mavenEffectivePlugins(cutChain, mavenPackaging(chain, substitute))
+      .get('org.apache.maven.plugins:maven-compiler-plugin');
+    const readPatternList = (cfgText, blockTag, itemTag) => {
+      const block = xmlBlocks(cfgText || '', blockTag)[0];
+      if (!block) return null;
+      const cleaned = cleanPatterns(xmlTagTexts(block.inner, itemTag));
+      const append = new RegExp(`<${blockTag}\\b[^>]*combine\\.children\\s*=\\s*"append"`).test(cfgText || '');
+      return { patterns: cleaned.patterns, unreadable: cleaned.unreadable, append };
+    };
+    const compilerSetsFor = (goal, includesTag, excludesTag) => {
+      if (!compilerRec) return [{ includes: [], includesUnreadable: false, excludes: [] }];
+      const pluginIncludes = readPatternList(compilerRec.config, includesTag, 'include');
+      const pluginExcludes = readPatternList(compilerRec.config, excludesTag, 'exclude');
+      const mergeList = (pluginList, execList) => {
+        if (!execList) return pluginList;
+        if (!execList.append || !pluginList) return execList;
+        return {
+          patterns: [...pluginList.patterns, ...execList.patterns],
+          unreadable: pluginList.unreadable || execList.unreadable,
+          append: false,
+        };
+      };
+      const sets = [];
+      for (const e of compilerRec.executions.values()) {
+        if (!e.goals.includes(goal) || e.phase === 'none') continue;
+        const inc = mergeList(pluginIncludes, readPatternList(e.config, includesTag, 'include'));
+        const exc = mergeList(pluginExcludes, readPatternList(e.config, excludesTag, 'exclude'));
+        sets.push({
+          includes: inc ? inc.patterns : [],
+          includesUnreadable: Boolean(inc && inc.unreadable),
+          excludes: exc ? exc.patterns : [],
+        });
+      }
+      return sets;
+    };
+    const mainCompilerSets = compilerSetsFor('compile', 'includes', 'excludes');
+    const testCompilerSets = compilerSetsFor('testCompile', 'testIncludes', 'testExcludes');
+    const compiledRoots = [];
+    const pushRoot = (dirAbs, scope, exts, sets, sourceIncludes, sourceExcludes, sourceLabel) => {
+      if (underBuildOutput(dirAbs)) return;
+      const inc = cleanPatterns(sourceIncludes);
+      const exc = cleanPatterns(sourceExcludes);
+      compiledRoots.push({
+        dir: dirAbs,
+        scope,
+        kind: 'maven',
+        exts,
+        sets,
+        // An unreadable include pattern might match the
+        // file, so includes stop restricting (fail-open);
+        // an unreadable exclude pattern is dropped.
+        sourceIncludes: inc.unreadable ? [] : inc.patterns,
+        sourceExcludes: exc.patterns,
+        sourceLabel,
+      });
+    };
     let mainDir = null;
     let testDir = null;
     const sourcesMain = [];
@@ -10333,49 +10437,114 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
       if (r.sourceDirectory !== null) mainDir = r.sourceDirectory;
       if (r.testSourceDirectory !== null) testDir = r.testSourceDirectory;
       if (r.sources.length) sawSources = true;
-      for (const s of r.sources) (s.scope === 'main' ? sourcesMain : sourcesTest).push(s.directory);
+      for (const s of r.sources) (s.scope === 'main' ? sourcesMain : sourcesTest).push(s);
       profileMain.push(...r.profileMain);
       profileTest.push(...r.profileTest);
     }
     const main = [];
     const test = [];
+    const pushMain = (d, sets, inc, exc, label) => { main.push(d); pushRoot(d, 'main', ['.java'], sets, inc, exc, label); };
+    const pushTest = (d, sets, inc, exc, label) => { test.push(d); pushRoot(d, 'test', ['.java'], sets, inc, exc, label); };
     if (sawSources) {
-      for (const d of sourcesMain) main.push(resolveSourceDir(d, 'src/main/java'));
-      for (const d of sourcesTest) test.push(resolveSourceDir(d, 'src/test/java'));
-      if (!sourcesMain.length) main.push(resolveSourceDir(mainDir, 'src/main/java'));
-      if (!sourcesTest.length) test.push(resolveSourceDir(testDir, 'src/test/java'));
+      for (const s of sourcesMain) pushMain(resolveSourceDir(s.directory, 'src/main/java'), mainCompilerSets, s.includes, s.excludes, 'Maven 4 <sources>');
+      for (const s of sourcesTest) pushTest(resolveSourceDir(s.directory, 'src/test/java'), testCompilerSets, s.includes, s.excludes, 'Maven 4 <sources>');
+      if (!sourcesMain.length) pushMain(resolveSourceDir(mainDir, 'src/main/java'), mainCompilerSets, [], [], 'Maven <sourceDirectory>');
+      if (!sourcesTest.length) pushTest(resolveSourceDir(testDir, 'src/test/java'), testCompilerSets, [], [], 'Maven <testSourceDirectory>');
     } else {
-      main.push(resolveSourceDir(mainDir, 'src/main/java'));
-      test.push(resolveSourceDir(testDir, 'src/test/java'));
+      pushMain(resolveSourceDir(mainDir, 'src/main/java'), mainCompilerSets, [], [], 'Maven <sourceDirectory>');
+      pushTest(resolveSourceDir(testDir, 'src/test/java'), testCompilerSets, [], [], 'Maven <testSourceDirectory>');
     }
-    for (const d of profileMain) main.push(resolveSourceDir(d, 'src/main/java'));
-    for (const d of profileTest) test.push(resolveSourceDir(d, 'src/test/java'));
+    for (const d of profileMain) pushMain(resolveSourceDir(d, 'src/main/java'), mainCompilerSets, [], [], 'Maven profile <sourceDirectory>');
+    for (const d of profileTest) pushTest(resolveSourceDir(d, 'src/test/java'), testCompilerSets, [], [], 'Maven profile <testSourceDirectory>');
     for (const plugin of effectivePlugins.values()) {
-      if (plugin.key !== 'org.codehaus.mojo:build-helper-maven-plugin') continue;
-      for (const e of plugin.executions.values()) {
-        if (e.phase === 'none') continue;
-        const addMain = e.goals.includes('add-source');
-        const addTest = e.goals.includes('add-test-source');
-        if (!addMain && !addTest) continue;
-        const sourcesBlock = xmlBlocks(e.config, 'sources')[0] || xmlBlocks(plugin.config, 'sources')[0];
-        if (!sourcesBlock) continue;
-        for (const value of xmlTagTexts(sourcesBlock.inner, 'source')) {
-          const resolved = substitute(value);
-          if (resolved.includes('${')) continue;
-          const abs = path.resolve(dir, resolved);
-          if (underBuildOutput(abs)) continue;
-          if (addMain) main.push(abs);
-          if (addTest) test.push(abs);
+      if (plugin.key === 'org.codehaus.mojo:build-helper-maven-plugin') {
+        for (const e of plugin.executions.values()) {
+          if (e.phase === 'none') continue;
+          const addMain = e.goals.includes('add-source');
+          const addTest = e.goals.includes('add-test-source');
+          if (!addMain && !addTest) continue;
+          const sourcesBlock = xmlBlocks(e.config, 'sources')[0] || xmlBlocks(plugin.config, 'sources')[0];
+          if (!sourcesBlock) continue;
+          for (const value of xmlTagTexts(sourcesBlock.inner, 'source')) {
+            const resolved = substitute(value);
+            if (resolved.includes('${')) { complete = false; continue; }
+            const abs = path.resolve(dir, resolved);
+            if (underBuildOutput(abs)) continue;
+            if (addMain) pushMain(abs, mainCompilerSets, [], [], 'build-helper add-source');
+            if (addTest) pushTest(abs, testCompilerSets, [], [], 'build-helper add-test-source');
+          }
         }
+      } else if (plugin.key === 'org.jetbrains.kotlin:kotlin-maven-plugin') {
+        // Joint compilation: the Kotlin plugin compiles
+        // .kt and .java from its sourceDirs (defaults
+        // src/main/kotlin and src/test/kotlin per goal).
+        const dirsFor = (goal, fallback) => {
+          const dirs = [];
+          const readDirs = (cfg) => {
+            const block = xmlBlocks(cfg || '', 'sourceDirs')[0];
+            if (!block) return;
+            for (const raw of xmlTagTexts(block.inner, 'sourceDir')) {
+              const resolved = substitute(raw);
+              if (resolved.includes('${')) { complete = false; continue; }
+              dirs.push(path.resolve(dir, resolved));
+            }
+          };
+          readDirs(plugin.config);
+          for (const e of plugin.executions.values()) {
+            if (!e.goals.includes(goal) || e.phase === 'none') continue;
+            readDirs(e.config);
+          }
+          if (!dirs.length) dirs.push(path.resolve(dir, fallback));
+          return dirs;
+        };
+        const noFilter = [{ includes: [], includesUnreadable: false, excludes: [] }];
+        // The language-plugin roots feed classification
+        // too: a declared Kotlin test root is test code.
+        for (const d of dirsFor('compile', 'src/main/kotlin')) { main.push(d); pushRoot(d, 'main', ['.kt', '.java'], noFilter, [], [], 'kotlin-maven-plugin'); }
+        for (const d of dirsFor('test-compile', 'src/test/kotlin')) { test.push(d); pushRoot(d, 'test', ['.kt', '.java'], noFilter, [], [], 'kotlin-maven-plugin'); }
+        // Joint compilation reads the compiler's source
+        // dirs too, so a .kt sitting in src/main/java is
+        // compiled by the Kotlin plugin (fail-open).
+        pushRoot(resolveSourceDir(mainDir, 'src/main/java'), 'main', ['.kt'], noFilter, [], [], 'kotlin-maven-plugin (joint compilation)');
+        pushRoot(resolveSourceDir(testDir, 'src/test/java'), 'test', ['.kt'], noFilter, [], [], 'kotlin-maven-plugin (joint compilation)');
+      } else if (plugin.artifactId === 'gmavenplus-plugin') {
+        const noFilter = [{ includes: [], includesUnreadable: false, excludes: [] }];
+        main.push(path.join(dir, 'src', 'main', 'groovy'));
+        test.push(path.join(dir, 'src', 'test', 'groovy'));
+        pushRoot(path.join(dir, 'src', 'main', 'groovy'), 'main', ['.java'], noFilter, [], [], 'gmavenplus-plugin');
+        pushRoot(path.join(dir, 'src', 'test', 'groovy'), 'test', ['.java'], noFilter, [], [], 'gmavenplus-plugin');
+      } else if (plugin.artifactId === 'scala-maven-plugin') {
+        const noFilter = [{ includes: [], includesUnreadable: false, excludes: [] }];
+        main.push(path.join(dir, 'src', 'main', 'scala'));
+        test.push(path.join(dir, 'src', 'test', 'scala'));
+        pushRoot(path.join(dir, 'src', 'main', 'scala'), 'main', ['.java'], noFilter, [], [], 'scala-maven-plugin');
+        pushRoot(path.join(dir, 'src', 'test', 'scala'), 'test', ['.java'], noFilter, [], [], 'scala-maven-plugin');
+      } else if (plugin.artifactId === 'tycho-compiler-plugin') {
+        // Tycho replaces the compiler with its own source
+        // model (bundle classpaths): the proof is void.
+        complete = false;
+      } else if (plugin.artifactId === 'maven-antrun-plugin') {
+        // An antrun <javac> compiles sources outside the
+        // compiler model and a <copy> ships source trees
+        // into the build output (guava-gwt's super-source
+        // copy): either voids the proof.
+        const cfgText = [plugin.config, ...[...plugin.executions.values()].map((e) => e.config)].join('\n');
+        if (/<javac\b|<copy\b/.test(cfgText)) complete = false;
+      } else if (/gwt/.test(plugin.artifactId || '')) {
+        // The GWT compiler consumes sources (including
+        // super-source trees) outside the javac model.
+        complete = false;
       }
     }
-    return { main: [...new Set(main)], test: [...new Set(test)] };
+    return { main: [...new Set(main)], test: [...new Set(test)], compiledRoots, complete };
   })();
   if (sourceSink) {
     let slot = sourceSink.get(dir);
-    if (!slot) { slot = { main: new Set(), test: new Set() }; sourceSink.set(dir, slot); }
+    if (!slot) { slot = { main: new Set(), test: new Set(), compiledRoots: [], complete: true }; sourceSink.set(dir, slot); }
     for (const r of sourceRoots.main) slot.main.add(r);
     for (const r of sourceRoots.test) slot.test.add(r);
+    slot.compiledRoots.push(...sourceRoots.compiledRoots);
+    slot.complete = slot.complete && sourceRoots.complete;
   }
   const addMainClass = (fqcn, source) => {
     const resolved = substitute(fqcn);
@@ -11416,6 +11585,128 @@ function gradleProjectSourceRoots(st, projectDir) {
   };
 }
 
+// Gradle compiled roots (batch 144): every source set the
+// project declares — main, test, bare custom sets, suites,
+// testFixtures, and the sets a Kotlin multiplatform or
+// Android build creates per target/flavor (derivedNames,
+// from the src/<set> directories present) — with the
+// PatternFilterable include/exclude patterns of its
+// java/kotlin directory sets and of its JavaCompile task.
+// A bare custom set compiles on demand, so its files are
+// compiled here even though their main/test role stays
+// unclassified (step 3). `complete` is false when any
+// srcDirs operation is unreadable (the set could point
+// anywhere), a replacing pattern operation is unreadable,
+// or bulk configuration the reader cannot apply per set
+// touched roots or patterns: the roots still classify
+// fail-open, they just never prove a file uncompiled.
+function gradleProjectCompiledRoots(st, projectDir, derivedNames) {
+  const sets = (st && st.sets) || new Map();
+  const suites = (st && st.suites) || new Map();
+  const kmp = Boolean(st && st.kmp);
+  const android = Boolean(st && st.android);
+  let complete = !(st && st.unreadable);
+  const applyPatternOps = (ops) => {
+    let includes = [];
+    let excludes = [];
+    let includesUnreadable = false;
+    for (const op of ops || []) {
+      if (op.kind === 'set') {
+        if (op.unreadable) { complete = false; continue; }
+        if (op.list === 'includes') { includes = [...op.patterns]; includesUnreadable = false; }
+        else excludes = [...op.patterns];
+      } else if (op.list === 'includes') {
+        includes.push(...op.patterns);
+        if (op.unreadable) includesUnreadable = true;
+      } else {
+        excludes.push(...op.patterns);
+      }
+    }
+    return { includes, includesUnreadable, excludes };
+  };
+  const generated = (abs) => {
+    const build = path.join(projectDir, 'build');
+    const target = path.join(projectDir, 'target');
+    return abs === build || abs.startsWith(build + path.sep)
+      || abs === target || abs.startsWith(target + path.sep);
+  };
+  const roleOf = (name) => {
+    if (name === 'main') return 'main';
+    if (name === 'test' || name === 'testFixtures') return 'test';
+    if (android && name === 'androidTest') return 'test';
+    if (kmp) {
+      if (/Test/.test(name)) return 'test';
+      if (/Main$/.test(name)) return 'main';
+    }
+    return 'custom';
+  };
+  const names = new Set(['main', 'test', ...sets.keys(), ...suites.keys()]);
+  if (st && st.testFixtures) names.add('testFixtures');
+  if (kmp) for (const name of ['commonMain', 'jvmMain', 'commonTest', 'jvmTest']) names.add(name);
+  for (const name of derivedNames || []) names.add(name);
+  const allTask = applyPatternOps((st && st.allJavaTaskPatterns) || []);
+  const roots = [];
+  for (const name of names) {
+    const ops = sets.get(name) || suites.get(name)
+      || { java: [], kotlin: [], javaPatterns: [], kotlinPatterns: [] };
+    for (const op of [...(ops.java || []), ...(ops.kotlin || [])]) {
+      if (op.unreadable) complete = false;
+    }
+    const task = applyPatternOps((st && st.taskPatterns && st.taskPatterns.get(name)) || []);
+    const javaPatterns = applyPatternOps(ops.javaPatterns);
+    const kotlinPatterns = applyPatternOps(ops.kotlinPatterns);
+    const scope = suites.has(name) ? 'test' : roleOf(name);
+    for (const d of applyGradleSourceOps([`src/${name}/java`], ops.java, projectDir)) {
+      if (generated(d)) continue;
+      roots.push({
+        dir: d, scope, kind: 'gradle', exts: ['.java'],
+        sets: [{
+          includes: javaPatterns.includes,
+          includesUnreadable: javaPatterns.includesUnreadable,
+          excludes: [...javaPatterns.excludes, ...task.excludes, ...allTask.excludes],
+          andIncludes: [...task.includes, ...allTask.includes],
+          andIncludesUnreadable: task.includesUnreadable || allTask.includesUnreadable,
+        }],
+        sourceIncludes: [], sourceExcludes: [],
+        sourceLabel: `Gradle sourceSets.${name}.java`,
+      });
+      // Joint compilation: with the Kotlin plugin applied,
+      // KotlinCompile also compiles the .kt files sitting
+      // in the java source dirs (moshi keeps its Kotlin
+      // sources under src/main/java), gated by the kotlin
+      // patterns.
+      if (st && st.kotlin) {
+        roots.push({
+          dir: d, scope, kind: 'gradle', exts: ['.kt'],
+          sets: [{
+            includes: kotlinPatterns.includes,
+            includesUnreadable: kotlinPatterns.includesUnreadable,
+            excludes: [...kotlinPatterns.excludes],
+            andIncludes: [], andIncludesUnreadable: false,
+          }],
+          sourceIncludes: [], sourceExcludes: [],
+          sourceLabel: `Gradle sourceSets.${name}.java (Kotlin joint compilation)`,
+        });
+      }
+    }
+    for (const d of applyGradleSourceOps([`src/${name}/kotlin`], ops.kotlin, projectDir)) {
+      if (generated(d)) continue;
+      roots.push({
+        dir: d, scope, kind: 'gradle', exts: ['.kt', '.java'],
+        sets: [{
+          includes: kotlinPatterns.includes,
+          includesUnreadable: kotlinPatterns.includesUnreadable,
+          excludes: [...kotlinPatterns.excludes],
+          andIncludes: [], andIncludesUnreadable: false,
+        }],
+        sourceIncludes: [], sourceExcludes: [],
+        sourceLabel: `Gradle sourceSets.${name}.kotlin`,
+      });
+    }
+  }
+  return { roots, complete };
+}
+
 // Gradle entries (batch 121): build.gradle / build.gradle.kts.
 // Exec tasks in every definition form (register/create/named with
 // Exec, task name(type: Exec), withType), exec {} blocks (doLast
@@ -11664,17 +11955,36 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     if (sourceState) {
       let st = sourceState.get(baseDir);
       if (!st) {
-        st = { sets: new Map(), suites: new Map(), deps: new Map(), android: false, kmp: false };
+        st = { sets: new Map(), suites: new Map(), deps: new Map(), android: false, kmp: false, testFixtures: false, unreadable: false, taskPatterns: new Map(), allJavaTaskPatterns: [] };
         sourceState.set(baseDir, st);
       }
       if (/\bkotlin\s*\(\s*['"]multiplatform['"]\s*\)|\bkotlin-multiplatform\b|org\.jetbrains\.kotlin\.multiplatform/.test(scopeText)) st.kmp = true;
+      if (KOTLIN_SIGNAL_RE.test(scopeText)) st.kotlin = true;
       if (/\bcom\.android\.(?:application|library|test|dynamic-feature)\b|\bandroid\s*\{/.test(scopeText)) st.android = true;
+      if (/\bjava-test-fixtures\b/.test(scopeText)) st.testFixtures = true;
+      // sourceSets.create("tools") / register(...) declare a
+      // set with the default src/<name>/java root (junit5's
+      // documentation tools set); a config block on the call
+      // is unread here, so it voids the proof instead.
+      for (const cm of scopeText.matchAll(/\bsourceSets\s*\.\s*(?:create|register)\s*\(\s*['"]([\w-]+)['"]\s*\)/g)) {
+        const tail = scopeText.slice(cm.index + cm[0].length, cm.index + cm[0].length + 8);
+        if (/^\s*\{/.test(tail)) st.unreadable = true;
+        else if (!st.sets.has(cm[1])) st.sets.set(cm[1], { java: [], kotlin: [], javaPatterns: [], kotlinPatterns: [] });
+      }
+      for (const cm of scopeText.matchAll(/\bval\s+(\w+)\s+by\s+(?:sourceSets\s*\.\s*)?creating\b/g)) {
+        if (!st.sets.has(cm[1])) st.sets.set(cm[1], { java: [], kotlin: [], javaPatterns: [], kotlinPatterns: [] });
+      }
+      // Source-set patterns (batch 144): each language set
+      // also carries its PatternFilterable include/exclude
+      // operations, in script order beside the srcDirs
+      // operations, so gradleProjectCompiledRoots can prove
+      // which files a root actually compiles.
       const setOps = (name) => {
-        if (!st.sets.has(name)) st.sets.set(name, { java: [], kotlin: [] });
+        if (!st.sets.has(name)) st.sets.set(name, { java: [], kotlin: [], javaPatterns: [], kotlinPatterns: [] });
         return st.sets.get(name);
       };
       const suiteOps = (name) => {
-        if (!st.suites.has(name)) st.suites.set(name, { java: [], kotlin: [] });
+        if (!st.suites.has(name)) st.suites.set(name, { java: [], kotlin: [], javaPatterns: [], kotlinPatterns: [] });
         return st.suites.get(name);
       };
       const parseDirList = (exprText) => {
@@ -11689,15 +11999,37 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         return { dirs: items.filter((i) => i !== null), unreadable: items.some((i) => i === null) };
       };
       const pending = [];
-      // Record one srcDirs/srcDir/setSrcDirs statement whose
-      // keyword ends at `afterKw` in `text`; the statement
-      // shapes mirror the resources reader above.
-      const recordSourceStatement = (text, kw, afterKw, sink, offset) => {
+      const PATTERN_KWS = new Set(['exclude', 'include', 'setExcludes', 'setIncludes', 'excludes', 'includes']);
+      // Record one srcDirs/srcDir/setSrcDirs (or, batch 144,
+      // include/exclude/setIncludes/setExcludes) statement
+      // whose keyword ends at `afterKw` in `text`; the
+      // statement shapes mirror the resources reader above.
+      // Pattern statements land in `patternSink` as ordered
+      // ops: exclude/include append, setExcludes/
+      // setIncludes and `excludes =` replace. A closure or
+      // spec argument is unreadable: an appended unreadable
+      // pattern is dropped (fail-open), a replacing one
+      // voids the compiled-roots proof.
+      const recordSourceStatement = (text, kw, afterKw, sink, offset, patternSink) => {
         let i = afterKw;
         while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
         let mode = null;
         let expr = null;
         let end = afterKw;
+        const isPattern = PATTERN_KWS.has(kw);
+        if (isPattern && text[i] === '{') {
+          const close = matchingBrace(text, i);
+          if (close === -1) return end;
+          if (patternSink) {
+            pending.push({
+              index: offset + afterKw, patternSink, pattern: true,
+              kind: kw.startsWith('set') || kw === 'excludes' || kw === 'includes' ? 'set' : 'append',
+              list: kw.toLowerCase().includes('exclude') ? 'excludes' : 'includes',
+              patterns: [], unreadable: true,
+            });
+          }
+          return close + 1;
+        }
         if (text[i] === '(') {
           const close = matchingParen(text, i);
           if (close === -1) return end;
@@ -11735,16 +12067,28 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         } else {
           return end;
         }
+        if (isPattern) {
+          if (!patternSink) return end;
+          const items = gradleArgList(expr, vars, baseDir, rootDir, resolveExpr);
+          pending.push({
+            index: offset + afterKw, patternSink, pattern: true,
+            kind: mode === 'set' || kw === 'setExcludes' || kw === 'setIncludes' ? 'set' : 'append',
+            list: kw.toLowerCase().includes('exclude') ? 'excludes' : 'includes',
+            patterns: items.filter((p) => p !== null),
+            unreadable: items.some((p) => p === null),
+          });
+          return end;
+        }
         const { dirs, unreadable } = parseDirList(expr);
         pending.push({ index: offset + afterKw, sink, mode, dirs, unreadable });
         return end;
       };
       // Keyword scan over one language set's inner text.
-      const readLangConfig = (text, sink, offset) => {
-        const kwRe = /\b(setSrcDirs|srcDirs|srcDir)\b/g;
+      const readLangConfig = (text, sink, offset, patternSink) => {
+        const kwRe = /\b(setSrcDirs|srcDirs|srcDir|setExcludes|setIncludes|excludes|includes|exclude|include)\b/g;
         let km;
         while ((km = kwRe.exec(text))) {
-          kwRe.lastIndex = Math.max(kwRe.lastIndex, recordSourceStatement(text, km[1], kwRe.lastIndex, sink, offset));
+          kwRe.lastIndex = Math.max(kwRe.lastIndex, recordSourceStatement(text, km[1], kwRe.lastIndex, sink, offset, patternSink));
         }
       };
       // One source set's (or suite sources') configuration:
@@ -11758,12 +12102,12 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
           const open = text.indexOf('{', lm.index);
           const close = matchingBrace(text, open);
           if (close === -1) continue;
-          readLangConfig(text.slice(open + 1, close), ops[lm[1]], offset + open + 1);
+          readLangConfig(text.slice(open + 1, close), ops[lm[1]], offset + open + 1, ops[`${lm[1]}Patterns`]);
           langRe.lastIndex = close + 1;
         }
-        const dotRe = /\b(java|kotlin)\s*\.\s*(setSrcDirs|srcDirs|srcDir)\b/g;
+        const dotRe = /\b(java|kotlin)\s*\.\s*(setSrcDirs|srcDirs|srcDir|setExcludes|setIncludes|excludes|includes|exclude|include)\b/g;
         while ((lm = dotRe.exec(text))) {
-          dotRe.lastIndex = Math.max(dotRe.lastIndex, recordSourceStatement(text, lm[2], dotRe.lastIndex, ops[lm[1]], offset));
+          dotRe.lastIndex = Math.max(dotRe.lastIndex, recordSourceStatement(text, lm[2], dotRe.lastIndex, ops[lm[1]], offset, ops[`${lm[1]}Patterns`]));
         }
       };
       // Top-level brace blocks of a fragment: [{ header,
@@ -11786,7 +12130,11 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         return blocks;
       };
       const blockName = (header) => {
-        let m = /\(\s*(['"])([A-Za-z_]\w*)\1\s*\)\s*$/.exec(header);
+        // named('main').configure { ... } configures the
+        // named set (batch 144).
+        let m = /(?:named|getByName|create)\s*(?:<[^>]*>)?\s*\(\s*(['"])([A-Za-z_]\w*)\1\s*\)\s*(?:\.\s*configure\s*)?$/.exec(header);
+        if (m) return m[2];
+        m = /\(\s*(['"])([A-Za-z_]\w*)\1\s*\)\s*$/.exec(header);
         if (m) return m[2];
         m = /\bval\s+([A-Za-z_]\w*)\s+by\s+(?:sourceSets\s*\.\s*)?(?:getting|creating)\s*$/.exec(header);
         if (m) return m[1];
@@ -11827,11 +12175,30 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       const readSourceSetsBlock = (inner, offset) => {
         for (const block of scanBlocks(inner)) {
           const name = blockName(block.header);
-          if (!name || name === 'configureEach' || name === 'all' || name === 'withType') continue;
+          if (!name || name === 'configureEach' || name === 'all' || name === 'withType') {
+            // A bulk configuration the reader cannot apply
+            // per set: if it touches roots or patterns, the
+            // compiled-roots proof is void (batch 144).
+            if (/\b(srcDirs|srcDir|setSrcDirs|exclude|include|setExcludes|setIncludes)\b/.test(block.inner)) st.unreadable = true;
+            continue;
+          }
           readSetConfig(block.inner, setOps(name), offset + block.innerStart);
           recordDeps(name, block.inner);
         }
       };
+      // Bulk source-set configuration outside a sourceSets
+      // block (sourceSets.configureEach { ... },
+      // sourceSets.all { ... }): same void rule.
+      const bulkRe = /\bsourceSets\s*\.\s*(?:configureEach|all)\b/g;
+      let bulkMatch;
+      while ((bulkMatch = bulkRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', bulkMatch.index);
+        if (open === -1) continue;
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        if (/\b(srcDirs|srcDir|setSrcDirs|exclude|include|setExcludes|setIncludes)\b/.test(scopeText.slice(open + 1, close))) st.unreadable = true;
+        bulkRe.lastIndex = close + 1;
+      }
       const ssRe = /\bsourceSets\s*\{/g;
       let sm;
       while ((sm = ssRe.exec(scopeText))) {
@@ -11868,12 +12235,12 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         if (scopeText[i] === '{') {
           const close = matchingBrace(scopeText, i);
           if (close === -1) continue;
-          readLangConfig(scopeText.slice(i + 1, close), ops[sm[2]], i + 1);
+          readLangConfig(scopeText.slice(i + 1, close), ops[sm[2]], i + 1, ops[`${sm[2]}Patterns`]);
           chainRe.lastIndex = close + 1;
         } else if (scopeText[i] === '.') {
-          const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir)\b/.exec(scopeText.slice(i));
+          const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir|setExcludes|setIncludes|excludes|includes|exclude|include)\b/.exec(scopeText.slice(i));
           if (!kw) continue;
-          chainRe.lastIndex = recordSourceStatement(scopeText, kw[1], i + kw[0].length, ops[sm[2]], 0);
+          chainRe.lastIndex = recordSourceStatement(scopeText, kw[1], i + kw[0].length, ops[sm[2]], 0, ops[`${sm[2]}Patterns`]);
         }
       }
       // JvmTestSuite suites: testing { suites { ... } } and
@@ -11898,12 +12265,12 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
           if (text[i] === '{') {
             const close = matchingBrace(text, i);
             if (close === -1) continue;
-            readLangConfig(text.slice(i + 1, close), ops[rm[1]], offset + i + 1);
+            readLangConfig(text.slice(i + 1, close), ops[rm[1]], offset + i + 1, ops[`${rm[1]}Patterns`]);
             dotRe.lastIndex = close + 1;
           } else if (text[i] === '.') {
-            const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir)\b/.exec(text.slice(i));
+            const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir|setExcludes|setIncludes|excludes|includes|exclude|include)\b/.exec(text.slice(i));
             if (!kw) continue;
-            dotRe.lastIndex = recordSourceStatement(text, kw[1], i + kw[0].length, ops[rm[1]], offset);
+            dotRe.lastIndex = recordSourceStatement(text, kw[1], i + kw[0].length, ops[rm[1]], offset, ops[`${rm[1]}Patterns`]);
           }
         }
       };
@@ -11948,8 +12315,94 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         readSuiteConfig(scopeText.slice(open + 1, close), sm[2], open + 1);
         suiteDotRe.lastIndex = close + 1;
       }
+      // testing.suites.register("archUnit", JvmTestSuite::class) { ... }
+      const suiteArgRe = /(?:register|create)\s*\(\s*(['"])([\w-]+)\1\s*,\s*JvmTestSuite::class\s*\)/g;
+      while ((sm = suiteArgRe.exec(scopeText))) {
+        let i = suiteArgRe.lastIndex;
+        while (i < scopeText.length && /\s/.test(scopeText[i])) i++;
+        if (scopeText[i] === '{') {
+          const close = matchingBrace(scopeText, i);
+          if (close === -1) continue;
+          readSuiteConfig(scopeText.slice(i + 1, close), sm[2], i + 1);
+          suiteArgRe.lastIndex = close + 1;
+        } else {
+          suiteOps(sm[2]);
+        }
+      }
+      // Compile-task patterns (batch 144): a JavaCompile
+      // task's own include/exclude patterns filter its
+      // source set's files at compile time, on top of the
+      // set's patterns. compileJava / compileTestJava /
+      // compile<Set>Java map to their sets; withType
+      // <JavaCompile> applies to every Java compile.
+      // KotlinCompile pattern support is not modelled —
+      // its presence voids the proof instead.
+      const taskPatternSink = (setName) => {
+        if (!st.taskPatterns.has(setName)) st.taskPatterns.set(setName, []);
+        return st.taskPatterns.get(setName);
+      };
+      const readTaskPatterns = (text, sink, offset) => {
+        const kwRe = /\b(setExcludes|setIncludes|excludes|includes|exclude|include)\b/g;
+        let km;
+        while ((km = kwRe.exec(text))) {
+          kwRe.lastIndex = Math.max(kwRe.lastIndex, recordSourceStatement(text, km[1], kwRe.lastIndex, null, offset, sink));
+        }
+      };
+      const setNameForTask = (task) => {
+        const m = /^compile(.*)Java$/.exec(task);
+        if (!m) return null;
+        if (!m[1]) return 'main';
+        return m[1][0].toLowerCase() + m[1].slice(1);
+      };
+      const javaTaskRe = /\b(?:tasks\s*\.\s*)?(compile[A-Za-z]*Java)\s*\{/g;
+      while ((sm = javaTaskRe.exec(scopeText))) {
+        const setName = setNameForTask(sm[1]);
+        if (!setName) continue;
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readTaskPatterns(scopeText.slice(open + 1, close), taskPatternSink(setName), open + 1);
+        javaTaskRe.lastIndex = close + 1;
+      }
+      const javaTaskNamedRe = /\btasks\s*\.\s*(?:named|register|create)\s*(?:<[^>]*>)?\s*\(\s*(['"])(compile[A-Za-z]*Java)\1\s*\)\s*\{/g;
+      while ((sm = javaTaskNamedRe.exec(scopeText))) {
+        const setName = setNameForTask(sm[2]);
+        if (!setName) continue;
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readTaskPatterns(scopeText.slice(open + 1, close), taskPatternSink(setName), open + 1);
+        javaTaskNamedRe.lastIndex = close + 1;
+      }
+      const javaTaskDotRe = /\b(?:tasks\s*\.\s*)?(compile[A-Za-z]*Java)\s*\.\s*(setExcludes|setIncludes|excludes|includes|exclude|include)\b/g;
+      while ((sm = javaTaskDotRe.exec(scopeText))) {
+        const setName = setNameForTask(sm[1]);
+        if (!setName) continue;
+        javaTaskDotRe.lastIndex = Math.max(javaTaskDotRe.lastIndex,
+          recordSourceStatement(scopeText, sm[2], javaTaskDotRe.lastIndex, null, 0, taskPatternSink(setName)));
+      }
+      const withTypeJavaRe = /\bwithType\s*(?:<\s*JavaCompile\s*>|\(\s*JavaCompile\s*\))\s*(?:\.\s*configureEach\s*)?\{/g;
+      while ((sm = withTypeJavaRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readTaskPatterns(scopeText.slice(open + 1, close), st.allJavaTaskPatterns, open + 1);
+        withTypeJavaRe.lastIndex = close + 1;
+      }
+      const kotlinTaskRe = /\b(?:tasks\s*\.\s*)?compile[A-Za-z]*Kotlin\s*\{|\bwithType\s*(?:<\s*KotlinCompile\s*>|\(\s*KotlinCompile\s*\))/g;
+      while ((sm = kotlinTaskRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        if (open === -1) continue;
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        if (/\b(exclude|include|setExcludes|setIncludes)\b/.test(scopeText.slice(open + 1, close))) st.unreadable = true;
+        kotlinTaskRe.lastIndex = close + 1;
+      }
       pending.sort((a, b) => a.index - b.index);
-      for (const op of pending) op.sink.push({ mode: op.mode, dirs: op.dirs, unreadable: op.unreadable });
+      for (const op of pending) {
+        if (op.pattern) op.patternSink.push({ kind: op.kind, list: op.list, patterns: op.patterns, unreadable: op.unreadable });
+        else op.sink.push({ mode: op.mode, dirs: op.dirs, unreadable: op.unreadable });
+      }
     }
     const addCommand = (cmd, source) => {
       if (!cmd) return;
@@ -13171,7 +13624,15 @@ function discover(root, opts) {
       // the invocation instead).
       const isProject = !build || build.settingsDir === dir || projectKey !== null;
       const expected = isProject ? gradleBuildFileIn(dir, build, !build || build.settingsDir === dir, projectKey) : null;
-      if (expected === f) {
+      // Settings often name this file through a loop the
+      // settings parser does not evaluate (junit5 sets
+      // buildFileName per project in a forEach): when no
+      // build.gradle(.kts) sits beside it, the
+      // <project>.gradle(.kts) file is the build file in
+      // practice, and reading it is fail-open.
+      const noDefaultBuildFile = !mavenAllFileSet.has(path.join(dir, 'build.gradle'))
+        && !mavenAllFileSet.has(path.join(dir, 'build.gradle.kts'));
+      if (expected === f || (isProject && noDefaultBuildFile)) {
         const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
         for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState, bareGradleSourceState)) noteBuildEntry(e);
       }
@@ -15176,12 +15637,217 @@ function discover(root, opts) {
     if (underAnyRoot(flatMainRoots, f)) sourceMainFiles.add(f);
     else if (underAnyRoot(flatTestRoots, f)) sourceTestFiles.add(f);
   }
+  // Not-compiled JVM files (batch 144, step 2): a JVM file
+  // in a module whose declared build compiles it through
+  // no root — outside every root (a replaced
+  // sourceDirectory/srcDirs leaves the old tree behind)
+  // or filtered out by compiler/source-set patterns — is
+  // never compiled by the declared build. The proof
+  // needs every build system present in the module to
+  // agree (roots union across Maven and Gradle, across
+  // readings, and across modules: a sibling module's
+  // srcDirs can compile the file) and to be completely
+  // read (an unresolved parent, an unreadable root
+  // value, bulk Gradle configuration, a buildSrc or
+  // included-build convention plugin, an Ant or Bazel
+  // build beside it — each voids the proof, fail-open).
+  // A file a build registers as a launcher (mainClasses,
+  // a build-file entry) is never not-compiled: the
+  // registration is the stronger evidence. Grading
+  // (confidence.js) still lets live callers rescue a
+  // candidate — javac implicitly compiles a referenced
+  // excluded source — so this map is the candidate set,
+  // not the verdict.
+  const notCompiled = (() => {
+    const out = new Map();
+    const scanFileSet = new Set(allFiles);
+    const modules = new Map(); // dir -> { roots: [], complete: true, systems: [] }
+    const moduleSlot = (d) => {
+      let slot = modules.get(d);
+      if (!slot) { slot = { roots: [], complete: true, systems: [] }; modules.set(d, slot); }
+      return slot;
+    };
+    for (const [d, slot] of mavenSourceSink) {
+      const m = moduleSlot(d);
+      m.roots.push(...(slot.compiledRoots || []));
+      m.complete = m.complete && slot.complete !== false;
+      m.systems.push('pom.xml');
+    }
+    // Gradle builds whose convention plugins live in
+    // buildSrc or an included build configure source sets
+    // from code the readers do not apply: void.
+    const voidBuildRoots = new Set();
+    const buildRootOf = new Map();
+    for (const [settingsDir, build] of gradleBuilds) {
+      buildRootOf.set(settingsDir, settingsDir);
+      for (const p of build.projects.values()) buildRootOf.set(p.dir, settingsDir);
+      const buildSrcGradle = path.join(settingsDir, 'buildSrc', 'build.gradle');
+      const buildSrcKts = path.join(settingsDir, 'buildSrc', 'build.gradle.kts');
+      if (gradleAllFileSet.has(buildSrcGradle) || gradleAllFileSet.has(buildSrcKts)) voidBuildRoots.add(settingsDir);
+      for (const name of ['settings.gradle', 'settings.gradle.kts']) {
+        const settingsFile = path.join(settingsDir, name);
+        if (gradleAllFileSet.has(settingsFile) && /\bincludeBuild\s*\(/.test(readText(settingsFile))) {
+          voidBuildRoots.add(settingsDir);
+        }
+      }
+    }
+    const gradleModuleDirs = new Set(gradleProjectDirs);
+    for (const state of gradleSourceStateList) for (const d of state.keys()) gradleModuleDirs.add(d);
+    const buildRootFor = (d) => {
+      if (buildRootOf.has(d)) return buildRootOf.get(d);
+      // A project the settings parser did not map still
+      // belongs to the nearest ancestor build (junit5's
+      // documentation project is included through a
+      // settings loop the parser does not evaluate).
+      for (let cur = d; ; cur = path.dirname(cur)) {
+        if (gradleBuilds.has(cur)) return cur;
+        if (path.dirname(cur) === cur) return null;
+      }
+    };
+    for (const d of gradleModuleDirs) {
+      const m = moduleSlot(d);
+      m.systems.push('Gradle build');
+      const buildRoot = buildRootFor(d);
+      if (buildRoot && voidBuildRoots.has(buildRoot)) m.complete = false;
+      // A module-root .gradle script the readers did not
+      // load as the build file (an apply-from script, a
+      // settings-named file in a form the parser missed)
+      // can declare source sets: void.
+      const knownGradle = new Set(['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
+        `${path.basename(d)}.gradle`, `${path.basename(d)}.gradle.kts`]);
+      for (const f of allFiles) {
+        if (path.dirname(f) !== d) continue;
+        const base = path.basename(f);
+        if (/\.gradle(\.kts)?$/.test(base) && !knownGradle.has(base)) { m.complete = false; break; }
+      }
+      const derivedNames = new Set();
+      let derives = false;
+      for (const state of gradleSourceStateList) {
+        const st = state.get(d);
+        if (st && (st.kmp || st.android)) derives = true;
+      }
+      if (derives) {
+        const prefix = `${d}${path.sep}src${path.sep}`;
+        for (const f of codeFiles) {
+          if (!f.startsWith(prefix)) continue;
+          const parts = toPosix(f.slice(prefix.length)).split('/');
+          if (parts.length >= 2 && (parts[1] === 'kotlin' || parts[1] === 'java')) derivedNames.add(parts[0]);
+        }
+      }
+      for (const state of gradleSourceStateList) {
+        const compiled = gradleProjectCompiledRoots(state.get(d), d, derivedNames);
+        m.roots.push(...compiled.roots);
+        m.complete = m.complete && compiled.complete;
+      }
+    }
+    if (!modules.size) return out;
+    const allRoots = [];
+    for (const m of modules.values()) allRoots.push(...m.roots);
+    const rootCompiles = (root, file) => {
+      if (!(file === root.dir || file.startsWith(root.dir + path.sep))) return null;
+      const rel = toPosix(path.relative(root.dir, file));
+      const match = root.kind === 'gradle' ? gradlePatternMatch : (p, r) => netlifyGlobMatch(p, r);
+      const ext = path.extname(file).toLowerCase();
+      if (!root.exts.includes(ext)) {
+        return { compiled: false, fail: `${root.sourceLabel} compiles only ${root.exts.join('/')} files` };
+      }
+      if (root.sourceIncludes.length && !root.sourceIncludes.some((p) => match(p, rel))) {
+        return { compiled: false, fail: `not matched by ${root.sourceLabel} <includes>` };
+      }
+      const srcExc = root.sourceExcludes.find((p) => match(p, rel));
+      if (srcExc) return { compiled: false, fail: `excluded by ${root.sourceLabel} <excludes> pattern "${srcExc}"` };
+      if (!root.sets.length) {
+        return { compiled: false, fail: `${root.sourceLabel}: no live compiler execution compiles this root` };
+      }
+      let fail = null;
+      for (const set of root.sets) {
+        const exc = set.excludes.find((p) => match(p, rel));
+        if (exc) {
+          fail = root.kind === 'gradle'
+            ? `excluded by ${root.sourceLabel} exclude pattern "${exc}"`
+            : `excluded by maven-compiler-plugin <${root.scope === 'test' ? 'testExcludes' : 'excludes'}> pattern "${exc}"`;
+          continue;
+        }
+        if (set.includes.length && !set.includesUnreadable && !set.includes.some((p) => match(p, rel))) {
+          fail = root.kind === 'gradle'
+            ? `not matched by ${root.sourceLabel} include patterns`
+            : `not matched by maven-compiler-plugin <${root.scope === 'test' ? 'testIncludes' : 'includes'}>`;
+          continue;
+        }
+        if (set.andIncludes && set.andIncludes.length && !set.andIncludesUnreadable
+          && !set.andIncludes.some((p) => match(p, rel))) {
+          fail = `not matched by ${root.sourceLabel} compile-task include patterns`;
+          continue;
+        }
+        return { compiled: true };
+      }
+      return { compiled: false, fail };
+    };
+    const moduleDirsSorted = [...modules.keys()].sort((a, b) => b.length - a.length);
+    const buildRegisteredEntry = (file) => {
+      if (mainClasses.has(file)) return true;
+      const reason = entries.get(file);
+      return Boolean(reason && /project config|Maven|Gradle|assembly|MANIFEST|services|AndroidManifest|Ktor|Ant|bnd/i.test(reason));
+    };
+    // A GWT module file makes its module's sources GWT
+    // input (super-source trees included): void.
+    const gwtModuleDirs = new Set();
+    for (const f of allFiles) {
+      if (!f.endsWith('.gwt.xml')) continue;
+      const md = moduleDirsSorted.find((d) => f === d || f.startsWith(d + path.sep));
+      if (md) gwtModuleDirs.add(md);
+    }
+    for (const file of codeFiles) {
+      if (!/\.(java|kt)$/i.test(file)) continue;
+      // module-info.java is a JPMS descriptor builds
+      // compile separately (ModiTect, --release
+      // executions): never a candidate.
+      if (path.basename(file) === 'module-info.java') continue;
+      const moduleDir = moduleDirsSorted.find((d) => file === d || file.startsWith(d + path.sep));
+      if (!moduleDir) continue;
+      const mod = modules.get(moduleDir);
+      if (!mod.complete) continue;
+      if (gwtModuleDirs.has(moduleDir)) continue;
+      const relToModule = toPosix(path.relative(moduleDir, file));
+      const firstSeg = relToModule.split('/')[0];
+      if (firstSeg === 'target' || firstSeg === 'build') continue;
+      // An Ant or Bazel build beside the file compiles
+      // through a model the readers do not apply: void.
+      let voided = false;
+      for (let d = path.dirname(file); ; d = path.dirname(d)) {
+        if (scanFileSet.has(path.join(d, 'build.xml'))
+          || scanFileSet.has(path.join(d, 'BUILD'))
+          || scanFileSet.has(path.join(d, 'BUILD.bazel'))) { voided = true; break; }
+        if (d === moduleDir || path.dirname(d) === d) break;
+      }
+      if (voided) continue;
+      if (buildRegisteredEntry(file)) continue;
+      let compiled = false;
+      let failDetail = null;
+      for (const root of allRoots) {
+        const verdict = rootCompiles(root, file);
+        if (!verdict) continue;
+        if (verdict.compiled) { compiled = true; break; }
+        if (!failDetail && verdict.fail) failDetail = verdict.fail;
+      }
+      if (compiled) continue;
+      const relModule = toPosix(path.relative(absRoot, moduleDir)) || '.';
+      out.set(file, {
+        module: relModule,
+        kind: failDetail ? 'excluded' : 'outside',
+        detail: failDetail
+          || `outside the declared source roots of ${relModule} (${mod.systems.join(' + ')})`,
+      });
+    }
+    return out;
+  })();
   const sourceRoots = {
     modules: new Map([...sourceModules.entries()].map(([d, s]) => [d, { main: [...s.main], test: [...s.test] }])),
     mainRoots: [...new Set(flatMainRoots)],
     testRoots: [...new Set(flatTestRoots)],
     testFiles: sourceTestFiles,
     mainFiles: sourceMainFiles,
+    notCompiled,
   };
   // Kotlin module proofs (batch 128): per .kt/.java file, whether
   // its Gradle/Maven module is proven completely scanned, so an

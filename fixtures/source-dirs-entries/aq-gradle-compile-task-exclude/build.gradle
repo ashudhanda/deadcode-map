@@ -1,0 +1,4 @@
+plugins { id 'java' }
+compileJava {
+    exclude '**/Excluded.java'
+}
