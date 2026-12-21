@@ -1,0 +1,4 @@
+['app'].each {
+    include it
+    project(":$it").buildFileName = "${it}.gradle"
+}

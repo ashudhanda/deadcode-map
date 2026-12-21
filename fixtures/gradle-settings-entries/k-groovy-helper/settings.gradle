@@ -1,0 +1,6 @@
+def includeProject(String name) {
+    include name
+    project(":$name").buildFileName = "${name}.gradle"
+}
+
+includeProject 'app'

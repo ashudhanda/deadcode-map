@@ -11042,10 +11042,17 @@ function gradleExecCommand(block, vars, baseDir, rootDir, resolveExpr) {
 // lets gradleEntries resolve project(':x') / subprojects /
 // allprojects blocks against each subproject's own directory, and
 // lets discover read build files Gradle loads under a custom
-// name. Computed includes (variables, loops) are not read — a
-// project they name falls back to its path-segment directory when
-// a build file configures it by path. Comments are blanked first,
-// so a commented-out include registers nothing.
+// name. Computed includes are read too (batch 146): string and
+// list bindings, helper functions that include their argument
+// (junit5's includeProject), loops over literal lists and
+// directory scans, string templates and concatenation in include
+// paths, project descriptors and buildFileName values, and
+// rootProject.children buildFileName derivation. Anything the
+// evaluator cannot resolve (an unbound template segment, a list
+// built from a property) registers nothing — a project it names
+// falls back to its path-segment directory when a build file
+// configures it by path. Comments are blanked first, so a
+// commented-out include registers nothing.
 function gradleSettingsProjects(dir, text) {
   const projects = new Map(); // ':a:b' -> { dir, buildFileName }
   let rootBuildFileName = null;
@@ -11054,7 +11061,7 @@ function gradleSettingsProjects(dir, text) {
   const src = blankComments(text);
   const addProject = (rawPath) => {
     const segments = String(rawPath || '').split(':').filter(Boolean);
-    if (!segments.length) return null;
+    if (!segments.length || segments.some((s) => s.includes('$'))) return null;
     let key = '';
     let cur = dir;
     for (const seg of segments) {
@@ -11071,9 +11078,274 @@ function gradleSettingsProjects(dir, text) {
     while ((m = re.exec(s))) out.push(m[1] !== undefined ? m[1] : m[2]);
     return out;
   };
+  // ---- Computed settings (batch 146) ----
+  // Helper function definitions and loop bodies are evaluated by
+  // the computed pass below, with the call/iteration bindings in
+  // scope; the literal scans skip those ranges so an include
+  // inside an uncalled helper or an empty loop registers nothing.
+  const splitSettingsArgs = (s) => {
+    const out = [];
+    let depth = 0;
+    let cur = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === "'" || c === '"') {
+        const q = c;
+        cur += c;
+        i++;
+        while (i < s.length && s[i] !== q) {
+          if (s[i] === '\\') { cur += s[i]; i++; }
+          if (i < s.length) { cur += s[i]; i++; }
+        }
+        if (i < s.length) cur += s[i];
+        continue;
+      }
+      if ('([{'.includes(c)) depth++;
+      else if (')]}'.includes(c)) depth--;
+      if (c === ',' && depth === 0) { out.push(cur); cur = ''; continue; }
+      cur += c;
+    }
+    if (cur.trim()) out.push(cur);
+    return out;
+  };
+  // Evaluate a settings string expression under env (name ->
+  // string | { list } | { file, name } | { project, name }).
+  // Returns the string, or null when any part is unresolvable.
+  const evalSettingsString = (expr, env) => {
+    let e = String(expr || '').trim().replace(/;$/, '').trim();
+    if (!e) return null;
+    // Split on top-level '+' (concatenation).
+    const terms = [];
+    {
+      let depth = 0;
+      let cur = '';
+      for (let i = 0; i < e.length; i++) {
+        const c = e[i];
+        if (c === "'" || c === '"') {
+          const q = c;
+          cur += c;
+          i++;
+          while (i < e.length && e[i] !== q) {
+            if (e[i] === '\\') { cur += e[i]; i++; }
+            if (i < e.length) { cur += e[i]; i++; }
+          }
+          if (i < e.length) cur += e[i];
+          continue;
+        }
+        if ('([{'.includes(c)) depth++;
+        else if (')]}'.includes(c)) depth--;
+        if (c === '+' && depth === 0) { terms.push(cur); cur = ''; continue; }
+        cur += c;
+      }
+      terms.push(cur);
+    }
+    let out = '';
+    for (const rawTerm of terms) {
+      const term = rawTerm.trim();
+      if (!term) return null;
+      const quoted = /^'((?:\\.|[^'\\])*)'$|^"((?:\\.|[^"\\])*)"$/.exec(term);
+      if (quoted) {
+        let value = quoted[1] !== undefined ? quoted[1] : quoted[2];
+        if (term[0] === '"') {
+          let failed = false;
+          value = value.replace(/\$\{([^}]+)\}|\$(\w+(?:\.\w+)?)/g, (whole, braced, bare) => {
+            const ref = (braced || bare || '').trim();
+            const dot = ref.indexOf('.');
+            const name = dot === -1 ? ref : ref.slice(0, dot);
+            const prop = dot === -1 ? null : ref.slice(dot + 1);
+            const bound = env[name];
+            if (typeof bound === 'string' && !prop) return bound;
+            // A bare $name.prop on a string binding is the
+            // Kotlin reading: $name, then literal ".prop"
+            // ("$it.gradle.kts" is the name plus the suffix).
+            if (typeof bound === 'string' && prop && !braced) return `${bound}.${prop}`;
+            if (bound && typeof bound === 'object' && prop === 'name' && typeof bound.name === 'string') return bound.name;
+            failed = true;
+            return whole;
+          });
+          if (failed) return null;
+        }
+        out += value;
+        continue;
+      }
+      if (/^\(.*\)$/.test(term)) {
+        const inner = evalSettingsString(term.slice(1, -1), env);
+        if (inner === null) return null;
+        out += inner;
+        continue;
+      }
+      const ident = /^(\w+)(?:\.(\w+))?$/.exec(term);
+      if (ident) {
+        const bound = env[ident[1]];
+        if (typeof bound === 'string' && !ident[2]) { out += bound; continue; }
+        if (bound && typeof bound === 'object' && ident[2] === 'name' && typeof bound.name === 'string') { out += bound.name; continue; }
+        return null;
+      }
+      return null;
+    }
+    return out.includes('$') ? null : out;
+  };
+  // Evaluate a settings path expression to an absolute path.
+  const evalSettingsPath = (expr, env) => {
+    let e = String(expr || '').trim().replace(/;$/, '').trim();
+    e = e.replace(/\.toFile\(\)\s*$/, '');
+    const call = /^(?:(rootDir|settingsDir)\.resolve|file|File|new\s+File)\s*\(/.exec(e);
+    if (call) {
+      const open = e.indexOf('(');
+      const close = matchingParen(e, open);
+      if (close === e.length - 1) {
+        const args = splitSettingsArgs(e.slice(open + 1, close));
+        if (args.length === 1) {
+          const value = evalSettingsString(args[0], env);
+          return value === null ? null : path.resolve(dir, value);
+        }
+        if (args.length === 2) {
+          const parent = /^(rootDir|settingsDir)$/.test(args[0].trim())
+            ? dir : evalSettingsPath(args[0], env);
+          const child = evalSettingsString(args[1], env);
+          return parent && child !== null ? path.resolve(parent, child) : null;
+        }
+        return null;
+      }
+    }
+    const chained = /^(.+)\.resolve\s*\(/.exec(e);
+    if (chained) {
+      const open = e.indexOf('(', chained[1].length);
+      const close = matchingParen(e, open);
+      if (close === e.length - 1) {
+        const parent = evalSettingsPath(chained[1], env);
+        const child = evalSettingsString(e.slice(open + 1, close), env);
+        return parent && child !== null ? path.resolve(parent, child) : null;
+      }
+    }
+    const ident = /^(\w+)$/.exec(e);
+    if (ident && env[ident[1]] && typeof env[ident[1]] === 'object' && env[ident[1]].file) {
+      return env[ident[1]].file;
+    }
+    const value = evalSettingsString(e, env);
+    return value === null ? null : path.resolve(dir, value);
+  };
+  // A list expression: listOf/arrayOf/mutableListOf/list(...)
+  // or a Groovy [ ... ] literal of strings. Returns the element
+  // strings, or null.
+  const evalSettingsList = (expr, env) => {
+    const e = String(expr || '').trim();
+    const call = /^(?:listOf|arrayOf|mutableListOf|list)\s*\(/.exec(e);
+    if (call) {
+      const open = e.indexOf('(');
+      const close = matchingParen(e, open);
+      if (close !== e.length - 1) return null;
+      const out = [];
+      for (const arg of splitSettingsArgs(e.slice(open + 1, close))) {
+        const value = evalSettingsString(arg, env);
+        if (value === null) return null;
+        out.push(value);
+      }
+      return out;
+    }
+    if (e.startsWith('[') && e.endsWith(']')) {
+      const out = [];
+      for (const arg of splitSettingsArgs(e.slice(1, -1))) {
+        const value = evalSettingsString(arg, env);
+        if (value === null) return null;
+        out.push(value);
+      }
+      return out;
+    }
+    const ident = /^(\w+)$/.exec(e);
+    if (ident && env[ident[1]] && Array.isArray(env[ident[1]].list)) return env[ident[1]].list;
+    return null;
+  };
+  // Helper function definitions: fun/def/void name(params) { ... }
+  const settingsHelpers = [];
+  {
+    const defRe = /\b(?:fun|def|void|static\s+void|private\s+void|protected\s+void|private\s+fun|internal\s+fun)\s+(\w+)\s*\(/g;
+    let dm;
+    while ((dm = defRe.exec(src))) {
+      const open = src.indexOf('(', dm.index);
+      const close = matchingParen(src, open);
+      if (close === -1) continue;
+      let i = close + 1;
+      while (i < src.length && src[i] !== '{' && src[i] !== '\n') i++;
+      if (src[i] !== '{') continue;
+      const bodyEnd = matchingBrace(src, i);
+      if (bodyEnd === -1) continue;
+      const params = splitSettingsArgs(src.slice(open + 1, close)).map((p) => {
+        const noDefault = p.split('=')[0];
+        if (noDefault.includes(':')) return noDefault.split(':')[0].trim().split(/\s+/).pop();
+        return noDefault.trim().split(/\s+/).pop();
+      }).filter(Boolean);
+      settingsHelpers.push({
+        name: dm[1], params, body: src.slice(i + 1, bodyEnd),
+        start: dm.index, end: bodyEnd + 1,
+      });
+      defRe.lastIndex = bodyEnd + 1;
+    }
+  }
+  // Loop constructs in a text: receiver.forEach/each { ... } and
+  // for (x in ...) { ... }. Returns ranges with the receiver
+  // text and body; classification happens at process time.
+  const findSettingsLoops = (text) => {
+    const loops = [];
+    const eachRe = /\.(forEach|each)\s*\{/g;
+    let em;
+    while ((em = eachRe.exec(text))) {
+      const dot = em.index;
+      const bodyOpen = text.indexOf('{', dot);
+      const bodyEnd = matchingBrace(text, bodyOpen);
+      if (bodyEnd === -1) continue;
+      const before = text.slice(Math.max(0, dot - 600), dot);
+      const receiverPatterns = [
+        /(?:file|File|rootDir\.resolve|settingsDir\.resolve)\s*\((?:[^()]|\([^()]*\))*\)\s*(?:\.toFile\(\))?\s*\.listFiles\(\)\s*(?:\.filter\s*\{(?:[^{}]|\{[^{}]*\})*\})?\s*$/,
+        /(?:listOf|arrayOf|mutableListOf|list)\s*\((?:[^()]|\([^()]*\))*\)\s*$/,
+        /\[[^\]]*\]\s*$/,
+        /\w+(?:\.\w+)*\.children\s*$/,
+        /\w+\s*$/,
+      ];
+      let receiver = null;
+      let receiverStart = dot;
+      for (const pattern of receiverPatterns) {
+        const hit = pattern.exec(before);
+        if (hit) { receiver = hit[0].trim(); receiverStart = dot - hit[0].length; break; }
+      }
+      if (receiver === null) continue;
+      loops.push({
+        start: receiverStart, end: bodyEnd + 1,
+        body: text.slice(bodyOpen + 1, bodyEnd), receiver, forVar: null,
+      });
+      eachRe.lastIndex = bodyEnd + 1;
+    }
+    const forRe = /\bfor\s*\(/g;
+    let fm;
+    while ((fm = forRe.exec(text))) {
+      const open = text.indexOf('(', fm.index);
+      const close = matchingParen(text, open);
+      if (close === -1) continue;
+      const inside = /^\s*(?:\w+\s+)?(\w+)\s+(?:in|:)\s*([\s\S]+)$/.exec(text.slice(open + 1, close));
+      if (!inside) continue;
+      let i = close + 1;
+      while (i < text.length && /\s/.test(text[i])) i++;
+      if (text[i] !== '{') continue;
+      const bodyEnd = matchingBrace(text, i);
+      if (bodyEnd === -1) continue;
+      loops.push({
+        start: fm.index, end: bodyEnd + 1,
+        body: text.slice(i + 1, bodyEnd), receiver: inside[2].trim(), forVar: inside[1],
+      });
+      forRe.lastIndex = bodyEnd + 1;
+    }
+    return loops.sort((a, b) => a.start - b.start);
+  };
+  const settingsLoops = findSettingsLoops(src);
+  const computedRanges = [
+    ...settingsHelpers.map((h) => [h.start, h.end]),
+    ...settingsLoops.map((l) => [l.start, l.end]),
+  ];
+  const inComputedRange = (index) => computedRanges.some(([a, b]) => index >= a && index < b);
   const includeRe = /\binclude\b/g;
   let m;
   while ((m = includeRe.exec(src))) {
+    if (inComputedRange(m.index)) continue;
     let i = includeRe.lastIndex;
     while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++;
     let listText;
@@ -11106,12 +11378,14 @@ function gradleSettingsProjects(dir, text) {
   };
   const dirRe = /\bproject\s*\(\s*(['"])([^'"]+)\1\s*\)\s*\.projectDir\s*=\s*(?:(?:file|File|new\s+File)\s*\(\s*(?:(?:settingsDir|rootDir)\s*,\s*)?(['"])((?:\\.|[^\\])*?)\3|(['"])((?:\\.|[^\\])*?)\5)/g;
   while ((m = dirRe.exec(src))) {
+    if (inComputedRange(m.index)) continue;
     const p = descriptor(m[2]);
     const value = m[4] !== undefined ? m[4] : m[6];
     if (p && value && !value.includes('$')) p.dir = path.resolve(dir, value);
   }
   const buildFileRe = /\bproject\s*\(\s*(['"])([^'"]+)\1\s*\)\s*\.buildFileName\s*=\s*(['"])((?:\\.|[^\\])*?)\3/g;
   while ((m = buildFileRe.exec(src))) {
+    if (inComputedRange(m.index)) continue;
     const p = descriptor(m[2]);
     if (p && m[4] && !m[4].includes('$')) p.buildFileName = m[4];
   }
@@ -11122,6 +11396,225 @@ function gradleSettingsProjects(dir, text) {
   // (batch 139).
   const rootName = /\brootProject\.name\s*=\s*(['"])((?:\\.|[^\\])*?)\1/.exec(src);
   if (rootName && !rootName[2].includes('$')) rootProjectName = rootName[2];
+  // ---- Computed pass (batch 146) ----
+  // Top-level bindings, then the whole file as a body with the
+  // helper definitions blanked out: includes and descriptors
+  // evaluate under the bindings, helper calls bind their
+  // parameters, and loops iterate their elements. Children
+  // derivation runs last, over every project the earlier steps
+  // created.
+  const settingsEnv = {};
+  {
+    const bindRe = /\b(?:val|var|def|String)\s+(\w+)\s*(?::[^=\n]+)?=\s*/g;
+    let bm;
+    while ((bm = bindRe.exec(src))) {
+      if (inComputedRange(bm.index)) continue;
+      let i = bindRe.lastIndex;
+      let depth = 0;
+      const start = i;
+      while (i < src.length) {
+        const c = src[i];
+        if (c === "'" || c === '"') {
+          const q = c;
+          i++;
+          while (i < src.length && src[i] !== q) { if (src[i] === '\\') i++; i++; }
+        } else if ('([{'.includes(c)) depth++;
+        else if (')]}'.includes(c)) depth--;
+        else if ((c === '\n' || c === ';') && depth === 0) break;
+        i++;
+      }
+      const rhs = src.slice(start, i);
+      const list = evalSettingsList(rhs, settingsEnv);
+      if (list) { settingsEnv[bm[1]] = { list }; continue; }
+      const value = evalSettingsString(rhs, settingsEnv);
+      if (value !== null) settingsEnv[bm[1]] = value;
+    }
+  }
+  // The project a project(<expr>) descriptor names: a string
+  // path, or a File under the settings directory (its relative
+  // path is the project path, as Gradle derives it).
+  const settingsDescriptor = (argText, env) => {
+    const asString = evalSettingsString(argText, env);
+    if (asString !== null) {
+      const key = addProject(asString);
+      return key ? projects.get(key) : null;
+    }
+    const asPath = evalSettingsPath(argText, env);
+    if (asPath) {
+      const rel = path.relative(dir, asPath);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        const key = addProject(rel.split(path.sep).join(':'));
+        if (key) {
+          const p = projects.get(key);
+          p.dir = asPath;
+          return p;
+        }
+      }
+    }
+    return null;
+  };
+  const processSettingsBody = (text, env, depth) => {
+    if (depth > 4) return;
+    const loops = findSettingsLoops(text);
+    const loopRanges = loops.map((l) => [l.start, l.end]);
+    const inLoop = (index) => loopRanges.some(([a, b]) => index >= a && index < b);
+    // Includes: include(<args>) or a Groovy bare include <args>.
+    const incRe = /\binclude\b/g;
+    let im;
+    while ((im = incRe.exec(text))) {
+      if (inLoop(im.index)) continue;
+      let i = incRe.lastIndex;
+      while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+      let listText;
+      if (text[i] === '(') {
+        const end = matchingParen(text, i);
+        if (end === -1) continue;
+        listText = text.slice(i + 1, end);
+        incRe.lastIndex = end + 1;
+      } else {
+        let lineEnd = text.indexOf('\n', i);
+        if (lineEnd === -1) lineEnd = text.length;
+        listText = text.slice(i, lineEnd);
+        incRe.lastIndex = lineEnd;
+      }
+      for (const arg of splitSettingsArgs(listText)) {
+        const spread = /^\*\s*(\w+)$/.exec(arg.trim());
+        const list = spread ? evalSettingsList(spread[1], env) : evalSettingsList(arg, env);
+        if (list) { for (const item of list) addProject(item); continue; }
+        const value = evalSettingsString(arg, env);
+        if (value !== null) addProject(value);
+      }
+    }
+    // Descriptors: project(<expr>).buildFileName / .projectDir.
+    const projRe = /\bproject\s*\(/g;
+    let pm;
+    while ((pm = projRe.exec(text))) {
+      if (inLoop(pm.index)) continue;
+      const open = text.indexOf('(', pm.index);
+      const close = matchingParen(text, open);
+      if (close === -1) continue;
+      const p = settingsDescriptor(text.slice(open + 1, close), env);
+      if (!p) continue;
+      let i = close + 1;
+      while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+      const assign = /^\.(buildFileName|projectDir)\s*=\s*/.exec(text.slice(i));
+      if (!assign) continue;
+      i += assign[0].length;
+      let lineEnd = text.indexOf('\n', i);
+      if (lineEnd === -1) lineEnd = text.length;
+      const rhs = text.slice(i, lineEnd);
+      if (assign[1] === 'buildFileName') {
+        const value = evalSettingsString(rhs, env);
+        if (value) p.buildFileName = value;
+      } else {
+        const value = evalSettingsPath(rhs, env);
+        if (value) p.dir = value;
+      }
+    }
+    // Helper calls: name(<args>) or a Groovy bare name 'x'.
+    for (const helper of settingsHelpers) {
+      const callRe = new RegExp(`\\b${helper.name}\\b`, 'g');
+      let cm;
+      while ((cm = callRe.exec(text))) {
+        if (inLoop(cm.index)) continue;
+        let i = callRe.lastIndex;
+        while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+        const env2 = { ...env };
+        if (text[i] === '(') {
+          const end = matchingParen(text, i);
+          if (end === -1) continue;
+          const args = splitSettingsArgs(text.slice(i + 1, end));
+          let positional = 0;
+          for (const arg of args) {
+            const named = /^(\w+)\s*=\s*([\s\S]+)$/.exec(arg.trim());
+            if (named && helper.params.includes(named[1])) {
+              const value = evalSettingsString(named[2], env);
+              if (value !== null) env2[named[1]] = value;
+            } else if (positional < helper.params.length) {
+              const value = evalSettingsString(arg, env);
+              if (value !== null) env2[helper.params[positional]] = value;
+              positional++;
+            }
+          }
+          callRe.lastIndex = end + 1;
+        } else if (text[i] === "'" || text[i] === '"') {
+          const value = evalSettingsString(text.slice(i, text.indexOf('\n', i) === -1 ? text.length : text.indexOf('\n', i)).split(',')[0], env);
+          if (value === null) continue;
+          if (helper.params.length) env2[helper.params[0]] = value;
+        } else {
+          continue;
+        }
+        processSettingsBody(helper.body, env2, depth + 1);
+      }
+    }
+    // Loops: literal lists, directory scans, then children
+    // derivation over the projects created so far.
+    const childrenLoops = [];
+    for (const loop of loops) {
+      const explicit = /^\s*(\w+)\s*->/.exec(loop.body);
+      const loopVar = loop.forVar || (explicit ? explicit[1] : 'it');
+      const body = explicit ? loop.body.slice(explicit[0].length) : loop.body;
+      if (/\.children$/.test(loop.receiver) || loop.receiver === 'children') {
+        childrenLoops.push({ loop, loopVar, body });
+        continue;
+      }
+      let elements = null;
+      if (loop.receiver.includes('listFiles')) {
+        const dirArg = /(?:file|File|resolve)\s*\(\s*(['"])((?:\\.|[^\\])*?)\1/.exec(loop.receiver);
+        const scanDir = dirArg ? evalSettingsPath(`file("${dirArg[2]}")`, env) : null;
+        if (scanDir) {
+          try {
+            elements = fs.readdirSync(scanDir, { withFileTypes: true })
+              .filter((e) => e.isDirectory())
+              .map((e) => ({ file: path.join(scanDir, e.name), name: e.name }));
+          } catch (_) { elements = null; }
+        }
+      } else {
+        const list = evalSettingsList(loop.receiver, env);
+        if (list) elements = list;
+      }
+      if (!elements) continue;
+      for (const element of elements) {
+        processSettingsBody(body, { ...env, [loopVar]: element }, depth + 1);
+      }
+    }
+    for (const { loopVar, body } of childrenLoops) {
+      for (const [key, p] of [...projects.entries()]) {
+        const env2 = { ...env, [loopVar]: { project: key, name: key.split(':').filter(Boolean).pop() } };
+        const assignRe = new RegExp(`(?:\\b${loopVar}\\s*\\.\\s*)?(buildFileName|projectDir)\\s*=\\s*([^\\n]+)`, 'g');
+        let am;
+        while ((am = assignRe.exec(body))) {
+          if (am[1] === 'buildFileName') {
+            const value = evalSettingsString(am[2], env2);
+            if (value) p.buildFileName = value;
+          } else {
+            const value = evalSettingsPath(am[2], env2);
+            if (value) p.dir = value;
+          }
+        }
+      }
+    }
+  };
+  {
+    // Blank the helper definitions so the top-level body pass
+    // reads call sites, not definition bodies.
+    let topText = src;
+    for (const helper of [...settingsHelpers].sort((a, b) => b.start - a.start)) {
+      topText = topText.slice(0, helper.start)
+        + ' '.repeat(helper.end - helper.start)
+        + topText.slice(helper.end);
+    }
+    processSettingsBody(topText, settingsEnv, 0);
+    // rootProject buildFileName / name through templates.
+    if (!rootBuildFileName) {
+      const hit = /\brootProject\.buildFileName\s*=\s*([^\n]+)/.exec(topText);
+      if (hit) rootBuildFileName = evalSettingsString(hit[1], settingsEnv) || rootBuildFileName;
+    }
+    if (!rootProjectName) {
+      const hit = /\brootProject\.name\s*=\s*([^\n]+)/.exec(topText);
+      if (hit) rootProjectName = evalSettingsString(hit[1], settingsEnv) || rootProjectName;
+    }
+  }
   return { projects, rootBuildFileName, rootProjectName };
 }
 

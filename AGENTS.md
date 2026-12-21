@@ -51,8 +51,56 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (6264 findings,
-74 SAFE / 5397 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (6388 findings,
+74 SAFE / 5521 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+(Batch 146: settings computed-include reading — real
+settings files name subprojects through helper functions
+(junit5's includeProject, which also derives each
+buildFileName from a template), loops over literal lists,
+variables, directory scans and rootProject.children
+derivation, none of which the literal reader saw: every
+renamed build file stayed unread, its live scripts graded
+file SAFE, and the old descriptor regexes even created
+bogus ':$name' projects from templates. gradleSettings
+Projects now evaluates string/list bindings (val/var/def),
+helper calls with their parameters bound, forEach/each
+and for loops, file(...).listFiles() directory scans,
+string templates and concatenation in include paths,
+project descriptors (including project(rootDir.resolve
+(name))) and buildFileName/projectDir values, and
+children buildFileName derivation; the literal scans skip
+helper/loop ranges, and anything unresolvable (an unbound
+template segment, an uncalled helper) registers nothing.
+Measured first on hidden_files/settings-computed-2026-12-
+22/ (13 packages): 10 packages missed their entries (live
+run.js file SAFE, launcher class REVIEW), controls k/i
+behaved; after, every registering package matches the
+direct-literal control (6 findings; two-project packages
+16) and r/s stay unread. The gradle-settings-entries
+fixture gains packages j-v (22 total); 14 tests
+bite-checked failing pre-fix (r/t pass by design); the
+batch-124 web pin moves 53 -> 87 web / 50 -> 174 CLI
+(new packages; e-buildfilename's run.js demotes SAFE ->
+REVIEW in web through the new build files' string
+mentions). junit5's 24 projects now resolve with their
+derived build files: ApiReportGenerator and
+ConsoleLauncher register through real Gradle main-class
+entries and the documentation tools set classifies
+through its actual sourceSets.create (9 customFiles).
+Bench corpus byte-identical before/after, findings and
+reasons (gson 3086, junit5 12589, okio 1598, moshi
+1676, kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy
+413, commons-lang 8524, guava 43094). Suite 1366 (1365
+pass, 1 skipped); dogfood 0; --include-fixtures 6388
+(74/5521/793), 0 in src/. --fix smoke on
+j-kotlin-helper removes exactly the 4 planted Java
+SAFEs, live run.js and Boot intact. Limits recorded:
+settings values built from properties, providers or
+filesystem state beyond a plain directory listing stay
+unread; a project(File) outside the settings directory
+names no project; helper overloads and recursion beyond
+depth 4 are not modelled; the web analyzer reads no
+build files (batch146 pin in test/web-batch15.test.js).)
 (Batch 145: custom source directories, step 3 — bare custom
 source-set roles. A declared Gradle set beyond main/test is
 classified by how the build uses it: testFixtures is test

@@ -2219,13 +2219,16 @@ test('batch124 gap (web): Gradle settings / project-scoped entries are CLI-only'
   // REVIEW through its string net there (file SAFE where no
   // string names them, as in the buildFileName package), while
   // the CLI registers each under its owning project. Pinned, not
-  // ported — web work is deprioritized (1 Dec 2026).
+  // ported — web work is deprioritized (1 Dec 2026). Batch 146
+  // adds the computed-settings packages (j-v) to the fixture:
+  // the CLI evaluates their helpers/loops/templates and reads
+  // the renamed build files, the web analyzer still reads no
+  // settings file at all.
   const web = webFindings('gradle-settings-entries');
   const cli = cliFindings('gradle-settings-entries');
-  assert.equal(web.length, 53, 'web: exactly 53 findings');
-  assert.equal(cli.length, 50, 'CLI: 50 findings (65 before batch 130: Java entry mains, their args and main-holding classes are no longer findings)');
+  assert.equal(web.length, 87, 'web: exactly 87 findings (53 before batch 146)');
+  assert.equal(cli.length, 174, 'CLI: 174 findings (50 before batch 146; 65 before batch 130)');
   for (const file of [
-    'e-buildfilename/runner/automation/run.js',
     'e-buildfilename/automation/root.js',
   ]) {
     assert.ok(web.find((f) => f.file === file && !f.symbol && f.grade === 'SAFE'),
@@ -2233,6 +2236,14 @@ test('batch124 gap (web): Gradle settings / project-scoped entries are CLI-only'
     assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
       undefined, `CLI: ${file} is a buildFileName build entry, no file finding`);
   }
+  // Batch 146: the computed-settings packages' build files name
+  // automation/run.js as a string, so the web string net now
+  // demotes e-buildfilename's run.js from file SAFE to REVIEW;
+  // the CLI registers it as a build entry either way.
+  assert.ok(web.find((f) => f.file === 'e-buildfilename/runner/automation/run.js' && !f.symbol && f.grade === 'REVIEW'),
+    'web: e-buildfilename run.js file REVIEW (string net, batch 146)');
+  assert.equal(cli.find((f) => f.file === 'e-buildfilename/runner/automation/run.js' && f.category === 'file'),
+    undefined, 'CLI: e-buildfilename run.js is a buildFileName build entry, no file finding');
   for (const file of [
     'b-subprojects/one/automation/gen.js',
     'b-subprojects/two/automation/web.js',
@@ -2240,6 +2251,7 @@ test('batch124 gap (web): Gradle settings / project-scoped entries are CLI-only'
     'd-custom-dir/modules/core/automation/seed.js',
     'f-nested/libs/util/gen.js',
     'f-nested/libs/mid.js',
+    'j-kotlin-helper/lib/automation/run.js',
   ]) {
     assert.equal(cli.find((f) => f.file === file && f.category === 'file'),
       undefined, `CLI: ${file} is a subproject build entry, no file finding`);

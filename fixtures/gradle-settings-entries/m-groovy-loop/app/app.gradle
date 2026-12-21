@@ -1,0 +1,11 @@
+plugins {
+    id 'application'
+}
+
+application {
+    mainClass = 'com.example.Boot'
+}
+
+tasks.register('runScript', Exec) {
+    commandLine 'node', 'automation/run.js'
+}

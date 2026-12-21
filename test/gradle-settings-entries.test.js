@@ -44,6 +44,30 @@
  * class, not lib's same-FQCN class. The web analyzer reads no
  * build files (pinned in test/web-batch15.test.js, not ported —
  * web work is deprioritized, 1 Dec 2026).
+ *
+ * Batch 146: computed settings includes. Real settings files
+ * name subprojects through helper functions (junit5's
+ * includeProject, which also derives each buildFileName from a
+ * template), loops over literal lists, variables, directory
+ * scans and rootProject.children derivation — the literal
+ * reader saw none of them, so every renamed build file stayed
+ * unread and its live scripts graded file SAFE (probe:
+ * hidden_files/settings-computed-2026-12-22/, 10 of 13
+ * packages missed their entries; the old descriptor regexes
+ * even created bogus ':$name' projects from templates). The
+ * settings reader now evaluates string/list bindings, helper
+ * calls, loops and templates; an unresolvable template or an
+ * uncalled helper registers nothing (packages r/s). After:
+ * every registering package matches the t-direct control (6
+ * findings; the two-project packages 16 — Helper class/live
+ * REVIEW in both modules, same FQCN in two modules is
+ * genuinely ambiguous), controls unchanged. junit5's 24
+ * projects now resolve with their derived build files; the
+ * bench corpus stays byte-identical (its renamed build files
+ * register ApiReportGenerator and ConsoleLauncher through real
+ * Gradle main-class entries instead of heuristics, and the
+ * documentation tools set classifies through its actual
+ * sourceSets.create).
  */
 
 const test = require('node:test');
@@ -117,6 +141,86 @@ const PACKAGES = {
     live: ['app/automation/seed.js'],
     controls: ['automation/seed.js'],
     deadExports: [['app/automation/seed.js', 'seedDead']],
+  },
+  // Batch 146: computed settings. Registering packages match
+  // the t-direct control; r/s register nothing.
+  'j-kotlin-helper': {
+    total: 16, grades: { SAFE: 6, REVIEW: 10 },
+    live: ['app/automation/run.js', 'lib/automation/run.js'],
+    controls: ['app/plain-dead.js', 'lib/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead'], ['lib/automation/run.js', 'runDead']],
+  },
+  'k-groovy-helper': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  'l-kotlin-loop': {
+    total: 16, grades: { SAFE: 6, REVIEW: 10 },
+    live: ['app/automation/run.js', 'lib/automation/run.js'],
+    controls: ['app/plain-dead.js', 'lib/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead'], ['lib/automation/run.js', 'runDead']],
+  },
+  'm-groovy-loop': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  'n-var-template': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  'o-children': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  'p-for-loop': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  'q-dirscan': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['apps/app/automation/run.js'],
+    controls: ['apps/app/plain-dead.js'],
+    deadExports: [['apps/app/automation/run.js', 'runDead']],
+  },
+  'r-helper-uncalled': {
+    total: 8, grades: { SAFE: 4, REVIEW: 4 },
+    live: [],
+    controls: ['app/automation/run.js', 'app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  's-template-unbound': {
+    total: 8, grades: { SAFE: 4, REVIEW: 4 },
+    live: [],
+    controls: ['app/automation/run.js', 'app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  't-direct': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
+  },
+  'u-helper-projectdir': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['modules/app/automation/run.js'],
+    controls: ['modules/app/plain-dead.js'],
+    deadExports: [['modules/app/automation/run.js', 'runDead']],
+  },
+  'v-helper-in-loop': {
+    total: 6, grades: { SAFE: 3, REVIEW: 3 },
+    live: ['app/automation/run.js'],
+    controls: ['app/plain-dead.js'],
+    deadExports: [['app/automation/run.js', 'runDead']],
   },
 };
 
@@ -195,7 +299,65 @@ test('gradleSettingsProjects: include forms, intermediates, descriptors', () => 
 
   const idir = path.join(FIXTURE, 'i-computed-include');
   const i = gradleSettingsProjects(idir, fs.readFileSync(path.join(idir, 'settings.gradle'), 'utf8'));
-  assert.equal(i.projects.size, 0, 'computed include names no readable project');
+  assert.deepEqual([...i.projects.keys()], [':app'],
+    'batch 146: the Groovy list loop now names its project');
+});
+
+test('gradleSettingsProjects: computed includes, helpers, loops, templates (batch 146)', () => {
+  const read = (pkg, file) => {
+    const dir = path.join(FIXTURE, pkg);
+    return gradleSettingsProjects(dir, fs.readFileSync(path.join(dir, file), 'utf8'));
+  };
+  const j = read('j-kotlin-helper', 'settings.gradle.kts');
+  assert.deepEqual([...j.projects.keys()].sort(), [':app', ':lib']);
+  assert.equal(j.projects.get(':app').buildFileName, 'app.gradle.kts');
+  assert.equal(j.projects.get(':lib').buildFileName, 'lib.gradle.kts');
+  const k = read('k-groovy-helper', 'settings.gradle');
+  assert.equal(k.projects.get(':app').buildFileName, 'app.gradle');
+  const o = read('o-children', 'settings.gradle.kts');
+  assert.equal(o.projects.get(':app').buildFileName, 'app.build.gradle.kts',
+    'children derivation names the non-default build file');
+  const q = read('q-dirscan', 'settings.gradle.kts');
+  assert.equal(q.projects.get(':app').dir, path.join(FIXTURE, 'q-dirscan', 'apps', 'app'),
+    'directory scan moves the project under apps/');
+  const u = read('u-helper-projectdir', 'settings.gradle.kts');
+  assert.equal(u.projects.get(':app').dir, path.join(FIXTURE, 'u-helper-projectdir', 'modules', 'app'));
+  const r = read('r-helper-uncalled', 'settings.gradle.kts');
+  assert.equal(r.projects.size, 0, 'an uncalled helper registers nothing');
+  const s = read('s-template-unbound', 'settings.gradle.kts');
+  assert.deepEqual([...s.projects.keys()], [':app'], 'the loop include resolves');
+  assert.equal(s.projects.get(':app').buildFileName, null,
+    'an unbound template segment names no build file');
+  for (const pkg of Object.keys(PACKAGES)) {
+    const dir = path.join(FIXTURE, pkg);
+    const settings = fs.readdirSync(dir).find((f) => f.startsWith('settings.gradle'));
+    if (!settings) continue;
+    const parsed = gradleSettingsProjects(dir, fs.readFileSync(path.join(dir, settings), 'utf8'));
+    for (const key of parsed.projects.keys()) {
+      assert.ok(!key.includes('$'), `${pkg}: no bogus template project ${key}`);
+    }
+  }
+});
+
+test('gradle-settings-entries: computed settings register the launcher class (batch 146)', () => {
+  for (const pkg of ['j-kotlin-helper', 't-direct', 'q-dirscan']) {
+    const dir = path.join(FIXTURE, pkg);
+    const result = scan(dir, { javaSafe: true });
+    const boots = result.findings.filter((f) => f.file.endsWith('Boot.java'));
+    assert.equal(boots.find((f) => f.symbol === 'Boot'), undefined,
+      `${pkg}: the registered launcher class has no class finding`);
+    for (const symbol of ['deadMethod']) {
+      assert.ok(boots.find((f) => f.symbol === symbol && f.grade === 'SAFE'),
+        `${pkg}: Boot.${symbol} stays SAFE`);
+    }
+    const discovery = discover(dir, {});
+    const reasons = [...discovery.entries.values()];
+    assert.ok(reasons.some((r) => /Gradle main class/.test(r)),
+      `${pkg}: the main class registers through the renamed build file`);
+  }
+  const control = scan(path.join(FIXTURE, 'r-helper-uncalled'), { javaSafe: true });
+  assert.ok(control.findings.find((f) => f.symbol === 'Boot' && f.grade === 'REVIEW'),
+    'r-helper-uncalled: the unread build file registers no launcher');
 });
 
 test('gradleEntries: a project block without settings falls back to path segments', () => {
