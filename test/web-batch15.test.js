@@ -2423,6 +2423,40 @@ test('batch141 gap (web): assembly descriptor entries are CLI-only', () => {
     undefined, 'CLI: the assembly-shipped manifest registers Boot');
 });
 
+test('batch142 gap (web): custom resource roots are CLI-only', () => {
+  // Batch 142 is CLI-only: the web analyzer reads no build
+  // files, so on fixtures/resources-entries/
+  // u-maven-code-resource the script the pom's <resources>
+  // ships grades file SAFE there — a web --fix would delete a
+  // file the build ships — while the CLI registers it as a
+  // resources entry. On a-maven-custom and t-maven-services-
+  // custom the web reports nothing (no findings on those
+  // Java-only packages) while the CLI registers Boot from
+  // the conf-root manifest and Provider from the conf-root
+  // services file. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  const web = webFindings('resources-entries/u-maven-code-resource');
+  const cli = scan(path.join(ROOT, 'fixtures', 'resources-entries', 'u-maven-code-resource'), { javaSafe: true }).findings;
+  assert.equal(web.length, 2, 'web: exactly 2 findings');
+  assert.equal(cli.length, 10, 'CLI: 10 findings');
+  assert.ok(web.find((f) => f.file === 'payload/run.js' && !f.symbol && f.grade === 'SAFE'),
+    'web: run.js file SAFE (no resources reader)');
+  assert.equal(cli.find((f) => f.file === 'payload/run.js' && f.category === 'file'),
+    undefined, 'CLI: run.js is shipped by <resources>, no file finding');
+  const webA = webFindings('resources-entries/a-maven-custom');
+  const cliA = scan(path.join(ROOT, 'fixtures', 'resources-entries', 'a-maven-custom'), { javaSafe: true }).findings;
+  assert.equal(webA.length, 0, 'web: no findings on the custom-root package');
+  assert.equal(cliA.length, 8, 'CLI: 8 findings');
+  assert.equal(cliA.find((f) => f.file === 'src/main/java/com/example/Boot.java' && f.symbol === 'Boot'),
+    undefined, 'CLI: the conf-root manifest registers Boot');
+  const webT = webFindings('resources-entries/t-maven-services-custom');
+  const cliT = scan(path.join(ROOT, 'fixtures', 'resources-entries', 't-maven-services-custom'), { javaSafe: true }).findings;
+  assert.equal(webT.length, 0, 'web: no findings on the services package');
+  assert.equal(cliT.length, 12, 'CLI: 12 findings');
+  assert.equal(cliT.find((f) => f.file === 'src/main/java/com/example/Provider.java' && f.symbol === 'Provider'),
+    undefined, 'CLI: the shipped services file registers Provider');
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

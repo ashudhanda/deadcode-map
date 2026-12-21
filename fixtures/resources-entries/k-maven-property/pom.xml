@@ -1,0 +1,17 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>probe</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <properties>
+    <res.dir>conf</res.dir>
+  </properties>
+  <build>
+    <resources>
+      <resource>
+        <directory>${res.dir}</directory>
+      </resource>
+    </resources>
+  </build>
+</project>

@@ -1,0 +1,9 @@
+plugins { id 'java' }
+def resDir = 'conf'
+sourceSets {
+    main {
+        resources {
+            srcDirs = [resDir]
+        }
+    }
+}

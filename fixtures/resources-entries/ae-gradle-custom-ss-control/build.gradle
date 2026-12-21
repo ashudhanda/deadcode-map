@@ -1,0 +1,6 @@
+plugins { id 'java' }
+sourceSets {
+    integrationTest {
+        resources.srcDir('itconf')
+    }
+}

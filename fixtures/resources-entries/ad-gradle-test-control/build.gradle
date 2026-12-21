@@ -1,0 +1,6 @@
+plugins { id 'java' }
+sourceSets {
+    test {
+        resources.srcDir('tconf')
+    }
+}

@@ -8158,6 +8158,29 @@ function matchingParen(text, open) {
   return -1;
 }
 
+// The bracket twin of matchingBrace (batch 142): index of the
+// ']' matching the '[' at `open`, skipping string literals.
+function matchingBracket(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === '[') {
+      depth++;
+    } else if (c === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 // Span of the object literal following `key:` in `text`, starting
 // the search at `from`. Returns { start, end } (indexes of the
 // braces) or null when the key has no object value there.
@@ -10014,6 +10037,60 @@ function mavenEffectivePlugins(chain, packaging) {
   return effective;
 }
 
+// Maven <resources> reading (batch 142): the resources plugin
+// copies every file under each effective <resource> directory
+// (filtered by its Ant-style <includes>/<excludes>, placed
+// under its <targetPath>) into the build output, so the
+// resource roots decide which checked-in files ship: a
+// META-INF/MANIFEST.MF under a root becomes the archive
+// manifest (batch 140), a META-INF/services file registers
+// its ServiceLoader providers, and a code file under a root
+// is product surface the build ships — deleting it changes
+// the artifact exactly like an assembly fileSet file (batch
+// 141). Declaring <resources> replaces the super POM's
+// default src/main/resources (the default does not bubble up
+// once a pom declares its own resources — it must be
+// redeclared to keep shipping); resource entries merge down
+// the parent chain keyed by directory + targetPath, the
+// nearer pom winning per key (ModelMerger's getResourceKey
+// merge). <testResources> ship to the test output only and
+// register nothing. Profile resources count fail-open, like
+// every other profile reading: activation is unmodelled, so
+// they union with the build resources and never suppress
+// the default on their own. Measured first on
+// hidden_files/resources-measure-2026-12-21/: manifests in
+// custom resource roots registered nothing, manifests in a
+// replaced or excluded default root registered anyway, and
+// a shipped script graded file SAFE.
+function mavenPomResourceEntries(xml) {
+  const buildEntries = [];
+  const profileEntries = [];
+  const profileSpans = xmlBlocks(xml, 'profile').map((b) => [b.start, b.end]);
+  const readResources = (buildInner, sink) => {
+    // <resources> lives directly under <build>; a same-named
+    // element inside plugin configuration is plugin input,
+    // not a resource declaration.
+    const cut = xmlCutBlocks(buildInner, ['pluginManagement', 'plugins']);
+    for (const block of xmlBlocks(cut, 'resources')) {
+      for (const resource of xmlBlocks(block.inner, 'resource')) {
+        const includesBlock = xmlBlocks(resource.inner, 'includes')[0];
+        const excludesBlock = xmlBlocks(resource.inner, 'excludes')[0];
+        sink.push({
+          directory: xmlTagText(resource.inner, 'directory'),
+          includes: includesBlock ? xmlTagTexts(includesBlock.inner, 'include') : [],
+          excludes: excludesBlock ? xmlTagTexts(excludesBlock.inner, 'exclude') : [],
+          targetPath: xmlTagText(resource.inner, 'targetPath'),
+        });
+      }
+    }
+  };
+  for (const build of xmlBlocks(xml, 'build')) {
+    const inProfile = profileSpans.some(([a, b]) => build.start >= a && build.start < b);
+    readResources(build.inner, inProfile ? profileEntries : buildEntries);
+  }
+  return { buildEntries, profileEntries };
+}
+
 // Maven assembly descriptors (batch 141): the assembly plugin
 // builds a distribution archive from a descriptor file no other
 // reader opens. A <file> <source> names one checked-in file the
@@ -10169,6 +10246,14 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
     shellScriptEntries(dir, cwd, substitute(command), found);
     for (const file of found) out.push({ file, reason: `Maven build command (${source})` });
   };
+  // The resources goal copies the resource roots into the
+  // build output (batch 142): when every resources-goal
+  // execution is skipped or unbound (phase none on
+  // default-resources, the way a child disables the inherited
+  // execution), nothing ships from the roots and they register
+  // nothing.
+  let resourcesGoalDisabled = false;
+  let resourcesGoalLive = false;
   for (const plugin of mavenEffectivePlugins(chain, mavenPackaging(chain, substitute)).values()) {
     const { artifactId } = plugin;
     const pluginConfig = plugin.config;
@@ -10187,6 +10272,10 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
       // nothing, and neither does an execution bound to
       // <phase>none</phase> — the way a child disables an
       // inherited execution.
+      if (artifactId === 'maven-resources-plugin' && cfg.goals.includes('resources')) {
+        if (effective(cfg, 'skip') === 'true' || cfg.phase === 'none') resourcesGoalDisabled = true;
+        else resourcesGoalLive = true;
+      }
       if (effective(cfg, 'skip') === 'true') continue;
       if (cfg.phase === 'none') continue;
       // A skipped assembly builds no archive: <skipAssembly>
@@ -10353,6 +10442,119 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
   if (layers && layers.execJavaGoal) {
     const goalMain = lookupProp('exec.mainClass');
     if (goalMain) addMainClass(goalMain, 'exec:java goal (exec.mainClass property)');
+  }
+  // Resource roots (batch 142): the effective <resources>
+  // decide which checked-in files the build ships. A
+  // META-INF/MANIFEST.MF shipped to the archive root names
+  // launcher classes (batch 140's registration, now gated on
+  // the roots instead of the src/main/resources shape), a
+  // shipped META-INF/services file names ServiceLoader
+  // providers the platform instantiates by name, and a
+  // non-JVM code file under a root is shipped product
+  // surface (the assembly fileSet rule, batch 141 — JVM
+  // sources become live through the manifest, never by being
+  // copied). Entries merge down the parent chain keyed by
+  // directory + targetPath; the super POM's default
+  // src/main/resources applies only when the lineage
+  // declares no resources at all. An unreadable directory
+  // (an unresolved property) fails open: the default root
+  // ships too, because the reader cannot prove it does not.
+  if (!resourcesGoalDisabled || resourcesGoalLive) {
+    const resourceKey = (e) => `${e.directory === null ? 'src/main/resources' : e.directory}\0${e.targetPath || ''}`;
+    const mergedResources = new Map();
+    const profileResources = [];
+    for (const pom of chain) {
+      const { buildEntries, profileEntries } = mavenPomResourceEntries(pom.xml);
+      for (const e of buildEntries) mergedResources.set(resourceKey(e), e);
+      profileResources.push(...profileEntries);
+    }
+    const resolveResourceEntry = (e) => {
+      const directory = substitute(e.directory === null ? 'src/main/resources' : e.directory);
+      const unreadable = directory.includes('${');
+      let includes = e.includes.map((p) => substitute(p));
+      // An unreadable include pattern cannot prove a file is
+      // unshipped — the entry ships unfiltered (fail-open).
+      if (includes.some((p) => p.includes('${'))) includes = [];
+      const excludes = e.excludes.map((p) => substitute(p)).filter((p) => !p.includes('${'));
+      let targetPath = e.targetPath === null ? '' : substitute(e.targetPath);
+      if (targetPath.includes('${')) targetPath = '';
+      targetPath = targetPath.replace(/^\/+|\/+$/g, '');
+      return { directory, unreadable, includes, excludes, targetPath };
+    };
+    const effectiveResources = [...mergedResources.values()].map(resolveResourceEntry);
+    if (!mergedResources.size || effectiveResources.some((e) => e.unreadable)) {
+      effectiveResources.push({ directory: 'src/main/resources', unreadable: false, includes: [], excludes: [], targetPath: '' });
+    }
+    for (const e of profileResources) effectiveResources.push(resolveResourceEntry(e));
+    const resourceShips = (e, rel) => {
+      if (e.includes.length && !e.includes.some((p) => netlifyGlobMatch(p, rel))) return false;
+      if (e.excludes.some((p) => netlifyGlobMatch(p, rel))) return false;
+      return true;
+    };
+    const seenResourceEntries = new Set();
+    for (const e of effectiveResources) {
+      if (e.unreadable) continue;
+      const resolvedDir = path.resolve(dir, e.directory);
+      const buildDir = path.join(dir, 'target');
+      // A resource directory inside the build output names
+      // generated files, never checked-in ones.
+      if (resolvedDir === buildDir || resolvedDir.startsWith(buildDir + path.sep)) continue;
+      const dedupeKey = `${resolvedDir}\0${e.targetPath}\0${e.includes.join(',')}\0${e.excludes.join(',')}`;
+      if (seenResourceEntries.has(dedupeKey)) continue;
+      seenResourceEntries.add(dedupeKey);
+      const relDir = toPosix(path.relative(dir, resolvedDir));
+      const label = relDir === 'src/main/resources' ? 'src/main/resources' : `resources ${relDir || '.'}`;
+      // The archive manifest: the entry ships a
+      // META-INF/MANIFEST.MF only when targetPath + the
+      // file's path under the root lands exactly there.
+      const shippedManifest = 'META-INF/MANIFEST.MF';
+      let manifestRel = null;
+      if (!e.targetPath) manifestRel = shippedManifest;
+      else if (shippedManifest.startsWith(`${e.targetPath}/`)) manifestRel = shippedManifest.slice(e.targetPath.length + 1);
+      if (manifestRel && resourceShips(e, manifestRel)) {
+        const manifestFile = path.join(resolvedDir, ...manifestRel.split('/'));
+        const inScan = allFileSet
+          ? allFileSet.has(manifestFile)
+          : (fs.existsSync(manifestFile) && fs.statSync(manifestFile).isFile());
+        if (inScan) {
+          let mtext = '';
+          try { mtext = fs.readFileSync(manifestFile, 'utf8'); } catch (_) { mtext = ''; }
+          for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
+            const resolved = substitute(fqcn).trim();
+            for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles)) {
+              out.push({ file, reason: `MANIFEST.MF (${label}) <${attr}>`, mainClass: resolved });
+            }
+          }
+        }
+      }
+      const prefix = `${resolvedDir}${path.sep}`;
+      if (allFileSet) {
+        for (const f of allFileSet) {
+          if (!f.startsWith(prefix)) continue;
+          const rel = toPosix(path.relative(resolvedDir, f));
+          const shipped = e.targetPath ? `${e.targetPath}/${rel}` : rel;
+          const svc = /^META-INF\/services\/([^/]+)$/.exec(shipped);
+          if (!svc || !resourceShips(e, rel)) continue;
+          let stext = '';
+          try { stext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+          for (const line of stext.split(/\r?\n/)) {
+            const name = line.replace(/#.*$/, '').trim();
+            if (!name) continue;
+            for (const file of resolveJavaMainClass(dir, name, moduleFiles || codeFiles)) {
+              out.push({ file, reason: `ServiceLoader provider (META-INF/services/${svc[1]} in ${label})`, mainClass: name });
+            }
+          }
+        }
+      }
+      for (const file of codeFiles || []) {
+        if (!file.startsWith(prefix)) continue;
+        const ext = path.extname(file).toLowerCase();
+        if (ext === '.java' || ext === '.kt') continue;
+        const rel = toPosix(path.relative(resolvedDir, file));
+        if (!resourceShips(e, rel)) continue;
+        out.push({ file, reason: `Maven resources (${label})` });
+      }
+    }
   }
   return out;
 }
@@ -10964,7 +11166,7 @@ function gradlePropertyLayersFor(rootDir, projectDir, fileSet) {
 // resolves each subproject's own layers. `layers` is
 // { project, system } for this file's project, with an
 // optional forProject(baseDir) for scoped blocks.
-function gradleEntries(dir, text, codeFiles, absRoot, build, layers) {
+function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceState) {
   const out = [];
   if (!text) return out;
   const src = blankComments(text);
@@ -11336,6 +11538,194 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers) {
       if (close === -1) continue;
       readManifestFromArgs(scopeText.slice(open + 1, close));
     }
+    // Resource roots (batch 142): the main source set's
+    // resources SourceDirectorySet decides which checked-in
+    // files processResources ships — a META-INF/MANIFEST.MF
+    // under a root becomes the archive manifest, a
+    // META-INF/services file registers its providers, and a
+    // code file under a root is shipped product surface.
+    // srcDirs assignment (and setSrcDirs) replaces the
+    // default src/main/resources; srcDir/srcDirs calls and
+    // += append to it. include/exclude patterns filter every
+    // root. Test and custom source sets ship to other
+    // outputs and register nothing here. Operations collect
+    // per project across every build file of one reading
+    // (a subprojects block in the root script configures the
+    // child before the child's own script runs — the
+    // dispatch order the state accumulates in), and
+    // registerGradleResources applies them after the
+    // reading's files are read. Kotlin multiplatform
+    // projects ship jvmMain resources from
+    // src/jvmMain/resources (plus src/commonMain/resources,
+    // which the JVM artifact also carries).
+    if (resourceState) {
+      let st = resourceState.get(baseDir);
+      if (!st) {
+        st = { mainOps: [], jvmOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], kmp: false };
+        resourceState.set(baseDir, st);
+      }
+      if (/\bkotlin\s*\(\s*['"]multiplatform['"]\s*\)|\bkotlin-multiplatform\b|org\.jetbrains\.kotlin\.multiplatform/.test(scopeText)) st.kmp = true;
+      const parseDirList = (exprText) => {
+        let t = String(exprText || '').trim();
+        const wrap = /^(?:listOf|setOf|arrayOf|files)\s*\(/.exec(t);
+        if (wrap) {
+          const open = t.indexOf('(');
+          const close = matchingParen(t, open);
+          if (close === t.length - 1) t = t.slice(open + 1, close);
+        }
+        const items = gradleArgList(t, vars, baseDir, rootDir, resolveExpr);
+        return { dirs: items.filter((i) => i !== null), unreadable: items.some((i) => i === null) };
+      };
+      const pendingOps = [];
+      // Record one srcDirs/srcDir/setSrcDirs/include/exclude
+      // statement whose keyword ends at `afterKw` in `text`
+      // (scopeText index = offset + afterKw). Returns the
+      // index just past the statement.
+      const recordStatement = (text, kw, afterKw, target, offset) => {
+        let i = afterKw;
+        while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+        let mode = null;
+        let expr = null;
+        let end = afterKw;
+        if (text[i] === '(') {
+          const close = matchingParen(text, i);
+          if (close === -1) return end;
+          expr = text.slice(i + 1, close);
+          end = close + 1;
+          mode = kw === 'setSrcDirs' ? 'set' : 'append';
+        } else if ((text[i] === '=' && text[i + 1] !== '=') || (text[i] === '+' && text[i + 1] === '=')) {
+          mode = text[i] === '+' ? 'append' : 'set';
+          let j = i + (mode === 'append' ? 2 : 1);
+          while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++;
+          if (text[j] === '[') {
+            const close = matchingBracket(text, j);
+            if (close === -1) return end;
+            expr = text.slice(j + 1, close);
+            end = close + 1;
+          } else {
+            const callOpen = /^[A-Za-z_][\w.]*\s*\(/.exec(text.slice(j));
+            if (callOpen) {
+              const open = j + callOpen[0].length - 1;
+              const close = matchingParen(text, open);
+              if (close === -1) return end;
+              expr = text.slice(j, close + 1);
+              end = close + 1;
+            } else {
+              const lineEnd = text.indexOf('\n', j);
+              expr = text.slice(j, lineEnd === -1 ? text.length : lineEnd);
+              end = lineEnd === -1 ? text.length : lineEnd;
+            }
+          }
+        } else if (text[i] === "'" || text[i] === '"') {
+          // Paren-less Groovy call: srcDir 'conf'
+          const lineEnd = text.indexOf('\n', i);
+          expr = text.slice(i, lineEnd === -1 ? text.length : lineEnd);
+          end = lineEnd === -1 ? text.length : lineEnd;
+          mode = 'append';
+        } else {
+          return end;
+        }
+        if (kw === 'exclude' || kw === 'include') {
+          const patterns = gradleArgList(expr, vars, baseDir, rootDir, resolveExpr)
+            .filter((p) => p !== null);
+          const sink = target === 'jvm'
+            ? (kw === 'exclude' ? st.jvmExcludes : st.jvmIncludes)
+            : (kw === 'exclude' ? st.mainExcludes : st.mainIncludes);
+          sink.push(...patterns);
+        } else {
+          const { dirs, unreadable } = parseDirList(expr);
+          pendingOps.push({ index: offset + afterKw, target, mode, dirs, unreadable });
+        }
+        return end;
+      };
+      // Keyword scan over a resources block's inner text.
+      const readResourcesConfig = (text, target, offset) => {
+        const kwRe = /\b(setSrcDirs|srcDirs|srcDir|exclude|include)\b/g;
+        let km;
+        while ((km = kwRe.exec(text))) {
+          kwRe.lastIndex = Math.max(kwRe.lastIndex, recordStatement(text, km[1], kwRe.lastIndex, target, offset));
+        }
+      };
+      // One source set's configuration text (a main/jvmMain
+      // block inner): resources blocks and resources.xxx dot
+      // statements configure the resources set; a java {}
+      // block's own srcDirs/exclude configure sources, not
+      // resources, and are never read here.
+      const readSourceSetConfig = (text, target, offset) => {
+        const resRe = /\bresources\s*\{/g;
+        let rm;
+        while ((rm = resRe.exec(text))) {
+          const open = text.indexOf('{', rm.index);
+          const close = matchingBrace(text, open);
+          if (close === -1) continue;
+          readResourcesConfig(text.slice(open + 1, close), target, offset + open + 1);
+          resRe.lastIndex = close + 1;
+        }
+        const dotRe = /\bresources\s*\.\s*(setSrcDirs|srcDirs|srcDir|exclude|include)\b/g;
+        while ((rm = dotRe.exec(text))) {
+          dotRe.lastIndex = Math.max(dotRe.lastIndex, recordStatement(text, rm[1], dotRe.lastIndex, target, offset));
+        }
+      };
+      const readSourceSetsBlock = (inner, offset) => {
+        const blockRe = /\b(main|jvmMain)\s*\{/g;
+        let bm;
+        while ((bm = blockRe.exec(inner))) {
+          const open = inner.indexOf('{', bm.index);
+          const close = matchingBrace(inner, open);
+          if (close === -1) continue;
+          readSourceSetConfig(inner.slice(open + 1, close), bm[1] === 'jvmMain' ? 'jvm' : 'main', offset + open + 1);
+          blockRe.lastIndex = close + 1;
+        }
+        const namedRe = /\b(?:named|getByName|create)\s*(?:<[^>]*>)?\s*\(\s*(['"])(main|jvmMain)\1\s*\)\s*\{/g;
+        while ((bm = namedRe.exec(inner))) {
+          const open = inner.indexOf('{', bm.index);
+          const close = matchingBrace(inner, open);
+          if (close === -1) continue;
+          readSourceSetConfig(inner.slice(open + 1, close), bm[2] === 'jvmMain' ? 'jvm' : 'main', offset + open + 1);
+          namedRe.lastIndex = close + 1;
+        }
+        const gettingRe = /\bval\s+(main|jvmMain)\s+by\s+getting\s*\{/g;
+        while ((bm = gettingRe.exec(inner))) {
+          const open = inner.indexOf('{', bm.index);
+          const close = matchingBrace(inner, open);
+          if (close === -1) continue;
+          readSourceSetConfig(inner.slice(open + 1, close), bm[1] === 'jvmMain' ? 'jvm' : 'main', offset + open + 1);
+          gettingRe.lastIndex = close + 1;
+        }
+      };
+      const ssRe = /\bsourceSets\s*\{/g;
+      let sm;
+      while ((sm = ssRe.exec(scopeText))) {
+        const open = scopeText.indexOf('{', sm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        readSourceSetsBlock(scopeText.slice(open + 1, close), open + 1);
+        ssRe.lastIndex = close + 1;
+      }
+      // Dot chains: sourceSets.main.resources... (also
+      // kotlin.sourceSets.jvmMain... — the \b before
+      // sourceSets matches after the dot).
+      const chainRe = /\bsourceSets\s*\.\s*(main|jvmMain)\s*\.\s*resources\b/g;
+      while ((sm = chainRe.exec(scopeText))) {
+        const target = sm[1] === 'jvmMain' ? 'jvm' : 'main';
+        let i = chainRe.lastIndex;
+        while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
+        if (scopeText[i] === '{') {
+          const close = matchingBrace(scopeText, i);
+          if (close === -1) continue;
+          readResourcesConfig(scopeText.slice(i + 1, close), target, i + 1);
+          chainRe.lastIndex = close + 1;
+        } else if (scopeText[i] === '.') {
+          const kw = /^\.\s*(setSrcDirs|srcDirs|srcDir|exclude|include)\b/.exec(scopeText.slice(i));
+          if (!kw) continue;
+          chainRe.lastIndex = recordStatement(scopeText, kw[1], i + kw[0].length, target, 0);
+        }
+      }
+      pendingOps.sort((a, b) => a.index - b.index);
+      for (const op of pendingOps) {
+        (op.target === 'jvm' ? st.jvmOps : st.mainOps).push(op);
+      }
+    }
   };
   // Split a scope into its own text and the project-scoped blocks
   // it declares; read the scope's own text once per project it
@@ -11613,6 +12003,10 @@ function discover(root, opts) {
     }
   };
   const gradleAllFileSet = new Set(allFiles);
+  // Per-reading Gradle resource-root state (batch 142): the
+  // bare reading accumulates here from the first build file
+  // read; registerGradleResources applies it after dispatch.
+  const bareGradleResourceState = new Map();
   // The property layers a Gradle project builds under (batch
   // 139): its gradle.properties chain from the build root,
   // with forProject resolving scoped blocks per project.
@@ -11679,7 +12073,7 @@ function discover(root, opts) {
         if (base === 'build.gradle' || base === 'build.gradle.kts') continue;
         const file = path.resolve(c.dir, c.name);
         if (!gradleAllFileSet.has(file)) continue;
-        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build, gradleLayersFor(build.settingsDir, c.dir))) noteBuildEntry(e);
+        for (const e of gradleEntries(c.dir, readText(file), codeFiles, absRoot, build, gradleLayersFor(build.settingsDir, c.dir), bareGradleResourceState)) noteBuildEntry(e);
       }
     }
   }
@@ -11816,6 +12210,136 @@ function discover(root, opts) {
     const result = scoped.length ? scoped : codeFiles;
     mavenModuleFilesCache.set(pomDir, result);
     return result;
+  };
+  // JVM module directories (batches 140/142): every directory
+  // holding a pom.xml, a Gradle build file or a build.xml —
+  // the module a manifest or a resource root belongs to.
+  // Manifest classes resolve inside their own module, so one
+  // module's manifest never keeps a sibling module's
+  // same-named class.
+  const jvmModuleDirs = new Set();
+  const mavenModuleDirs = new Set();
+  const gradleProjectDirs = new Set();
+  for (const f of allFiles) {
+    const base = path.basename(f);
+    const dir = path.dirname(f);
+    if (base === 'pom.xml') {
+      jvmModuleDirs.add(dir);
+      mavenModuleDirs.add(dir);
+    } else if (base === 'build.gradle' || base === 'build.gradle.kts') {
+      jvmModuleDirs.add(dir);
+      gradleProjectDirs.add(dir);
+    } else if (base === 'build.xml') {
+      jvmModuleDirs.add(dir);
+    } else if (base === `${path.basename(dir)}.gradle` || base === `${path.basename(dir)}.gradle.kts`) {
+      gradleProjectDirs.add(dir);
+    }
+  }
+  for (const build of gradleBuilds.values()) {
+    gradleProjectDirs.add(build.settingsDir);
+    for (const p of build.projects.values()) {
+      if (p.dir === absRoot || p.dir.startsWith(absRoot + path.sep)) gradleProjectDirs.add(p.dir);
+    }
+  }
+  const nearestJvmModuleDir = (file) => {
+    let dir = path.dirname(file);
+    for (;;) {
+      if (jvmModuleDirs.has(dir)) return dir;
+      if (dir === absRoot || path.dirname(dir) === dir) return null;
+      dir = path.dirname(dir);
+    }
+  };
+  // Gradle resource roots (batch 142): gradleEntries collects
+  // each project's sourceSets resources operations into a
+  // per-reading state (the bare reading here, one state per
+  // CI invocation reading later); this applies them — a
+  // srcDirs assignment replaces the default root, appends
+  // add to it, an unreadable assignment fails open to the
+  // default — and registers what the roots ship: the
+  // archive manifest's launcher classes, ServiceLoader
+  // providers, and non-JVM code files (the Maven resources
+  // rule in mavenEntries). Gradle's pattern matching treats
+  // a pattern without a slash as a file-name pattern at any
+  // depth; a pattern with a slash matches the relative path.
+  const gradlePatternMatch = (pattern, rel) => {
+    const p = pattern.replace(/^\//, '');
+    if (!p.includes('/')) {
+      const base = rel.split('/').pop();
+      return netlifyGlobMatch(p, base);
+    }
+    return netlifyGlobMatch(p, rel);
+  };
+  const registerGradleResources = (state, suffix) => {
+    const projectDirs = new Set([...gradleProjectDirs, ...state.keys()]);
+    for (const projectDir of projectDirs) {
+      const st = state.get(projectDir) || { mainOps: [], jvmOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], kmp: false };
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === projectDir);
+      const applyOps = (defaults, ops) => {
+        let roots = defaults.map((d) => path.resolve(projectDir, d));
+        for (const op of ops) {
+          const dirs = op.dirs.map((d) => path.resolve(projectDir, d));
+          if (op.mode === 'set') {
+            roots = dirs;
+            // An unreadable assignment cannot prove the
+            // default root unshipped — it ships too.
+            if (op.unreadable) roots.push(...defaults.map((d) => path.resolve(projectDir, d)));
+          } else {
+            roots.push(...dirs);
+          }
+        }
+        return [...new Set(roots)];
+      };
+      const registerRoots = (roots, includes, excludes) => {
+        const ships = (rel) => {
+          if (includes.length && !includes.some((p) => gradlePatternMatch(p, rel))) return false;
+          if (excludes.some((p) => gradlePatternMatch(p, rel))) return false;
+          return true;
+        };
+        for (const root of roots) {
+          const relDir = toPosix(path.relative(projectDir, root));
+          const label = relDir === 'src/main/resources' ? 'src/main/resources' : `resources ${relDir || '.'}`;
+          const manifestFile = path.join(root, 'META-INF', 'MANIFEST.MF');
+          if (ships('META-INF/MANIFEST.MF') && gradleAllFileSet.has(manifestFile)) {
+            for (const { attr, fqcn } of manifestLaunchClasses(readText(manifestFile))) {
+              const resolved = fqcn.trim();
+              for (const file of resolveJavaMainClass(projectDir, resolved, scoped)) {
+                noteBuildEntry({ file, reason: `MANIFEST.MF (${label}) <${attr}>${suffix}`, mainClass: resolved });
+              }
+            }
+          }
+          const prefix = `${root}${path.sep}`;
+          for (const f of allFiles) {
+            if (!f.startsWith(prefix)) continue;
+            const rel = toPosix(path.relative(root, f));
+            const svc = /^META-INF\/services\/([^/]+)$/.exec(rel);
+            if (!svc || !ships(rel)) continue;
+            for (const line of readText(f).split(/\r?\n/)) {
+              const name = line.replace(/#.*$/, '').trim();
+              if (!name) continue;
+              for (const file of resolveJavaMainClass(projectDir, name, scoped)) {
+                noteBuildEntry({ file, reason: `ServiceLoader provider (META-INF/services/${svc[1]} in ${label})${suffix}`, mainClass: name });
+              }
+            }
+          }
+          for (const file of codeFiles) {
+            if (!file.startsWith(prefix)) continue;
+            const ext = path.extname(file).toLowerCase();
+            if (ext === '.java' || ext === '.kt') continue;
+            const rel = toPosix(path.relative(root, file));
+            if (!ships(rel)) continue;
+            noteBuildEntry({ file, reason: `Gradle resources (${label})${suffix}` });
+          }
+        }
+      };
+      registerRoots(applyOps(['src/main/resources'], st.mainOps), st.mainIncludes, st.mainExcludes);
+      if (st.kmp) {
+        registerRoots(
+          applyOps(['src/jvmMain/resources', 'src/commonMain/resources'], st.jvmOps),
+          st.jvmIncludes,
+          st.jvmExcludes,
+        );
+      }
+    }
   };
   {
     const allFileSet = new Set(allFiles);
@@ -12012,7 +12536,7 @@ function discover(root, opts) {
       // gradleEntries.
       const build = gradleBuildFor(dir);
       const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
-      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers)) noteBuildEntry(e);
+      for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState)) noteBuildEntry(e);
     } else if (base === `${path.basename(dir)}.gradle` || base === `${path.basename(dir)}.gradle.kts`) {
       // A standalone build under Gradle's <project name>.gradle
       // default build-file name (batch 139): no settings file
@@ -12036,7 +12560,7 @@ function discover(root, opts) {
       const expected = isProject ? gradleBuildFileIn(dir, build, !build || build.settingsDir === dir, projectKey) : null;
       if (expected === f) {
         const layers = gradleLayersFor(build ? build.settingsDir : dir, dir);
-        for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers)) noteBuildEntry(e);
+        for (const e of gradleEntries(dir, readText(f), codeFiles, absRoot, build, layers, bareGradleResourceState)) noteBuildEntry(e);
       }
     } else if (base === 'pyproject.toml') {
       const text = readText(f);
@@ -13387,6 +13911,10 @@ function discover(root, opts) {
     return kind;
   }
 
+  // Gradle resource roots (batch 142): apply the bare
+  // reading's sourceSets operations now that every build
+  // file has been read.
+  registerGradleResources(bareGradleResourceState, '');
   // Checked-in manifest files (batch 140): a MANIFEST.MF the
   // build ships without any plugin configuration naming it —
   // under src/main/resources (or src/main/webapp), where the
@@ -13404,22 +13932,17 @@ function discover(root, opts) {
   // effective properties substitute here too (fail-open: a
   // registration can only hide a REVIEW). A .bnd instruction
   // file at a module root is the same shape in bnd syntax.
+  // Batch 142: a Maven or Gradle module's resources manifest
+  // registers through its effective resource roots
+  // (mavenEntries / registerGradleResources), never through
+  // this shape alone — a replaced or excluded default root
+  // ships no manifest. The shape still registers for
+  // modules with neither build system (Ant-only and
+  // build-file-free layouts keep batch 140's reading), and
+  // the webapp and module-root shapes are independent of
+  // resource roots in every module.
   {
-    const jvmModuleDirs = new Set();
-    for (const f of allFiles) {
-      const base = path.basename(f);
-      if (base === 'pom.xml' || base === 'build.gradle' || base === 'build.gradle.kts' || base === 'build.xml') {
-        jvmModuleDirs.add(path.dirname(f));
-      }
-    }
-    const nearestJvmModuleDir = (file) => {
-      let dir = path.dirname(file);
-      for (;;) {
-        if (jvmModuleDirs.has(dir)) return dir;
-        if (dir === absRoot || path.dirname(dir) === dir) return null;
-        dir = path.dirname(dir);
-      }
-    };
+    const altPomDirs = new Set([...mavenAltPomModes.keys()].map((f) => path.dirname(f)));
     const mavenPropsCache = new Map();
     const mavenSubstituteFor = (moduleDir) => {
       if (!mavenPropsCache.has(moduleDir)) {
@@ -13475,6 +13998,10 @@ function discover(root, opts) {
           }
         }
         if (!moduleDir) continue;
+        // A Maven/Gradle module's resources manifest is
+        // gated on its effective resource roots (batch 142).
+        if (shape === 'src/main/resources'
+          && (mavenModuleDirs.has(moduleDir) || altPomDirs.has(moduleDir) || gradleProjectDirs.has(moduleDir))) continue;
         registerManifestLaunches(manifestLaunchClasses(readText(f)), moduleDir, `MANIFEST.MF (${shape})`);
       } else if (base.endsWith('.bnd')) {
         const dir = path.dirname(f);
@@ -13896,12 +14423,17 @@ function discover(root, opts) {
         }
         collectBuildReads(incRoot, incBuild, null);
       }
+      // Resource roots under this invocation's layers (batch
+      // 142): a -P override can move a root, so the
+      // invocation's reading collects its own state and
+      // registers its roots beside the bare reading's.
+      const invocationResourceState = new Map();
       for (const read of reads) {
         const key = [read.file, read.root, propsSignature].join('|');
         if (appliedGradleInvocations.has(key)) continue;
         appliedGradleInvocations.add(key);
         const layers = layersForBuild(read.root, read.dir);
-        for (const e of gradleEntries(read.dir, readText(read.file), codeFiles, absRoot, read.build, layers)) {
+        for (const e of gradleEntries(read.dir, readText(read.file), codeFiles, absRoot, read.build, layers, invocationResourceState)) {
           noteBuildEntry(e, `${e.reason} via CI gradle invocation`);
         }
       }
@@ -13911,10 +14443,11 @@ function discover(root, opts) {
         if (appliedGradleInvocations.has(key)) continue;
         appliedGradleInvocations.add(key);
         const layers = layersForBuild(rootDir, rootDir);
-        for (const e of gradleEntries(rootDir, readText(initScript), codeFiles, absRoot, build, layers)) {
+        for (const e of gradleEntries(rootDir, readText(initScript), codeFiles, absRoot, build, layers, invocationResourceState)) {
           noteBuildEntry(e, `${e.reason} via CI gradle init script`);
         }
       }
+      registerGradleResources(invocationResourceState, ' via CI gradle invocation');
     }
   };
   while (gradleInvocationCollector.length || mavenInvocationCollector.length) {

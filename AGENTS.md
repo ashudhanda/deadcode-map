@@ -51,8 +51,69 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (4717 findings,
-67 SAFE / 4115 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (5284 findings,
+67 SAFE / 4682 REVIEW / 535 KEEP, 0 in `src/`); that is expected.
+(Batch 142: custom resources directories — the resources step
+copies every file under each effective resource root into the
+build output, so the roots decide which checked-in files
+ship. A META-INF/MANIFEST.MF shipped to the archive root
+registers its launcher classes (batch 140's registration, now
+gated on the roots instead of the src/main/resources shape),
+a shipped META-INF/services file registers its ServiceLoader
+providers (the provider class is never a class finding; its
+interface methods still grade), and a non-JVM code file under
+a root is shipped product surface like an assembly fileSet
+file (JVM sources register only through the manifest).
+Maven: declaring <resources> replaces the super POM's
+default src/main/resources; entries merge down the parent
+chain keyed by directory + targetPath (ModelMerger's
+getResourceKey merge), includes/excludes filter by Ant
+pattern, targetPath moves the shipped path (the manifest
+registers only when it lands exactly on
+META-INF/MANIFEST.MF); <testResources> register nothing;
+profile resources union fail-open and never suppress the
+default alone; an unreadable directory fails open to the
+default root; a skipped or phase-none resources goal ships
+nothing; a resource without <directory> ships
+src/main/resources. Gradle: srcDirs assignment and
+setSrcDirs replace the default root, srcDir/srcDirs calls
+and += append, include/exclude patterns filter every root
+(a pattern without a slash matches the file name at any
+depth); test and custom source sets register nothing; KMP
+projects ship src/jvmMain/resources plus
+src/commonMain/resources; operations collect per project
+across one reading's build files (subprojects blocks
+configure the child first) and CI invocations re-read them
+under their -P/-D layers. The batch-140 shape registration
+now applies only to modules with neither build system; the
+webapp and module-root shapes stay independent of roots.
+Measured first on hidden_files/resources-measure-2026-12-21/
+(41 packages at HEAD 7930d03): 16 live launcher classes
+graded REVIEW with no entry evidence, 7 manifests in
+replaced/excluded default roots registered anyway, services
+providers kept their class finding, and a shipped script
+graded file SAFE. After: every shipped file registers,
+every control unchanged. The resources-entries fixture's 49
+packages report 8 (30 registering) / 9 (14 controls) / 12
+(3 services) / 10 (2 code-resource) standalone; whole-repo
+they contribute 568 REVIEW and 0 SAFE (net +567 — one
+com.example Helper finding in an older fixture is credited
+by the new packages' callers). Bench corpus byte-identical
+before/after, findings and reasons (gson 3086, junit5
+12589, okio 1594, moshi 1676, kotlinx-datetime 1515, vue2
+1116, flask-sqlalchemy 413), and commons-lang byte-identical
+at 8524. Suite 1281 (1280 pass, 1 skipped); dogfood 0;
+--include-fixtures 5284 (67/4682/535), 0 in src/. --fix
+smoke on u-maven-code-resource removes exactly the 3
+planted SAFEs, shipped payload/run.js intact, re-scan 0
+SAFE. Limits recorded: warSourceDirectory and Gradle
+processResources disabling (enabled=false, filter specs)
+are unread; resources register regardless of packaging (a
+pom-packaging module's roots ship nothing in a real build —
+over-credit only hides REVIEWs); the JVM cascade's
+ServiceLoader seeding still reads any META-INF/services
+path fail-open; the web analyzer reads no build files
+(batch142 pin in test/web-batch15.test.js).)
 (Batch 141: Maven assembly descriptor reading — the assembly
 plugin builds a distribution from a descriptor file no other
 reader opened. A <file> <source> names one checked-in file the
