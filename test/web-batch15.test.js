@@ -2581,6 +2581,26 @@ test('batch150 gap (web): provider annotation + JPMS provides entries are CLI-on
   }
 });
 
+test('plugin extension gap (web): plugin extension entries are CLI-only', () => {
+  // Plugin extension registration is CLI-only: the web analyzer does not
+  // register PF4J/Jenkins @Extension or NetBeans
+  // @ServiceProvider classes, so on the Java-only plugin
+  // packages it reports nothing, while the CLI registers
+  // the extension as a framework-instantiated entry.
+  // Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  for (const pkg of ['b-pf4j', 'l-netbeans', 'q-jenkins']) {
+    const web = webFindings(`plugin-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'plugin-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 7, `CLI: 7 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.file === 'src/main/java/com/example/Provider.java' && f.symbol === 'Provider'),
+      undefined, `CLI: Provider registers as a plugin extension on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the extension method calls stays live on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

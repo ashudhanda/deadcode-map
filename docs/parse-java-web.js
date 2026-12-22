@@ -932,6 +932,10 @@ function parseJavaWeb(filePath, src) {
         // invokes this method when the event fires. Constructors
         // cannot be observer methods, so they never carry the flag.
         observesParameter: !isCtor && hasObservesParameter(node, src),
+        // Jenkins registers a static factory
+        // method carrying @Extension — provenance and
+        // argument shape, like class definitions.
+        annotationDetails: annotationDetailsOf(node, src),
       });
       // Implicit @MethodSource provider (batch 43, research 2026-12-04
       // false SAFE 3): a @ParameterizedTest method with a bare
@@ -996,6 +1000,9 @@ function parseJavaWeb(filePath, src) {
           // cross-file member credit — `holder.field` where holder
           // is a field of known type.
           typeName: simpleTypeNameOf(childByField(node, 'type'), src),
+          // Jenkins registers a static field
+          // carrying @Extension the same way.
+          annotationDetails: annotationDetailsOf(node, src),
           multiDeclarator: declarators.length > 1,
           // The whole declaration, so --fix can delete the statement
           // when every declarator in it is dead (see fix.js).

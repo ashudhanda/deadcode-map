@@ -951,11 +951,48 @@ function analyze(root, discovery, opts) {
   // (a test-root provider's generated services file lands
   // on the test classpath, where test grading already
   // keeps it).
+  //
+  // Plugin-framework registrations are the
+  // same shape with different generated indexes: PF4J's
+  // @Extension (org.pf4j.Extension) is published by its
+  // annotation processor in META-INF/extensions.idx,
+  // NetBeans' @ServiceProvider / @ServiceProviders
+  // (org.openide.util.lookup.*) generate the
+  // META-INF/services/<service> file, and Jenkins'
+  // @Extension (hudson.Extension) plus the variant
+  // plugin's @OptionalExtension are indexed by SezPoz
+  // under META-INF/annotations for automatic discovery.
+  // Measured first on
+  // hidden_files/plugin-annotations-2026-12-22/ (31
+  // packages at HEAD 4d6f136): every registering shape
+  // reported the 11-finding no-annotation control against
+  // the 7-finding registered shape (+4 false REVIEW), 0
+  // false SAFE — class, nested-static, factory-method and
+  // static-field forms alike (Jenkins registers all
+  // three). Gates mirror the provider annotations' provenance
+  // discipline, with each framework's own validity rule:
+  // NetBeans' required service= element must name a type
+  // the class provides; a PF4J/Jenkins extension must
+  // reach an ExtensionPoint through its supertype chain
+  // (an unknown external supertype — a Builder, a
+  // Descriptor — fails open, since the point may sit
+  // above it; a chain the scan can see whole that never
+  // reaches one detects no point and registers nothing),
+  // or name its points= explicitly (PF4J), each of which
+  // the class must provide. @Extension is two frameworks'
+  // name: the import decides which, and a bare name no
+  // local annotation type claims registers generically,
+  // since both frameworks register it the same way.
   {
-    const PROVIDER_ANNOTATIONS = {
-      AutoService: { fq: 'com.google.auto.service.AutoService', pkg: 'com.google.auto.service', valueRequired: true },
-      MetaInfServices: { fq: 'org.kohsuke.metainf_services.MetaInfServices', pkg: 'org.kohsuke.metainf_services', valueRequired: false },
-    };
+    const PROVIDER_ANNOTATIONS = [
+      { name: 'AutoService', fq: 'com.google.auto.service.AutoService', pkg: 'com.google.auto.service', kind: 'service-value' },
+      { name: 'MetaInfServices', fq: 'org.kohsuke.metainf_services.MetaInfServices', pkg: 'org.kohsuke.metainf_services', kind: 'metainf' },
+      { name: 'ServiceProvider', fq: 'org.openide.util.lookup.ServiceProvider', pkg: 'org.openide.util.lookup', kind: 'netbeans' },
+      { name: 'ServiceProviders', fq: 'org.openide.util.lookup.ServiceProviders', pkg: 'org.openide.util.lookup', kind: 'netbeans-multi' },
+      { name: 'Extension', fq: 'org.pf4j.Extension', pkg: 'org.pf4j', kind: 'pf4j' },
+      { name: 'Extension', fq: 'hudson.Extension', pkg: 'hudson', kind: 'jenkins' },
+      { name: 'OptionalExtension', fq: 'org.jenkinsci.plugins.variant.OptionalExtension', pkg: 'org.jenkinsci.plugins.variant', kind: 'jenkins' },
+    ];
     const localAnnotationTypes = new Set();
     const classDefsByName = new Map();
     for (const [, info] of files) {
@@ -973,6 +1010,10 @@ function analyze(root, discovery, opts) {
     // the supertype chain through the scan; a supertype no
     // scanned class defines may implement the service
     // above the visible code, so that path fails open.
+    // ExtensionPoint (both frameworks' marker) and Object
+    // are known terminals: nothing is implemented above
+    // them, so they never fail a chain open.
+    const TERMINAL_SUPERTYPES = new Set(['ExtensionPoint', 'Object']);
     const providesService = (def, serviceSimple) => {
       const seen = new Set();
       const queue = [...(def.supertypes || [])];
@@ -983,10 +1024,117 @@ function analyze(root, discovery, opts) {
         if (seen.has(name)) continue;
         seen.add(name);
         const supers = classDefsByName.get(name);
-        if (!supers || !supers.length) { unknown = true; continue; }
+        if (!supers || !supers.length) {
+          if (!TERMINAL_SUPERTYPES.has(name)) unknown = true;
+          continue;
+        }
         for (const s of supers) queue.push(...(s.supertypes || []));
       }
       return unknown;
+    };
+    // PF4J/Jenkins point detection: the chain must reach
+    // an ExtensionPoint marker, or leave the scan through
+    // an unknown external supertype that may extend one
+    // (hudson.tasks.Builder, hudson.model.Descriptor).
+    // A chain visible whole that reaches neither detects
+    // no extension point.
+    const reachesExtensionPoint = (def) => {
+      const seen = new Set();
+      const queue = [...(def.supertypes || [])];
+      while (queue.length) {
+        const name = queue.shift();
+        if (name === 'ExtensionPoint') return true;
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const supers = classDefsByName.get(name);
+        if (!supers || !supers.length) {
+          if (!TERMINAL_SUPERTYPES.has(name)) return true;
+          continue;
+        }
+        for (const s of supers) queue.push(...(s.supertypes || []));
+      }
+      return false;
+    };
+    const classLiteralsIn = (text) => [...String(text || '')
+      .matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\.class|::class)\b/g)]
+      .map((m) => m[1]);
+    // Which registration annotation is this, if any? The
+    // fully qualified name, a single-type or aliased
+    // import, or a wildcard import proves it; another
+    // package's import or a same-named local annotation
+    // type proves the opposite. A bare name nothing
+    // claims registers — for @Extension, which PF4J and
+    // Jenkins share, generically.
+    const providerSpecOf = (ann, imports, packageName) => {
+      if (ann.qualified !== ann.name) {
+        return PROVIDER_ANNOTATIONS.find((sp) => sp.fq === ann.qualified) || null;
+      }
+      const imported = imports.find((i) => !i.onDemand
+        && typeof i.source === 'string'
+        && (i.source.split('.').pop() === ann.name
+          || (i.names || []).some((n) => n.local === ann.name)));
+      if (imported) {
+        return PROVIDER_ANNOTATIONS.find((sp) => sp.fq === imported.source) || null;
+      }
+      const wildcard = PROVIDER_ANNOTATIONS.find((sp) => sp.name === ann.name
+        && imports.some((i) => i.onDemand && i.source === sp.pkg));
+      if (wildcard) return wildcard;
+      if (localAnnotationTypes.has(`${packageName || ''}.${ann.name}`)) return null;
+      const named = PROVIDER_ANNOTATIONS.filter((sp) => sp.name === ann.name);
+      if (named.length === 1) return named[0];
+      if (named.length > 1) return { name: ann.name, fq: ann.name, kind: 'extension' };
+      return null;
+    };
+    // The framework's own validity rule for the annotated
+    // class. Returns the service label for the entry
+    // reason, or null when the annotation registers
+    // nothing on this class.
+    const registrationLabel = (spec, ann, d) => {
+      const elements = ann.elements || {};
+      if (spec.kind === 'service-value' || spec.kind === 'metainf') {
+        const argText = [ann.positional, ...Object.values(elements)]
+          .filter(Boolean).join(' ');
+        const services = classLiteralsIn(argText);
+        if (!services.length) {
+          if (spec.kind === 'service-value') return null;
+          return (d.supertypes || []).length ? d.supertypes[0] : null;
+        }
+        return services.some((svc) => providesService(d, svc.split('.').pop()))
+          ? services[0] : null;
+      }
+      if (spec.kind === 'netbeans') {
+        const services = classLiteralsIn(elements.service);
+        return services.length
+          && services.some((svc) => providesService(d, svc.split('.').pop()))
+          ? services[0] : null;
+      }
+      if (spec.kind === 'netbeans-multi') {
+        const argText = [ann.positional, ...Object.values(elements)]
+          .filter(Boolean).join(' ');
+        const services = [...argText.matchAll(
+          /service\s*=\s*([\w$]+(?:\.[\w$]+)*)\s*(?:\.class|::class)\b/g)]
+          .map((m) => m[1]);
+        return services.length
+          && services.some((svc) => providesService(d, svc.split('.').pop()))
+          ? services[0] : null;
+      }
+      if (spec.kind === 'pf4j' && elements.points) {
+        const points = classLiteralsIn(elements.points);
+        return points.length
+          && points.some((svc) => providesService(d, svc.split('.').pop()))
+          ? points[0] : null;
+      }
+      // pf4j / jenkins / generic @Extension
+      return reachesExtensionPoint(d) ? (d.supertypes || [])[0] : null;
+    };
+    const entryReasonOf = (spec, label) => {
+      if (spec.kind === 'pf4j') {
+        return '@Extension PF4J extension (annotation processor publishes it in META-INF/extensions.idx)';
+      }
+      if (spec.kind === 'jenkins' || spec.kind === 'extension') {
+        return `@${spec.name} Jenkins extension (SezPoz index registers it for automatic discovery)`;
+      }
+      return `@${spec.name} service provider (annotation processor generates META-INF/services/${label})`;
     };
     const sourceRoots = discovery.sourceRoots || {};
     const testFiles = sourceRoots.testFiles || new Set();
@@ -1007,48 +1155,46 @@ function analyze(root, discovery, opts) {
           if (!instantiable) continue;
         }
         for (const ann of d.annotationDetails || []) {
-          // An aliased import (@Register for @AutoService,
-          // Kotlin `import ... as Register`) carries the
-          // alias as the annotation name; the import itself
-          // is the provenance.
-          const aliasImport = imports.find((i) => !i.onDemand
-            && Object.values(PROVIDER_ANNOTATIONS).some((sp) => sp.fq === i.source)
-            && (i.names || []).some((n) => n.local === ann.name));
-          const spec = PROVIDER_ANNOTATIONS[ann.name]
-            || (aliasImport
-              ? Object.values(PROVIDER_ANNOTATIONS).find((sp) => sp.fq === aliasImport.source)
-              : null);
+          const spec = providerSpecOf(ann, imports, info.parsed.packageName);
           if (!spec) continue;
-          let proven = Boolean(aliasImport);
-          if (ann.qualified === spec.fq) {
-            proven = true;
-          } else if (ann.qualified === ann.name) {
-            const imported = imports.find((i) => !i.onDemand
-              && typeof i.source === 'string'
-              && (i.source.split('.').pop() === ann.name
-                || (i.names || []).some((n) => n.local === ann.name)));
-            const wildcard = imports.some((i) => i.onDemand && i.source === spec.pkg);
-            if (imported) proven = imported.source === spec.fq;
-            else if (wildcard) proven = true;
-            else proven = !localAnnotationTypes.has(`${info.parsed.packageName || ''}.${ann.name}`);
-          }
-          if (!proven) continue;
-          const argText = [ann.positional, ...Object.values(ann.elements || {})]
-            .filter(Boolean).join(' ');
-          const services = [...argText.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\.class|::class)\b/g)]
-            .map((m) => m[1]);
-          if (!services.length) {
-            if (spec.valueRequired) continue;
-            if (!(d.supertypes || []).length) continue;
-          } else if (!services.some((svc) => providesService(d, svc.split('.').pop()))) {
-            continue;
-          }
+          const label = registrationLabel(spec, ann, d);
+          if (!label) continue;
           d.isMainClass = true;
-          d.serviceProvider = spec.fq.split('.').pop();
+          d.serviceProvider = spec.name;
           if (!discovery.entries.has(f)) {
-            const svc = services.length ? services[0] : (d.supertypes || [])[0];
+            discovery.entries.set(f, entryReasonOf(spec, label));
+          }
+          break;
+        }
+      }
+      // Jenkins also registers a static factory method or
+      // a static field carrying @Extension: Hudson calls
+      // the factory / reads the field and registers the
+      // instance it gets. The enclosing class is the
+      // registered unit (main-class-shaped, so what the
+      // factory and the instance's methods call stays
+      // live); the member itself is framework-invoked,
+      // never a finding. A non-static member registers
+      // nothing — there is no instance to call it on.
+      if (info.parsed.language !== 'java') continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' && d.kind !== 'variable') continue;
+        if (d.local || !d.static || d.visibility === 'private') continue;
+        if (d.kind === 'method' && (d.isConstructor || !d.returnType || d.returnType === 'void')) continue;
+        if (d.kind === 'variable' && !d.typeName) continue;
+        for (const ann of d.annotationDetails || []) {
+          const spec = providerSpecOf(ann, imports, info.parsed.packageName);
+          if (!spec || (spec.kind !== 'jenkins' && spec.kind !== 'extension')) continue;
+          const owner = (info.parsed.definitions || [])
+            .find((c) => c.kind === 'class' && c.name === d.className);
+          if (!owner || owner.abstractClass) continue;
+          if (!owner.topLevelClass && !owner.staticClass) continue;
+          d.isFrameworkEntry = true;
+          owner.isMainClass = true;
+          owner.serviceProvider = spec.name;
+          if (!discovery.entries.has(f)) {
             discovery.entries.set(f,
-              `@${spec.fq.split('.').pop()} service provider (annotation processor generates META-INF/services/${svc})`);
+              `@${spec.name} Jenkins extension ${d.kind === 'method' ? 'factory method' : 'field'} (SezPoz index registers it for automatic discovery)`);
           }
           break;
         }

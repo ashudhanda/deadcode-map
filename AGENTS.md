@@ -51,8 +51,56 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (7726 findings,
-76 SAFE / 6847 REVIEW / 803 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (8083 findings,
+76 SAFE / 7200 REVIEW / 807 KEEP, 0 in `src/`); that is expected.
+(Plugin-framework registration annotations — PF4J's
+@Extension (org.pf4j.Extension, published by its processor
+in META-INF/extensions.idx), NetBeans' @ServiceProvider /
+@ServiceProviders (org.openide.util.lookup.*, generating
+META-INF/services/<service>), and Jenkins' @Extension
+(hudson.Extension) plus @OptionalExtension (SezPoz-indexed
+under META-INF/annotations, static factory method and
+static field forms included) — registered nowhere, so an
+extension named only by its annotation graded like the
+no-annotation control. Measured first on
+hidden_files/plugin-annotations-2026-12-22/ (31 packages):
+every registering shape reported 11 findings against the
+7-finding registered shape (+4 false REVIEW), 0 false
+SAFE. A qualifying class now registers main-class-shaped,
+gated on the real annotation's provenance (fully
+qualified, single-type, wildcard or aliased import; a
+same-named local annotation or another package's import
+registers nothing; a bare @Extension registers
+generically, PF4J and Jenkins sharing the name), each
+framework's validity rule (NetBeans' required service=
+naming a provided type; a PF4J/Jenkins extension reaching
+an ExtensionPoint through its supertype chain — unknown
+external supertype fails open, a chain visible whole that
+never reaches one registers nothing — or PF4J points=
+naming a provided type), a concrete public class (nested
+only static/non-inner), and not test/custom-set/
+not-compiled code. Jenkins factory/field forms must be
+static and non-private; the member is framework-invoked
+and its class registers main-class-shaped. Parse records
+annotationDetails on Java method/field definitions (cache
+v29; web Java parser ported for parity). Fixture
+plugin-entries (33 packages); 33 tests, 16 bite-checked
+failing pre-fix (17 controls pass by design), plus the web
+pin. Suite 1524 (1523 pass, 1 skipped); dogfood 0;
+--include-fixtures 8083 (76/7200/807), 0 in src/. --fix
+smoke on o-netbeans-unrelated removes exactly the 3
+planted SAFEs, Provider intact, re-scan 0 SAFE. Bench
+corpus byte-identical before/after, findings and reasons
+(gson 3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries
+these annotations — grep this run). Limits recorded:
+@OptionalPackage package conditions and other SezPoz
+indexes (@Symbol, @CLICommand) are unread; a Jenkins
+extension whose point is a plain interface with no
+ExtensionPoint in its visible chain registers nothing;
+the web analyzer registers no plugin extensions (web
+pin).)
 (Batch 150: ServiceLoader provider registration beyond the
 checked-in services file — @AutoService (Google Auto) and
 @MetaInfServices (metainf-services) processors generate the
