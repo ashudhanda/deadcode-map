@@ -51,8 +51,57 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (6658 findings,
-74 SAFE / 5791 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (6947 findings,
+74 SAFE / 6080 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+(Batch 148: ServiceLoader cascade seeding gated on shipped
+services files — batch 133 seeded the JVM cascade from every
+META-INF/services path in the scan, matched by simple name, so
+a services file in docs, in a replaced or excluded resource
+root, or nested under a testservices directory no build adds
+to the classpath kept its provider's helpers live, and a
+same-named class in a sibling module seeded too. The ungated
+reader is gone; every genuine classpath shape registers in
+discovery, resolved inside its own module. Shipped main:
+effective resource roots (batch 142), a war's
+WEB-INF/classes, an assembly descriptor shipping
+META-INF/services/<iface> (<file> and <fileSet>), the
+module-root META-INF/services shape, and src/main/resources
+in a module with neither Maven nor Gradle — the provider is
+an entry, its class never a finding, dead private methods
+still SAFE. Test classpath: Maven <testResources> (parent
+merge, default src/test/resources, includes/excludes,
+targetPath, profile union, goal skip/phase-none) and Gradle
+test/jvmTest source-set resources (srcDirs ops, patterns),
+JvmTestSuite/testFixtures/androidTest default resources
+directories, and src/test/resources in a no-build module —
+the provider is a test-service class (discovery.
+testServiceClasses, graph isTestServiceClass): cascade root
+like test code, class finding suppressed, no entry and no
+entry-module signal. Measured first on
+hidden_files/services-gating-2026-12-22/ (18 packages at HEAD
+5b70169): every services file anywhere reported 8 against
+the 11-finding no-services control, sibling collision hid
+OtherHelper; after, shipped/test packages report 7,
+unshipped match the control at 11, collision surfaces
+cascade REVIEW (8). Fixture services-gating-entries (27
+packages), 28 tests, all bite-checked failing pre-fix.
+Suite 1422 (1421 pass, 1 skipped); dogfood 0;
+--include-fixtures 6947 (74/6080/793), 0 in src/. --fix
+smoke on b-maven-docs-services removes exactly the 3 planted
+SAFEs, Provider/Helper intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12589, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; junit5's main services
+register through resource roots and its test services
+through test roots, nested testservices shapes seed
+nothing). Limits recorded: JPMS module-info provides...with
+and @AutoService-generated services files are unread (next
+ranked); Gradle suite/testFixtures/androidTest resources
+srcDirs ops and custom source-set resources are unread; Ant
+fileset resources are unread (the no-build shapes cover the
+default layout); the web analyzer reads no build files
+(batch148 pin).)
 (Batch 147: custom webapp directory reading — a war build
 copies one directory to the archive root (Maven
 warSourceDirectory, Gradle webAppDirName/webAppDirectory,

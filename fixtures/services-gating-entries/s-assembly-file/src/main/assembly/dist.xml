@@ -1,0 +1,1 @@
+<assembly><id>dist</id><formats><format>jar</format></formats><files><file><source>conf/api-service</source><outputDirectory>META-INF/services</outputDirectory><destName>com.example.Api</destName></file></files></assembly>

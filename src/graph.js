@@ -763,6 +763,21 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // Test-classpath ServiceLoader providers (batch 148): a
+  // services file the build copies to the test output
+  // names classes the test runner instantiates by name.
+  // Mark them so the grader suppresses their class
+  // finding and the cascade seeds them like test code —
+  // without the entry-module signal a shipped launcher
+  // carries.
+  for (const [f, names] of discovery.testServiceClasses || []) {
+    const info = files.get(f);
+    if (!info || !info.parsed) continue;
+    for (const d of info.parsed.definitions) {
+      if (d.kind === 'class' && names.has(d.name)) d.isTestServiceClass = true;
+    }
+  }
+
   // Nuxt package lookup + alias resolution (batches 115/116): a
   // file's Nuxt package is its NEAREST package when that package
   // is a Nuxt app — a plain package nested inside a Nuxt repo is

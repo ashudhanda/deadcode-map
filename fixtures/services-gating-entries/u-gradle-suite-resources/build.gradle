@@ -1,0 +1,2 @@
+plugins { id 'java'; id 'jvm-test-suite' }
+testing { suites { integrationTest(JvmTestSuite) { dependencies { implementation project() } } } }

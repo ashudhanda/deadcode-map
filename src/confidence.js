@@ -2106,32 +2106,24 @@ function gradeFindings(ctx) {
         if (cls) addEdge(cls.def, d);
       }
     }
-    // ServiceLoader providers (META-INF/services/*) are
-    // instantiated by the platform by name — JupiterTestEngine
-    // and friends are roots even though no code constructs
-    // them (batch 133). Picocli @Command classes are likewise
-    // instantiated and invoked by the CLI framework.
-    const serviceClasses = new Set();
-    for (const f of discovery.allFiles || []) {
-      if (!/\/META-INF\/services\/[^/]+$/.test(f)) continue;
-      try {
-        for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) {
-          const name = line.replace(/#.*$/, '').trim();
-          if (name) serviceClasses.add(name);
-        }
-      } catch { /* unreadable services file: fail open */ }
-    }
-    const serviceSimpleNames = new Set();
-    for (const s of serviceClasses) {
-      const idx = Math.max(s.lastIndexOf('.'), s.lastIndexOf('$'));
-      serviceSimpleNames.add(idx >= 0 ? s.slice(idx + 1) : s);
-    }
-    const isServiceClass = (f, d) => {
-      if (!serviceClasses.size || !d.className) return false;
-      const pkg = infoOf(f).parsed.packageName || '';
-      return serviceClasses.has(pkg ? `${pkg}.${d.className}` : d.className)
-        || serviceSimpleNames.has(d.className);
-    };
+    // ServiceLoader providers are instantiated by the
+    // platform by name — JupiterTestEngine and friends
+    // are roots even though no code constructs them
+    // (batch 133). Batch 148 gates the seeding on the
+    // services file actually reaching a classpath:
+    // discovery registers shipped providers as main
+    // classes (effective resource roots, webapp
+    // WEB-INF/classes, assembly, module-root and
+    // no-build shapes) and test-classpath providers as
+    // test-service classes, each resolved inside its own
+    // module. Until then this reader seeded every
+    // META-INF/services path in the scan — docs, a
+    // replaced resource root, a nested testservices
+    // directory — matched by simple name across modules,
+    // so unshipped providers and same-named strangers
+    // kept their helpers live. Picocli @Command classes
+    // are likewise instantiated and invoked by the CLI
+    // framework.
     // JUnit extension classes named in @ExtendWith(...) are
     // instantiated and invoked by the test engine by class
     // literal (ParameterizedTestExtension behind
@@ -2160,12 +2152,14 @@ function gradeFindings(ctx) {
       // a benchmark calls cascades (gson metrics, batch 133).
       const benchClasses = new Set();
       const mainClassNames = new Set();
+      const testServiceClassNames = new Set();
       for (const d of info.parsed.definitions || []) {
         if (d.isEntryMain && /(Benchmark|Benchmarks)$/.test(d.className || '')) benchClasses.add(d.className);
         // Picocli instantiates @Command classes and invokes
         // their call/run methods reflectively.
         if (d.kind === 'class' && (d.annotations || []).includes('Command')) benchClasses.add(d.name);
         if (d.isMainClass) mainClassNames.add(d.name);
+        if (d.isTestServiceClass) testServiceClassNames.add(d.name);
       }
       for (const d of info.parsed.definitions || []) {
         // A not-compiled candidate seeds nothing but
@@ -2189,7 +2183,13 @@ function gradeFindings(ctx) {
         // compiled). Private methods seed nothing.
         if (d.kind === 'method' && d.visibility !== 'private' && d.className && mainClassNames.has(d.className)) staticSeeds.add(d);
         if (d.kind === 'method' && ((d.annotations || []).includes('Benchmark') || benchClasses.has(d.className))) staticSeeds.add(d);
-        if (!d.local && isServiceClass(f, d)) staticSeeds.add(d);
+        // A test-classpath provider is instantiated by the
+        // test runner by name (batch 148): its members are
+        // roots like test code, so what only they call
+        // stays live. Shipped providers seed through the
+        // main-class rules above.
+        if (!d.local && d.className && testServiceClassNames.has(d.className)) staticSeeds.add(d);
+        if (d.isTestServiceClass) staticSeeds.add(d);
         if (!d.local && d.className && extensionClasses.has(d.className)) staticSeeds.add(d);
         if (d.kind === 'method' && benchClasses.has(d.className)) staticSeeds.add(d);
         if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) staticSeeds.add(d);
@@ -3897,8 +3897,11 @@ function gradeFindings(ctx) {
           // A class a build file registers as its main class
           // (batch 138) is launched by the JVM by name the same
           // way, main method or not — never a finding. Its
-          // methods still grade normally below.
-          if (def.isMainClass) continue;
+          // methods still grade normally below. A provider a
+          // test-classpath services file names (batch 148) is
+          // instantiated by the test runner by name the same
+          // way — never a class finding either.
+          if (def.isMainClass || def.isTestServiceClass) continue;
           // A class named by AndroidManifest.xml is instantiated
           // by the Android framework by name (batch 130) — kept,
           // with the manifest as the evidence.

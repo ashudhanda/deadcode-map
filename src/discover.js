@@ -9299,6 +9299,29 @@ function webappEntries(opts) {
         addClass(fqcn, `MANIFEST.MF (${label}) <${attr}>`);
       }
     }
+    // WEB-INF/classes is the war's classpath root (batch
+    // 148): a META-INF/services file there names
+    // ServiceLoader providers the container's classloader
+    // instantiates by name, exactly like a shipped
+    // resources services file (batch 142). A services file
+    // at the archive root (META-INF/services) is not on
+    // the classpath and registers nothing.
+    {
+      const servicesDir = path.join(webappDir, 'WEB-INF', 'classes', 'META-INF', 'services');
+      let serviceFiles = [];
+      try { serviceFiles = fs.readdirSync(servicesDir); } catch (_) { serviceFiles = []; }
+      for (const base of serviceFiles.sort()) {
+        const f = path.join(servicesDir, base);
+        const rel = `WEB-INF/classes/META-INF/services/${base}`;
+        if (!ships(rel) || !inScan(f)) continue;
+        let stext = '';
+        try { stext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+        for (const line of stext.split(/\r?\n/)) {
+          const name = line.replace(/#.*$/, '').trim();
+          if (name) addClass(name, `ServiceLoader provider (META-INF/services/${base} in WEB-INF/classes of ${label})`);
+        }
+      }
+    }
     const prefix = `${webappDir}${path.sep}`;
     for (const file of codeFiles || []) {
       if (!file.startsWith(prefix)) continue;
@@ -10209,8 +10232,10 @@ function mavenEffectivePlugins(chain, packaging) {
 // redeclared to keep shipping); resource entries merge down
 // the parent chain keyed by directory + targetPath, the
 // nearer pom winning per key (ModelMerger's getResourceKey
-// merge). <testResources> ship to the test output only and
-// register nothing. Profile resources count fail-open, like
+// merge). <testResources> ship to the test output only:
+// batch 148 reads them for test-classpath ServiceLoader
+// providers, never shipped entries. Profile resources
+// count fail-open, like
 // every other profile reading: activation is unmodelled, so
 // they union with the build resources and never suppress
 // the default on their own. Measured first on
@@ -10221,14 +10246,21 @@ function mavenEffectivePlugins(chain, packaging) {
 function mavenPomResourceEntries(xml) {
   const buildEntries = [];
   const profileEntries = [];
+  // <testResources> (batch 148): the same declaration for
+  // the test classpath — a META-INF/services file there
+  // names providers the test runner's ServiceLoader
+  // instantiates, so they are cascade roots like test
+  // code, never shipped entries.
+  const testBuildEntries = [];
+  const testProfileEntries = [];
   const profileSpans = xmlBlocks(xml, 'profile').map((b) => [b.start, b.end]);
-  const readResources = (buildInner, sink) => {
+  const readResources = (buildInner, sink, blockTag, itemTag) => {
     // <resources> lives directly under <build>; a same-named
     // element inside plugin configuration is plugin input,
     // not a resource declaration.
     const cut = xmlCutBlocks(buildInner, ['pluginManagement', 'plugins']);
-    for (const block of xmlBlocks(cut, 'resources')) {
-      for (const resource of xmlBlocks(block.inner, 'resource')) {
+    for (const block of xmlBlocks(cut, blockTag)) {
+      for (const resource of xmlBlocks(block.inner, itemTag)) {
         const includesBlock = xmlBlocks(resource.inner, 'includes')[0];
         const excludesBlock = xmlBlocks(resource.inner, 'excludes')[0];
         sink.push({
@@ -10242,9 +10274,10 @@ function mavenPomResourceEntries(xml) {
   };
   for (const build of xmlBlocks(xml, 'build')) {
     const inProfile = profileSpans.some(([a, b]) => build.start >= a && build.start < b);
-    readResources(build.inner, inProfile ? profileEntries : buildEntries);
+    readResources(build.inner, inProfile ? profileEntries : buildEntries, 'resources', 'resource');
+    readResources(build.inner, inProfile ? testProfileEntries : testBuildEntries, 'testResources', 'testResource');
   }
-  return { buildEntries, profileEntries };
+  return { buildEntries, profileEntries, testBuildEntries, testProfileEntries };
 }
 
 // Maven source roots (batch 143): build/sourceDirectory and
@@ -10375,6 +10408,21 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // A services file shipped to META-INF/services/<iface>
+      // (batch 148) names ServiceLoader providers the same
+      // way a shipped manifest names launchers.
+      if (shipped.length >= 3
+        && shipped[shipped.length - 3] === 'META-INF'
+        && shipped[shipped.length - 2] === 'services') {
+        if (!inScan(resolved)) continue;
+        let stext = '';
+        try { stext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const line of stext.split(/\r?\n/)) {
+          const name = line.replace(/#.*$/, '').trim();
+          if (name) ctx.addMainClass(name, `ServiceLoader provider (META-INF/services/${shipped[shipped.length - 1]}) via assembly descriptor <file> in ${ctx.label}`);
+        }
+        continue;
+      }
       if (ctx.codeFileSet.has(resolved)) {
         ctx.addFileEntry(resolved, `Maven assembly descriptor (${ctx.label} <file> <source>)`);
       }
@@ -10387,7 +10435,30 @@ function assemblyDescriptorEntries(text, ctx, visited) {
     const useDefaultExcludes = xmlTagText(setBlock.inner, 'useDefaultExcludes') !== 'false';
     // archiveBaseDirectory prepends to every <directory> spec.
     const dirResolved = path.resolve(ctx.archiveBaseDir || ctx.dir, ctx.substitute(directory));
+    const outputDirectory = xmlTagText(setBlock.inner, 'outputDirectory') || '';
     const prefix = `${dirResolved}${path.sep}`;
+    // A fileSet that ships a META-INF/services file to the
+    // archive (batch 148) registers its providers like the
+    // <file> form above; the shipped path is outputDirectory
+    // plus the file's path under the fileSet directory.
+    if (ctx.allFileSet) {
+      for (const file of ctx.allFileSet) {
+        if (!file.startsWith(prefix)) continue;
+        const rel = toPosix(path.relative(dirResolved, file));
+        const shipped = `${outputDirectory}/${rel}`.split('/').filter(Boolean);
+        if (!(shipped.length >= 3
+          && shipped[shipped.length - 3] === 'META-INF'
+          && shipped[shipped.length - 2] === 'services')) continue;
+        if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
+        if (excludes.some((p) => netlifyGlobMatch(p, rel))) continue;
+        let stext = '';
+        try { stext = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+        for (const line of stext.split(/\r?\n/)) {
+          const name = line.replace(/#.*$/, '').trim();
+          if (name) ctx.addMainClass(name, `ServiceLoader provider (META-INF/services/${shipped[shipped.length - 1]}) via assembly descriptor <fileSet> in ${ctx.label}`);
+        }
+      }
+    }
     for (const file of ctx.codeFiles) {
       if (!file.startsWith(prefix)) continue;
       const ext = path.extname(file).toLowerCase();
@@ -10709,6 +10780,8 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
   // nothing.
   let resourcesGoalDisabled = false;
   let resourcesGoalLive = false;
+  let testResourcesGoalDisabled = false;
+  let testResourcesGoalLive = false;
   // The webapp surface (batch 147): warSourceDirectory
   // (default src/main/webapp) is copied to the archive
   // root and webXml (default the directory's
@@ -10786,6 +10859,10 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
       if (artifactId === 'maven-resources-plugin' && cfg.goals.includes('resources')) {
         if (effective(cfg, 'skip') === 'true' || cfg.phase === 'none') resourcesGoalDisabled = true;
         else resourcesGoalLive = true;
+      }
+      if (artifactId === 'maven-resources-plugin' && cfg.goals.includes('testResources')) {
+        if (effective(cfg, 'skip') === 'true' || cfg.phase === 'none') testResourcesGoalDisabled = true;
+        else testResourcesGoalLive = true;
       }
       if (effective(cfg, 'skip') === 'true') continue;
       if (cfg.phase === 'none') continue;
@@ -11080,6 +11157,73 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
         const rel = toPosix(path.relative(resolvedDir, file));
         if (!resourceShips(e, rel)) continue;
         out.push({ file, reason: `Maven resources (${label})` });
+      }
+    }
+  }
+  // Test resource roots (batch 148): <testResources> copy
+  // to the test output the way <resources> copy to the
+  // main output (same parent-chain merge, same super-POM
+  // default rule with src/test/resources), so a
+  // META-INF/services file landing on the test classpath
+  // names providers the test runner instantiates by name.
+  // They register as test-service classes — cascade roots
+  // like test code, never shipped entries, and never an
+  // entry-module signal. A manifest or code file in test
+  // resources still registers nothing (batch 142).
+  if ((!testResourcesGoalDisabled || testResourcesGoalLive) && allFileSet) {
+    const testKey = (e) => `${e.directory === null ? 'src/test/resources' : e.directory}\0${e.targetPath || ''}`;
+    const mergedTest = new Map();
+    const profileTest = [];
+    for (const pom of chain) {
+      const { testBuildEntries, testProfileEntries } = mavenPomResourceEntries(pom.xml);
+      for (const e of testBuildEntries) mergedTest.set(testKey(e), e);
+      profileTest.push(...testProfileEntries);
+    }
+    const resolveTestEntry = (e) => {
+      const directory = substitute(e.directory === null ? 'src/test/resources' : e.directory);
+      const unreadable = directory.includes('${');
+      let includes = e.includes.map((p) => substitute(p));
+      if (includes.some((p) => p.includes('${'))) includes = [];
+      const excludes = e.excludes.map((p) => substitute(p)).filter((p) => !p.includes('${'));
+      let targetPath = e.targetPath === null ? '' : substitute(e.targetPath);
+      if (targetPath.includes('${')) targetPath = '';
+      targetPath = targetPath.replace(/^\/+|\/+$/g, '');
+      return { directory, unreadable, includes, excludes, targetPath };
+    };
+    const effectiveTest = [...mergedTest.values()].map(resolveTestEntry);
+    if (!mergedTest.size || effectiveTest.some((e) => e.unreadable)) {
+      effectiveTest.push({ directory: 'src/test/resources', unreadable: false, includes: [], excludes: [], targetPath: '' });
+    }
+    for (const e of profileTest) effectiveTest.push(resolveTestEntry(e));
+    const seenTest = new Set();
+    for (const e of effectiveTest) {
+      if (e.unreadable) continue;
+      const resolvedDir = path.resolve(dir, e.directory);
+      const buildDir = path.join(dir, 'target');
+      if (resolvedDir === buildDir || resolvedDir.startsWith(buildDir + path.sep)) continue;
+      const dedupeKey = `${resolvedDir}\0${e.targetPath}\0${e.includes.join(',')}\0${e.excludes.join(',')}`;
+      if (seenTest.has(dedupeKey)) continue;
+      seenTest.add(dedupeKey);
+      const relDir = toPosix(path.relative(dir, resolvedDir));
+      const label = relDir === 'src/test/resources' ? 'src/test/resources' : `testResources ${relDir || '.'}`;
+      const prefix = `${resolvedDir}${path.sep}`;
+      for (const f of allFileSet) {
+        if (!f.startsWith(prefix)) continue;
+        const rel = toPosix(path.relative(resolvedDir, f));
+        const shipped = e.targetPath ? `${e.targetPath}/${rel}` : rel;
+        const svc = /^META-INF\/services\/([^/]+)$/.exec(shipped);
+        if (!svc) continue;
+        if (e.includes.length && !e.includes.some((p) => netlifyGlobMatch(p, rel))) continue;
+        if (e.excludes.some((p) => netlifyGlobMatch(p, rel))) continue;
+        let stext = '';
+        try { stext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+        for (const line of stext.split(/\r?\n/)) {
+          const name = line.replace(/#.*$/, '').trim();
+          if (!name) continue;
+          for (const file of resolveJavaMainClass(dir, name, moduleFiles || codeFiles, sourceRoots.test)) {
+            out.push({ file, reason: `ServiceLoader test provider (META-INF/services/${svc[1]} in ${label})`, testServiceClass: name });
+          }
+        }
       }
     }
   }
@@ -13536,8 +13680,10 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     // srcDirs assignment (and setSrcDirs) replaces the
     // default src/main/resources; srcDir/srcDirs calls and
     // += append to it. include/exclude patterns filter every
-    // root. Test and custom source sets ship to other
-    // outputs and register nothing here. Operations collect
+    // root. The test and jvmTest sets' resources copy to
+    // the test classpath (batch 148: their services files
+    // name test providers); custom source sets register
+    // nothing here. Operations collect
     // per project across every build file of one reading
     // (a subprojects block in the root script configures the
     // child before the child's own script runs — the
@@ -13550,7 +13696,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     if (resourceState) {
       let st = resourceState.get(baseDir);
       if (!st) {
-        st = { mainOps: [], jvmOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], kmp: false };
+        st = { mainOps: [], jvmOps: [], testOps: [], jvmTestOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], testIncludes: [], testExcludes: [], jvmTestIncludes: [], jvmTestExcludes: [], kmp: false };
         resourceState.set(baseDir, st);
       }
       if (/\bkotlin\s*\(\s*['"]multiplatform['"]\s*\)|\bkotlin-multiplatform\b|org\.jetbrains\.kotlin\.multiplatform/.test(scopeText)) st.kmp = true;
@@ -13619,7 +13765,11 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
             .filter((p) => p !== null);
           const sink = target === 'jvm'
             ? (kw === 'exclude' ? st.jvmExcludes : st.jvmIncludes)
-            : (kw === 'exclude' ? st.mainExcludes : st.mainIncludes);
+            : target === 'test'
+              ? (kw === 'exclude' ? st.testExcludes : st.testIncludes)
+              : target === 'jvmTest'
+                ? (kw === 'exclude' ? st.jvmTestExcludes : st.jvmTestIncludes)
+                : (kw === 'exclude' ? st.mainExcludes : st.mainIncludes);
           sink.push(...patterns);
         } else {
           const { dirs, unreadable } = parseDirList(expr);
@@ -13655,30 +13805,31 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
           dotRe.lastIndex = Math.max(dotRe.lastIndex, recordStatement(text, rm[1], dotRe.lastIndex, target, offset));
         }
       };
+      const targetOf = (name) => (name === 'jvmMain' ? 'jvm' : name);
       const readSourceSetsBlock = (inner, offset) => {
-        const blockRe = /\b(main|jvmMain)\s*\{/g;
+        const blockRe = /\b(main|jvmMain|test|jvmTest)\s*\{/g;
         let bm;
         while ((bm = blockRe.exec(inner))) {
           const open = inner.indexOf('{', bm.index);
           const close = matchingBrace(inner, open);
           if (close === -1) continue;
-          readSourceSetConfig(inner.slice(open + 1, close), bm[1] === 'jvmMain' ? 'jvm' : 'main', offset + open + 1);
+          readSourceSetConfig(inner.slice(open + 1, close), targetOf(bm[1]), offset + open + 1);
           blockRe.lastIndex = close + 1;
         }
-        const namedRe = /\b(?:named|getByName|create)\s*(?:<[^>]*>)?\s*\(\s*(['"])(main|jvmMain)\1\s*\)\s*\{/g;
+        const namedRe = /\b(?:named|getByName|create)\s*(?:<[^>]*>)?\s*\(\s*(['"])(main|jvmMain|test|jvmTest)\1\s*\)\s*\{/g;
         while ((bm = namedRe.exec(inner))) {
           const open = inner.indexOf('{', bm.index);
           const close = matchingBrace(inner, open);
           if (close === -1) continue;
-          readSourceSetConfig(inner.slice(open + 1, close), bm[2] === 'jvmMain' ? 'jvm' : 'main', offset + open + 1);
+          readSourceSetConfig(inner.slice(open + 1, close), targetOf(bm[2]), offset + open + 1);
           namedRe.lastIndex = close + 1;
         }
-        const gettingRe = /\bval\s+(main|jvmMain)\s+by\s+getting\s*\{/g;
+        const gettingRe = /\bval\s+(main|jvmMain|test|jvmTest)\s+by\s+getting\s*\{/g;
         while ((bm = gettingRe.exec(inner))) {
           const open = inner.indexOf('{', bm.index);
           const close = matchingBrace(inner, open);
           if (close === -1) continue;
-          readSourceSetConfig(inner.slice(open + 1, close), bm[1] === 'jvmMain' ? 'jvm' : 'main', offset + open + 1);
+          readSourceSetConfig(inner.slice(open + 1, close), targetOf(bm[1]), offset + open + 1);
           gettingRe.lastIndex = close + 1;
         }
       };
@@ -13694,9 +13845,9 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       // Dot chains: sourceSets.main.resources... (also
       // kotlin.sourceSets.jvmMain... — the \b before
       // sourceSets matches after the dot).
-      const chainRe = /\bsourceSets\s*\.\s*(main|jvmMain)\s*\.\s*resources\b/g;
+      const chainRe = /\bsourceSets\s*\.\s*(main|jvmMain|test|jvmTest)\s*\.\s*resources\b/g;
       while ((sm = chainRe.exec(scopeText))) {
-        const target = sm[1] === 'jvmMain' ? 'jvm' : 'main';
+        const target = targetOf(sm[1]);
         let i = chainRe.lastIndex;
         while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
         if (scopeText[i] === '{') {
@@ -13712,7 +13863,10 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       }
       pendingOps.sort((a, b) => a.index - b.index);
       for (const op of pendingOps) {
-        (op.target === 'jvm' ? st.jvmOps : st.mainOps).push(op);
+        (op.target === 'jvm' ? st.jvmOps
+          : op.target === 'test' ? st.testOps
+            : op.target === 'jvmTest' ? st.jvmTestOps
+              : st.mainOps).push(op);
       }
     }
   };
@@ -13853,7 +14007,20 @@ function discover(root, opts) {
   // registration alone did not stop it reading as an uncalled
   // public class. Methods still grade normally.
   const mainClasses = new Map();
+  // ServiceLoader providers named by a services file on a
+  // test classpath (batch 148): file -> provider class
+  // names. The test runner instantiates them by name, so
+  // they are JVM cascade roots like test code — but they
+  // ship nothing, so the file is no entry and the module
+  // gains no entry-module signal.
+  const testServiceClasses = new Map();
   const noteBuildEntry = (e, reason) => {
+    if (e.testServiceClass) {
+      const simple = String(e.testServiceClass).split('.').pop() || '';
+      if (!testServiceClasses.has(e.file)) testServiceClasses.set(e.file, new Set());
+      for (const name of simple.split('$')) if (name) testServiceClasses.get(e.file).add(name);
+      return;
+    }
     if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, reason || e.reason);
     if (!e.mainClass) return;
     const simple = String(e.mainClass).split('.').pop() || '';
@@ -14268,7 +14435,7 @@ function discover(root, opts) {
   const registerGradleResources = (state, suffix, sourceState) => {
     const projectDirs = new Set([...gradleProjectDirs, ...state.keys()]);
     for (const projectDir of projectDirs) {
-      const st = state.get(projectDir) || { mainOps: [], jvmOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], kmp: false };
+      const st = state.get(projectDir) || { mainOps: [], jvmOps: [], testOps: [], jvmTestOps: [], mainIncludes: [], mainExcludes: [], jvmIncludes: [], jvmExcludes: [], testIncludes: [], testExcludes: [], jvmTestIncludes: [], jvmTestExcludes: [], kmp: false };
       const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === projectDir);
       const applyOps = (defaults, ops) => {
         let roots = defaults.map((d) => path.resolve(projectDir, d));
@@ -14340,6 +14507,60 @@ function discover(root, opts) {
           st.jvmIncludes,
           st.jvmExcludes,
         );
+      }
+      // Test resource roots (batch 148): the test source
+      // set's resources copy to the test classpath, so a
+      // META-INF/services file there names providers the
+      // test runner instantiates — test-service classes,
+      // never shipped entries. JvmTestSuite suites,
+      // testFixtures and androidTest carry their default
+      // resources directories the same way; their declared
+      // srcDirs operations are unread (recorded limit).
+      const registerTestRoots = (roots, includes, excludes) => {
+        const ships = (rel) => {
+          if (includes.length && !includes.some((p) => gradlePatternMatch(p, rel))) return false;
+          if (excludes.some((p) => gradlePatternMatch(p, rel))) return false;
+          return true;
+        };
+        for (const root of roots) {
+          const relDir = toPosix(path.relative(projectDir, root));
+          const label = relDir === 'src/test/resources' ? 'src/test/resources' : `test resources ${relDir || '.'}`;
+          const prefix = `${root}${path.sep}`;
+          for (const f of allFiles) {
+            if (!f.startsWith(prefix)) continue;
+            const rel = toPosix(path.relative(root, f));
+            const svc = /^META-INF\/services\/([^/]+)$/.exec(rel);
+            if (!svc || !ships(rel)) continue;
+            for (const line of readText(f).split(/\r?\n/)) {
+              const name = line.replace(/#.*$/, '').trim();
+              if (!name) continue;
+              const testRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).test
+                : undefined;
+              for (const file of resolveJavaMainClass(projectDir, name, scoped, testRoots)) {
+                noteBuildEntry({ file, reason: `ServiceLoader test provider (META-INF/services/${svc[1]} in ${label})${suffix}`, testServiceClass: name });
+              }
+            }
+          }
+        }
+      };
+      registerTestRoots(applyOps(['src/test/resources'], st.testOps || []), st.testIncludes || [], st.testExcludes || []);
+      if (st.kmp) {
+        registerTestRoots(
+          applyOps(['src/jvmTest/resources', 'src/commonTest/resources'], st.jvmTestOps || []),
+          st.jvmTestIncludes || [],
+          st.jvmTestExcludes || [],
+        );
+      }
+      const srcSt = sourceState ? sourceState.get(projectDir) : null;
+      if (srcSt) {
+        const extraTestRoots = [];
+        for (const suite of (srcSt.suites || new Map()).keys()) {
+          extraTestRoots.push(path.join(projectDir, 'src', suite, 'resources'));
+        }
+        if (srcSt.testFixtures) extraTestRoots.push(path.join(projectDir, 'src', 'testFixtures', 'resources'));
+        if (srcSt.android) extraTestRoots.push(path.join(projectDir, 'src', 'androidTest', 'resources'));
+        if (extraTestRoots.length) registerTestRoots(extraTestRoots, [], []);
       }
     }
   };
@@ -16082,6 +16303,70 @@ function discover(root, opts) {
         excludeDirs: [],
       })) noteBuildEntry(e);
     }
+    // Checked-in services files (batch 148): the shapes a
+    // build ships without resource-root configuration
+    // naming them, mirroring the manifest shapes above. A
+    // module-root META-INF/services file is the Eclipse/
+    // OSGi bundle shape (and the plain `jar` shape at the
+    // scan root) and registers in every module, like the
+    // module-root manifest. A src/main/resources services
+    // file registers only for a module with neither Maven
+    // nor Gradle — those modules' effective resource
+    // roots already decided (batch 142), so a replaced or
+    // excluded default root ships nothing. A
+    // src/test/resources services file in such a module
+    // names test-classpath providers. Anywhere else
+    // (docs, a nested testservices directory no build
+    // adds to the classpath) registers nothing: until
+    // this batch the JVM cascade seeded providers from
+    // every META-INF/services path in the scan, shipped
+    // or not, matched by simple name across modules.
+    for (const f of allFiles) {
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      if (parts.length < 3 || parts[parts.length - 3] !== 'META-INF'
+        || parts[parts.length - 2] !== 'services') continue;
+      const iface = parts[parts.length - 1];
+      let moduleDir = null;
+      let kind = null;
+      let label = '';
+      if (parts.length === 3) {
+        moduleDir = absRoot; kind = 'main'; label = 'module root';
+      } else {
+        // <module>/META-INF/services/<iface>
+        const grand = path.dirname(path.dirname(path.dirname(f)));
+        if (jvmModuleDirs.has(grand)) { moduleDir = grand; kind = 'main'; label = 'module root'; }
+      }
+      if (!moduleDir) {
+        for (let i = 0; i + 5 < parts.length; i++) {
+          if (parts[i] === 'src' && (parts[i + 1] === 'main' || parts[i + 1] === 'test')
+            && parts[i + 2] === 'resources' && parts[i + 3] === 'META-INF'
+            && parts[i + 4] === 'services' && i + 5 === parts.length - 1) {
+            const dir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
+            if (mavenModuleDirs.has(dir) || altPomDirs.has(dir)
+              || gradleProjectDirs.has(dir)) break;
+            moduleDir = dir;
+            kind = parts[i + 1] === 'main' ? 'main' : 'test';
+            label = `src/${parts[i + 1]}/resources`;
+            break;
+          }
+        }
+      }
+      if (!moduleDir) continue;
+      const substitute = mavenSubstituteFor(moduleDir);
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      for (const line of readText(f).split(/\r?\n/)) {
+        const name = substitute(line.replace(/#.*$/, '').trim()).trim();
+        if (!name || name.includes('${')) continue;
+        for (const file of resolveJavaMainClass(moduleDir, name, scoped, mainRootsForModule(moduleDir))) {
+          if (kind === 'main') {
+            noteBuildEntry({ file, reason: `ServiceLoader provider (META-INF/services/${iface} in ${label})`, mainClass: name });
+          } else {
+            noteBuildEntry({ file, reason: `ServiceLoader test provider (META-INF/services/${iface} in ${label})`, testServiceClass: name });
+          }
+        }
+      }
+    }
   }
 
   const entries = new Map();
@@ -16883,7 +17168,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, sourceRoots };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, testServiceClasses, sourceRoots };
 }
 
 const PROJECT_ROOT_MARKERS = [

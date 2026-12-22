@@ -1,0 +1,5 @@
+<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>p</artifactId><version>1</version><build><plugins><plugin><groupId>org.apache.maven.plugins</groupId>
+<artifactId>maven-assembly-plugin</artifactId><executions><execution><id>make</id>
+<phase>package</phase><goals><goal>single</goal></goals><configuration>
+<descriptors><descriptor>src/main/assembly/dist.xml</descriptor></descriptors>
+</configuration></execution></executions></plugin></plugins></build></project>
