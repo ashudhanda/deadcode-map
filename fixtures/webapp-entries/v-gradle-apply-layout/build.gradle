@@ -1,0 +1,4 @@
+apply plugin: 'war'
+tasks.war {
+    webAppDirectory.set(layout.projectDirectory.dir('web'))
+}

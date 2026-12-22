@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="4.0">
+  <listener>
+    <listener-class>com.example.Boot</listener-class>
+  </listener>
+  <filter>
+    <filter-name>dead</filter-name>
+    <filter-class>com.example.Dead</filter-class>
+  </filter>
+  <!-- <servlet><servlet-class>com.example.Helper</servlet-class></servlet> -->
+</web-app>

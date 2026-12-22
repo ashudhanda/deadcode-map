@@ -51,8 +51,49 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (6388 findings,
-74 SAFE / 5521 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (6658 findings,
+74 SAFE / 5791 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+(Batch 147: custom webapp directory reading — a war build
+copies one directory to the archive root (Maven
+warSourceDirectory, Gradle webAppDirName/webAppDirectory,
+default src/main/webapp) and ships a deployment
+descriptor (explicit webXml replaces WEB-INF/web.xml),
+but only the default directory's MANIFEST.MF was read,
+unconditionally: moved directories' descriptors and
+manifests were invisible, web.xml was not read at all
+(live servlet/filter/listener classes graded REVIEW with
+no entry evidence, served JS graded file SAFE), and a
+stale default manifest in a moved or non-war module
+registered anyway. The effective surface now registers
+whole — manifest launch classes, descriptor classes
+(container-instantiated like a Main-Class), served
+non-JVM code files (never WEB-INF/META-INF) — from
+Maven's effective war-plugin config (declared, inherited,
+managed under war packaging, or war packaging alone;
+warSourceIncludes/Excludes filter the copied surface),
+Gradle assignments (default gated on the war plugin),
+Ant's war webxml attribute, and the default shape for
+modules with neither build system. Measured first on
+hidden_files/webapp-2026-12-22/ (18 packages): 11 missed
+a live entry, 2 served scripts file SAFE, 3 false keeps;
+after, registering packages report 8, controls 9.
+Fixture webapp-entries (24 packages), 28 tests,
+24 bite-checked failing pre-fix. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12589, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094 — no bench repo ships a
+web.xml or war config). Suite 1394 (1393 pass,
+1 skipped); dogfood 0; --include-fixtures 6658
+(74/5791/793), 0 in src/. --fix smoke on
+n-maven-custom-webapp-js removes exactly the 3 planted
+Java SAFEs, served web/run.js and Boot intact, re-scan
+0 SAFE. Limits recorded: Maven webResources and Gradle
+war from/webInf copy specs and task excludes are unread;
+web-fragment.xml in shipped jars and @WebServlet-style
+annotations are unread; descriptor lifecycle methods
+still grade REVIEW; the web analyzer reads no build
+files (batch147 pin).)
 (Batch 146: settings computed-include reading — real
 settings files name subprojects through helper functions
 (junit5's includeProject, which also derives each

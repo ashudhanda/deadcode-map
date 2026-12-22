@@ -9221,6 +9221,114 @@ function manifestLaunchClasses(text, backslash) {
   return out;
 }
 
+// The classes a web.xml deployment descriptor names
+// (batch 147): the servlet container instantiates every
+// <servlet-class>, <filter-class> and <listener-class> by
+// name, exactly the way the JVM starts a manifest
+// Main-Class, so they register as main-class entries (the
+// class finding is suppressed; lifecycle methods still
+// grade — no dispatch knowledge is invented). Comments
+// name nothing. A <jsp-file> servlet names a page, not a
+// class, and registers nothing here.
+const WEB_XML_CLASS_TAGS = ['servlet-class', 'filter-class', 'listener-class'];
+function webXmlClasses(text) {
+  const xml = String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+  const out = [];
+  for (const tag of WEB_XML_CLASS_TAGS) {
+    for (const fqcn of xmlTagTexts(xml, tag)) {
+      const name = fqcn.trim().split(/\s+/)[0];
+      if (name) out.push({ tag, fqcn: name });
+    }
+  }
+  return out;
+}
+
+// One webapp surface (batch 147): the directory a war
+// build copies to the archive root — Maven's
+// warSourceDirectory, Gradle's webAppDirName /
+// webAppDirectory, or the src/main/webapp default — plus
+// the deployment descriptor it ships (an explicit webXml
+// file replaces the directory's WEB-INF/web.xml, which
+// the copy would otherwise carry). Three registrations:
+// a META-INF/MANIFEST.MF in the directory names launcher
+// classes (batch 140's webapp shape, now read at the
+// effective directory), the descriptor's servlet /
+// filter / listener classes are container-instantiated
+// entries, and a non-JVM code file in the directory is
+// served product surface (a --fix must never delete it;
+// JVM sources register only through the manifest or the
+// descriptor, never by being copied — the resources
+// rule, batch 142). Code under WEB-INF/ or META-INF/ is
+// never served statically and registers nothing as a
+// file. includes/excludes are Ant-style patterns over
+// the directory-relative path (Maven warSourceIncludes /
+// warSourceExcludes); they filter the copied surface,
+// never an explicit webXml file. resolveClass maps a
+// class name to its files in the owning module;
+// substitute interpolates build properties in class
+// names (Maven descriptor filtering, fail-open).
+function webappEntries(opts) {
+  const out = [];
+  const {
+    webappDir, webXmlFiles, label, webXmlLabel, fileReason,
+    codeFiles, allFileSet, substitute, resolveClass,
+    includes, excludes, excludeDirs,
+  } = opts;
+  const sub = substitute || ((s) => String(s || ''));
+  const inScan = (abs) => (allFileSet
+    ? allFileSet.has(abs)
+    : (fs.existsSync(abs) && fs.statSync(abs).isFile()));
+  const ships = (rel) => {
+    if (includes && includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) return false;
+    if (excludes && excludes.some((p) => netlifyGlobMatch(p, rel))) return false;
+    return true;
+  };
+  const addClass = (fqcn, reason) => {
+    const resolved = sub(fqcn).trim();
+    if (!resolved || resolved.includes('${')) return;
+    for (const file of resolveClass(resolved)) {
+      out.push({ file, reason, mainClass: resolved });
+    }
+  };
+  if (webappDir) {
+    const manifestFile = path.join(webappDir, 'META-INF', 'MANIFEST.MF');
+    if (ships('META-INF/MANIFEST.MF') && inScan(manifestFile)) {
+      let mtext = '';
+      try { mtext = fs.readFileSync(manifestFile, 'utf8'); } catch (_) { mtext = ''; }
+      for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
+        addClass(fqcn, `MANIFEST.MF (${label}) <${attr}>`);
+      }
+    }
+    const prefix = `${webappDir}${path.sep}`;
+    for (const file of codeFiles || []) {
+      if (!file.startsWith(prefix)) continue;
+      const ext = path.extname(file).toLowerCase();
+      if (ext === '.java' || ext === '.kt') continue;
+      const rel = toPosix(path.relative(webappDir, file));
+      if (rel.startsWith('WEB-INF/') || rel.startsWith('META-INF/')) continue;
+      if ((excludeDirs || []).some((d) => file === d || file.startsWith(d + path.sep))) continue;
+      if (!ships(rel)) continue;
+      out.push({ file, reason: fileReason });
+    }
+  }
+  const descriptors = webXmlFiles && webXmlFiles.length
+    ? webXmlFiles
+    : (webappDir && ships('WEB-INF/web.xml')
+      ? [path.join(webappDir, 'WEB-INF', 'web.xml')]
+      : []);
+  for (const descriptor of descriptors) {
+    if (!inScan(descriptor)) continue;
+    let xtext = '';
+    try { xtext = fs.readFileSync(descriptor, 'utf8'); } catch (_) { continue; }
+    const explicit = Boolean(webXmlFiles && webXmlFiles.length);
+    const dlabel = explicit ? (webXmlLabel || label) : label;
+    for (const { tag, fqcn } of webXmlClasses(xtext)) {
+      addClass(fqcn, `web.xml (${dlabel}) <${tag}>`);
+    }
+  }
+  return out;
+}
+
 // Ant manifest entries (batch 140): a build.xml jar/war/ear task
 // takes a manifest="path" attribute or a nested <manifest>
 // element whose <attribute name="Main-Class" value="..."/>
@@ -9279,6 +9387,25 @@ function antManifestEntries(dir, text, codeFiles, allFileSet) {
       if (canonical) addMainClass(value[1].split(';')[0], `<manifest> <${canonical}> in ${source}`);
     }
   };
+  // The Ant war task's webxml attribute (batch 147) names
+  // the deployment descriptor copied to WEB-INF/web.xml;
+  // its servlet / filter / listener classes are
+  // container-instantiated entries.
+  const addWebXmlFile = (rawPath) => {
+    const resolvedPath = path.resolve(baseDir, substitute(rawPath));
+    const inScan = allFileSet
+      ? allFileSet.has(resolvedPath)
+      : (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile());
+    if (!inScan) return;
+    let xtext = '';
+    try { xtext = fs.readFileSync(resolvedPath, 'utf8'); } catch (_) { return; }
+    for (const { tag, fqcn } of webXmlClasses(xtext)) {
+      const resolved = substitute(fqcn).trim();
+      for (const file of resolveJavaMainClass(baseDir, resolved, codeFiles)) {
+        out.push({ file, reason: `Ant web.xml (<${tag}> via build.xml <war webxml=>)`, mainClass: resolved });
+      }
+    }
+  };
   for (const task of ['jar', 'war', 'ear']) {
     for (const block of xmlBlocks(xml, task)) {
       const openTag = new RegExp(`^<${task}\\b([^>]*)>`)
@@ -9286,6 +9413,10 @@ function antManifestEntries(dir, text, codeFiles, allFileSet) {
       const attrs = openTag ? openTag[1] : '';
       const manifestAttr = /\bmanifest\s*=\s*"([^"]*)"/.exec(attrs);
       if (manifestAttr) addManifestFile(manifestAttr[1], `build.xml <${task} manifest=>`);
+      if (task === 'war') {
+        const webxmlAttr = /\bwebxml\s*=\s*"([^"]*)"/.exec(attrs);
+        if (webxmlAttr) addWebXmlFile(webxmlAttr[1]);
+      }
       for (const manifest of xmlBlocks(block.inner, 'manifest')) {
         addManifestAttributes(manifest.inner, `build.xml <${task}>`);
       }
@@ -9296,6 +9427,10 @@ function antManifestEntries(dir, text, codeFiles, allFileSet) {
     while ((sm = selfRe.exec(xml))) {
       const manifestAttr = /\bmanifest\s*=\s*"([^"]*)"/.exec(sm[1]);
       if (manifestAttr) addManifestFile(manifestAttr[1], `build.xml <${task} manifest=>`);
+      if (task === 'war') {
+        const webxmlAttr = /\bwebxml\s*=\s*"([^"]*)"/.exec(sm[1]);
+        if (webxmlAttr) addWebXmlFile(webxmlAttr[1]);
+      }
     }
   }
   for (const manifest of xmlBlocks(xml, 'manifest')) {
@@ -10327,7 +10462,8 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
   // through sourceSink, the scan-wide classification in
   // discover() (a file under a declared test root is test
   // code even when its path matches no test regex).
-  const effectivePlugins = mavenEffectivePlugins(chain, mavenPackaging(chain, substitute));
+  const packaging = mavenPackaging(chain, substitute);
+  const effectivePlugins = mavenEffectivePlugins(chain, packaging);
   const underBuildOutput = (abs) => {
     const target = path.join(dir, 'target');
     return abs === target || abs.startsWith(target + path.sep);
@@ -10573,7 +10709,63 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
   // nothing.
   let resourcesGoalDisabled = false;
   let resourcesGoalLive = false;
+  // The webapp surface (batch 147): warSourceDirectory
+  // (default src/main/webapp) is copied to the archive
+  // root and webXml (default the directory's
+  // WEB-INF/web.xml; the maven.war.webxml user property
+  // names it too) becomes the deployment descriptor.
+  // getTag reads one war-plugin parameter from the
+  // effective configuration. An unreadable directory
+  // value cannot prove the default unshipped — the
+  // default surface registers too (fail-open, batch 142).
+  // A directory inside target/ names generated files.
+  let warPluginSeen = false;
+  const registerWarSurface = (getTag, inheritedNote) => {
+    const patternList = (tag) => {
+      const raw = getTag(tag);
+      if (!raw) return [];
+      return substitute(raw).split(',').map((p) => p.trim())
+        .filter((p) => p && !p.includes('${'));
+    };
+    const includesRaw = getTag('warSourceIncludes');
+    const includes = includesRaw && substitute(includesRaw).includes('${')
+      ? [] : patternList('warSourceIncludes');
+    const excludes = patternList('warSourceExcludes');
+    const dirValue = getTag('warSourceDirectory');
+    const dirResolved = dirValue ? substitute(dirValue) : 'src/main/webapp';
+    const webappDirs = [];
+    if (dirResolved.includes('${')) webappDirs.push(path.join(dir, 'src', 'main', 'webapp'));
+    else webappDirs.push(path.resolve(dir, dirResolved));
+    const webXmlValue = getTag('webXml') || lookupProp('maven.war.webxml');
+    const webXmlResolved = webXmlValue ? substitute(webXmlValue) : null;
+    const webXmlFiles = webXmlResolved && !webXmlResolved.includes('${')
+      ? [path.resolve(dir, webXmlResolved)]
+      : [];
+    for (const webappDir of webappDirs) {
+      const buildDir = path.join(dir, 'target');
+      if (webappDir === buildDir || webappDir.startsWith(buildDir + path.sep)) continue;
+      const relDir = toPosix(path.relative(dir, webappDir));
+      const label = relDir || '.';
+      out.push(...webappEntries({
+        webappDir,
+        webXmlFiles,
+        label,
+        webXmlLabel: webXmlFiles.length
+          ? `pom.xml <webXml> in maven-war-plugin${inheritedNote}`
+          : label,
+        fileReason: `Maven webapp (${label})${inheritedNote}`,
+        codeFiles: codeFiles || [],
+        allFileSet,
+        substitute,
+        resolveClass: (fqcn) => resolveJavaMainClass(dir, fqcn, moduleFiles || codeFiles, sourceRoots.main),
+        includes,
+        excludes,
+        excludeDirs: [buildDir],
+      }));
+    }
+  };
   for (const plugin of effectivePlugins.values()) {
+    if (plugin.artifactId === 'maven-war-plugin') warPluginSeen = true;
     const { artifactId } = plugin;
     const pluginConfig = plugin.config;
     const inheritedNote = plugin.declaredInOwn ? '' : ', inherited from parent POM';
@@ -10702,6 +10894,15 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
             assemblyDescriptorEntries(inline.inner, { ...ctx, label: 'inline descriptor' }, new Set());
           }
         }
+      } else if (artifactId === 'maven-war-plugin') {
+        // The plugin record exists only when the build
+        // declares it or war packaging binds it to the
+        // lifecycle with managed config (batch 138), so a
+        // jar module's managed config registers nothing
+        // and its src/main/webapp is not shipped.
+        const goalsOk = !cfg.goals.length
+          || cfg.goals.some((g) => ['war', 'exploded', 'inplace', 'manifest'].includes(g));
+        if (goalsOk) registerWarSurface((tag) => effective(cfg, tag), inheritedNote);
       } else if (artifactId === 'exec-maven-plugin') {
         // The exec:java goal's mainClass parameter defaults to
         // the exec.mainClass property (batch 136): a java-goal
@@ -10754,6 +10955,13 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
         if (argsText && goal) addCommand(dir, `${goal} ${argsText}`, 'frontend-maven-plugin');
       }
     }
+  }
+  // War packaging binds the war plugin to the lifecycle
+  // even when no pom declares or manages it (batch 138's
+  // synthesis needs a managed record), so the default
+  // webapp surface registers on packaging alone.
+  if (packaging === 'war' && !warPluginSeen) {
+    registerWarSurface(() => null, '');
   }
   // A CI invocation's exec:java goal (batch 136) resolves the
   // exec plugin by prefix even when the pom never declares it:
@@ -13228,6 +13436,97 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       if (close === -1) continue;
       readManifestFromArgs(scopeText.slice(open + 1, close));
     }
+    // The webapp surface (batch 147): the war plugin copies
+    // webAppDirName / the war task's webAppDirectory
+    // (default src/main/webapp) to the archive root, and
+    // the war task's webXml file replaces the directory's
+    // WEB-INF/web.xml as the deployment descriptor. The
+    // default directory registers only when this scope
+    // applies the war plugin (a java-only project's
+    // src/main/webapp ships nothing); an explicit
+    // webAppDirName / webAppDirectory / webXml assignment
+    // is itself evidence the plugin is applied somewhere
+    // the reader cannot see (a convention plugin), so the
+    // custom surface registers regardless. An unreadable
+    // assignment cannot prove the default unshipped — it
+    // registers too (fail-open, batch 142). A directory
+    // inside build/ names generated files.
+    {
+      const warApplied = /\bid\s*(?:\(\s*)?['"]war['"]|\bapply\s+plugin\s*:\s*['"]war['"]|\bapply\s*\(\s*plugin\s*=\s*['"]war['"]|\bplugins\s*\{[^}]*\bwar\b|\b(?:tasks\s*\.\s*)?war\s*\{/.test(scopeText);
+      const assignedValues = (keyword) => {
+        const values = [];
+        let unreadable = false;
+        const re = new RegExp(`\\b${keyword}\\b`, 'g');
+        let am;
+        while ((am = re.exec(scopeText))) {
+          let i = re.lastIndex;
+          while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
+          let expr = null;
+          const setM = /^\.(?:set|convention)\s*\(/.exec(scopeText.slice(i));
+          if (setM) {
+            const open = i + setM[0].length - 1;
+            const close = matchingParen(scopeText, open);
+            if (close === -1) continue;
+            expr = scopeText.slice(open + 1, close);
+            re.lastIndex = close + 1;
+          } else if (scopeText[i] === '=' && scopeText[i + 1] !== '=') {
+            const lineEnd = scopeText.indexOf('\n', i);
+            expr = scopeText.slice(i + 1, lineEnd === -1 ? scopeText.length : lineEnd);
+            re.lastIndex = lineEnd === -1 ? scopeText.length : lineEnd;
+          } else {
+            continue;
+          }
+          // layout.projectDirectory.dir('web') and
+          // layout.buildDirectory... name a path under the
+          // project (or build) directory.
+          const layoutM = /layout\s*\.\s*(projectDirectory|buildDirectory)\s*(?:\.\s*dir\s*\(([\s\S]*)\)\s*)?$/.exec(expr.trim());
+          if (layoutM) {
+            if (layoutM[1] === 'buildDirectory') { unreadable = true; continue; }
+            expr = layoutM[2] !== undefined ? layoutM[2] : "'.'";
+          }
+          const resolved = resolveExpr(expr);
+          if (resolved === null || resolved === '') unreadable = true;
+          else values.push(resolved);
+        }
+        return { values, unreadable };
+      };
+      const dirAssign = assignedValues('webAppDirName');
+      const directoryAssign = assignedValues('webAppDirectory');
+      const webXmlAssign = assignedValues('webXml');
+      const customDirs = [...dirAssign.values, ...directoryAssign.values];
+      const webappDirs = customDirs.map((d) => path.resolve(baseDir, d));
+      if ((warApplied && !customDirs.length)
+        || dirAssign.unreadable || directoryAssign.unreadable) {
+        webappDirs.push(path.join(baseDir, 'src', 'main', 'webapp'));
+      }
+      const webXmlFiles = webXmlAssign.values.map((f) => path.resolve(baseDir, f));
+      if (webappDirs.length || webXmlFiles.length) {
+        const roots = sourceState
+          ? gradleProjectSourceRoots(sourceState.get(baseDir), baseDir)
+          : null;
+        const buildDir = path.join(baseDir, 'build');
+        const surfaces = webappDirs.length ? webappDirs : [null];
+        for (const webappDir of surfaces) {
+          if (webappDir && (webappDir === buildDir || webappDir.startsWith(buildDir + path.sep))) continue;
+          const relDir = webappDir ? toPosix(path.relative(baseDir, webappDir)) : '';
+          const label = relDir || '.';
+          out.push(...webappEntries({
+            webappDir,
+            webXmlFiles,
+            label,
+            webXmlLabel: 'build.gradle webXml',
+            fileReason: `Gradle webapp (${label})${scopeLabel}`,
+            codeFiles: codeFiles || [],
+            allFileSet: null,
+            substitute: null,
+            resolveClass: (fqcn) => resolveJavaMainClass(baseDir, fqcn, codeFiles, roots && roots.main, roots && roots.custom),
+            includes: [],
+            excludes: [],
+            excludeDirs: [buildDir],
+          }));
+        }
+      }
+    }
     // Resource roots (batch 142): the main source set's
     // resources SourceDirectorySet decides which checked-in
     // files processResources ships — a META-INF/MANIFEST.MF
@@ -15669,8 +15968,15 @@ function discover(root, opts) {
   // ships no manifest. The shape still registers for
   // modules with neither build system (Ant-only and
   // build-file-free layouts keep batch 140's reading), and
-  // the webapp and module-root shapes are independent of
-  // resource roots in every module.
+  // the module-root shape is independent of resource roots
+  // in every module. Batch 147: the webapp shape follows
+  // the same rule — a Maven or Gradle module's webapp
+  // surface registers through its effective war
+  // configuration (warSourceDirectory / webAppDirName /
+  // webXml), so a moved directory's stale default, or a
+  // non-war module's src/main/webapp, ships nothing; a
+  // module with neither build system keeps the default
+  // shape, descriptor and served files included.
   {
     const altPomDirs = new Set([...mavenAltPomModes.keys()].map((f) => path.dirname(f)));
     const mavenPropsCache = new Map();
@@ -15729,8 +16035,10 @@ function discover(root, opts) {
         }
         if (!moduleDir) continue;
         // A Maven/Gradle module's resources manifest is
-        // gated on its effective resource roots (batch 142).
-        if (shape === 'src/main/resources'
+        // gated on its effective resource roots (batch 142),
+        // and its webapp manifest on its effective war
+        // configuration (batch 147).
+        if ((shape === 'src/main/resources' || shape === 'src/main/webapp')
           && (mavenModuleDirs.has(moduleDir) || altPomDirs.has(moduleDir) || gradleProjectDirs.has(moduleDir))) continue;
         registerManifestLaunches(manifestLaunchClasses(readText(f)), moduleDir, `MANIFEST.MF (${shape})`);
       } else if (base.endsWith('.bnd')) {
@@ -15738,6 +16046,41 @@ function discover(root, opts) {
         if (!jvmModuleDirs.has(dir)) continue;
         registerManifestLaunches(manifestLaunchClasses(readText(f), true), dir, `${base} (bnd instructions)`);
       }
+    }
+    // The no-build webapp surface (batch 147): a module
+    // with neither Maven nor Gradle keeps the default
+    // src/main/webapp shape whole — its WEB-INF/web.xml
+    // descriptor classes and its served code files
+    // register beside the manifest above.
+    const shapeWebapps = new Map(); // webappDir -> moduleDir
+    for (const f of [...allFiles, ...codeFiles]) {
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      for (let i = 0; i + 2 < parts.length; i++) {
+        if (parts[i] === 'src' && parts[i + 1] === 'main' && parts[i + 2] === 'webapp') {
+          const moduleDir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
+          if (mavenModuleDirs.has(moduleDir) || altPomDirs.has(moduleDir)
+            || gradleProjectDirs.has(moduleDir)) break;
+          shapeWebapps.set(path.join(moduleDir, 'src', 'main', 'webapp'), moduleDir);
+          break;
+        }
+      }
+    }
+    for (const [webappDir, moduleDir] of shapeWebapps) {
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      for (const e of webappEntries({
+        webappDir,
+        webXmlFiles: [],
+        label: 'src/main/webapp',
+        fileReason: 'webapp (src/main/webapp)',
+        codeFiles,
+        allFileSet: new Set(allFiles),
+        substitute: mavenSubstituteFor(moduleDir),
+        resolveClass: (fqcn) => resolveJavaMainClass(moduleDir, fqcn, scoped, mainRootsForModule(moduleDir)),
+        includes: [],
+        excludes: [],
+        excludeDirs: [],
+      })) noteBuildEntry(e);
     }
   }
 
@@ -16570,4 +16913,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses };

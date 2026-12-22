@@ -1,0 +1,7 @@
+<project name="probe" default="war" basedir=".">
+  <target name="war">
+    <war destfile="app.war" webxml="config/web.xml">
+      <fileset dir="web"/>
+    </war>
+  </target>
+</project>
