@@ -1,0 +1,1 @@
+<assembly><id>dist</id><formats><format>jar</format></formats><files><file><source>conf/fragment.xml</source><outputDirectory>META-INF</outputDirectory><destName>web-fragment.xml</destName></file></files></assembly>

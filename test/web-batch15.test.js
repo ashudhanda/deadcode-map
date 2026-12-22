@@ -2540,6 +2540,27 @@ test('batch145 gap (web): bare custom source-set roles are CLI-only', () => {
     'CLI: no library conduit for a bare custom set — toolOnly cascades');
 });
 
+test('batch149 gap (web): servlet annotation + web-fragment entries are CLI-only', () => {
+  // Batch 149 is CLI-only: the web analyzer reads no build
+  // files and does not register servlet components, so on
+  // the Java-only servlet packages it reports nothing,
+  // while the CLI registers the @WebServlet class
+  // (b-webservlet-war) and the shipped fragment's class
+  // (o-webfragment-declares) as container-instantiated
+  // entries. Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  for (const pkg of ['b-webservlet-war', 'o-webfragment-declares']) {
+    const web = webFindings(`servlet-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'servlet-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 9, `CLI: 9 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.file === 'src/main/java/com/example/Boot.java' && f.symbol === 'Boot'),
+      undefined, `CLI: Boot registers as a servlet component on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the lifecycle method calls stays live on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

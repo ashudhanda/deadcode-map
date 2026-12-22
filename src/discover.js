@@ -9231,6 +9231,22 @@ function manifestLaunchClasses(text, backslash) {
 // name nothing. A <jsp-file> servlet names a page, not a
 // class, and registers nothing here.
 const WEB_XML_CLASS_TAGS = ['servlet-class', 'filter-class', 'listener-class'];
+
+// metadata-complete="true" on the descriptor root (batch
+// 149): the container then does NOT scan annotations or
+// web fragments for that webapp, so an @WebServlet class
+// the descriptor does not also declare is genuinely
+// unregistered. Only a literal true on the <web-app> /
+// <web-fragment> root element counts — a value the build
+// would substitute (${...}) proves nothing either way and
+// never gates. Comments name nothing.
+function webXmlMetadataComplete(text) {
+  const xml = String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+  const root = /<(?:web-app|web-fragment)\b([^>]*)>/.exec(xml);
+  if (!root) return false;
+  const attr = /\bmetadata-complete\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(root[1]);
+  return Boolean(attr && (attr[1] || attr[2] || '').trim().toLowerCase() === 'true');
+}
 function webXmlClasses(text) {
   const xml = String(text || '').replace(/<!--[\s\S]*?-->/g, '');
   const out = [];
@@ -9272,7 +9288,7 @@ function webappEntries(opts) {
   const {
     webappDir, webXmlFiles, label, webXmlLabel, fileReason,
     codeFiles, allFileSet, substitute, resolveClass,
-    includes, excludes, excludeDirs,
+    includes, excludes, excludeDirs, metadataCompleteDir,
   } = opts;
   const sub = substitute || ((s) => String(s || ''));
   const inScan = (abs) => (allFileSet
@@ -9345,6 +9361,16 @@ function webappEntries(opts) {
     try { xtext = fs.readFileSync(descriptor, 'utf8'); } catch (_) { continue; }
     const explicit = Boolean(webXmlFiles && webXmlFiles.length);
     const dlabel = explicit ? (webXmlLabel || label) : label;
+    // A metadata-complete effective descriptor disables
+    // annotation scanning for the module (batch 149): the
+    // marker rides the entry list to noteBuildEntry, which
+    // records the module directory instead of an entry.
+    // Descriptor-declared classes above/below still
+    // register — metadata-complete stops scanning, not
+    // the descriptor itself.
+    if (metadataCompleteDir && webXmlMetadataComplete(sub(xtext))) {
+      out.push({ file: descriptor, metadataComplete: metadataCompleteDir });
+    }
     for (const { tag, fqcn } of webXmlClasses(xtext)) {
       addClass(fqcn, `web.xml (${dlabel}) <${tag}>`);
     }
@@ -9422,6 +9448,9 @@ function antManifestEntries(dir, text, codeFiles, allFileSet) {
     if (!inScan) return;
     let xtext = '';
     try { xtext = fs.readFileSync(resolvedPath, 'utf8'); } catch (_) { return; }
+    if (webXmlMetadataComplete(substitute(xtext))) {
+      out.push({ file: resolvedPath, metadataComplete: dir });
+    }
     for (const { tag, fqcn } of webXmlClasses(xtext)) {
       const resolved = substitute(fqcn).trim();
       for (const file of resolveJavaMainClass(baseDir, resolved, codeFiles)) {
@@ -10408,6 +10437,25 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // A web-fragment.xml shipped to META-INF (batch 149)
+      // is read by the container from the jar: its servlet /
+      // filter / listener classes are instantiated by name
+      // like web.xml classes, and its metadata-complete
+      // disables annotation scanning for the module.
+      if (shipped.length >= 2
+        && shipped[shipped.length - 2] === 'META-INF'
+        && shipped[shipped.length - 1] === 'web-fragment.xml') {
+        if (!inScan(resolved)) continue;
+        let ftext = '';
+        try { ftext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        if (webXmlMetadataComplete(ctx.substitute(ftext)) && ctx.addMetadataComplete) {
+          ctx.addMetadataComplete(resolved);
+        }
+        for (const { tag, fqcn } of webXmlClasses(ftext)) {
+          ctx.addMainClass(fqcn, `web-fragment.xml (<${tag}>) via assembly descriptor <file> in ${ctx.label}`);
+        }
+        continue;
+      }
       // A services file shipped to META-INF/services/<iface>
       // (batch 148) names ServiceLoader providers the same
       // way a shipped manifest names launchers.
@@ -10446,13 +10494,25 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         if (!file.startsWith(prefix)) continue;
         const rel = toPosix(path.relative(dirResolved, file));
         const shipped = `${outputDirectory}/${rel}`.split('/').filter(Boolean);
-        if (!(shipped.length >= 3
+        const isFragment = shipped.length >= 2
+          && shipped[shipped.length - 2] === 'META-INF'
+          && shipped[shipped.length - 1] === 'web-fragment.xml';
+        if (!isFragment && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
         if (excludes.some((p) => netlifyGlobMatch(p, rel))) continue;
         let stext = '';
         try { stext = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+        if (isFragment) {
+          if (webXmlMetadataComplete(ctx.substitute(stext)) && ctx.addMetadataComplete) {
+            ctx.addMetadataComplete(file);
+          }
+          for (const { tag, fqcn } of webXmlClasses(stext)) {
+            ctx.addMainClass(fqcn, `web-fragment.xml (<${tag}>) via assembly descriptor <fileSet> in ${ctx.label}`);
+          }
+          continue;
+        }
         for (const line of stext.split(/\r?\n/)) {
           const name = line.replace(/#.*$/, '').trim();
           if (name) ctx.addMainClass(name, `ServiceLoader provider (META-INF/services/${shipped[shipped.length - 1]}) via assembly descriptor <fileSet> in ${ctx.label}`);
@@ -10834,6 +10894,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
         includes,
         excludes,
         excludeDirs: [buildDir],
+        metadataCompleteDir: dir,
       }));
     }
   };
@@ -10932,6 +10993,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
             label: '',
             allowComponent: false,
             addFileEntry: (file, reason) => out.push({ file, reason }),
+            addMetadataComplete: (file) => out.push({ file, metadataComplete: dir }),
             addMainClass,
           };
           const inScan = (resolved) => (allFileSet
@@ -11137,6 +11199,24 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           if (!f.startsWith(prefix)) continue;
           const rel = toPosix(path.relative(resolvedDir, f));
           const shipped = e.targetPath ? `${e.targetPath}/${rel}` : rel;
+          // A shipped META-INF/web-fragment.xml (batch 149)
+          // registers its classes like a web.xml and its
+          // metadata-complete gates annotation scanning.
+          if (shipped === 'META-INF/web-fragment.xml' && resourceShips(e, rel)) {
+            let ftext = '';
+            try { ftext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            if (webXmlMetadataComplete(substitute(ftext))) {
+              out.push({ file: f, metadataComplete: dir });
+            }
+            for (const { tag, fqcn } of webXmlClasses(ftext)) {
+              const resolved = substitute(fqcn).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `web-fragment.xml (<${tag}> in ${label})`, mainClass: resolved });
+              }
+            }
+            continue;
+          }
           const svc = /^META-INF\/services\/([^/]+)$/.exec(shipped);
           if (!svc || !resourceShips(e, rel)) continue;
           let stext = '';
@@ -13667,6 +13747,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
             includes: [],
             excludes: [],
             excludeDirs: [buildDir],
+            metadataCompleteDir: baseDir,
           }));
         }
       }
@@ -14014,7 +14095,18 @@ function discover(root, opts) {
   // ship nothing, so the file is no entry and the module
   // gains no entry-module signal.
   const testServiceClasses = new Map();
+  // Modules whose effective deployment descriptor (or a
+  // shipped web fragment) declares metadata-complete="true"
+  // (batch 149): the container does not scan servlet
+  // annotations there, so graph.js registers no annotated
+  // component in these modules. Readers report it as a
+  // marker on the entry list; it is never an entry itself.
+  const metadataCompleteDirs = new Set();
   const noteBuildEntry = (e, reason) => {
+    if (e.metadataComplete) {
+      metadataCompleteDirs.add(e.metadataComplete);
+      return;
+    }
     if (e.testServiceClass) {
       const simple = String(e.testServiceClass).split('.').pop() || '';
       if (!testServiceClasses.has(e.file)) testServiceClasses.set(e.file, new Set());
@@ -14477,6 +14569,24 @@ function discover(root, opts) {
           for (const f of allFiles) {
             if (!f.startsWith(prefix)) continue;
             const rel = toPosix(path.relative(root, f));
+            // A shipped META-INF/web-fragment.xml (batch
+            // 149) registers its classes like a web.xml;
+            // its metadata-complete gates annotation
+            // scanning for the project.
+            if (rel === 'META-INF/web-fragment.xml' && ships(rel)) {
+              const ftext = readText(f);
+              if (webXmlMetadataComplete(ftext)) metadataCompleteDirs.add(projectDir);
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const { tag, fqcn } of webXmlClasses(ftext)) {
+                const resolved = fqcn.trim();
+                for (const file of resolveJavaMainClass(projectDir, resolved, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `web-fragment.xml (<${tag}> in ${label})${suffix}`, mainClass: resolved });
+                }
+              }
+              continue;
+            }
             const svc = /^META-INF\/services\/([^/]+)$/.exec(rel);
             if (!svc || !ships(rel)) continue;
             for (const line of readText(f).split(/\r?\n/)) {
@@ -16301,7 +16411,56 @@ function discover(root, opts) {
         includes: [],
         excludes: [],
         excludeDirs: [],
+        metadataCompleteDir: moduleDir,
       })) noteBuildEntry(e);
+    }
+    // Checked-in web fragments (batch 149): the same
+    // shipped shapes as the services files below — a
+    // module-root META-INF/web-fragment.xml (the plain jar
+    // shape) registers in every module, and a
+    // src/main/resources fragment only where neither Maven
+    // nor Gradle decides shipping through resource roots.
+    // Its classes register like web.xml classes; its
+    // metadata-complete gates annotation scanning.
+    for (const f of allFiles) {
+      if (path.basename(f) !== 'web-fragment.xml'
+        || path.basename(path.dirname(f)) !== 'META-INF') continue;
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      let moduleDir = null;
+      let label = '';
+      const grand = path.dirname(path.dirname(f));
+      if (jvmModuleDirs.has(grand) || grand === absRoot) {
+        moduleDir = grand;
+        label = 'module root';
+      } else {
+        for (let i = 0; i + 4 < parts.length; i++) {
+          if (parts[i] === 'src' && parts[i + 1] === 'main'
+            && parts[i + 2] === 'resources' && parts[i + 3] === 'META-INF'
+            && i + 4 === parts.length - 1) {
+            const dir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
+            if (mavenModuleDirs.has(dir) || altPomDirs.has(dir)
+              || gradleProjectDirs.has(dir)) break;
+            moduleDir = dir;
+            label = 'src/main/resources';
+            break;
+          }
+        }
+      }
+      if (!moduleDir) continue;
+      const substitute = mavenSubstituteFor(moduleDir);
+      const ftext = readText(f);
+      if (webXmlMetadataComplete(substitute(ftext))) {
+        metadataCompleteDirs.add(moduleDir);
+      }
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      for (const { tag, fqcn } of webXmlClasses(ftext)) {
+        const resolved = substitute(fqcn).trim();
+        if (!resolved || resolved.includes('${')) continue;
+        for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+          noteBuildEntry({ file, reason: `web-fragment.xml (<${tag}> in ${label})`, mainClass: resolved });
+        }
+      }
     }
     // Checked-in services files (batch 148): the shapes a
     // build ships without resource-root configuration
@@ -17168,7 +17327,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, testServiceClasses, sourceRoots };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -17198,4 +17357,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete };

@@ -778,6 +778,143 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // Servlet annotation components (batch 149): the servlet
+  // container scans WEB-INF/classes and WEB-INF/lib jars for
+  // @WebServlet / @WebFilter / @WebListener classes and
+  // instantiates them by annotation, exactly like the
+  // web.xml classes batch 147 registers — so a qualifying
+  // class is a main-class entry (class finding suppressed,
+  // non-private methods cascade roots, private members grade
+  // normally). Measured first on
+  // hidden_files/servlet-annotations-measure-2026-12-22/ (17
+  // packages): every annotated component graded +3 false
+  // REVIEW (the class plus the Helper cascade), 0 false
+  // SAFE, in every packaging context. Registration is
+  // therefore packaging-blind (a jar may land in
+  // WEB-INF/lib; an embedded container without
+  // @ServletComponentScan is unprovable statically — the
+  // batch-142 register-regardless precedent, over-credit
+  // only hides REVIEWs) and gated only on what the source
+  // proves: jakarta/javax servlet.annotation provenance (a
+  // same-named local annotation type, or an import from
+  // another package, registers nothing), a URL mapping for
+  // servlet/filter (a name-only @WebServlet is not a valid
+  // registration), a concrete top-level class, not test /
+  // custom-set / not-compiled code, and no proven
+  // metadata-complete descriptor for the module (discovery
+  // collects those from the effective web.xml and shipped
+  // web fragments). Kotlin servlet classes are not read
+  // here (no probe/bench evidence — recorded limit).
+  {
+    const SERVLET_ANNOTATIONS = new Set(['WebServlet', 'WebFilter', 'WebListener']);
+    const MAPPING_ELEMENTS = {
+      WebServlet: ['value', 'urlPatterns'],
+      WebFilter: ['value', 'urlPatterns', 'servletNames'],
+      WebListener: [],
+    };
+    // A mapping value counts when it names something: a
+    // non-empty string, a non-empty array, or a constant
+    // expression. An empty string / empty array maps
+    // nothing, exactly like a missing element.
+    const mappingPresent = (raw) => {
+      if (raw === null || raw === undefined) return false;
+      const v = String(raw).trim();
+      if (!v || v === '""' || v === "''" || v === '{}') return false;
+      if (v.startsWith('{')) {
+        const inner = v.slice(1, v.lastIndexOf('}')).trim();
+        return Boolean(inner) && inner !== '""' && inner !== "''";
+      }
+      return true;
+    };
+    // Same-package annotation types defined in the scan: a
+    // bare @WebServlet resolving to one of these is the
+    // project's own annotation, never the servlet one.
+    const localAnnotationTypes = new Set();
+    for (const [, info] of files) {
+      if (!info.parsed || info.parsed.language !== 'java') continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind === 'class' && d.classKind === 'annotation_type_declaration') {
+          localAnnotationTypes.add(`${info.parsed.packageName || ''}.${d.name}`);
+        }
+      }
+    }
+    const metadataDirs = discovery.metadataCompleteDirs || new Set();
+    const moduleDirs = discovery.jvmModuleDirs || new Set();
+    const scanRoot = discovery.root || root;
+    // The module a file belongs to for the metadata gate:
+    // the nearest ancestor that is a JVM module or a
+    // metadata-complete directory (a no-build webapp
+    // module has no build file). The gate fires only when
+    // that nearest directory is the metadata-complete one —
+    // a nested module with its own descriptor is scanned
+    // on its own terms.
+    const metadataGated = (f) => {
+      let dir = path.dirname(f);
+      for (;;) {
+        if (metadataDirs.has(dir)) return true;
+        if (moduleDirs.has(dir)) return false;
+        if (dir === scanRoot || path.dirname(dir) === dir) return metadataDirs.has(scanRoot);
+        dir = path.dirname(dir);
+      }
+    };
+    const sourceRoots = discovery.sourceRoots || {};
+    const testFiles = sourceRoots.testFiles || new Set();
+    const customFiles = sourceRoots.customFiles || new Set();
+    const notCompiledFiles = sourceRoots.notCompiled || new Map();
+    for (const [f, info] of files) {
+      if (!info.parsed || info.parsed.language !== 'java') continue;
+      if (testFiles.has(f) || customFiles.has(f) || notCompiledFiles.has(f)) continue;
+      // Test source trees the roots do not classify (a
+      // no-build src/test layout) are test code all the
+      // same: the container never scans them.
+      if (/(^|\/)src\/(test|androidTest|testFixtures|it)\//.test(info.rel)) continue;
+      if (metadataGated(f)) continue;
+      const imports = info.parsed.imports || [];
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'class' || d.classKind !== 'class_declaration') continue;
+        if (!d.topLevelClass || d.abstractClass) continue;
+        for (const ann of d.annotationDetails || []) {
+          if (!SERVLET_ANNOTATIONS.has(ann.name)) continue;
+          // Provenance: fully qualified jakarta/javax, a
+          // matching single-type or wildcard import, or a
+          // bare name no local annotation type claims and
+          // no other package's import supplies.
+          let proven = false;
+          if (ann.qualified === `jakarta.servlet.annotation.${ann.name}`
+            || ann.qualified === `javax.servlet.annotation.${ann.name}`) {
+            proven = true;
+          } else if (ann.qualified === ann.name) {
+            const imported = imports.find((i) => !i.onDemand
+              && typeof i.source === 'string'
+              && i.source.split('.').pop() === ann.name);
+            const wildcard = imports.some((i) => i.onDemand
+              && (i.source === 'jakarta.servlet.annotation'
+                || i.source === 'javax.servlet.annotation'));
+            if (imported) {
+              proven = imported.source === `jakarta.servlet.annotation.${ann.name}`
+                || imported.source === `javax.servlet.annotation.${ann.name}`;
+            } else if (wildcard) {
+              proven = true;
+            } else {
+              proven = !localAnnotationTypes.has(`${info.parsed.packageName || ''}.${ann.name}`);
+            }
+          }
+          if (!proven) continue;
+          const mappingKeys = MAPPING_ELEMENTS[ann.name];
+          if (mappingKeys.length
+            && !mappingPresent(ann.positional)
+            && !mappingKeys.some((k) => mappingPresent(ann.elements[k]))) continue;
+          d.isMainClass = true;
+          d.servletComponent = ann.name;
+          if (!discovery.entries.has(f)) {
+            discovery.entries.set(f, `@${ann.name} servlet component (container-instantiated by annotation scanning)`);
+          }
+          break;
+        }
+      }
+    }
+  }
+
   // Nuxt package lookup + alias resolution (batches 115/116): a
   // file's Nuxt package is its NEAREST package when that package
   // is a Nuxt app — a plain package nested inside a Nuxt repo is

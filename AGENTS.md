@@ -51,8 +51,64 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (6947 findings,
-74 SAFE / 6080 REVIEW / 793 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (7417 findings,
+76 SAFE / 6542 REVIEW / 799 KEEP, 0 in `src/`); that is expected.
+(Batch 149: servlet annotation registration + shipped
+web-fragment.xml reading — the container scans
+WEB-INF/classes and WEB-INF/lib jars for @WebServlet /
+@WebFilter / @WebListener classes and instantiates them
+by annotation, like the web.xml classes batch 147
+registers, but no reader looked at the annotations, and a
+shipped META-INF/web-fragment.xml registered nothing.
+Measured first on
+hidden_files/servlet-annotations-measure-2026-12-22/ (17
+packages at HEAD 5b70169): every annotated component
+graded +3 false REVIEW (class + Helper cascade), 0 false
+SAFE, in war/jar/no-build/Spring/Gradle shapes alike; the
+fragment package reported 12 against the 9-finding web.xml
+control. A qualifying class now registers main-class-
+shaped (graph.js: class finding suppressed, non-private
+methods cascade roots, dead private methods still SAFE),
+packaging-blind (a jar may land in WEB-INF/lib; embedded
+containers are unprovable — over-credit only hides
+REVIEWs), gated on jakarta/javax servlet.annotation
+provenance (single-type/wildcard/fully-qualified; a
+same-named local annotation or another package's import
+registers nothing), a URL mapping for servlet/filter
+(name-only and empty mappings register nothing), a
+concrete top-level class, not test/custom-set/not-compiled
+code, and no proven metadata-complete="true" on the
+module's effective web.xml or a shipped fragment
+(discovery.metadataCompleteDirs, collected from the
+Maven/Gradle/Ant/no-build descriptor readers;
+descriptor-declared classes still register). A shipped
+fragment (effective resource roots, module-root META-INF,
+no-build src/main/resources, an assembly descriptor
+shipping it to META-INF) registers its classes like a
+web.xml; docs/replaced-root fragments register nothing.
+Parse records annotationDetails/abstractClass/
+topLevelClass (cache v27; web parser ported for parity).
+Fixture servlet-entries (37 packages), 37 tests, 20
+bite-checked failing pre-fix (17 controls pass by design),
+plus the batch149 web pin. Suite 1460 (1459 pass,
+1 skipped); dogfood 0; --include-fixtures 7417
+(76/6542/799), 0 in src/. --fix smoke on
+f-webservlet-metadata-complete removes exactly the 3
+planted SAFEs, Boot intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12589, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries a
+servlet annotation, web.xml or web-fragment.xml — grep
+this run). Limits recorded: Kotlin servlet classes are
+unread; @HandlesTypes/ServletContainerInitializer and
+programmatic registration beyond class literals are
+unread; fragment ordering/absolute-ordering exclusion is
+unmodelled, and a fragment's metadata-complete gates the
+whole module (not just that jar's classes); a
+WEB-INF/classes/META-INF/web-fragment.xml in a war is
+unread; the web analyzer registers no servlet components
+(batch149 pin).)
 (Batch 148: ServiceLoader cascade seeding gated on shipped
 services files — batch 133 seeded the JVM cascade from every
 META-INF/services path in the scan, matched by simple name, so

@@ -152,6 +152,64 @@ function annotationSimpleName(node, src) {
   return raw.split('.').pop();
 }
 
+// Annotation detail (batch 149): the qualified name as written
+// plus its argument shape — a positional value's raw text and
+// each element=value pair's raw value text. Servlet component
+// registration (@WebServlet / @WebFilter / @WebListener) needs
+// more than the simple name every other consumer reads: the
+// provenance (jakarta/javax servlet.annotation vs a same-named
+// local annotation) and whether a URL mapping is present at
+// all (a name-only @WebServlet registers nothing with the
+// container). Values stay raw source text; graph.js decides
+// what counts as a mapping, so no other annotation pays for
+// evaluation it does not need.
+function annotationDetail(node, src) {
+  const nameNode = childByField(node, 'name');
+  const qualified = nameNode ? text(nameNode, src) : '';
+  const detail = {
+    name: qualified.split('.').pop(),
+    qualified,
+    positional: null,
+    elements: {},
+  };
+  const args = childByField(node, 'arguments');
+  if (args) {
+    for (let i = 0; i < args.namedChildCount; i++) {
+      const c = args.namedChild(i);
+      if (isComment(c)) continue;
+      if (c.type === 'element_value_pair') {
+        const keyNode = childByField(c, 'key');
+        const valueNode = childByField(c, 'value');
+        if (keyNode && valueNode) detail.elements[text(keyNode, src)] = text(valueNode, src);
+      } else if (detail.positional === null) {
+        detail.positional = text(c, src);
+      }
+    }
+  }
+  return detail;
+}
+
+// Every annotation detail on a declaration, mirroring the
+// placement scan in modifiersOf (inside the modifiers child
+// or directly on the declaration).
+function annotationDetailsOf(node, src) {
+  const out = [];
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const c = node.namedChild(i);
+    if (c.type === 'modifiers') {
+      for (let j = 0; j < c.namedChildCount; j++) {
+        const m = c.namedChild(j);
+        if (m.type === 'marker_annotation' || m.type === 'annotation') {
+          out.push(annotationDetail(m, src));
+        }
+      }
+    } else if (c.type === 'marker_annotation' || c.type === 'annotation') {
+      out.push(annotationDetail(c, src));
+    }
+  }
+  return out;
+}
+
 // Simple name of a type named in a {@code} tag: the last segment of
 // a dotted name, with any #member part stripped. `#method()` (a member
 // of the current class) names no type and is ignored, as are targets
@@ -239,7 +297,7 @@ function javadocTagTarget(content) {
 // Modifiers live in a `modifiers` child; annotations may sit inside it
 // or directly on the declaration. Both placements are collected.
 function modifiersOf(node, src) {
-  const mods = { private: false, static: false, final: false, native: false, annotations: [], decorators: [] };
+  const mods = { private: false, static: false, final: false, native: false, abstract: false, annotations: [], decorators: [] };
   for (let i = 0; i < node.namedChildCount; i++) {
     const c = node.namedChild(i);
     if (c.type === 'modifiers') {
@@ -256,6 +314,7 @@ function modifiersOf(node, src) {
         else if (m.type === 'static') mods.static = true;
         else if (m.type === 'final') mods.final = true;
         else if (m.type === 'native') mods.native = true;
+        else if (m.type === 'abstract') mods.abstract = true;
         else if (m.type === 'marker_annotation' || m.type === 'annotation') {
           mods.annotations.push(annotationSimpleName(m, src));
           mods.decorators.push(`@${annotationSimpleName(m, src)}`);
@@ -682,6 +741,16 @@ function parseJava(filePath, src) {
           annotations: mods.annotations,
           decorators: mods.decorators,
           supertypes: supertypesOf(node, src),
+          // Batch 149: servlet component registration reads
+          // the annotation provenance/mapping, whether the
+          // class can be instantiated at all (abstract), and
+          // whether it is top-level (the container scans
+          // top-level classes in WEB-INF/classes and
+          // WEB-INF/lib jars; a nested or local class is
+          // never a component).
+          annotationDetails: annotationDetailsOf(node, src),
+          abstractClass: mods.abstract,
+          topLevelClass: Boolean(node.parent && node.parent.type === 'program'),
         });
         // A public class is part of the file's public surface (its
         // members may be called from outside the repo); a

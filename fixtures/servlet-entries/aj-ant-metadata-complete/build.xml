@@ -1,0 +1,1 @@
+<project name="probe" basedir="."><target name="war"><war destfile="probe.war" webxml="web.xml"/></target></project>
