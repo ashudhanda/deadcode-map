@@ -16526,6 +16526,91 @@ function discover(root, opts) {
         }
       }
     }
+    // JPMS service providers (batch 150): a modular jar's
+    // module-info `provides <service> with <provider>`
+    // directive is the module system's META-INF/services —
+    // ServiceLoader instantiates the provider by name from
+    // the module descriptor, no services file needed. No
+    // reader looked at it, so a provider named only there
+    // graded like the no-services control (measured on
+    // hidden_files/provider-registration-2026-12-22/: 11
+    // findings against the 7-finding shipped-services
+    // control; junit5's engine/console/launcher modules
+    // all declare provides directives). Only a descriptor
+    // the build compiles registers: under a declared main
+    // source root, in the default src/main/java (or
+    // java9-style multi-release / jvmMain) layout, or at
+    // the module's src/ or root (the guava shape). A
+    // descriptor under docs/ or src/test/ ships in no
+    // artifact and registers nothing; `uses` names a
+    // consumer, never a provider. Providers resolve inside
+    // the descriptor's own module, like every other
+    // registration here; a nested provider
+    // (com.example.Outer.Inner) resolves to the outer
+    // file with the inner class named.
+    for (const f of allFiles) {
+      if (path.basename(f) !== 'module-info.java') continue;
+      // The module a descriptor belongs to is read from its
+      // layout first: <module>/src/main/java/module-info.java
+      // (or src/module-info.java) names its module even when
+      // no build file marks the directory — junit5's
+      // subprojects carry renamed build files, so the
+      // nearest-build-file walk lands on the root and the
+      // layout is the only module signal. A descriptor with
+      // no such layout registers only at a JVM module's root
+      // or under its declared main roots.
+      const parts = toPosix(path.relative(absRoot, f)).split('/');
+      let moduleDir = null;
+      if (parts.length >= 4 && parts[parts.length - 4] === 'src'
+        && (parts[parts.length - 3] === 'main' || parts[parts.length - 3] === 'jvmMain')) {
+        moduleDir = parts.length === 4 ? absRoot
+          : path.join(absRoot, ...parts.slice(0, -4));
+      } else if (parts.length >= 2 && parts[parts.length - 2] === 'src') {
+        moduleDir = parts.length === 2 ? absRoot
+          : path.join(absRoot, ...parts.slice(0, -2));
+      } else {
+        const nearest = nearestJvmModuleDir(f) || absRoot;
+        const relToModule = toPosix(path.relative(nearest, f));
+        const mainRoots = mainRootsForModule(nearest) || [];
+        if (relToModule === 'module-info.java' || mainRoots.includes(path.dirname(f))) {
+          moduleDir = nearest;
+        }
+      }
+      if (!moduleDir) continue;
+      const text = readText(f)
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/\/\/[^\n]*/g, ' ');
+      const scoped = codeFiles.filter((cf) => {
+        if (!cf.startsWith(moduleDir + path.sep)) return false;
+        const nearest = nearestJvmModuleDir(cf) || absRoot;
+        // A file whose nearest build module is an ancestor of
+        // this module (renamed build files again) still
+        // belongs to the layout module; a nearer sibling
+        // module's files never do.
+        return nearest === moduleDir || moduleDir.startsWith(nearest + path.sep);
+      });
+      for (const m of text.matchAll(/\bprovides\s+([\w$]+(?:\.[\w$]+)*)\s+with\s+([\w$.,\s]+?);/g)) {
+        const service = m[1];
+        for (const rawProvider of m[2].split(',')) {
+          const provider = rawProvider.trim();
+          if (!/^[\w$]+(\.[\w$]+)+$/.test(provider)) continue;
+          let resolved = [];
+          let candidate = provider;
+          while (candidate.includes('.')) {
+            resolved = resolveJavaMainClass(moduleDir, candidate, scoped, mainRootsForModule(moduleDir));
+            if (resolved.length) break;
+            candidate = candidate.slice(0, candidate.lastIndexOf('.'));
+          }
+          for (const file of resolved) {
+            noteBuildEntry({
+              file,
+              reason: `JPMS service provider (module-info provides ${service} with ${provider})`,
+              mainClass: provider,
+            });
+          }
+        }
+      }
+    }
   }
 
   const entries = new Map();

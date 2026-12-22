@@ -220,6 +220,36 @@ function annotationSimpleName(annotationNode, src) {
   return segments.length ? identName(segments[segments.length - 1], src) : '';
 }
 
+// Annotation detail (batch 150), mirroring parse-java.js:
+// the qualified name as written plus the raw argument text.
+// ServiceLoader provider registration (@AutoService /
+// @MetaInfServices) needs the provenance (the real
+// annotation vs a same-named local one) and the service
+// type named in the argument (`Api::class`); graph.js
+// extracts the class literals, so no other annotation
+// pays for evaluation it does not need.
+function annotationDetailsOf(node, src) {
+  const out = [];
+  const modifiers = firstChildOfType(node, 'modifiers');
+  if (!modifiers) return out;
+  for (const c of childrenOfType(modifiers, 'annotation')) {
+    const payload = firstChildOfType(c, 'constructor_invocation') || firstChildOfType(c, 'user_type');
+    const userType = payload && payload.type === 'constructor_invocation'
+      ? firstChildOfType(payload, 'user_type') : payload;
+    if (!userType) continue;
+    const qualified = childrenOfType(userType, 'type_identifier')
+      .map((seg) => identName(seg, src)).join('.');
+    if (!qualified) continue;
+    let positional = null;
+    if (payload && payload.type === 'constructor_invocation') {
+      const args = firstChildOfType(payload, 'value_arguments');
+      if (args) positional = text(args, src);
+    }
+    out.push({ name: qualified.split('.').pop(), qualified, positional, elements: {} });
+  }
+  return out;
+}
+
 // Modifiers live in one `modifiers` child (first named child when
 // present): annotation children plus categorized modifier nodes
 // whose text is the keyword. Absent visibility means public.
@@ -1027,6 +1057,19 @@ function parseKotlinTree(filePath, src, root, result) {
         actual: mods.actual,
         external: mods.external,
         supertypes: supertypesOf(node, src),
+        // Batch 150: ServiceLoader provider registration
+        // reads the annotation provenance/service type,
+        // whether the class can be instantiated at all
+        // (abstract/sealed), its own kind (classKind below
+        // is the OUTER class's kind), and whether a nested
+        // class is `inner` (a non-inner nested class is
+        // static on the JVM and instantiable by name).
+        annotationDetails: annotationDetailsOf(node, src),
+        abstractClass: mods.abstract || mods.sealed,
+        topLevelClass: !local && !outer.name,
+        ownClassKind: kind,
+        innerClass: mods.inner,
+        annotationClass: mods.annotationClass,
         // Members of a companion belong to the outer class for
         // grading (they are reached as Outer.member and share its
         // private scope); the companion definition itself is a

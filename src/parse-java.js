@@ -750,6 +750,9 @@ function parseJava(filePath, src) {
           // never a component).
           annotationDetails: annotationDetailsOf(node, src),
           abstractClass: mods.abstract,
+          // Batch 150: a nested ServiceLoader provider must be
+          // static to be instantiable by name.
+          staticClass: mods.static,
           topLevelClass: Boolean(node.parent && node.parent.type === 'program'),
         });
         // A public class is part of the file's public surface (its

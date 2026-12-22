@@ -51,8 +51,60 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (7417 findings,
-76 SAFE / 6542 REVIEW / 799 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (7726 findings,
+76 SAFE / 6847 REVIEW / 803 KEEP, 0 in `src/`); that is expected.
+(Batch 150: ServiceLoader provider registration beyond the
+checked-in services file — @AutoService (Google Auto) and
+@MetaInfServices (metainf-services) processors generate the
+META-INF/services file at compile time (build output, never
+checked in), and a JPMS module-info `provides ... with ...`
+directive is the module system's services file, but neither
+registered, so a provider named only there graded like the
+no-services control. Measured first on
+hidden_files/provider-registration-2026-12-22/ (28 packages
+at HEAD ffb358d): every annotated/provides-named provider
+reported 11 findings against the 7-finding shipped-services
+control (+4 false REVIEW), 0 false SAFE, Java and Kotlin
+alike (moshi's JsonClassSymbolProcessorProvider is a real
+Kotlin @AutoService provider; junit5's modules declare
+provides directives). A qualifying class now registers
+main-class-shaped (class suppressed, non-private methods
+cascade roots, dead private SAFE), gated on the real
+annotation's provenance (fully qualified/single-type/
+wildcard/aliased import; a same-named local annotation or
+another package's import registers nothing), @AutoService's
+required value naming a service the class provides through
+its supertype chain (unknown external supertype fails open;
+@MetaInfServices without a value needs a supertype), a
+concrete public class (nested only when static/non-inner),
+and not test/custom-set/not-compiled code. JPMS: only a
+descriptor the build compiles registers (layout-read module:
+src/main or jvmMain layout, src/module-info, module root, or
+declared main root — junit5's renamed-build-file subprojects
+resolve by layout), providers resolve inside its module,
+nested providers resolve to the outer file, `uses` and
+docs/test descriptors register nothing. Parse records
+Kotlin annotationDetails/abstractClass/topLevelClass/
+ownClassKind/innerClass and Java staticClass (cache v28;
+web Java parser ported for parity). Fixture provider-entries
+(29 packages); 29 tests, 16 bite-checked failing pre-fix
+(12 controls pass by design), plus the batch150 web pin.
+Suite 1490 (1489 pass, 1 skipped); dogfood 0;
+--include-fixtures 7726 (76/6847/803), 0 in src/. --fix
+smoke on v-autoservice-unrelated-value removes exactly the
+3 planted SAFEs, Provider intact, re-scan 0 SAFE. Bench:
+junit5 12589 -> 12587 (21 JPMS entries; the 2 removals are
+true provider classes, 0 added), the other eight repos
+byte-identical (gson 3086, okio 1598, moshi 1676 — its
+@AutoService entry now registers, findings unchanged —
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094). Limits recorded: other
+provider annotations (Micronaut @Introspected-style service
+registration, PF4J @Extension) are unread; a provider whose
+service is implemented only through a generic supertype
+binding may miss the chain walk's simple-name match and
+fail open instead; the web analyzer registers no providers
+(batch150 pin).)
 (Batch 149: servlet annotation registration + shipped
 web-fragment.xml reading — the container scans
 WEB-INF/classes and WEB-INF/lib jars for @WebServlet /

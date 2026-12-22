@@ -915,6 +915,147 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // ServiceLoader provider annotations (batch 150): the
+  // @AutoService (Google Auto) and @MetaInfServices
+  // (metainf-services) annotation processors generate the
+  // META-INF/services/<service> file batch 148 registers
+  // when it is checked in — but the generated file is build
+  // output, never checked in, so a provider named only by
+  // the annotation graded exactly like the no-services
+  // control. Measured first on
+  // hidden_files/provider-registration-2026-12-22/ (22
+  // packages): every annotated provider reported 11
+  // findings against the 7-finding shipped-services
+  // control (+4 false REVIEW: provider class, interface,
+  // Helper cascade), 0 false SAFE, Java and Kotlin alike
+  // (moshi's JsonClassSymbolProcessorProvider is a real
+  // Kotlin @AutoService provider). A qualifying class now
+  // registers main-class-shaped (class finding suppressed,
+  // non-private methods cascade roots, dead private methods
+  // still SAFE), gated on what the source proves: the real
+  // annotation's provenance (fully qualified, single-type,
+  // wildcard or aliased import; a same-named local
+  // annotation type or another package's import registers
+  // nothing), a service type the class actually provides
+  // (@AutoService's value is required and the processor
+  // errors when the provider does not implement it, so a
+  // value naming an unrelated type registers nothing —
+  // the supertype chain is walked through the scan and an
+  // unknown external supertype fails open, since the
+  // service may be implemented above it; @MetaInfServices
+  // without a value infers the implemented interfaces, so
+  // it needs at least one supertype), a concrete public
+  // class (a nested provider must be static — Java
+  // `static`, Kotlin non-`inner` — to be instantiable by
+  // name), and not test / custom-set / not-compiled code
+  // (a test-root provider's generated services file lands
+  // on the test classpath, where test grading already
+  // keeps it).
+  {
+    const PROVIDER_ANNOTATIONS = {
+      AutoService: { fq: 'com.google.auto.service.AutoService', pkg: 'com.google.auto.service', valueRequired: true },
+      MetaInfServices: { fq: 'org.kohsuke.metainf_services.MetaInfServices', pkg: 'org.kohsuke.metainf_services', valueRequired: false },
+    };
+    const localAnnotationTypes = new Set();
+    const classDefsByName = new Map();
+    for (const [, info] of files) {
+      if (!info.parsed || (info.parsed.language !== 'java' && info.parsed.language !== 'kotlin')) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'class') continue;
+        if (d.classKind === 'annotation_type_declaration' || d.annotationClass) {
+          localAnnotationTypes.add(`${info.parsed.packageName || ''}.${d.name}`);
+        }
+        if (!classDefsByName.has(d.name)) classDefsByName.set(d.name, []);
+        classDefsByName.get(d.name).push(d);
+      }
+    }
+    // Does the class provide the named service type? Walk
+    // the supertype chain through the scan; a supertype no
+    // scanned class defines may implement the service
+    // above the visible code, so that path fails open.
+    const providesService = (def, serviceSimple) => {
+      const seen = new Set();
+      const queue = [...(def.supertypes || [])];
+      let unknown = false;
+      while (queue.length) {
+        const name = queue.shift();
+        if (name === serviceSimple) return true;
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const supers = classDefsByName.get(name);
+        if (!supers || !supers.length) { unknown = true; continue; }
+        for (const s of supers) queue.push(...(s.supertypes || []));
+      }
+      return unknown;
+    };
+    const sourceRoots = discovery.sourceRoots || {};
+    const testFiles = sourceRoots.testFiles || new Set();
+    const customFiles = sourceRoots.customFiles || new Set();
+    const notCompiledFiles = sourceRoots.notCompiled || new Map();
+    for (const [f, info] of files) {
+      if (!info.parsed || (info.parsed.language !== 'java' && info.parsed.language !== 'kotlin')) continue;
+      if (testFiles.has(f) || customFiles.has(f) || notCompiledFiles.has(f)) continue;
+      if (/(^|\/)src\/(test|androidTest|testFixtures|it)\//.test(info.rel)) continue;
+      const imports = info.parsed.imports || [];
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'class' || d.abstractClass) continue;
+        const ownKind = info.parsed.language === 'kotlin' ? d.ownClassKind : d.classKind;
+        if (ownKind !== 'class_declaration') continue;
+        if (d.visibility !== 'public') continue;
+        if (!d.topLevelClass) {
+          const instantiable = info.parsed.language === 'kotlin' ? !d.innerClass : d.staticClass;
+          if (!instantiable) continue;
+        }
+        for (const ann of d.annotationDetails || []) {
+          // An aliased import (@Register for @AutoService,
+          // Kotlin `import ... as Register`) carries the
+          // alias as the annotation name; the import itself
+          // is the provenance.
+          const aliasImport = imports.find((i) => !i.onDemand
+            && Object.values(PROVIDER_ANNOTATIONS).some((sp) => sp.fq === i.source)
+            && (i.names || []).some((n) => n.local === ann.name));
+          const spec = PROVIDER_ANNOTATIONS[ann.name]
+            || (aliasImport
+              ? Object.values(PROVIDER_ANNOTATIONS).find((sp) => sp.fq === aliasImport.source)
+              : null);
+          if (!spec) continue;
+          let proven = Boolean(aliasImport);
+          if (ann.qualified === spec.fq) {
+            proven = true;
+          } else if (ann.qualified === ann.name) {
+            const imported = imports.find((i) => !i.onDemand
+              && typeof i.source === 'string'
+              && (i.source.split('.').pop() === ann.name
+                || (i.names || []).some((n) => n.local === ann.name)));
+            const wildcard = imports.some((i) => i.onDemand && i.source === spec.pkg);
+            if (imported) proven = imported.source === spec.fq;
+            else if (wildcard) proven = true;
+            else proven = !localAnnotationTypes.has(`${info.parsed.packageName || ''}.${ann.name}`);
+          }
+          if (!proven) continue;
+          const argText = [ann.positional, ...Object.values(ann.elements || {})]
+            .filter(Boolean).join(' ');
+          const services = [...argText.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\.class|::class)\b/g)]
+            .map((m) => m[1]);
+          if (!services.length) {
+            if (spec.valueRequired) continue;
+            if (!(d.supertypes || []).length) continue;
+          } else if (!services.some((svc) => providesService(d, svc.split('.').pop()))) {
+            continue;
+          }
+          d.isMainClass = true;
+          d.serviceProvider = spec.fq.split('.').pop();
+          if (!discovery.entries.has(f)) {
+            const svc = services.length ? services[0] : (d.supertypes || [])[0];
+            discovery.entries.set(f,
+              `@${spec.fq.split('.').pop()} service provider (annotation processor generates META-INF/services/${svc})`);
+          }
+          break;
+        }
+      }
+    }
+  }
+
   // Nuxt package lookup + alias resolution (batches 115/116): a
   // file's Nuxt package is its NEAREST package when that package
   // is a Nuxt app — a plain package nested inside a Nuxt repo is

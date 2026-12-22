@@ -2561,6 +2561,26 @@ test('batch149 gap (web): servlet annotation + web-fragment entries are CLI-only
   }
 });
 
+test('batch150 gap (web): provider annotation + JPMS provides entries are CLI-only', () => {
+  // Batch 150 is CLI-only: the web analyzer does not
+  // register ServiceLoader providers named by @AutoService
+  // or a module-info provides directive, so on the
+  // Java-only provider packages it reports nothing, while
+  // the CLI registers the provider as a platform-instantiated
+  // entry. Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  for (const pkg of ['b-autoservice', 'k-jpms-provides']) {
+    const web = webFindings(`provider-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'provider-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 7, `CLI: 7 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.file === 'src/main/java/com/example/Provider.java' && f.symbol === 'Provider'),
+      undefined, `CLI: Provider registers as a service provider on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the service method calls stays live on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web
