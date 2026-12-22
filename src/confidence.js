@@ -3574,7 +3574,12 @@ function gradeFindings(ctx) {
       // Framework checks here are per-symbol: only THIS definition's own
       // decorators count, never another symbol's decorator in the same file.
       const fwSym = fwSymCached(file, rel, def.name, def.decorators, parsed.receiverAssignments);
-      if (fwSym.length > 0) {
+      // A class proven registered by name (batch 138 main
+      // class, provider/plugin/DS annotation registration)
+      // is never a finding; a name-based framework KEEP
+      // (an OSGi @Component also matching Spring's
+      // stereotype list) must not resurrect it.
+      if (fwSym.length > 0 && !def.isMainClass) {
         add({ ...common, grade: 'KEEP', reason: fwSym[0] });
         continue;
       }

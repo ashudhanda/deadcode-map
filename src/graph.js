@@ -983,6 +983,38 @@ function analyze(root, discovery, opts) {
   // name: the import decides which, and a bare name no
   // local annotation type claims registers generically,
   // since both frameworks register it the same way.
+  //
+  // OSGi Declarative Services is the same shape again:
+  // @Component (org.osgi.service.component.annotations)
+  // is processed at build time into an OSGI-INF component
+  // descriptor the Service Component Runtime reads, and
+  // the legacy Apache Felix SCR annotations
+  // (org.apache.felix.scr.annotations, service declared
+  // by a separate @Service) and bnd's own
+  // (aQute.bnd.annotation.component, provide=) generate
+  // the same descriptor. Measured first on
+  // hidden_files/osgi-component-2026-12-23/ (27 packages
+  // at HEAD fe049b2): the @Component name already earns a
+  // Spring-stereotype KEEP for the class, but no entry —
+  // every registering shape reported 8 findings (run /
+  // unusedPublic / deadPrivate false REVIEW) against the
+  // 5-finding registered shape, 0 false SAFE. The service
+  // types default to the directly implemented interfaces
+  // and a component with no service is still activated,
+  // so no supertype is required; an explicit service= /
+  // provide= / Felix @Service naming a type the class
+  // does not provide is a descriptor the processor
+  // rejects, and registers nothing. @Component is also
+  // Spring's and Dagger's name: those imports register
+  // nothing here (the Spring stereotype KEEP already
+  // applies), and a bare name no local annotation type
+  // claims registers generically. enabled=false still
+  // registers — the descriptor names the component and
+  // another component can enable it by name, so it is
+  // not proven dead. The DS lifecycle/reference members
+  // (@Activate / @Deactivate / @Modified / @Reference,
+  // private included) of a registered component are
+  // framework-invoked, never findings.
   {
     const PROVIDER_ANNOTATIONS = [
       { name: 'AutoService', fq: 'com.google.auto.service.AutoService', pkg: 'com.google.auto.service', kind: 'service-value' },
@@ -992,7 +1024,24 @@ function analyze(root, discovery, opts) {
       { name: 'Extension', fq: 'org.pf4j.Extension', pkg: 'org.pf4j', kind: 'pf4j' },
       { name: 'Extension', fq: 'hudson.Extension', pkg: 'hudson', kind: 'jenkins' },
       { name: 'OptionalExtension', fq: 'org.jenkinsci.plugins.variant.OptionalExtension', pkg: 'org.jenkinsci.plugins.variant', kind: 'jenkins' },
+      { name: 'Component', fq: 'org.osgi.service.component.annotations.Component', pkg: 'org.osgi.service.component.annotations', kind: 'osgi' },
+      { name: 'Component', fq: 'org.apache.felix.scr.annotations.Component', pkg: 'org.apache.felix.scr.annotations', kind: 'felix' },
+      { name: 'Component', fq: 'aQute.bnd.annotation.component.Component', pkg: 'aQute.bnd.annotation.component', kind: 'bnd' },
     ];
+    // Packages whose @Component is a different framework's
+    // registration (Spring component scanning, Dagger's
+    // component interface): a wildcard import from one
+    // proves the annotation is not a DS component, exactly
+    // like a single-type import from another package.
+    const NON_DS_COMPONENT_PKGS = new Set([
+      'org.springframework.stereotype', 'dagger',
+    ]);
+    const DS_MEMBER_PKGS = new Set([
+      'org.osgi.service.component.annotations',
+      'org.apache.felix.scr.annotations',
+      'aQute.bnd.annotation.component',
+    ]);
+    const DS_MEMBER_ANNOTATIONS = new Set(['Activate', 'Deactivate', 'Modified', 'Reference']);
     const localAnnotationTypes = new Set();
     const classDefsByName = new Map();
     for (const [, info] of files) {
@@ -1079,18 +1128,58 @@ function analyze(root, discovery, opts) {
       const wildcard = PROVIDER_ANNOTATIONS.find((sp) => sp.name === ann.name
         && imports.some((i) => i.onDemand && i.source === sp.pkg));
       if (wildcard) return wildcard;
+      if (ann.name === 'Component'
+        && imports.some((i) => i.onDemand && NON_DS_COMPONENT_PKGS.has(i.source))) return null;
       if (localAnnotationTypes.has(`${packageName || ''}.${ann.name}`)) return null;
       const named = PROVIDER_ANNOTATIONS.filter((sp) => sp.name === ann.name);
       if (named.length === 1) return named[0];
-      if (named.length > 1) return { name: ann.name, fq: ann.name, kind: 'extension' };
+      if (named.length > 1) {
+        return { name: ann.name, fq: ann.name, kind: ann.name === 'Component' ? 'component' : 'extension' };
+      }
       return null;
     };
     // The framework's own validity rule for the annotated
     // class. Returns the service label for the entry
     // reason, or null when the annotation registers
     // nothing on this class.
-    const registrationLabel = (spec, ann, d) => {
+    const registrationLabel = (spec, ann, d, imports, packageName) => {
       const elements = ann.elements || {};
+      if (spec.kind === 'osgi' || spec.kind === 'component' || spec.kind === 'bnd') {
+        // service= (OSGi) / provide= (bnd) name the service
+        // types; absent or empty means the directly
+        // implemented interfaces, or no service at all —
+        // the component is activated either way. A named
+        // type the class does not provide is a descriptor
+        // the processor rejects.
+        const services = classLiteralsIn(
+          spec.kind === 'bnd' ? elements.provide : elements.service);
+        if (!services.length) return (d.supertypes || [])[0] || d.name;
+        return services.some((svc) => providesService(d, svc.split('.').pop()))
+          ? services[0] : null;
+      }
+      if (spec.kind === 'felix') {
+        // Felix declares the service with a separate
+        // @Service on the same class; without one the
+        // component provides no service but is still
+        // activated. A @Service naming a type the class
+        // does not provide registers nothing. Only a
+        // Felix-provenance @Service counts — a Spring
+        // @Service beside it is another framework's.
+        const svcAnn = (d.annotationDetails || []).find((a) => a.name === 'Service'
+          && (a.qualified === 'org.apache.felix.scr.annotations.Service'
+            || (a.qualified === a.name
+              && !imports.some((i) => !i.onDemand && typeof i.source === 'string'
+                && i.source.split('.').pop() === 'Service'
+                && i.source !== 'org.apache.felix.scr.annotations.Service')
+              && !localAnnotationTypes.has(`${packageName || ''}.Service`))));
+        if (!svcAnn) return (d.supertypes || [])[0] || d.name;
+        const argText = [svcAnn.positional, (svcAnn.elements || {}).value]
+          .filter(Boolean).join(' ');
+        const services = classLiteralsIn(argText);
+        if (!services.length) return (d.supertypes || [])[0] || d.name;
+        return services.some((svc) => providesService(d, svc.split('.').pop()))
+          ? services[0] : null;
+      }
       if (spec.kind === 'service-value' || spec.kind === 'metainf') {
         const argText = [ann.positional, ...Object.values(elements)]
           .filter(Boolean).join(' ');
@@ -1134,6 +1223,15 @@ function analyze(root, discovery, opts) {
       if (spec.kind === 'jenkins' || spec.kind === 'extension') {
         return `@${spec.name} Jenkins extension (SezPoz index registers it for automatic discovery)`;
       }
+      if (spec.kind === 'osgi' || spec.kind === 'component') {
+        return '@Component OSGi Declarative Services component (build generates its OSGI-INF descriptor)';
+      }
+      if (spec.kind === 'felix') {
+        return '@Component Apache Felix SCR component (build generates its OSGI-INF descriptor)';
+      }
+      if (spec.kind === 'bnd') {
+        return '@Component bnd Declarative Services component (build generates its OSGI-INF descriptor)';
+      }
       return `@${spec.name} service provider (annotation processor generates META-INF/services/${label})`;
     };
     const sourceRoots = discovery.sourceRoots || {};
@@ -1157,13 +1255,53 @@ function analyze(root, discovery, opts) {
         for (const ann of d.annotationDetails || []) {
           const spec = providerSpecOf(ann, imports, info.parsed.packageName);
           if (!spec) continue;
-          const label = registrationLabel(spec, ann, d);
+          const label = registrationLabel(spec, ann, d, imports, info.parsed.packageName);
           if (!label) continue;
           d.isMainClass = true;
           d.serviceProvider = spec.name;
+          if (spec.kind === 'osgi' || spec.kind === 'felix'
+            || spec.kind === 'bnd' || spec.kind === 'component') {
+            d.osgiComponent = true;
+          }
           if (!discovery.entries.has(f)) {
             discovery.entries.set(f, entryReasonOf(spec, label));
           }
+          break;
+        }
+      }
+      // A registered DS component's lifecycle and reference
+      // members (@Activate / @Deactivate / @Modified /
+      // @Reference, private included — the runtime calls
+      // them reflectively) are framework-invoked, never
+      // findings. Provenance mirrors the class gate: the
+      // DS packages prove it, another package's import or
+      // a same-named local annotation type disproves it.
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' && d.kind !== 'variable') continue;
+        if (d.local) continue;
+        const owner = (info.parsed.definitions || [])
+          .find((c) => c.kind === 'class' && c.name === d.className);
+        if (!owner || !owner.osgiComponent) continue;
+        for (const ann of d.annotationDetails || []) {
+          if (!DS_MEMBER_ANNOTATIONS.has(ann.name)) continue;
+          let proven = false;
+          if (ann.qualified !== ann.name) {
+            proven = DS_MEMBER_PKGS.has(ann.qualified.slice(0, ann.qualified.length - ann.name.length - 1));
+          } else {
+            const imported = imports.find((i) => !i.onDemand
+              && typeof i.source === 'string'
+              && (i.source.split('.').pop() === ann.name
+                || (i.names || []).some((n) => n.local === ann.name)));
+            if (imported) {
+              proven = [...DS_MEMBER_PKGS].some((pkg) => imported.source === `${pkg}.${ann.name}`);
+            } else if (imports.some((i) => i.onDemand && DS_MEMBER_PKGS.has(i.source))) {
+              proven = true;
+            } else {
+              proven = !localAnnotationTypes.has(`${info.parsed.packageName || ''}.${ann.name}`);
+            }
+          }
+          if (!proven) continue;
+          d.isFrameworkEntry = true;
           break;
         }
       }
