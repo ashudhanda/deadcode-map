@@ -36,8 +36,11 @@
  * other-package import, @Reference with no @Component,
  * and a plain OSGi field reference (bindApi is no
  * companion without event names). A companion inherited
- * from a superclass is a recorded limit (ae): only the
- * component class's own methods are marked. The web
+ * from a superclass resolves through the hierarchy
+ * (ds-inherited-entries); ae's private superclass
+ * companions stay findings because DS accessibility
+ * permits private only in the implementation class
+ * itself. The web
  * analyzer registers no DS companions (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).

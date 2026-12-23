@@ -51,8 +51,42 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (9671 findings,
-76 SAFE / 8758 REVIEW / 837 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (10003 findings,
+76 SAFE / 9090 REVIEW / 837 KEEP, 0 in `src/`); that is expected.
+(DS members inherited from a superclass — a name the
+descriptor or a reference declares (lifecycle names,
+derived/explicit bind/unbind/updated companions, a
+reference field) is looked up by SCR on the component
+instance, walking the superclass chain under the DS
+accessibility table: public/protected from any
+superclass, package-private only from a superclass in
+the component's package, private only in the
+implementation class itself; nearest accessible level
+wins, interface defaults ride along. Annotations on
+superclass members register nothing by default — bnd
+does not inspect superclasses unless the build opts
+into inheritance (unread). Measured first on
+hidden_files/ds-inherited-2026-12-23/ (18 packages at
+HEAD cce67ac): every inherited member graded REVIEW
+with its parameter, 0 false SAFE. Java method/field
+definitions record protectedMember (cache v31; web
+Java parser ported for parity). Fixture
+ds-inherited-entries (23 packages); 23 tests, 16
+bite-checked failing pre-fix (7 controls pass by
+design), plus the web pin. Suite 1699 (1698 pass, 1
+skipped); dogfood 0; --include-fixtures 10003
+(76/9090/837), 0 in src/. --fix smoke on
+b-osgi-protected-base removes exactly the 2 planted
+SAFEs, companions intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries DS
+annotations — grep this run). Limits recorded:
+superclass annotations under an inheritance opt-in
+(-dsannotations-options: inherit, Felix inherit) are
+unread; the web analyzer registers no DS members (web
+pin).)
 (DS reference companion methods — a Declarative Services
 reference names its bind/unbind/updated event methods
 without annotating them, and SCR calls them by name:

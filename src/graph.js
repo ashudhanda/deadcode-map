@@ -1100,6 +1100,138 @@ function analyze(root, discovery, opts) {
         classDefsByName.get(d.name).push(d);
       }
     }
+    // DS members named by a descriptor or a reference (the
+    // lifecycle names, bind/unbind/updated companions, a
+    // reference field) are looked up by the runtime on the
+    // component instance, so the search walks the superclass
+    // chain: public and protected members are invoked from
+    // any superclass, a package-private member only from a
+    // superclass in the component's own package, and a
+    // private member only in the implementation class
+    // itself (the DS accessibility table). Annotations on
+    // superclass members are the opposite case — bnd does
+    // not inspect superclasses by default, so an @Activate
+    // or @Reference in a base class registers nothing
+    // unless the build opts into inheritance, which is not
+    // read. Measured first on
+    // hidden_files/ds-inherited-2026-12-23/ (18 packages at
+    // HEAD cce67ac): every inherited companion/lifecycle
+    // member graded REVIEW with its parameter, 0 false
+    // SAFE; private-in-base and package-private in another
+    // package are the accessibility controls.
+    const classEntriesByName = new Map();
+    for (const [f, info] of files) {
+      if (!info.parsed || (info.parsed.language !== 'java' && info.parsed.language !== 'kotlin')) continue;
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'class') continue;
+        if (!classEntriesByName.has(d.name)) classEntriesByName.set(d.name, []);
+        classEntriesByName.get(d.name).push({ def: d, file: f, info });
+      }
+    }
+    // Resolve one supertype simple name from the class that
+    // declares it: a single-type import proves the package
+    // (and shadows a same-package type of the same name),
+    // then a wildcard import, then the declaring class's
+    // own package, then a lone candidate. An ambiguous name
+    // resolves to nothing — marking a same-named class's
+    // member would hide a real finding.
+    const resolveSupertype = (entry, name) => {
+      const candidates = (classEntriesByName.get(name) || [])
+        .filter((c) => c.def !== entry.def);
+      if (!candidates.length) return null;
+      const imports = entry.info.parsed.imports || [];
+      const single = imports.find((i) => !i.onDemand
+        && typeof i.source === 'string'
+        && (i.source.split('.').pop() === name
+          || (i.names || []).some((n) => n.local === name)));
+      if (single) {
+        return candidates.find((c) => `${c.info.parsed.packageName || ''}.${name}` === single.source) || null;
+      }
+      const wild = candidates.filter((c) => imports.some((i) => i.onDemand
+        && i.source === (c.info.parsed.packageName || '')));
+      if (wild.length === 1) return wild[0];
+      const ownPkg = entry.info.parsed.packageName || '';
+      const samePkg = candidates.filter((c) => (c.info.parsed.packageName || '') === ownPkg);
+      if (samePkg.length === 1) return samePkg[0];
+      return candidates.length === 1 ? candidates[0] : null;
+    };
+    // Superclass-chain levels, nearest first, cycle-safe.
+    // Interfaces ride along: a public default method is an
+    // inherited member the runtime lookup finds the same
+    // way.
+    const hierarchyLevels = (ownerEntry) => {
+      const levels = [];
+      const seen = new Set([ownerEntry.def]);
+      let level = [ownerEntry];
+      while (level.length) {
+        levels.push(level);
+        const next = [];
+        for (const entry of level) {
+          for (const name of entry.def.supertypes || []) {
+            const sup = resolveSupertype(entry, name);
+            if (sup && !seen.has(sup.def)) { seen.add(sup.def); next.push(sup); }
+          }
+        }
+        level = next;
+      }
+      return levels;
+    };
+    const dsAccessible = (member, declaring, impl, isOwn) => {
+      if (isOwn) return true;
+      if (member.visibility === 'public' || member.visibility === 'protected'
+        || member.protectedMember) return true;
+      // An interface member with no modifier is implicitly
+      // public in Java.
+      if (declaring.def.classKind === 'interface_declaration') return true;
+      if (member.visibility === 'package') {
+        return (declaring.info.parsed.packageName || '')
+          === (impl.info.parsed.packageName || '');
+      }
+      return false;
+    };
+    // Parameters of a framework-invoked member are part of
+    // the reflective contract (the service instance and
+    // properties map SCR passes, the form fields Stapler
+    // binds by name): never unused-parameter findings,
+    // since removing one breaks the lookup.
+    const markFrameworkParamsIn = (info, method) => {
+      if (!method.range) return;
+      for (const d of info.parsed.definitions || []) {
+        if (!d.local || !d.isParameter || !d.range) continue;
+        if (d.range.startIndex >= method.range.startIndex
+          && d.range.endIndex <= method.range.endIndex) {
+          d.frameworkParam = true;
+        }
+      }
+    };
+    // Mark the members a DS name resolves to: the nearest
+    // level of the hierarchy declaring an accessible member
+    // of that name wins (a private declaration in a nearer
+    // superclass does not shadow an accessible one above
+    // it, and an abstract declaration is not the member the
+    // runtime invokes).
+    const markDsMembers = (ownerEntry, names, kinds) => {
+      const levels = hierarchyLevels(ownerEntry);
+      for (const name of names) {
+        for (let li = 0; li < levels.length; li++) {
+          const found = [];
+          for (const entry of levels[li]) {
+            for (const d of entry.info.parsed.definitions || []) {
+              if (!kinds.includes(d.kind) || d.local || d.isConstructor) continue;
+              if (d.className !== entry.def.name || d.name !== name) continue;
+              if (d.abstract) continue;
+              if (dsAccessible(d, entry, ownerEntry, li === 0)) found.push([entry, d]);
+            }
+          }
+          if (!found.length) continue;
+          for (const [entry, d] of found) {
+            d.isFrameworkEntry = true;
+            markFrameworkParamsIn(entry.info, d);
+          }
+          break;
+        }
+      }
+    };
     // Does the class provide the named service type? Walk
     // the supertype chain through the scan; a supertype no
     // scanned class defines may implement the service
@@ -1333,21 +1465,7 @@ function analyze(root, discovery, opts) {
           break;
         }
       }
-      // Parameters of a framework-invoked member are part
-      // of the reflective contract (the service instance
-      // and properties map SCR passes, the form fields
-      // Stapler binds by name): never unused-parameter
-      // findings, since removing one breaks the lookup.
-      const markFrameworkParams = (method) => {
-        if (!method.range) return;
-        for (const d of info.parsed.definitions || []) {
-          if (!d.local || !d.isParameter || !d.range) continue;
-          if (d.range.startIndex >= method.range.startIndex
-            && d.range.endIndex <= method.range.endIndex) {
-            d.frameworkParam = true;
-          }
-        }
-      };
+      const markFrameworkParams = (method) => markFrameworkParamsIn(info, method);
       // Checked-in DS descriptors (discovery matched the
       // shipped descriptor to its Service-Component
       // header): the runtime instantiates the
@@ -1381,14 +1499,8 @@ function analyze(root, discovery, opts) {
         owner.osgiComponent = true;
         if (!owner.osgiKind) owner.osgiKind = 'descriptor';
         if (!discovery.entries.has(f)) discovery.entries.set(f, reg.reason);
-        for (const d of info.parsed.definitions || []) {
-          if (d.kind !== 'method' && d.kind !== 'variable') continue;
-          if (d.local || d.className !== implSimple) continue;
-          if ((reg.members || []).includes(d.name)) {
-            d.isFrameworkEntry = true;
-            markFrameworkParams(d);
-          }
-        }
+        markDsMembers({ def: owner, file: f, info },
+          reg.members || [], ['method', 'variable']);
       }
       // A registered DS component's lifecycle and reference
       // members (@Activate / @Deactivate / @Modified /
@@ -1608,12 +1720,7 @@ function analyze(root, discovery, opts) {
           }
         }
         if (!names.size) continue;
-        for (const d of info.parsed.definitions || []) {
-          if (d.kind !== 'method' || d.local || d.isConstructor) continue;
-          if (d.className !== owner.name || !names.has(d.name)) continue;
-          d.isFrameworkEntry = true;
-          markFrameworkParams(d);
-        }
+        markDsMembers({ def: owner, file: f, info }, names, ['method']);
       }
       // Jenkins also registers a static factory method or
       // a static field carrying @Extension: Hudson calls

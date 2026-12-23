@@ -297,7 +297,7 @@ function javadocTagTarget(content) {
 // Modifiers live in a `modifiers` child; annotations may sit inside it
 // or directly on the declaration. Both placements are collected.
 function modifiersOf(node, src) {
-  const mods = { private: false, static: false, final: false, native: false, abstract: false, annotations: [], decorators: [] };
+  const mods = { private: false, protected: false, static: false, final: false, native: false, abstract: false, annotations: [], decorators: [] };
   for (let i = 0; i < node.namedChildCount; i++) {
     const c = node.namedChild(i);
     if (c.type === 'modifiers') {
@@ -311,6 +311,7 @@ function modifiersOf(node, src) {
       for (let j = 0; j < c.childCount; j++) {
         const m = c.child(j);
         if (m.type === 'private') mods.private = true;
+        else if (m.type === 'protected') mods.protected = true;
         else if (m.type === 'static') mods.static = true;
         else if (m.type === 'final') mods.final = true;
         else if (m.type === 'native') mods.native = true;
@@ -738,6 +739,7 @@ function parseJava(filePath, src) {
       if (nameNode) {
         const def = addDef(text(nameNode, src), 'class', node, {
           visibility: mods.private ? 'private' : (hasPublicModifier(node, src) ? 'public' : 'package'),
+          protectedMember: mods.protected,
           annotations: mods.annotations,
           decorators: mods.decorators,
           supertypes: supertypesOf(node, src),
@@ -850,6 +852,11 @@ function parseJava(filePath, src) {
       const cls = currentClass();
       const def = addDef(name, 'method', node, {
         visibility: mods.private ? 'private' : (hasPublicModifier(node, src) ? 'public' : 'package'),
+        // DS accessibility distinguishes protected (invoked
+        // from any superclass) from package-private (only a
+        // superclass in the component's package); visibility
+        // above folds both into 'package' for the graders.
+        protectedMember: mods.protected,
         annotations: mods.annotations,
         decorators: mods.decorators,
         native: mods.native,
@@ -929,6 +936,7 @@ function parseJava(filePath, src) {
         if (!nameNode) continue;
         addDef(text(nameNode, src), 'variable', declarators.length === 1 ? node : d, {
           visibility: mods.private ? 'private' : (hasPublicModifier(node, src) ? 'public' : 'package'),
+          protectedMember: mods.protected,
           annotations: mods.annotations,
           decorators: mods.decorators,
           static: mods.static,
