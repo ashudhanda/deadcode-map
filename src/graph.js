@@ -1061,6 +1061,12 @@ function analyze(root, discovery, opts) {
       { name: 'Component', fq: 'aQute.bnd.annotation.component.Component', pkg: 'aQute.bnd.annotation.component', kind: 'bnd' },
       { name: 'OptionHandlerExtension', fq: 'hudson.cli.declarative.OptionHandlerExtension', pkg: 'hudson.cli.declarative', kind: 'option-handler' },
     ];
+    const STAPLER_ANNOTATIONS = [
+      { name: 'DataBoundConstructor', fq: 'org.kohsuke.stapler.DataBoundConstructor', pkg: 'org.kohsuke.stapler', kind: 'databound-ctor' },
+      { name: 'DataBoundSetter', fq: 'org.kohsuke.stapler.DataBoundSetter', pkg: 'org.kohsuke.stapler', kind: 'databound-setter' },
+      { name: 'WebMethod', fq: 'org.kohsuke.stapler.WebMethod', pkg: 'org.kohsuke.stapler', kind: 'web-method' },
+      { name: 'JavaScriptMethod', fq: 'org.kohsuke.stapler.bind.JavaScriptMethod', pkg: 'org.kohsuke.stapler.bind', kind: 'javascript-method' },
+    ];
     const JENKINS_METHOD_ANNOTATIONS = [
       { name: 'Initializer', fq: 'hudson.init.Initializer', pkg: 'hudson.init', kind: 'initializer' },
       { name: 'Terminator', fq: 'hudson.init.Terminator', pkg: 'hudson.init', kind: 'terminator' },
@@ -1476,6 +1482,100 @@ function analyze(root, discovery, opts) {
           if (!owner.serviceProvider) owner.serviceProvider = spec.name;
           if (!discovery.entries.has(f)) {
             discovery.entries.set(f, METHOD_ENTRY_REASONS[spec.kind]);
+          }
+          break;
+        }
+      }
+      // Stapler databinding and web methods: Jenkins
+      // constructs a Describable through its single public
+      // @DataBoundConstructor and then calls its public
+      // @DataBoundSetter methods for the optional fields —
+      // from form submission, Pipeline step invocation and
+      // Configuration-as-Code alike, all reflective, with
+      // no call site naming either. A public @WebMethod is
+      // bound to HTTP by name and a public
+      // @JavaScriptMethod (org.kohsuke.stapler.bind) is
+      // callable from client-side JavaScript proxies the
+      // same way. Measured first on
+      // hidden_files/stapler-databound-2026-12-23/ (9
+      // packages at HEAD ca0af83): the databound class
+      // reported the 11-finding unannotated control and
+      // the web-method shapes kept their method and Helper
+      // cascade REVIEW, 0 false SAFE; a nested @Extension
+      // DescriptorImpl registered the file but did not
+      // root the outer class's databound members.
+      // Provenance mirrors the indexes above (fully
+      // qualified, single-type, wildcard or bare; a
+      // same-named local annotation, javax.jws @WebMethod
+      // or an import of JavaScriptMethod from
+      // org.kohsuke.stapler instead of .bind registers
+      // nothing). Databinding registers main-class-shaped
+      // only on a concrete public class (nested only
+      // static) whose constructor is public — Stapler
+      // instantiates it by name; a lone @DataBoundSetter
+      // without a databound constructor registers
+      // nothing, since nothing constructs the class for
+      // Stapler to set fields on. A web method's owner is
+      // reached by URL traversal from a live object, so
+      // it need not be instantiable by name, but the
+      // method itself must be public and non-static.
+      // The bare doXxx convention and @RequirePOST alone
+      // register nothing: dispatch needs a URL-reachable
+      // object plus routability rules this scan cannot
+      // prove. Parameters of a framework-invoked member
+      // are form fields Stapler binds by name, never
+      // unused-parameter findings.
+      const markFrameworkParams = (method) => {
+        if (!method.range) return;
+        for (const d of info.parsed.definitions || []) {
+          if (!d.local || !d.isParameter || !d.range) continue;
+          if (d.range.startIndex >= method.range.startIndex
+            && d.range.endIndex <= method.range.endIndex) {
+            d.frameworkParam = true;
+          }
+        }
+      };
+      const staplerOwnerOf = (d) => (info.parsed.definitions || [])
+        .find((c) => c.kind === 'class' && c.name === d.className);
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' || d.local || !d.isConstructor) continue;
+        if (d.visibility !== 'public') continue;
+        for (const ann of d.annotationDetails || []) {
+          const spec = specOf(STAPLER_ANNOTATIONS, ann, imports, info.parsed.packageName);
+          if (!spec || spec.kind !== 'databound-ctor') continue;
+          const owner = staplerOwnerOf(d);
+          if (!owner || owner.abstractClass || owner.visibility !== 'public') continue;
+          if (owner.classKind !== 'class_declaration') continue;
+          if (!owner.topLevelClass && !owner.staticClass) continue;
+          d.isFrameworkEntry = true;
+          markFrameworkParams(d);
+          owner.isMainClass = true;
+          owner.staplerDatabound = true;
+          if (!discovery.entries.has(f)) {
+            discovery.entries.set(f,
+              '@DataBoundConstructor Stapler databinding (Jenkins constructs it from form and Pipeline data)');
+          }
+          break;
+        }
+      }
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' || d.local || d.isConstructor) continue;
+        if (d.visibility !== 'public' || d.static || d.anonymousClass) continue;
+        for (const ann of d.annotationDetails || []) {
+          const spec = specOf(STAPLER_ANNOTATIONS, ann, imports, info.parsed.packageName);
+          if (!spec || spec.kind === 'databound-ctor') continue;
+          const owner = staplerOwnerOf(d);
+          if (!owner || owner.classKind !== 'class_declaration') continue;
+          if (spec.kind === 'databound-setter' && !owner.staplerDatabound) continue;
+          d.isFrameworkEntry = true;
+          markFrameworkParams(d);
+          owner.isMainClass = true;
+          if (!discovery.entries.has(f)) {
+            discovery.entries.set(f, spec.kind === 'databound-setter'
+              ? '@DataBoundConstructor Stapler databinding (Jenkins constructs it from form and Pipeline data)'
+              : spec.kind === 'web-method'
+                ? '@WebMethod Stapler web method (bound to HTTP by name)'
+                : '@JavaScriptMethod Stapler JavaScript method (callable from client-side proxies)');
           }
           break;
         }

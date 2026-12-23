@@ -2659,6 +2659,25 @@ test('jenkins index gap (web): SezPoz method indexes are CLI-only', () => {
   }
 });
 
+test('stapler gap (web): databinding and web methods are CLI-only', () => {
+  // Stapler databinding / @WebMethod registration is
+  // CLI-only: the web analyzer does not register them, so
+  // on the Java-only packages it reports nothing, while
+  // the CLI registers the databound class and the web
+  // method's owner as entries. Pinned, not ported — web
+  // work is deprioritized (1 Dec 2026).
+  for (const pkg of ['b-databound', 'o-webmethod', 'q-javascript-method']) {
+    const web = webFindings(`stapler-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'stapler-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 6, `CLI: 6 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.file === 'src/main/java/com/example/Provider.java' && f.symbol === 'Provider'),
+      undefined, `CLI: Provider registers through Stapler on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the registered members call stays live on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

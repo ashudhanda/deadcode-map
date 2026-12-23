@@ -51,8 +51,47 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (9010 findings,
-76 SAFE / 8106 REVIEW / 828 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (9292 findings,
+76 SAFE / 8380 REVIEW / 836 KEEP, 0 in `src/`); that is expected.
+(Stapler databinding and web methods — Jenkins constructs
+a Describable through its single public
+@DataBoundConstructor (org.kohsuke.stapler) and calls its
+public @DataBoundSetter methods for optional fields, and
+a public @WebMethod is bound to HTTP by name while a
+public @JavaScriptMethod (org.kohsuke.stapler.bind) is
+callable from client-side proxies, but none registered.
+Measured first on
+hidden_files/stapler-databound-2026-12-23/ (9 packages at
+HEAD ca0af83): the databound class reported the
+11-finding unannotated control, web-method shapes kept
+method + Helper cascade REVIEW, and a nested @Extension
+DescriptorImpl did not root the outer databound members,
+0 false SAFE. Databinding now registers main-class-shaped
+on a concrete public class (nested only static) with a
+public constructor; its public setters are
+framework-invoked, a lone setter registers nothing, and
+framework parameters are form fields, never
+unused-parameter findings. Web/JavaScript methods must
+be public and non-static, owner reached by traversal.
+Provenance: fully qualified/single-type/wildcard/bare; a
+local fake, javax.jws @WebMethod, or JavaScriptMethod
+imported from org.kohsuke.stapler instead of .bind
+registers nothing; bare doXxx and @RequirePOST alone
+register nothing. Fixture stapler-entries (26 packages);
+26 tests, 12 bite-checked failing pre-fix (14 controls
+pass by design), plus the web pin. Suite 1642 (1641
+pass, 1 skipped); dogfood 0; --include-fixtures 9292
+(76/8380/836), 0 in src/. --fix smoke on a-control
+removes exactly the 3 planted SAFEs, Provider intact,
+re-scan 0 SAFE. Bench corpus byte-identical
+before/after, findings and reasons (gson 3086, junit5
+12587, okio 1598, moshi 1676, kotlinx-datetime 1515,
+vue2 1116, flask-sqlalchemy 413, commons-lang 8524,
+guava 43094; no bench repo carries these annotations —
+grep this run). Limits recorded: Kotlin Stapler classes
+are unread; doXxx/getXxx traversal and Jelly views are
+unread; the web analyzer registers no Stapler surfaces
+(web pin).)
 (Checked-in OSGi DS descriptors + Service-Component header —
 the @Component form registers through the descriptor the
 build generates, but a hand-written or Eclipse PDE
