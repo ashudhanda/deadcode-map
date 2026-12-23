@@ -51,8 +51,43 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (10003 findings,
-76 SAFE / 9090 REVIEW / 837 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (10224 findings,
+76 SAFE / 9306 REVIEW / 842 KEEP, 0 in `src/`); that is expected.
+(DS superclass annotations under an inheritance opt-in —
+by default neither bnd nor the Felix SCR plugin reads
+@Activate / @Reference declared in a base class. Two
+opt-ins change that: bnd's -dsannotations-options:
+inherit (a .bnd file, a pom bundle-plugin
+<_dsannotations-options> instruction or <bnd> text, or
+a Gradle bnd instruction; discovery collects the
+module directories) makes bnd use the DS annotations
+in the component's class hierarchy, and Felix's
+@Component(inherit = true) inherits the reference
+declarations of base classes that themselves carry
+@Component. Inherited members are framework-invoked
+under the DS accessibility table (a private @Activate
+in a base class stays a finding), and an inherited
+@Reference names its bind/unbind/updated companions
+exactly as an own one does. Measured first on
+hidden_files/ds-inherit-optin-2026-12-24/ (16 packages
+at HEAD 4b4d1c2): every opt-in shape graded exactly
+like its no-opt-in control, 0 false SAFE. Fixture
+ds-inherit-optin-entries (16 packages); 16 tests, 9
+bite-checked failing pre-fix (7 controls pass by
+design), plus the web pin. Suite 1716 (1715 pass, 1
+skipped); dogfood 0; --include-fixtures 10224
+(76/9306/842), 0 in src/. --fix smoke on
+c-bnd-no-optin removes exactly the 2 planted SAFEs,
+companions intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons
+(gson 3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy
+413, commons-lang 8524, guava 43094; no bench repo
+carries DS annotations or the opt-in — grep this
+run). Limits recorded: Felix inherit is read only
+when explicitly true; an inherited @Service does not
+change registration validity; the web analyzer
+registers no DS components (web pin).)
 (DS members inherited from a superclass — a name the
 descriptor or a reference declares (lifecycle names,
 derived/explicit bind/unbind/updated companions, a

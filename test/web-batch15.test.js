@@ -2713,6 +2713,24 @@ test('ds inherited gap (web): inherited DS members are CLI-only', () => {
   }
 });
 
+test('ds inherit opt-in gap (web): superclass DS annotations are CLI-only', () => {
+  // The bnd -dsannotations-options: inherit and Felix
+  // @Component(inherit = true) readings are CLI-only like
+  // the rest of DS registration: the web analyzer does
+  // not register DS components, so on the Java-only
+  // packages it reports nothing, while the CLI marks the
+  // inherited members framework-invoked. Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  for (const pkg of ['a-bnd-activate', 'b-bnd-reference', 'e-felix-inherit']) {
+    const web = webFindings(`ds-inherit-optin-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'ds-inherit-optin-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 7, `CLI: 7 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the inherited members call stays live on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

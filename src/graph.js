@@ -1112,8 +1112,10 @@ function analyze(root, discovery, opts) {
     // superclass members are the opposite case — bnd does
     // not inspect superclasses by default, so an @Activate
     // or @Reference in a base class registers nothing
-    // unless the build opts into inheritance, which is not
-    // read. Measured first on
+    // unless the build opts into inheritance
+    // (-dsannotations-options: inherit, or Felix
+    // @Component(inherit = true)); that opt-in is read
+    // below. Measured first on
     // hidden_files/ds-inherited-2026-12-23/ (18 packages at
     // HEAD cce67ac): every inherited companion/lifecycle
     // member graded REVIEW with its parameter, 0 false
@@ -1721,6 +1723,149 @@ function analyze(root, discovery, opts) {
         }
         if (!names.size) continue;
         markDsMembers({ def: owner, file: f, info }, names, ['method']);
+      }
+      // Superclass DS annotations under an inheritance
+      // opt-in: by default neither bnd nor the Felix SCR
+      // plugin reads @Activate / @Reference declared in a
+      // base class, so those members register nothing
+      // (the controls above). Two opt-ins change that:
+      // bnd's -dsannotations-options: inherit (discovery
+      // collects the module directories whose .bnd file,
+      // pom bundle instructions or Gradle bnd instruction
+      // declare it) makes bnd use the DS annotations in
+      // the component's class hierarchy, and Felix's
+      // @Component(inherit = true) inherits the service,
+      // property and reference declarations of base
+      // classes — the Felix plugin requires the superclass
+      // itself to carry @Component, bnd does not. The
+      // inherited members are framework-invoked under the
+      // same accessibility table as descriptor-named
+      // members (a private @Activate in a base class is
+      // still not callable on the component instance),
+      // and an inherited @Reference names its companions
+      // exactly as an own one does. Measured first on
+      // hidden_files/ds-inherit-optin-2026-12-24/ (16
+      // packages at HEAD 4b4d1c2): every opt-in shape
+      // graded exactly like its no-opt-in control,
+      // 0 false SAFE.
+      const dsKindIn = (ann, entryInfo, fallback) => {
+        if (ann.qualified !== ann.name) {
+          const pkg = ann.qualified.slice(0, ann.qualified.length - ann.name.length - 1);
+          return Object.keys(DS_REFERENCE_PKGS)
+            .find((k) => DS_REFERENCE_PKGS[k] === pkg) || null;
+        }
+        const entryImports = entryInfo.parsed.imports || [];
+        const imported = entryImports.find((i) => !i.onDemand
+          && typeof i.source === 'string'
+          && (i.source.split('.').pop() === ann.name
+            || (i.names || []).some((n) => n.local === ann.name)));
+        if (imported) {
+          return Object.keys(DS_REFERENCE_PKGS)
+            .find((k) => imported.source === `${DS_REFERENCE_PKGS[k]}.${ann.name}`) || null;
+        }
+        const wild = Object.keys(DS_REFERENCE_PKGS)
+          .find((k) => entryImports.some((i) => i.onDemand && i.source === DS_REFERENCE_PKGS[k]));
+        if (wild) return wild;
+        if (localAnnotationTypes.has(`${entryInfo.parsed.packageName || ''}.${ann.name}`)) return null;
+        return fallback || null;
+      };
+      for (const owner of info.parsed.definitions || []) {
+        if (owner.kind !== 'class' || !owner.osgiComponent) continue;
+        const felixInherit = owner.osgiKind === 'felix'
+          && (owner.annotationDetails || []).some((ann) => ann.name === 'Component'
+            && String((ann.elements || {}).inherit || '').trim() === 'true');
+        const bndInherit = (owner.osgiKind === 'osgi' || owner.osgiKind === 'bnd'
+          || owner.osgiKind === 'component')
+          && [...(discovery.dsInheritDirs || [])]
+            .some((dir) => f.startsWith(dir + path.sep));
+        if (!felixInherit && !bndInherit) continue;
+        const ownerEntry = { def: owner, file: f, info };
+        const names = new Set();
+        const addExplicit = (elements) => {
+          if (elements && /LOOKUP/.test(elements.strategy || '')) return;
+          for (const key of ['bind', 'unbind', 'updated']) {
+            const v = stringElement(elements, key);
+            if (v && v !== '-') names.add(v);
+          }
+        };
+        const felixDefaults = (elements, refName) => {
+          if (!refName) return;
+          if (elements && /LOOKUP/.test(elements.strategy || '')) return;
+          const cap = refName[0].toUpperCase() + refName.slice(1);
+          if (!stringElement(elements, 'bind')) {
+            names.add(`bind${cap}`);
+            names.add(`bind${refName}`);
+          }
+          if (!stringElement(elements, 'unbind')) {
+            names.add(`unbind${cap}`);
+            names.add(`unbind${refName}`);
+          }
+        };
+        for (const level of hierarchyLevels(ownerEntry).slice(1)) {
+          for (const entry of level) {
+            if (felixInherit && !(entry.def.annotationDetails || []).some(
+              (ann) => ann.name === 'Component'
+                && dsKindIn(ann, entry.info, null) === 'felix')) continue;
+            for (const ann of entry.def.annotationDetails || []) {
+              if (ann.name === 'Reference') {
+                if (dsKindIn(ann, entry.info, 'felix') !== 'felix') continue;
+                addExplicit(ann.elements);
+                felixDefaults(ann.elements, stringElement(ann.elements, 'name'));
+              } else if (ann.name === 'References') {
+                if (dsKindIn(ann, entry.info, 'felix') !== 'felix') continue;
+                for (const nested of nestedReferences(ann.positional)) {
+                  if (dsKindIn(nested, entry.info, 'felix') !== 'felix') continue;
+                  addExplicit(nested.elements);
+                  felixDefaults(nested.elements, stringElement(nested.elements, 'name'));
+                }
+              } else if (ann.name === 'Component' && bndInherit) {
+                const refText = (ann.elements || {}).reference;
+                if (!refText) continue;
+                const ck = dsKindIn(ann, entry.info, null);
+                if (ck === 'felix' || ck === 'bnd') continue;
+                for (const nested of nestedReferences(refText)) {
+                  if (dsKindIn(nested, entry.info, 'osgi') !== 'osgi') continue;
+                  addExplicit(nested.elements);
+                }
+              }
+            }
+            for (const d of entry.info.parsed.definitions || []) {
+              if (d.kind !== 'method' && d.kind !== 'variable') continue;
+              if (d.local || d.className !== entry.def.name) continue;
+              for (const ann of d.annotationDetails || []) {
+                if (!DS_MEMBER_ANNOTATIONS.has(ann.name)) continue;
+                const kind = dsKindIn(ann, entry.info,
+                  ann.name === 'Reference' && d.kind === 'method'
+                    ? (owner.osgiKind === 'bnd' ? 'bnd' : 'osgi') : 'generic');
+                if (!kind) continue;
+                if (dsAccessible(d, entry, ownerEntry, false)) {
+                  d.isFrameworkEntry = true;
+                  markFrameworkParamsIn(entry.info, d);
+                }
+                if (ann.name !== 'Reference') continue;
+                if (d.kind === 'method') {
+                  if (d.isConstructor) continue;
+                  if (kind !== 'osgi' && kind !== 'bnd') continue;
+                  const unbind = stringElement(ann.elements, 'unbind');
+                  if (unbind && unbind !== '-') names.add(unbind);
+                  else if (!unbind) names.add(derivedUnbind(d.name));
+                  if (kind === 'osgi') {
+                    const updated = stringElement(ann.elements, 'updated');
+                    if (updated && updated !== '-') names.add(updated);
+                    else if (!updated) names.add(derivedUpdated(d.name));
+                  }
+                } else {
+                  addExplicit(ann.elements);
+                  if (kind === 'felix') {
+                    felixDefaults(ann.elements,
+                      stringElement(ann.elements, 'name') || d.name);
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (names.size) markDsMembers(ownerEntry, names, ['method']);
       }
       // Jenkins also registers a static factory method or
       // a static field carrying @Extension: Hudson calls
