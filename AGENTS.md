@@ -51,8 +51,47 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (8371 findings,
-76 SAFE / 7473 REVIEW / 822 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (8729 findings,
+76 SAFE / 7825 REVIEW / 828 KEEP, 0 in `src/`); that is expected.
+(Jenkins SezPoz indexes beyond @Extension — @Initializer /
+@Terminator (hudson.init) run at startup / shutdown,
+@CLIMethod / @CLIResolver (hudson.cli.declarative) expose a
+method as a CLI command and resolve its instance, and
+@OptionHandlerExtension auto-discovers an OptionHandler
+class, all from the SezPoz index under META-INF/annotations,
+but none registered. Measured first on
+hidden_files/jenkins-index-2026-12-23/ (32 packages at HEAD
+d5d8c9c): every registering shape reported the 12-finding
+unannotated control (+4 false REVIEW), 0 false SAFE.
+@Symbol only names an extension for DSL lookup (discovery
+stays @Extension's job) and CLICommand is an ExtensionPoint
+class, not an annotation — both pinned as controls. A
+qualifying method is framework-invoked and its owner
+registers main-class-shaped, gated on the real annotation's
+provenance (fully qualified, single-type, wildcard or bare;
+a same-named local annotation or another package's import
+registers nothing) and each index's validity rule (an
+initializer/terminator is static, or an instance method on
+a class @Extension already registers; a @CLIMethod needs
+its command name; a @CLIResolver is static and returns the
+instance it resolves; an option handler reaches
+OptionHandler through its supertype chain — unknown
+external supertype fails open — and may be package-private
+nested, Jenkins core's own shape), and not test code.
+Fixture jenkins-index-entries (32 packages); 32 tests, 15
+bite-checked failing pre-fix (17 controls pass by design),
+plus the web pin. Suite 1585 (1584 pass, 1 skipped);
+dogfood 0; --include-fixtures 8729 (76/7825/828), 0 in
+src/. --fix smoke on w-symbol-only removes exactly the 3
+planted SAFEs, Provider intact, re-scan 0 SAFE. Bench
+corpus byte-identical before/after, findings and reasons
+(gson 3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries
+these annotations — grep this run). Limits recorded:
+Kotlin Jenkins classes are unread; @DataBoundConstructor /
+Stapler @WebMethod surfaces are unread; the web analyzer
+registers none of these indexes (web pin).)
 (OSGi Declarative Services component registration —
 @Component (org.osgi.service.component.annotations) is
 processed at build time into an OSGI-INF component

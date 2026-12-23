@@ -1015,6 +1015,38 @@ function analyze(root, discovery, opts) {
   // (@Activate / @Deactivate / @Modified / @Reference,
   // private included) of a registered component are
   // framework-invoked, never findings.
+  //
+  // Jenkins' other SezPoz indexes register methods, not
+  // classes: @Initializer / @Terminator (hudson.init) are
+  // invoked at startup / shutdown, @CLIMethod /
+  // @CLIResolver (hudson.cli.declarative) expose a method
+  // as a CLI command and resolve the instance it runs on,
+  // and @OptionHandlerExtension (hudson.cli.declarative)
+  // auto-discovers an OptionHandler class. Measured first
+  // on hidden_files/jenkins-index-2026-12-23/ (32 packages
+  // at HEAD d5d8c9c): every registering shape reported the
+  // 12-finding unannotated control (+4 false REVIEW: the
+  // class, the annotated method, the Helper cascade), 0
+  // false SAFE. @Symbol (org.jenkinsci.Symbol) is not a
+  // registration: it names an extension for DSL lookup
+  // and discovery stays @Extension's job, so a @Symbol
+  // class without @Extension registers nothing, and
+  // CLICommand is an ExtensionPoint class whose
+  // implementations register through @Extension — there
+  // is no @CLICommand annotation. A qualifying method is
+  // framework-invoked (never a finding) and its owner
+  // registers main-class-shaped, like the @Extension
+  // factory form. Validity mirrors each index: an
+  // initializer/terminator is static, or an instance
+  // method on a class @Extension already registers (the
+  // finder invokes it on the extension instance); a
+  // @CLIMethod needs its command name; a @CLIResolver is
+  // static and returns the model instance it resolves;
+  // an option handler reaches OptionHandler through its
+  // supertype chain (unknown external supertype fails
+  // open, a chain visible whole that never reaches one
+  // registers nothing) and may be a package-private
+  // nested class, the shape Jenkins core itself uses.
   {
     const PROVIDER_ANNOTATIONS = [
       { name: 'AutoService', fq: 'com.google.auto.service.AutoService', pkg: 'com.google.auto.service', kind: 'service-value' },
@@ -1027,6 +1059,13 @@ function analyze(root, discovery, opts) {
       { name: 'Component', fq: 'org.osgi.service.component.annotations.Component', pkg: 'org.osgi.service.component.annotations', kind: 'osgi' },
       { name: 'Component', fq: 'org.apache.felix.scr.annotations.Component', pkg: 'org.apache.felix.scr.annotations', kind: 'felix' },
       { name: 'Component', fq: 'aQute.bnd.annotation.component.Component', pkg: 'aQute.bnd.annotation.component', kind: 'bnd' },
+      { name: 'OptionHandlerExtension', fq: 'hudson.cli.declarative.OptionHandlerExtension', pkg: 'hudson.cli.declarative', kind: 'option-handler' },
+    ];
+    const JENKINS_METHOD_ANNOTATIONS = [
+      { name: 'Initializer', fq: 'hudson.init.Initializer', pkg: 'hudson.init', kind: 'initializer' },
+      { name: 'Terminator', fq: 'hudson.init.Terminator', pkg: 'hudson.init', kind: 'terminator' },
+      { name: 'CLIMethod', fq: 'hudson.cli.declarative.CLIMethod', pkg: 'hudson.cli.declarative', kind: 'cli-method' },
+      { name: 'CLIResolver', fq: 'hudson.cli.declarative.CLIResolver', pkg: 'hudson.cli.declarative', kind: 'cli-resolver' },
     ];
     // Packages whose @Component is a different framework's
     // registration (Spring component scanning, Dagger's
@@ -1087,12 +1126,12 @@ function analyze(root, discovery, opts) {
     // (hudson.tasks.Builder, hudson.model.Descriptor).
     // A chain visible whole that reaches neither detects
     // no extension point.
-    const reachesExtensionPoint = (def) => {
+    const reachesType = (def, target) => {
       const seen = new Set();
       const queue = [...(def.supertypes || [])];
       while (queue.length) {
         const name = queue.shift();
-        if (name === 'ExtensionPoint') return true;
+        if (name === target) return true;
         if (seen.has(name)) continue;
         seen.add(name);
         const supers = classDefsByName.get(name);
@@ -1104,6 +1143,7 @@ function analyze(root, discovery, opts) {
       }
       return false;
     };
+    const reachesExtensionPoint = (def) => reachesType(def, 'ExtensionPoint');
     const classLiteralsIn = (text) => [...String(text || '')
       .matchAll(/([\w$]+(?:\.[\w$]+)*)\s*(?:\.class|::class)\b/g)]
       .map((m) => m[1]);
@@ -1114,30 +1154,31 @@ function analyze(root, discovery, opts) {
     // type proves the opposite. A bare name nothing
     // claims registers — for @Extension, which PF4J and
     // Jenkins share, generically.
-    const providerSpecOf = (ann, imports, packageName) => {
+    const specOf = (list, ann, imports, packageName) => {
       if (ann.qualified !== ann.name) {
-        return PROVIDER_ANNOTATIONS.find((sp) => sp.fq === ann.qualified) || null;
+        return list.find((sp) => sp.fq === ann.qualified) || null;
       }
       const imported = imports.find((i) => !i.onDemand
         && typeof i.source === 'string'
         && (i.source.split('.').pop() === ann.name
           || (i.names || []).some((n) => n.local === ann.name)));
       if (imported) {
-        return PROVIDER_ANNOTATIONS.find((sp) => sp.fq === imported.source) || null;
+        return list.find((sp) => sp.fq === imported.source) || null;
       }
-      const wildcard = PROVIDER_ANNOTATIONS.find((sp) => sp.name === ann.name
+      const wildcard = list.find((sp) => sp.name === ann.name
         && imports.some((i) => i.onDemand && i.source === sp.pkg));
       if (wildcard) return wildcard;
       if (ann.name === 'Component'
         && imports.some((i) => i.onDemand && NON_DS_COMPONENT_PKGS.has(i.source))) return null;
       if (localAnnotationTypes.has(`${packageName || ''}.${ann.name}`)) return null;
-      const named = PROVIDER_ANNOTATIONS.filter((sp) => sp.name === ann.name);
+      const named = list.filter((sp) => sp.name === ann.name);
       if (named.length === 1) return named[0];
       if (named.length > 1) {
         return { name: ann.name, fq: ann.name, kind: ann.name === 'Component' ? 'component' : 'extension' };
       }
       return null;
     };
+    const providerSpecOf = (ann, imports, packageName) => specOf(PROVIDER_ANNOTATIONS, ann, imports, packageName);
     // The framework's own validity rule for the annotated
     // class. Returns the service label for the entry
     // reason, or null when the annotation registers
@@ -1207,6 +1248,13 @@ function analyze(root, discovery, opts) {
           && services.some((svc) => providesService(d, svc.split('.').pop()))
           ? services[0] : null;
       }
+      if (spec.kind === 'option-handler') {
+        // Auto-discovery instantiates the handler, so the
+        // class must reach OptionHandler through its
+        // supertype chain; an unknown external supertype
+        // may extend it and fails open.
+        return reachesType(d, 'OptionHandler') ? 'OptionHandler' : null;
+      }
       if (spec.kind === 'pf4j' && elements.points) {
         const points = classLiteralsIn(elements.points);
         return points.length
@@ -1232,6 +1280,9 @@ function analyze(root, discovery, opts) {
       if (spec.kind === 'bnd') {
         return '@Component bnd Declarative Services component (build generates its OSGI-INF descriptor)';
       }
+      if (spec.kind === 'option-handler') {
+        return '@OptionHandlerExtension Jenkins option handler (SezPoz index registers it for automatic discovery)';
+      }
       return `@${spec.name} service provider (annotation processor generates META-INF/services/${label})`;
     };
     const sourceRoots = discovery.sourceRoots || {};
@@ -1247,7 +1298,6 @@ function analyze(root, discovery, opts) {
         if (d.kind !== 'class' || d.abstractClass) continue;
         const ownKind = info.parsed.language === 'kotlin' ? d.ownClassKind : d.classKind;
         if (ownKind !== 'class_declaration') continue;
-        if (d.visibility !== 'public') continue;
         if (!d.topLevelClass) {
           const instantiable = info.parsed.language === 'kotlin' ? !d.innerClass : d.staticClass;
           if (!instantiable) continue;
@@ -1255,6 +1305,13 @@ function analyze(root, discovery, opts) {
         for (const ann of d.annotationDetails || []) {
           const spec = providerSpecOf(ann, imports, info.parsed.packageName);
           if (!spec) continue;
+          // A provider/extension/component is instantiated
+          // by name from outside its package, so it must be
+          // public. An option handler is discovered from
+          // the SezPoz index and instantiated reflectively
+          // inside Jenkins — core's own is a package-private
+          // nested class — so visibility does not gate it.
+          if (spec.kind !== 'option-handler' && d.visibility !== 'public') continue;
           const label = registrationLabel(spec, ann, d, imports, info.parsed.packageName);
           if (!label) continue;
           d.isMainClass = true;
@@ -1333,6 +1390,54 @@ function analyze(root, discovery, opts) {
           if (!discovery.entries.has(f)) {
             discovery.entries.set(f,
               `@${spec.name} Jenkins extension ${d.kind === 'method' ? 'factory method' : 'field'} (SezPoz index registers it for automatic discovery)`);
+          }
+          break;
+        }
+      }
+      // Jenkins' method indexes: @Initializer /
+      // @Terminator run at startup / shutdown, a
+      // @CLIMethod is a CLI command, and a @CLIResolver
+      // resolves the instance a command runs on — all
+      // discovered from the SezPoz index, so no caller
+      // names them. The method is framework-invoked and
+      // its owner registers main-class-shaped, like the
+      // @Extension factory form above. An instance
+      // initializer/terminator is invoked on the
+      // extension instance, so it registers only when
+      // @Extension already registers its owner; a static
+      // one stands alone, abstract owner included. A
+      // @CLIMethod without its command name registers no
+      // command, and a resolver must be static and return
+      // the instance it resolves. A private method is
+      // never invoked reflectively by these finders.
+      const METHOD_ENTRY_REASONS = {
+        initializer: '@Initializer Jenkins initializer (SezPoz index registers it to run at startup)',
+        terminator: '@Terminator Jenkins terminator (SezPoz index registers it to run at shutdown)',
+        'cli-method': '@CLIMethod Jenkins CLI command (SezPoz index registers it for automatic discovery)',
+        'cli-resolver': '@CLIResolver Jenkins CLI resolver (SezPoz index registers it for automatic discovery)',
+      };
+      for (const d of info.parsed.definitions || []) {
+        if (d.kind !== 'method' || d.local || d.isConstructor) continue;
+        if (d.visibility === 'private') continue;
+        for (const ann of d.annotationDetails || []) {
+          const spec = specOf(JENKINS_METHOD_ANNOTATIONS, ann, imports, info.parsed.packageName);
+          if (!spec) continue;
+          const owner = (info.parsed.definitions || [])
+            .find((c) => c.kind === 'class' && c.name === d.className);
+          if (!owner) continue;
+          if (spec.kind === 'initializer' || spec.kind === 'terminator') {
+            if (!d.static && !owner.serviceProvider) continue;
+          } else if (spec.kind === 'cli-method') {
+            const name = String((ann.elements || {}).name || '').trim();
+            if (!name || name === '""' || name === "''") continue;
+          } else if (spec.kind === 'cli-resolver') {
+            if (!d.static || !d.returnType || d.returnType === 'void') continue;
+          }
+          d.isFrameworkEntry = true;
+          owner.isMainClass = true;
+          if (!owner.serviceProvider) owner.serviceProvider = spec.name;
+          if (!discovery.entries.has(f)) {
+            discovery.entries.set(f, METHOD_ENTRY_REASONS[spec.kind]);
           }
           break;
         }
