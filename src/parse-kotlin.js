@@ -227,7 +227,10 @@ function annotationSimpleName(annotationNode, src) {
 // annotation vs a same-named local one) and the service
 // type named in the argument (`Api::class`); graph.js
 // extracts the class literals, so no other annotation
-// pays for evaluation it does not need.
+// pays for evaluation it does not need. Named arguments
+// land in elements like Java's element=value pairs, so a
+// DS @Reference(unbind = "...") on a Kotlin member reads
+// the same as its Java twin.
 function annotationDetailsOf(node, src) {
   const out = [];
   const modifiers = firstChildOfType(node, 'modifiers');
@@ -241,11 +244,24 @@ function annotationDetailsOf(node, src) {
       .map((seg) => identName(seg, src)).join('.');
     if (!qualified) continue;
     let positional = null;
+    const elements = {};
     if (payload && payload.type === 'constructor_invocation') {
       const args = firstChildOfType(payload, 'value_arguments');
-      if (args) positional = text(args, src);
+      if (args) {
+        positional = text(args, src);
+        for (const arg of childrenOfType(args, 'value_argument')) {
+          const kids = namedChildren(arg);
+          // A named argument is `name = value`: the name is
+          // a leading simple_identifier and a second named
+          // child carries the value.
+          if (kids.length >= 2 && kids[0].type === 'simple_identifier'
+            && text(arg, src).includes('=')) {
+            elements[identName(kids[0], src)] = text(kids[kids.length - 1], src);
+          }
+        }
+      }
     }
-    out.push({ name: qualified.split('.').pop(), qualified, positional, elements: {} });
+    out.push({ name: qualified.split('.').pop(), qualified, positional, elements });
   }
   return out;
 }
@@ -737,6 +753,7 @@ function parseKotlinTree(filePath, src, root, result) {
     const def = addDef(name, local ? 'function' : 'method', node, {
       visibility: local ? 'private' : mods.visibility,
       annotations: mods.annotations,
+      annotationDetails: annotationDetailsOf(node, src),
       decorators: mods.decorators,
       local,
       static: inCompanionOrObject || mods.annotations.includes('JvmStatic'),
@@ -851,6 +868,7 @@ function parseKotlinTree(filePath, src, root, result) {
         typeName: simpleTypeName(typeNode, src),
         visibility: local ? 'private' : mods.visibility,
         annotations: mods.annotations,
+        annotationDetails: annotationDetailsOf(node, src),
         decorators: mods.decorators,
         local,
         static: cls.kind === 'companion_object' || cls.kind === 'object_declaration',

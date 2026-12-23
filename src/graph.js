@@ -1325,6 +1325,7 @@ function analyze(root, discovery, opts) {
           if (spec.kind === 'osgi' || spec.kind === 'felix'
             || spec.kind === 'bnd' || spec.kind === 'component') {
             d.osgiComponent = true;
+            d.osgiKind = spec.kind;
           }
           if (!discovery.entries.has(f)) {
             discovery.entries.set(f, entryReasonOf(spec, label));
@@ -1332,6 +1333,21 @@ function analyze(root, discovery, opts) {
           break;
         }
       }
+      // Parameters of a framework-invoked member are part
+      // of the reflective contract (the service instance
+      // and properties map SCR passes, the form fields
+      // Stapler binds by name): never unused-parameter
+      // findings, since removing one breaks the lookup.
+      const markFrameworkParams = (method) => {
+        if (!method.range) return;
+        for (const d of info.parsed.definitions || []) {
+          if (!d.local || !d.isParameter || !d.range) continue;
+          if (d.range.startIndex >= method.range.startIndex
+            && d.range.endIndex <= method.range.endIndex) {
+            d.frameworkParam = true;
+          }
+        }
+      };
       // Checked-in DS descriptors (discovery matched the
       // shipped descriptor to its Service-Component
       // header): the runtime instantiates the
@@ -1363,11 +1379,15 @@ function analyze(root, discovery, opts) {
           && !reg.services.some((svc) => providesService(owner, svc.split('.').pop()))) continue;
         owner.isMainClass = true;
         owner.osgiComponent = true;
+        if (!owner.osgiKind) owner.osgiKind = 'descriptor';
         if (!discovery.entries.has(f)) discovery.entries.set(f, reg.reason);
         for (const d of info.parsed.definitions || []) {
           if (d.kind !== 'method' && d.kind !== 'variable') continue;
           if (d.local || d.className !== implSimple) continue;
-          if ((reg.members || []).includes(d.name)) d.isFrameworkEntry = true;
+          if ((reg.members || []).includes(d.name)) {
+            d.isFrameworkEntry = true;
+            markFrameworkParams(d);
+          }
         }
       }
       // A registered DS component's lifecycle and reference
@@ -1403,7 +1423,196 @@ function analyze(root, discovery, opts) {
           }
           if (!proven) continue;
           d.isFrameworkEntry = true;
+          markFrameworkParams(d);
           break;
+        }
+      }
+      // A DS reference also names its event methods
+      // without annotating them, and the runtime calls
+      // those by name: Felix puts @Reference on the class
+      // (or inside @References) or a field, with
+      // bind=/unbind=/updated= naming the methods and
+      // bind<Name>/unbind<Name> as the defaults for the
+      // reference name (the field name on a field), unless
+      // strategy = LOOKUP, which calls none of them; OSGi
+      // puts @Reference on the bind method and derives
+      // the unbind/updated names by prefix replacement
+      // (bind/set/add -> unbind/unset/remove and updated,
+      // otherwise un/updated prefixed), explicit
+      // unbind=/updated= overriding and "-" declaring
+      // none, while a field or @Component(reference = ...)
+      // reference has no defaults but explicit
+      // bind=/unbind=/updated= still name event methods;
+      // bnd derives or names only the unbind method.
+      // Measured first on
+      // hidden_files/ds-reference-2026-12-23/ (26 packages
+      // at HEAD 39e4f09): every companion graded REVIEW
+      // with its parameter, default-named ones cascading
+      // Helper REVIEW, 0 false SAFE; lookup, "-",
+      // fake-local, other-package, no-@Component and the
+      // plain OSGi field are the controls. Provenance
+      // mirrors the member gate above; a bare name takes
+      // the family its placement proves (class-level is
+      // Felix's alone, a method is OSGi/bnd's, a field
+      // with explicit names is either, so no defaults
+      // are inferred for it).
+      const DS_REFERENCE_PKGS = {
+        osgi: 'org.osgi.service.component.annotations',
+        felix: 'org.apache.felix.scr.annotations',
+        bnd: 'aQute.bnd.annotation.component',
+      };
+      const dsKindOf = (ann, fallback) => {
+        if (ann.qualified !== ann.name) {
+          const pkg = ann.qualified.slice(0, ann.qualified.length - ann.name.length - 1);
+          return Object.keys(DS_REFERENCE_PKGS)
+            .find((k) => DS_REFERENCE_PKGS[k] === pkg) || null;
+        }
+        const imported = imports.find((i) => !i.onDemand
+          && typeof i.source === 'string'
+          && (i.source.split('.').pop() === ann.name
+            || (i.names || []).some((n) => n.local === ann.name)));
+        if (imported) {
+          return Object.keys(DS_REFERENCE_PKGS)
+            .find((k) => imported.source === `${DS_REFERENCE_PKGS[k]}.${ann.name}`) || null;
+        }
+        const wild = Object.keys(DS_REFERENCE_PKGS)
+          .find((k) => imports.some((i) => i.onDemand && i.source === DS_REFERENCE_PKGS[k]));
+        if (wild) return wild;
+        if (localAnnotationTypes.has(`${info.parsed.packageName || ''}.${ann.name}`)) return null;
+        return fallback || null;
+      };
+      const stringElement = (elements, key) => {
+        const raw = elements && elements[key];
+        if (typeof raw !== 'string') return null;
+        const m = raw.trim().match(/^"([^"\\]*)"$/)
+          || raw.trim().match(/^'([^'\\]*)'$/);
+        return m ? m[1] : null;
+      };
+      // @Reference annotations nested in another
+      // annotation's argument text (@References({ ... }),
+      // @Component(reference = ...)): the qualified name
+      // as written plus the string/enum elements the
+      // companion rules read.
+      const nestedReferences = (rawText) => {
+        const out = [];
+        if (!rawText) return out;
+        const re = /@?((?:[A-Za-z_$][\w$]*\.)*Reference)\s*\(/g;
+        let m;
+        while ((m = re.exec(rawText)) !== null) {
+          if (m.index > 0 && /[\w$]/.test(rawText[m.index - 1])) continue;
+          let i = re.lastIndex;
+          let depth = 1;
+          let inStr = null;
+          while (i < rawText.length && depth > 0) {
+            const ch = rawText[i];
+            if (inStr) {
+              if (ch === inStr && rawText[i - 1] !== '\\') inStr = null;
+            } else if (ch === '"' || ch === "'") inStr = ch;
+            else if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            i++;
+          }
+          const inner = rawText.slice(re.lastIndex, i - 1);
+          const elements = {};
+          for (const em of inner.matchAll(
+            /\b(name|bind|unbind|updated|strategy)\s*=\s*("[^"\\]*"|'[^'\\]*'|[\w$.]+)/g)) {
+            elements[em[1]] = em[2];
+          }
+          out.push({ name: 'Reference', qualified: m[1], elements });
+          re.lastIndex = i;
+        }
+        return out;
+      };
+      const derivedUnbind = (n) => (n.startsWith('bind') ? `unbind${n.slice(4)}`
+        : n.startsWith('set') ? `unset${n.slice(3)}`
+          : n.startsWith('add') ? `remove${n.slice(3)}` : `un${n}`);
+      const derivedUpdated = (n) => (n.startsWith('bind') ? `updated${n.slice(4)}`
+        : n.startsWith('set') ? `updated${n.slice(3)}`
+          : n.startsWith('add') ? `updated${n.slice(3)}` : `updated${n}`);
+      for (const owner of info.parsed.definitions || []) {
+        if (owner.kind !== 'class' || !owner.osgiComponent) continue;
+        const names = new Set();
+        const addExplicit = (elements) => {
+          // A Felix lookup reference is resolved through
+          // the component context; even a named bind
+          // method is never called for it.
+          if (elements && /LOOKUP/.test(elements.strategy || '')) return;
+          for (const key of ['bind', 'unbind', 'updated']) {
+            const v = stringElement(elements, key);
+            if (v && v !== '-') names.add(v);
+          }
+        };
+        const felixDefaults = (elements, refName) => {
+          if (!refName) return;
+          if (elements && /LOOKUP/.test(elements.strategy || '')) return;
+          const cap = refName[0].toUpperCase() + refName.slice(1);
+          if (!stringElement(elements, 'bind')) {
+            names.add(`bind${cap}`);
+            names.add(`bind${refName}`);
+          }
+          if (!stringElement(elements, 'unbind')) {
+            names.add(`unbind${cap}`);
+            names.add(`unbind${refName}`);
+          }
+        };
+        for (const ann of owner.annotationDetails || []) {
+          if (ann.name === 'Reference') {
+            if (dsKindOf(ann, 'felix') !== 'felix') continue;
+            addExplicit(ann.elements);
+            felixDefaults(ann.elements, stringElement(ann.elements, 'name'));
+          } else if (ann.name === 'References') {
+            if (dsKindOf(ann, 'felix') !== 'felix') continue;
+            for (const nested of nestedReferences(ann.positional)) {
+              if (dsKindOf(nested, 'felix') !== 'felix') continue;
+              addExplicit(nested.elements);
+              felixDefaults(nested.elements, stringElement(nested.elements, 'name'));
+            }
+          } else if (ann.name === 'Component') {
+            const refText = (ann.elements || {}).reference;
+            if (!refText) continue;
+            const ck = dsKindOf(ann, null);
+            if (ck === 'felix' || ck === 'bnd') continue;
+            for (const nested of nestedReferences(refText)) {
+              if (dsKindOf(nested, 'osgi') !== 'osgi') continue;
+              addExplicit(nested.elements);
+            }
+          }
+        }
+        for (const d of info.parsed.definitions || []) {
+          if (d.kind !== 'method' && d.kind !== 'variable') continue;
+          if (d.local || d.className !== owner.name) continue;
+          for (const ann of d.annotationDetails || []) {
+            if (ann.name !== 'Reference') continue;
+            if (d.kind === 'method') {
+              if (d.isConstructor) continue;
+              const kind = dsKindOf(ann, owner.osgiKind === 'bnd' ? 'bnd' : 'osgi');
+              if (kind !== 'osgi' && kind !== 'bnd') continue;
+              const unbind = stringElement(ann.elements, 'unbind');
+              if (unbind && unbind !== '-') names.add(unbind);
+              else if (!unbind) names.add(derivedUnbind(d.name));
+              if (kind === 'osgi') {
+                const updated = stringElement(ann.elements, 'updated');
+                if (updated && updated !== '-') names.add(updated);
+                else if (!updated) names.add(derivedUpdated(d.name));
+              }
+            } else {
+              const kind = dsKindOf(ann,
+                owner.osgiKind === 'felix' ? 'felix' : 'generic');
+              if (!kind) continue;
+              addExplicit(ann.elements);
+              if (kind === 'felix') {
+                felixDefaults(ann.elements,
+                  stringElement(ann.elements, 'name') || d.name);
+              }
+            }
+          }
+        }
+        if (!names.size) continue;
+        for (const d of info.parsed.definitions || []) {
+          if (d.kind !== 'method' || d.local || d.isConstructor) continue;
+          if (d.className !== owner.name || !names.has(d.name)) continue;
+          d.isFrameworkEntry = true;
+          markFrameworkParams(d);
         }
       }
       // Jenkins also registers a static factory method or
@@ -1525,16 +1734,6 @@ function analyze(root, discovery, opts) {
       // prove. Parameters of a framework-invoked member
       // are form fields Stapler binds by name, never
       // unused-parameter findings.
-      const markFrameworkParams = (method) => {
-        if (!method.range) return;
-        for (const d of info.parsed.definitions || []) {
-          if (!d.local || !d.isParameter || !d.range) continue;
-          if (d.range.startIndex >= method.range.startIndex
-            && d.range.endIndex <= method.range.endIndex) {
-            d.frameworkParam = true;
-          }
-        }
-      };
       const staplerOwnerOf = (d) => (info.parsed.definitions || [])
         .find((c) => c.kind === 'class' && c.name === d.className);
       for (const d of info.parsed.definitions || []) {

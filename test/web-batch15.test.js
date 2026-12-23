@@ -2678,6 +2678,23 @@ test('stapler gap (web): databinding and web methods are CLI-only', () => {
   }
 });
 
+test('ds reference gap (web): DS reference companions are CLI-only', () => {
+  // Felix class-level @Reference bind=/unbind= names and
+  // the OSGi/bnd derived companions are CLI-only: the web
+  // analyzer does not register DS components, so on the
+  // Java-only packages it reports nothing, while the CLI
+  // marks the companions framework-invoked. Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  for (const pkg of ['b-felix-class-explicit', 'd-felix-class-default', 'h-osgi-method-derived']) {
+    const web = webFindings(`ds-reference-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'ds-reference-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 7, `CLI: 7 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the companions call stays live on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

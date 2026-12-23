@@ -3827,10 +3827,11 @@ function gradeFindings(ctx) {
           // the JVM passes it by signature, so an unread args is
           // never a finding (batch 130).
           if (def.entryMainParam) continue;
-          // A Stapler databound / web method's parameter is a
-          // form field bound by name (graph.js marks it): the
-          // name is part of the binding contract, so an unread
-          // parameter is never a finding either.
+          // A framework-invoked member's parameter is part
+          // of the reflective contract (graph.js marks it):
+          // a Stapler form field bound by name, the service
+          // instance SCR passes to a DS bind method — an
+          // unread parameter is never a finding either.
           if (def.frameworkParam) continue;
           // An author suppression marker (@SuppressWarnings("unused")
           // on the line or the line above, batch 81) means the author

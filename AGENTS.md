@@ -51,8 +51,42 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (9292 findings,
-76 SAFE / 8380 REVIEW / 836 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (9671 findings,
+76 SAFE / 8758 REVIEW / 837 KEEP, 0 in `src/`); that is expected.
+(DS reference companion methods — a Declarative Services
+reference names its bind/unbind/updated event methods
+without annotating them, and SCR calls them by name:
+Felix class-level/field @Reference bind=/unbind= names
+with bind<Name>/unbind<Name> defaults (strategy LOOKUP
+calls none), OSGi @Reference on the bind method deriving
+unbind/updated by prefix replacement ("-" declares none),
+explicit names on a field or in @Component(reference =
+...), bnd deriving or naming only the unbind method.
+Measured first on hidden_files/ds-reference-2026-12-23/
+(26 packages at HEAD 39e4f09): every companion graded
+REVIEW with its parameter, default-named ones cascading
+Helper REVIEW, the Kotlin bind method stayed KEEP (Kotlin
+member definitions recorded no annotationDetails), 0
+false SAFE. Companions of a registered component are now
+framework-invoked, parameters included in the contract;
+Kotlin method/property definitions record
+annotationDetails with named arguments (cache v30).
+Provenance mirrors the DS member gate; a bare name takes
+the family its placement proves. Fixture
+ds-reference-entries (32 packages); 32 tests, 25
+bite-checked failing pre-fix (7 controls pass by
+design), plus the web pin. Suite 1675 (1674 pass, 1
+skipped); dogfood 0; --include-fixtures 9671
+(76/8758/837), 0 in src/. --fix smoke on
+b-felix-class-explicit removes exactly the 2 planted
+SAFEs, companions intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries DS
+annotations — grep this run). Limits recorded: a
+companion inherited from a superclass is unread; the web
+analyzer registers no DS companions (web pin).)
 (Stapler databinding and web methods — Jenkins constructs
 a Describable through its single public
 @DataBoundConstructor (org.kohsuke.stapler) and calls its
