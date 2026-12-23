@@ -9259,6 +9259,135 @@ function webXmlClasses(text) {
   return out;
 }
 
+
+// Checked-in OSGi Declarative Services descriptors: the
+// annotation form registers in graph.js (the build
+// generates the descriptor), but a hand-written or
+// Eclipse PDE descriptor checked into the repo names its
+// implementation class only in XML, and the Service
+// Component Runtime reads it only when the bundle
+// manifest's Service-Component header lists the shipped
+// descriptor path (wildcards allowed in the last path
+// segment) — a descriptor no header names is never read,
+// and a header naming a path the build does not ship
+// reads nothing. Measured first on
+// hidden_files/osgi-descriptor-2026-12-23/ (21 packages
+// at HEAD ca0af83): every header+descriptor shape
+// reported the 8-finding descriptor-only shape (the
+// descriptor's string mention keeps the helper live, but
+// the component class and its public methods still grade
+// REVIEW with no entry evidence), the bnd class-name
+// instruction the 11-finding control, 0 false SAFE.
+// Readers below collect shipped descriptors and
+// Service-Component headers per module as markers on the
+// entry list; discover() matches them after every build
+// reading (bare, .mvn modes, CI invocations) and graph.js
+// validates the implementation class (concrete, public,
+// provided services) before registering it
+// main-class-shaped, with the descriptor's lifecycle /
+// reference members framework-invoked.
+function osgiComponentDescriptors(text) {
+  const xml = String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+  const out = [];
+  const attrOf = (attrs, name) => {
+    const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attrs || '');
+    return m ? (m[1] !== undefined ? m[1] : m[2]).trim() : '';
+  };
+  const compRe = /<(?:[\w.-]+:)?component\b([^>]*?)(\/?)>/g;
+  let m;
+  while ((m = compRe.exec(xml))) {
+    const attrs = m[1];
+    let inner = '';
+    if (!m[2]) {
+      const closeRe = /<\/(?:[\w.-]+:)?component\s*>/g;
+      closeRe.lastIndex = compRe.lastIndex;
+      const close = closeRe.exec(xml);
+      if (!close) break;
+      inner = xml.slice(compRe.lastIndex, close.index);
+      compRe.lastIndex = closeRe.lastIndex;
+    }
+    const implM = /<(?:[\w.-]+:)?implementation\b([^>]*?)\/?>/.exec(inner);
+    const impl = implM ? attrOf(implM[1], 'class') : '';
+    if (!impl) continue;
+    const members = [];
+    for (const name of ['activate', 'deactivate', 'modified']) {
+      const v = attrOf(attrs, name);
+      if (v) members.push(v);
+    }
+    const services = [];
+    for (const pm of inner.matchAll(/<(?:[\w.-]+:)?provide\b([^>]*?)\/?>/g)) {
+      const v = attrOf(pm[1], 'interface');
+      if (v) services.push(v);
+    }
+    for (const rm of inner.matchAll(/<(?:[\w.-]+:)?reference\b([^>]*?)\/?>/g)) {
+      for (const name of ['bind', 'unbind', 'updated', 'field']) {
+        const v = attrOf(rm[1], name);
+        if (v) members.push(v);
+      }
+    }
+    out.push({ impl, members, services });
+  }
+  return out;
+}
+
+// The clauses of a Service-Component header value: a
+// comma-separated list of descriptor paths (manifest
+// form) or, in bnd instruction form, component class
+// names with ;parameter directives (implementation:=,
+// activate:=, ...). Commas inside quotes do not split.
+function serviceComponentClauses(value) {
+  const clauses = [];
+  let cur = '';
+  let quote = null;
+  for (const c of String(value || '')) {
+    if (quote) {
+      cur += c;
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+      cur += c;
+    } else if (c === ',') {
+      clauses.push(cur);
+      cur = '';
+    } else cur += c;
+  }
+  if (cur.trim()) clauses.push(cur);
+  return clauses.map((raw) => {
+    const parts = raw.split(';').map((p) => p.trim()).filter(Boolean);
+    const name = (parts[0] || '').replace(/^["']|["']$/g, '');
+    const members = [];
+    let implementation = '';
+    for (const param of parts.slice(1)) {
+      const pm = /^(activate|deactivate|modified|implementation)\s*:?=\s*(.+)$/.exec(param);
+      if (!pm) continue;
+      const v = pm[2].trim().replace(/^["']|["']$/g, '');
+      if (pm[1] === 'implementation') implementation = v;
+      else if (v) members.push(v);
+    }
+    return { name, members, implementation };
+  }).filter((c) => c.name);
+}
+
+function serviceComponentHeaderValue(text, backslash) {
+  return parseManifestHeaders(text, backslash).get('service-component') || '';
+}
+
+// Does a header clause name this shipped descriptor path?
+// The spec allows wildcards in the last path segment
+// only (Bundle.findEntries), so OSGI-INF/*.xml matches
+// OSGI-INF/comp.xml and nothing deeper.
+function serviceComponentMatches(clauseName, shipped) {
+  const pattern = String(clauseName || '').replace(/^\//, '');
+  const target = String(shipped || '').replace(/^\//, '');
+  if (!pattern || pattern.includes('${')) return false;
+  const pSegs = pattern.split('/');
+  const tSegs = target.split('/');
+  if (pSegs.length !== tSegs.length) return false;
+  return pSegs.every((seg, i) => (i === pSegs.length - 1
+    ? netlifyGlobMatch(seg, tSegs[i])
+    : seg === tSegs[i]));
+}
+
 // One webapp surface (batch 147): the directory a war
 // build copies to the archive root — Maven's
 // warSourceDirectory, Gradle's webAppDirName /
@@ -10435,6 +10564,25 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
           ctx.addMainClass(fqcn, `MANIFEST.MF <${attr}> via assembly descriptor <file> in ${ctx.label}`);
         }
+        if (ctx.addOsgiHeader) {
+          ctx.addOsgiHeader(resolved, serviceComponentHeaderValue(mtext),
+            `MANIFEST.MF via assembly descriptor <file> in ${ctx.label}`, 'manifest');
+        }
+        continue;
+      }
+      // A DS component descriptor shipped as XML: it
+      // registers only when the module's Service-Component
+      // header names its shipped path (matched later).
+      if (shipped[shipped.length - 1].toLowerCase().endsWith('.xml')
+        && shipped[shipped.length - 1] !== 'web-fragment.xml' && ctx.addOsgiDescriptor) {
+        if (!inScan(resolved)) continue;
+        let dtext = '';
+        try { dtext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        const components = osgiComponentDescriptors(dtext);
+        if (components.length) {
+          ctx.addOsgiDescriptor(resolved, shipped.join('/'), components,
+            `assembly descriptor <file> in ${ctx.label}`);
+        }
         continue;
       }
       // A web-fragment.xml shipped to META-INF (batch 149)
@@ -10497,13 +10645,32 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         const isFragment = shipped.length >= 2
           && shipped[shipped.length - 2] === 'META-INF'
           && shipped[shipped.length - 1] === 'web-fragment.xml';
-        if (!isFragment && !(shipped.length >= 3
+        const isDescriptor = shipped[shipped.length - 1].toLowerCase().endsWith('.xml');
+        const isManifest = shipped.length >= 2
+          && shipped[shipped.length - 2] === 'META-INF'
+          && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf';
+        if (!isFragment && !isDescriptor && !isManifest && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
         if (excludes.some((p) => netlifyGlobMatch(p, rel))) continue;
         let stext = '';
         try { stext = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+        if (isManifest) {
+          if (ctx.addOsgiHeader) {
+            ctx.addOsgiHeader(file, serviceComponentHeaderValue(stext),
+              `MANIFEST.MF via assembly descriptor <fileSet> in ${ctx.label}`, 'manifest');
+          }
+          continue;
+        }
+        if (isDescriptor && !isFragment) {
+          const components = osgiComponentDescriptors(stext);
+          if (components.length && ctx.addOsgiDescriptor) {
+            ctx.addOsgiDescriptor(file, shipped.join('/'), components,
+              `assembly descriptor <fileSet> in ${ctx.label}`);
+          }
+          continue;
+        }
         if (isFragment) {
           if (webXmlMetadataComplete(ctx.substitute(stext)) && ctx.addMetadataComplete) {
             ctx.addMetadataComplete(file);
@@ -10945,6 +11112,22 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
         const launch = effective(cfg, tag);
         if (launch) addMainClass(launch.split(';')[0], `pom.xml <${tag}> in ${artifactId || 'plugin'}${inheritedNote}`);
       }
+      // A bundle plugin's <Service-Component> instruction
+      // (bnd syntax in the pom): descriptor paths it names
+      // land in the generated manifest header, and a class
+      // name clause declares that component directly.
+      const serviceComponent = effective(cfg, 'Service-Component');
+      if (serviceComponent) {
+        out.push({
+          file: path.join(dir, 'pom.xml'),
+          osgiHeader: {
+            moduleDir: dir,
+            value: substitute(serviceComponent).trim(),
+            label: `pom.xml <Service-Component> in ${artifactId || 'plugin'}${inheritedNote}`,
+            kind: 'instruction',
+          },
+        });
+      }
       // A checked-in manifest file (batch 140): Maven Archiver
       // merges the <manifestFile> entries into the archive
       // manifest (the file's entries win) and interpolates
@@ -10964,6 +11147,17 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           try { mtext = fs.readFileSync(resolvedPath, 'utf8'); } catch (_) { mtext = ''; }
           for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
             addMainClass(fqcn, `${path.basename(resolvedPath)} <${attr}> via pom.xml <manifestFile> in ${artifactId || 'plugin'}${inheritedNote}`);
+          }
+          const scValue = substitute(serviceComponentHeaderValue(mtext)).trim();
+          if (scValue) {
+            out.push({
+              file: resolvedPath,
+              osgiHeader: {
+                moduleDir: dir, value: scValue,
+                label: `${path.basename(resolvedPath)} via pom.xml <manifestFile> in ${artifactId || 'plugin'}${inheritedNote}`,
+                kind: 'manifest',
+              },
+            });
           }
         }
       }
@@ -10994,6 +11188,21 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
             allowComponent: false,
             addFileEntry: (file, reason) => out.push({ file, reason }),
             addMetadataComplete: (file) => out.push({ file, metadataComplete: dir }),
+            addOsgiDescriptor: (file, shipped, components, label) => out.push({
+              file,
+              osgiDescriptor: {
+                moduleDir: dir, shipped, label,
+                components: components.map((c) => ({
+                  impl: substitute(c.impl).trim(),
+                  members: c.members,
+                  services: c.services.map((v) => substitute(v).trim()),
+                })),
+              },
+            }),
+            addOsgiHeader: (file, value, label, kind) => {
+              const v = substitute(value).trim();
+              if (v) out.push({ file, osgiHeader: { moduleDir: dir, value: v, label, kind } });
+            },
             addMainClass,
           };
           const inScan = (resolved) => (allFileSet
@@ -11191,6 +11400,13 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               out.push({ file, reason: `MANIFEST.MF (${label}) <${attr}>`, mainClass: resolved });
             }
           }
+          const scValue = substitute(serviceComponentHeaderValue(mtext)).trim();
+          if (scValue) {
+            out.push({
+              file: manifestFile,
+              osgiHeader: { moduleDir: dir, value: scValue, label: `MANIFEST.MF (${label})`, kind: 'manifest' },
+            });
+          }
         }
       }
       const prefix = `${resolvedDir}${path.sep}`;
@@ -11214,6 +11430,25 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
                 out.push({ file, reason: `web-fragment.xml (<${tag}> in ${label})`, mainClass: resolved });
               }
+            }
+            continue;
+          }
+          if (shipped.toLowerCase().endsWith('.xml') && resourceShips(e, rel)) {
+            let dtext = '';
+            try { dtext = fs.readFileSync(f, 'utf8'); } catch (_) { dtext = ''; }
+            const components = osgiComponentDescriptors(dtext);
+            if (components.length) {
+              out.push({
+                file: f,
+                osgiDescriptor: {
+                  moduleDir: dir, shipped, label,
+                  components: components.map((c) => ({
+                    impl: substitute(c.impl).trim(),
+                    members: c.members,
+                    services: c.services.map((v) => substitute(v).trim()),
+                  })),
+                },
+              });
             }
             continue;
           }
@@ -13639,12 +13874,41 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
       for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
         addMainClass(fqcn, `${path.basename(resolvedPath)} <${attr}> via build.gradle manifest.from`);
       }
+      const scValue = serviceComponentHeaderValue(mtext).trim();
+      if (scValue) {
+        out.push({
+          file: resolvedPath,
+          osgiHeader: {
+            moduleDir: baseDir, value: scValue,
+            label: `${path.basename(resolvedPath)} via build.gradle manifest.from`,
+            kind: 'manifest',
+          },
+        });
+      }
     };
     const readManifestFromArgs = (argsText) => {
       for (const item of gradleArgList(argsText, vars, baseDir, rootDir, resolveExpr)) {
         if (item) addManifestFile(item);
       }
     };
+    // A Service-Component manifest attribute names the DS
+    // descriptors the jar manifest lists; the bnd
+    // instruction form (bnd('Service-Component': ...)) can
+    // also declare a component class directly.
+    for (const m of scopeText.matchAll(/(['"])Service-Component\1\s*(?::|to|=)\s*(['"])((?:\\.|[^\\])*?)\2/g)) {
+      const before = scopeText.slice(Math.max(0, m.index - 40), m.index);
+      out.push({
+        file: path.join(baseDir, 'build.gradle'),
+        osgiHeader: {
+          moduleDir: baseDir,
+          value: m[3],
+          label: /\bbnd\s*\(\s*$/.test(before)
+            ? 'build.gradle bnd Service-Component instruction'
+            : 'build.gradle manifest Service-Component attribute',
+          kind: /\bbnd\s*\(\s*$/.test(before) ? 'instruction' : 'manifest',
+        },
+      });
+    }
     const manifestBlockRe = /\bmanifest\s*\{/g;
     let mb;
     while ((mb = manifestBlockRe.exec(scopeText))) {
@@ -14102,11 +14366,21 @@ function discover(root, opts) {
   // component in these modules. Readers report it as a
   // marker on the entry list; it is never an entry itself.
   const metadataCompleteDirs = new Set();
+  // Checked-in OSGi DS descriptors and Service-Component
+  // headers, collected per module from every shipped
+  // surface as markers (never entries themselves) and
+  // matched after the CI invocation drain below: a
+  // descriptor registers only when a header in its own
+  // module names its shipped path.
+  const osgiDescriptors = [];
+  const osgiHeaders = [];
   const noteBuildEntry = (e, reason) => {
     if (e.metadataComplete) {
       metadataCompleteDirs.add(e.metadataComplete);
       return;
     }
+    if (e.osgiDescriptor) { osgiDescriptors.push(e.osgiDescriptor); return; }
+    if (e.osgiHeader) { osgiHeaders.push(e.osgiHeader); return; }
     if (e.testServiceClass) {
       const simple = String(e.testServiceClass).split('.').pop() || '';
       if (!testServiceClasses.has(e.file)) testServiceClasses.set(e.file, new Set());
@@ -14555,7 +14829,8 @@ function discover(root, opts) {
           const label = relDir === 'src/main/resources' ? 'src/main/resources' : `resources ${relDir || '.'}`;
           const manifestFile = path.join(root, 'META-INF', 'MANIFEST.MF');
           if (ships('META-INF/MANIFEST.MF') && gradleAllFileSet.has(manifestFile)) {
-            for (const { attr, fqcn } of manifestLaunchClasses(readText(manifestFile))) {
+            const mtext = readText(manifestFile);
+            for (const { attr, fqcn } of manifestLaunchClasses(mtext)) {
               const resolved = fqcn.trim();
               const mainRoots = sourceState
                 ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
@@ -14563,6 +14838,13 @@ function discover(root, opts) {
               for (const file of resolveJavaMainClass(projectDir, resolved, scoped, mainRoots)) {
                 noteBuildEntry({ file, reason: `MANIFEST.MF (${label}) <${attr}>${suffix}`, mainClass: resolved });
               }
+            }
+            const scValue = serviceComponentHeaderValue(mtext).trim();
+            if (scValue) {
+              noteBuildEntry({
+                file: manifestFile,
+                osgiHeader: { moduleDir: projectDir, value: scValue, label: `MANIFEST.MF (${label})`, kind: 'manifest' },
+              });
             }
           }
           const prefix = `${root}${path.sep}`;
@@ -14584,6 +14866,16 @@ function discover(root, opts) {
                 for (const file of resolveJavaMainClass(projectDir, resolved, scoped, mainRoots)) {
                   noteBuildEntry({ file, reason: `web-fragment.xml (<${tag}> in ${label})${suffix}`, mainClass: resolved });
                 }
+              }
+              continue;
+            }
+            if (rel.toLowerCase().endsWith('.xml') && ships(rel)) {
+              const components = osgiComponentDescriptors(readText(f));
+              if (components.length) {
+                noteBuildEntry({
+                  file: f,
+                  osgiDescriptor: { moduleDir: projectDir, shipped: rel, label, components },
+                });
               }
               continue;
             }
@@ -16372,10 +16664,18 @@ function discover(root, opts) {
         if ((shape === 'src/main/resources' || shape === 'src/main/webapp')
           && (mavenModuleDirs.has(moduleDir) || altPomDirs.has(moduleDir) || gradleProjectDirs.has(moduleDir))) continue;
         registerManifestLaunches(manifestLaunchClasses(readText(f)), moduleDir, `MANIFEST.MF (${shape})`);
+        const scValue = mavenSubstituteFor(moduleDir)(serviceComponentHeaderValue(readText(f))).trim();
+        if (scValue) {
+          osgiHeaders.push({ moduleDir, value: scValue, label: `MANIFEST.MF (${shape})`, kind: 'manifest' });
+        }
       } else if (base.endsWith('.bnd')) {
         const dir = path.dirname(f);
         if (!jvmModuleDirs.has(dir)) continue;
         registerManifestLaunches(manifestLaunchClasses(readText(f), true), dir, `${base} (bnd instructions)`);
+        const scValue = serviceComponentHeaderValue(readText(f), true).trim();
+        if (scValue) {
+          osgiHeaders.push({ moduleDir: dir, value: scValue, label: `${base} (bnd instructions)`, kind: 'instruction' });
+        }
       }
     }
     // The no-build webapp surface (batch 147): a module
@@ -16461,6 +16761,54 @@ function discover(root, opts) {
           noteBuildEntry({ file, reason: `web-fragment.xml (<${tag}> in ${label})`, mainClass: resolved });
         }
       }
+    }
+    // Checked-in DS descriptors in the shapes a build
+    // ships without resource-root configuration naming
+    // them: a module-root OSGI-INF/*.xml (the Eclipse PDE
+    // bundle shape, shipped by build.properties) in every
+    // module, and a src/main/resources/OSGI-INF/*.xml only
+    // where neither Maven nor Gradle decides shipping
+    // through resource roots. Registration still needs a
+    // Service-Component header naming the shipped path.
+    for (const f of allFiles) {
+      if (!f.toLowerCase().endsWith('.xml')
+        || path.basename(path.dirname(f)) !== 'OSGI-INF') continue;
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      let moduleDir = null;
+      let label = '';
+      const grand = path.dirname(path.dirname(f));
+      if (jvmModuleDirs.has(grand) || grand === absRoot) {
+        moduleDir = grand;
+        label = 'module root';
+      } else {
+        for (let i = 0; i + 4 < parts.length; i++) {
+          if (parts[i] === 'src' && parts[i + 1] === 'main'
+            && parts[i + 2] === 'resources' && parts[i + 3] === 'OSGI-INF'
+            && i + 4 === parts.length - 1) {
+            const dir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
+            if (mavenModuleDirs.has(dir) || altPomDirs.has(dir)
+              || gradleProjectDirs.has(dir)) break;
+            moduleDir = dir;
+            label = 'src/main/resources';
+            break;
+          }
+        }
+      }
+      if (!moduleDir) continue;
+      const components = osgiComponentDescriptors(readText(f));
+      if (!components.length) continue;
+      const substitute = mavenSubstituteFor(moduleDir);
+      osgiDescriptors.push({
+        moduleDir,
+        shipped: `OSGI-INF/${path.basename(f)}`,
+        label,
+        components: components.map((c) => ({
+          impl: substitute(c.impl).trim(),
+          members: c.members,
+          services: c.services.map((v) => substitute(v).trim()),
+        })),
+      });
     }
     // Checked-in services files (batch 148): the shapes a
     // build ships without resource-root configuration
@@ -17060,6 +17408,69 @@ function discover(root, opts) {
   }
   gradleInvocationCollector = null;
   mavenInvocationCollector = null;
+  // OSGi DS descriptor matching: a shipped descriptor
+  // registers its implementation classes only when a
+  // Service-Component header in the same module names its
+  // shipped path (exact or last-segment wildcard); an
+  // instruction-form header clause naming a class
+  // declares that component directly (bnd syntax), while
+  // a manifest header clause is a path and a class name
+  // there reads nothing. Candidates ride to graph.js,
+  // which validates the class before registering it.
+  const osgiRegistrations = [];
+  {
+    const headersByModule = new Map();
+    for (const h of osgiHeaders) {
+      if (!headersByModule.has(h.moduleDir)) headersByModule.set(h.moduleDir, []);
+      headersByModule.get(h.moduleDir).push(h);
+    }
+    const seenReg = new Set();
+    const addRegistration = (moduleDir, impl, members, services, reason) => {
+      if (!impl || impl.includes('${') || impl.includes('*')) return;
+      const scoped = codeFiles.filter((cf) => {
+        if (moduleDir !== absRoot && !cf.startsWith(moduleDir + path.sep)) return false;
+        const nearest = nearestJvmModuleDir(cf) || absRoot;
+        return nearest === moduleDir || moduleDir.startsWith(nearest + path.sep);
+      });
+      let resolved = [];
+      let candidate = impl;
+      while (candidate.includes('.')) {
+        resolved = resolveJavaMainClass(moduleDir, candidate, scoped, mainRootsForModule(moduleDir));
+        if (resolved.length) break;
+        candidate = candidate.slice(0, candidate.lastIndexOf('.'));
+      }
+      for (const file of resolved) {
+        const key = `${file}\0${impl}\0${reason}`;
+        if (seenReg.has(key)) continue;
+        seenReg.add(key);
+        osgiRegistrations.push({ file, impl, members, services, reason });
+      }
+    };
+    for (const d of osgiDescriptors) {
+      const headers = headersByModule.get(d.moduleDir) || [];
+      const matched = headers.find((h) => serviceComponentClauses(h.value)
+        .some((c) => serviceComponentMatches(c.name, d.shipped)));
+      if (!matched) continue;
+      for (const c of d.components) {
+        addRegistration(d.moduleDir, c.impl, c.members, c.services,
+          `OSGi Declarative Services component (${d.shipped} in ${d.label}, Service-Component header in ${matched.label})`);
+      }
+    }
+    for (const h of osgiHeaders) {
+      if (h.kind !== 'instruction') continue;
+      for (const clause of serviceComponentClauses(h.value)) {
+        const impl = clause.implementation || clause.name;
+        // A path clause names a descriptor (matched above);
+        // a wildcard clause scans annotations (graph.js
+        // already registers those). Only a plain class name
+        // declares a component here.
+        if (impl.includes('/') || impl.toLowerCase().endsWith('.xml') || impl.includes('*')) continue;
+        if (!/^[\w$]+(\.[\w$]+)+$/.test(impl)) continue;
+        addRegistration(h.moduleDir, impl, clause.members, [],
+          `OSGi Declarative Services component (Service-Component instruction in ${h.label})`);
+      }
+    }
+  }
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
     const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f), configEntryReasonForFile(f));
@@ -17412,7 +17823,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -17442,4 +17853,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches };

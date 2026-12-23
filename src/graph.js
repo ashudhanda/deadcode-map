@@ -1326,6 +1326,44 @@ function analyze(root, discovery, opts) {
           break;
         }
       }
+      // Checked-in DS descriptors (discovery matched the
+      // shipped descriptor to its Service-Component
+      // header): the runtime instantiates the
+      // implementation class by name, so a concrete public
+      // class registers main-class-shaped and the
+      // descriptor's lifecycle / reference members
+      // (activate / deactivate / modified, reference
+      // bind / unbind / updated / field, private included)
+      // are framework-invoked. An abstract or non-public
+      // class, or a <provide> interface the class does not
+      // provide, is a descriptor the runtime cannot
+      // activate and registers nothing; enabled=false
+      // still registers, another component can enable it
+      // by name.
+      for (const reg of discovery.osgiRegistrations || []) {
+        if (reg.file !== f) continue;
+        const implSimple = reg.impl.split('.').pop();
+        const owner = (info.parsed.definitions || []).find((d) => d.kind === 'class'
+          && d.name === implSimple && !d.abstractClass);
+        if (!owner) continue;
+        const ownKind = info.parsed.language === 'kotlin' ? owner.ownClassKind : owner.classKind;
+        if (ownKind !== 'class_declaration') continue;
+        if (!owner.topLevelClass) {
+          const instantiable = info.parsed.language === 'kotlin' ? !owner.innerClass : owner.staticClass;
+          if (!instantiable) continue;
+        }
+        if (owner.visibility !== 'public') continue;
+        if ((reg.services || []).length
+          && !reg.services.some((svc) => providesService(owner, svc.split('.').pop()))) continue;
+        owner.isMainClass = true;
+        owner.osgiComponent = true;
+        if (!discovery.entries.has(f)) discovery.entries.set(f, reg.reason);
+        for (const d of info.parsed.definitions || []) {
+          if (d.kind !== 'method' && d.kind !== 'variable') continue;
+          if (d.local || d.className !== implSimple) continue;
+          if ((reg.members || []).includes(d.name)) d.isFrameworkEntry = true;
+        }
+      }
       // A registered DS component's lifecycle and reference
       // members (@Activate / @Deactivate / @Modified /
       // @Reference, private included — the runtime calls

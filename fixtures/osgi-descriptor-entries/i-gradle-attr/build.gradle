@@ -1,0 +1,2 @@
+plugins { id 'java' }
+jar { manifest { attributes('Service-Component': 'OSGI-INF/comp.xml') } }

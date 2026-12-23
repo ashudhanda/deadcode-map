@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<components xmlns:scr="http://www.osgi.org/xmlns/scr/v1.4.0">
+  <scr:component name="com.example.Provider">
+    <implementation class="com.example.Provider"/>
+    <service><provide interface="com.example.Api"/></service>
+  </scr:component>
+  <scr:component name="com.example.Dead">
+    <implementation class="com.example.Dead"/>
+  </scr:component>
+</components>

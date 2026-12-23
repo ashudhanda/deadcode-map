@@ -1,0 +1,4 @@
+<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>p</artifactId><version>1</version><build><resources>
+<resource><directory>src/main/resources</directory></resource>
+<resource><directory>src/main/descriptors</directory><targetPath>OSGI-INF</targetPath></resource>
+</resources></build></project>

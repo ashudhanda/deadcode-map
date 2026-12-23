@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scr:component xmlns:scr="http://www.osgi.org/xmlns/scr/v1.4.0" name="com.example.Provider"
+    activate="start" deactivate="stop" modified="changed">
+  <implementation class="com.example.Provider"/>
+  <service><provide interface="com.example.Api"/></service>
+  <reference name="api" interface="com.example.Api" bind="bindApi" unbind="unbindApi" updated="updatedApi" field="api"/>
+</scr:component>

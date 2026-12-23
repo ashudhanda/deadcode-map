@@ -2620,6 +2620,26 @@ test('osgi component gap (web): DS component entries are CLI-only', () => {
   }
 });
 
+test('osgi descriptor gap (web): DS descriptor entries are CLI-only', () => {
+  // Checked-in OSGi DS descriptor registration is
+  // CLI-only: the web analyzer reads no build files or
+  // manifests, so on the Java-only descriptor packages it
+  // reports nothing, while the CLI registers the
+  // component the Service-Component header names.
+  // Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  for (const pkg of ['b-maven-header', 'f-eclipse-root', 'm-bnd-classname']) {
+    const web = webFindings(`osgi-descriptor-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'osgi-descriptor-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, 7, `CLI: 7 findings on ${pkg}`);
+    assert.equal(cli.find((f) => f.file === 'src/main/java/com/example/Provider.java' && f.symbol === 'Provider'),
+      undefined, `CLI: Provider registers as a DS component on ${pkg}`);
+    assert.equal(cli.find((f) => f.symbol === 'help'),
+      undefined, `CLI: what the component method calls stays live on ${pkg}`);
+  }
+});
+
 test('jenkins index gap (web): SezPoz method indexes are CLI-only', () => {
   // Jenkins' @Initializer / @CLIMethod / @CLIResolver /
   // @OptionHandlerExtension registration is CLI-only: the

@@ -1,0 +1,2 @@
+plugins { id 'java'; id 'biz.aQute.bnd.builder' }
+bnd('Service-Component': 'OSGI-INF/comp.xml')

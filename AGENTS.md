@@ -51,8 +51,51 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (8729 findings,
-76 SAFE / 7825 REVIEW / 828 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (9010 findings,
+76 SAFE / 8106 REVIEW / 828 KEEP, 0 in `src/`); that is expected.
+(Checked-in OSGi DS descriptors + Service-Component header —
+the @Component form registers through the descriptor the
+build generates, but a hand-written or Eclipse PDE
+descriptor names its implementation class only in XML,
+and the Service Component Runtime reads it only when the
+bundle manifest's Service-Component header lists the
+shipped descriptor path. Measured first on
+hidden_files/osgi-descriptor-2026-12-23/ (21 packages at
+HEAD ca0af83): every header+descriptor shape reported the
+8-finding descriptor-only shape, the bnd class-name
+instruction the 11-finding control, 0 false SAFE. Shipped
+descriptors collect from the effective Maven/Gradle
+resource roots (targetPath landing on the Maven side),
+the module-root OSGI-INF shape, the no-build
+src/main/resources shape, and an assembly descriptor
+shipping the XML; headers collect from the shipped
+MANIFEST.MF on the same surfaces, a pom
+<Service-Component> instruction, a bnd.bnd instruction,
+and a Gradle manifest attribute / bnd instruction;
+matching is per module, wildcards in the last path
+segment. An instruction clause naming a class declares
+that component directly. The implementation must be
+concrete and public (nested only static/non-inner) and
+provide any <provide> interface; enabled=false still
+registers; lifecycle/reference members (activate/
+deactivate/modified, reference bind/unbind/updated/
+field, private included) are framework-invoked. Fixture
+osgi-descriptor-entries (27 packages); 29 tests, 20
+bite-checked failing pre-fix (9 controls pass by
+design), plus the web pin. Suite 1615 (1614 pass, 1
+skipped); dogfood 0; --include-fixtures 9010
+(76/8106/828), 0 in src/. --fix smoke on c-no-header
+removes exactly the 3 planted SAFEs, Provider intact,
+re-scan 0 SAFE. Bench corpus byte-identical
+before/after, findings and reasons (gson 3086, junit5
+12587, okio 1598, moshi 1676, kotlinx-datetime 1515,
+vue2 1116, flask-sqlalchemy 413, commons-lang 8524,
+guava 43094; no bench repo carries a Service-Component
+header or OSGI-INF descriptor — grep this run). Limits
+recorded: Ant/webapp manifest headers and descriptors
+shipped only by Ant copy tasks are unread; Felix
+class-level @Reference bind= names are unread; the web
+analyzer registers no DS descriptors (web pin).)
 (Jenkins SezPoz indexes beyond @Extension — @Initializer /
 @Terminator (hudson.init) run at startup / shutdown,
 @CLIMethod / @CLIResolver (hudson.cli.declarative) expose a

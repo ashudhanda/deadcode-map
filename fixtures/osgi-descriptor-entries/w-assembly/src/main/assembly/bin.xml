@@ -1,0 +1,4 @@
+<assembly><id>bin</id><formats><format>jar</format></formats><files>
+<file><source>src/main/descriptors/comp.xml</source><outputDirectory>OSGI-INF</outputDirectory></file>
+<file><source>src/main/descriptors/MANIFEST.MF</source><outputDirectory>META-INF</outputDirectory></file>
+</files></assembly>
