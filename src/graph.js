@@ -1357,9 +1357,19 @@ function analyze(root, discovery, opts) {
     // class. Returns the service label for the entry
     // reason, or null when the annotation registers
     // nothing on this class.
+    // Elements only the Felix annotation declares: a bare
+    // @Component carrying one of them is Felix's, since
+    // the OSGi and bnd annotations have no such element
+    // for it to compile against.
+    const FELIX_ONLY_ELEMENTS = ['componentAbstract', 'ds', 'activate',
+      'deactivate', 'modified', 'inherit'];
+    const felixLike = (spec, ann) => spec.kind === 'felix'
+      || (spec.kind === 'component'
+        && FELIX_ONLY_ELEMENTS.some((k) => k in (ann.elements || {})));
     const registrationLabel = (spec, ann, d, imports, packageName, ownerEntry) => {
       const elements = ann.elements || {};
-      if (spec.kind === 'osgi' || spec.kind === 'component' || spec.kind === 'bnd') {
+      if ((spec.kind === 'osgi' || spec.kind === 'component' || spec.kind === 'bnd')
+        && !felixLike(spec, ann)) {
         // service= (OSGi) / provide= (bnd) name the service
         // types; absent or empty means the directly
         // implemented interfaces, or no service at all —
@@ -1372,7 +1382,27 @@ function analyze(root, discovery, opts) {
         return services.some((svc) => providesService(d, svc.split('.').pop()))
           ? services[0] : null;
       }
-      if (spec.kind === 'felix') {
+      if (felixLike(spec, ann)) {
+        // Two attributes decide whether a descriptor is
+        // generated at all: ds = false generates no
+        // Declarative Services descriptor for the
+        // component, and componentAbstract = true marks
+        // an abstract service description that is not
+        // added to the descriptor, only reused through
+        // inheritance — on a concrete class both leave
+        // nothing for the runtime to activate, so the
+        // class registers nothing (a subclass still
+        // inherits its declarations). Only the literal
+        // values count: a constant expression is not
+        // read, since unregistering a live component is
+        // the unsafe direction. Measured first on
+        // hidden_files/felix-validity-2026-12-24/
+        // (21 packages at HEAD 6f409b7): ds = false and
+        // componentAbstract = true on a concrete class
+        // registered exactly like the plain control,
+        // 0 false SAFE.
+        if (String(elements.ds || '').trim() === 'false') return null;
+        if (String(elements.componentAbstract || '').trim() === 'true') return null;
         // Felix declares the service with a separate
         // @Service; without one the component provides no
         // service but is still activated. A @Service
@@ -1475,17 +1505,17 @@ function analyze(root, discovery, opts) {
       // pf4j / jenkins / generic @Extension
       return reachesExtensionPoint(d) ? (d.supertypes || [])[0] : null;
     };
-    const entryReasonOf = (spec, label) => {
+    const entryReasonOf = (spec, label, ann) => {
       if (spec.kind === 'pf4j') {
         return '@Extension PF4J extension (annotation processor publishes it in META-INF/extensions.idx)';
       }
       if (spec.kind === 'jenkins' || spec.kind === 'extension') {
         return `@${spec.name} Jenkins extension (SezPoz index registers it for automatic discovery)`;
       }
-      if (spec.kind === 'osgi' || spec.kind === 'component') {
+      if (spec.kind === 'osgi' || (spec.kind === 'component' && !felixLike(spec, ann))) {
         return '@Component OSGi Declarative Services component (build generates its OSGI-INF descriptor)';
       }
-      if (spec.kind === 'felix') {
+      if (felixLike(spec, ann)) {
         return '@Component Apache Felix SCR component (build generates its OSGI-INF descriptor)';
       }
       if (spec.kind === 'bnd') {
@@ -1531,10 +1561,10 @@ function analyze(root, discovery, opts) {
           if (spec.kind === 'osgi' || spec.kind === 'felix'
             || spec.kind === 'bnd' || spec.kind === 'component') {
             d.osgiComponent = true;
-            d.osgiKind = spec.kind;
+            d.osgiKind = felixLike(spec, ann) ? 'felix' : spec.kind;
           }
           if (!discovery.entries.has(f)) {
-            discovery.entries.set(f, entryReasonOf(spec, label));
+            discovery.entries.set(f, entryReasonOf(spec, label, ann));
           }
           break;
         }
@@ -1737,7 +1767,30 @@ function analyze(root, discovery, opts) {
           }
         };
         for (const ann of owner.annotationDetails || []) {
-          if (ann.name === 'Reference') {
+          if (ann.name === 'Component' && owner.osgiKind === 'felix') {
+            // The Felix annotation also names the
+            // lifecycle methods in its own attributes —
+            // activate / deactivate / modified — instead
+            // of annotating them, and the generated
+            // descriptor carries those names to the
+            // runtime, which calls them by name on the
+            // component instance (private included, and
+            // through the superclass chain under the
+            // accessibility table). The OSGi and bnd
+            // annotations have no such elements; their
+            // lifecycle methods carry @Activate and
+            // friends. An empty name names no method.
+            // Measured first on
+            // hidden_files/felix-validity-2026-12-24/
+            // (21 packages at HEAD 6f409b7): every named
+            // lifecycle method graded REVIEW with its
+            // parameter, 0 false SAFE.
+            if (dsKindOf(ann, 'felix') !== 'felix') continue;
+            for (const key of ['activate', 'deactivate', 'modified']) {
+              const v = stringElement(ann.elements, key);
+              if (v) names.add(v);
+            }
+          } else if (ann.name === 'Reference') {
             if (dsKindOf(ann, 'felix') !== 'felix') continue;
             addExplicit(ann.elements);
             felixDefaults(ann.elements, stringElement(ann.elements, 'name'));

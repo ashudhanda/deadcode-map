@@ -2750,6 +2750,26 @@ test('felix inherit gap (web): Felix inheritance defaults are CLI-only', () => {
   }
 });
 
+test('felix validity gap (web): Felix validity attributes are CLI-only', () => {
+  // The ds / componentAbstract validity gate and the
+  // activate / deactivate / modified lifecycle names
+  // are CLI-only like the rest of DS registration: the
+  // web analyzer does not register DS components, so
+  // on the Java-only packages it reports nothing,
+  // while the CLI unregisters the ds = false component
+  // (c-ds-false, 15 findings, no Provider entry) and
+  // treats the named lifecycle methods as
+  // framework-invoked (e-lifecycle-names, 7 findings).
+  // Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  for (const [pkg, total] of [['c-ds-false', 15], ['e-lifecycle-names', 7]]) {
+    const web = webFindings(`felix-validity-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'felix-validity-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, total, `CLI: ${total} findings on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

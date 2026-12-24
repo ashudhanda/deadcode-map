@@ -51,8 +51,48 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (10482 findings,
-76 SAFE / 9547 REVIEW / 859 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (10791 findings,
+76 SAFE / 9845 REVIEW / 870 KEEP, 0 in `src/`); that is expected.
+(Felix @Component validity attributes — ds = false
+generates no Declarative Services descriptor and
+componentAbstract = true marks an abstract service
+description that is not added to the descriptor, only
+reused through inheritance, so on a concrete class
+both register nothing while a subclass still inherits
+the declarations; only the literal values count, a
+constant expression still registers. The annotation's
+activate / deactivate / modified attributes name the
+lifecycle methods the runtime calls by name on the
+component instance — private included, through the
+superclass chain under the DS accessibility table —
+and a bare @Component carrying a Felix-only element
+(componentAbstract, ds, activate, deactivate,
+modified, inherit) is Felix's, since the OSGi and bnd
+annotations declare none of them; an OSGi @Component
+with an activate attribute names nothing, and
+enabled = false still registers. Measured first on
+hidden_files/felix-validity-2026-12-24/ (21 packages
+at HEAD 6f409b7): ds = false and componentAbstract =
+true registered exactly like the plain control and
+every named lifecycle method graded REVIEW with its
+parameter, 0 false SAFE. Fixture felix-validity-entries
+(21 packages); 21 tests, 14 bite-checked failing
+pre-fix (7 controls pass by design), plus the web pin.
+Suite 1754 (1753 pass, 1 skipped); dogfood 0;
+--include-fixtures 10791 (76/9845/870), 0 in src/.
+--fix smoke on c-ds-false removes exactly the 2
+planted SAFEs, Provider intact, re-scan 0 SAFE. Bench
+corpus byte-identical before/after, findings and
+reasons (gson 3086, junit5 12587, okio 1598, moshi
+1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413, commons-lang 8524, guava 43094;
+no bench repo carries Felix SCR annotations — grep
+this run). Limits recorded: a ds / componentAbstract
+constant expression still registers; lifecycle
+attributes on a base class are not inherited; the
+default activate / deactivate method names are not
+credited without the attribute or an annotation; the
+web analyzer registers no DS components (web pin).)
 (Felix @Component inheritance defaults — the Felix SCR
 annotation's inherit attribute defaults to true, so a
 plain subclass inherits the service, property and
