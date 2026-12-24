@@ -9259,6 +9259,45 @@ function webXmlClasses(text) {
   return out;
 }
 
+// Spring Boot auto-configuration registration: Boot loads
+// an @AutoConfiguration class only when the published jar
+// names it in
+// META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+// — one class name per line, '#' comments, nested classes
+// with '$' (com.example.Outer$NestedAutoConfiguration).
+// The docs stress auto-configurations must be loaded only
+// by being named in the imports file and never
+// component-scanned, so by design nothing in code
+// references them: without this reader every starter
+// library's entry class grades like dead code. Measured
+// first on hidden_files/spring-autoconfig-measure-
+// 2026-12-24/ (9 packages): the imports file was
+// completely unread, shipped and unshipped shapes
+// identical, 0 false SAFE. Only this exact file registers
+// — other META-INF/spring/*.imports files belong to other
+// @ImportCandidates annotations and need their own
+// evidence, and the companion AutoConfiguration.
+// replacements file is a lookup key, not a registration.
+// The annotation alone registers nothing either (Boot
+// loads only through the file); it is a stereotype KEEP
+// in frameworks/spring.json. Every shipped surface the
+// web-fragment / services readers use carries this file
+// the same way: effective Maven/Gradle resource roots
+// (targetPath landing on the Maven side), module-root
+// META-INF/spring, no-build src/main/resources, a war's
+// WEB-INF/classes classpath, and assembly descriptors
+// shipping it to META-INF/spring. Test resources and
+// docs register nothing.
+const SPRING_AUTOCONFIG_IMPORTS = 'META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports';
+function springAutoConfigClasses(text) {
+  const out = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const name = line.replace(/#.*$/, '').trim();
+    if (/^[\w$]+(\.[\w$]+)+$/.test(name) && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
 
 // Checked-in OSGi Declarative Services descriptors: the
 // annotation form registers in graph.js (the build
@@ -9488,6 +9527,23 @@ function webappEntries(opts) {
         for (const line of stext.split(/\r?\n/)) {
           const name = line.replace(/#.*$/, '').trim();
           if (name) addClass(name, `ServiceLoader provider (META-INF/services/${base} in WEB-INF/classes of ${label})`);
+        }
+      }
+    }
+    // The same classpath root carries Spring Boot's
+    // auto-configuration imports file: Boot reads it from
+    // WEB-INF/classes/META-INF/spring in a war exactly as
+    // from a jar's META-INF/spring.
+    {
+      const importsFile = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'spring',
+        'org.springframework.boot.autoconfigure.AutoConfiguration.imports');
+      const rel = `WEB-INF/classes/${SPRING_AUTOCONFIG_IMPORTS}`;
+      if (ships(rel) && inScan(importsFile)) {
+        let itext = '';
+        try { itext = fs.readFileSync(importsFile, 'utf8'); } catch (_) { itext = ''; }
+        for (const name of springAutoConfigClasses(itext)) {
+          addClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports in WEB-INF/classes of ${label})`);
         }
       }
     }
@@ -10578,7 +10634,7 @@ function assemblyDescriptorEntries(text, ctx, visited) {
       // A MANIFEST.MF shipped into META-INF becomes the archive
       // manifest: its launch attributes name launcher classes
       // exactly like a checked-in resources manifest (batch 140).
-      const shipped = `${outputDirectory}/${destName || path.basename(resolved)}`.split('/').filter(Boolean);
+      const shipped = `${outputDirectory}/${destName || path.basename(resolved)}`.split('/').filter((seg) => seg && seg !== '.');
       if (shipped.length >= 2
         && shipped[shipped.length - 2] === 'META-INF'
         && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf') {
@@ -10628,6 +10684,18 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // A Spring Boot auto-configuration imports file
+      // shipped to META-INF/spring registers the classes
+      // it names the same way.
+      if (shipped.join('/') === SPRING_AUTOCONFIG_IMPORTS) {
+        if (!inScan(resolved)) continue;
+        let itext = '';
+        try { itext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const name of springAutoConfigClasses(itext)) {
+          ctx.addMainClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports) via assembly descriptor <file> in ${ctx.label}`);
+        }
+        continue;
+      }
       // A services file shipped to META-INF/services/<iface>
       // (batch 148) names ServiceLoader providers the same
       // way a shipped manifest names launchers.
@@ -10665,7 +10733,7 @@ function assemblyDescriptorEntries(text, ctx, visited) {
       for (const file of ctx.allFileSet) {
         if (!file.startsWith(prefix)) continue;
         const rel = toPosix(path.relative(dirResolved, file));
-        const shipped = `${outputDirectory}/${rel}`.split('/').filter(Boolean);
+        const shipped = `${outputDirectory}/${rel}`.split('/').filter((seg) => seg && seg !== '.');
         const isFragment = shipped.length >= 2
           && shipped[shipped.length - 2] === 'META-INF'
           && shipped[shipped.length - 1] === 'web-fragment.xml';
@@ -10673,7 +10741,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         const isManifest = shipped.length >= 2
           && shipped[shipped.length - 2] === 'META-INF'
           && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf';
-        if (!isFragment && !isDescriptor && !isManifest && !(shipped.length >= 3
+        const isSpringImports = shipped.join('/') === SPRING_AUTOCONFIG_IMPORTS;
+        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
@@ -10701,6 +10770,12 @@ function assemblyDescriptorEntries(text, ctx, visited) {
           }
           for (const { tag, fqcn } of webXmlClasses(stext)) {
             ctx.addMainClass(fqcn, `web-fragment.xml (<${tag}>) via assembly descriptor <fileSet> in ${ctx.label}`);
+          }
+          continue;
+        }
+        if (isSpringImports) {
+          for (const name of springAutoConfigClasses(stext)) {
+            ctx.addMainClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports) via assembly descriptor <fileSet> in ${ctx.label}`);
           }
           continue;
         }
@@ -11466,6 +11541,20 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
                 out.push({ file, reason: `web-fragment.xml (<${tag}> in ${label})`, mainClass: resolved });
+              }
+            }
+            continue;
+          }
+          // A shipped Spring Boot auto-configuration
+          // imports file registers the classes it names.
+          if (shipped === SPRING_AUTOCONFIG_IMPORTS && resourceShips(e, rel)) {
+            let itext = '';
+            try { itext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            for (const name of springAutoConfigClasses(itext)) {
+              const resolved = substitute(name).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})`, mainClass: resolved });
               }
             }
             continue;
@@ -14920,6 +15009,19 @@ function discover(root, opts) {
               }
               continue;
             }
+            // A shipped Spring Boot auto-configuration
+            // imports file registers the classes it names.
+            if (rel === SPRING_AUTOCONFIG_IMPORTS && ships(rel)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const name of springAutoConfigClasses(readText(f))) {
+                for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})${suffix}`, mainClass: name });
+                }
+              }
+              continue;
+            }
             if (rel.toLowerCase().endsWith('.xml') && ships(rel)) {
               const components = osgiComponentDescriptors(readText(f));
               if (components.length) {
@@ -16861,6 +16963,51 @@ function discover(root, opts) {
           services: c.services.map((v) => substitute(v).trim()),
         })),
       });
+    }
+    // Checked-in Spring Boot auto-configuration imports
+    // files: the same shipped shapes as the web fragments
+    // above — a module-root META-INF/spring/...imports
+    // (the plain jar shape) registers in every module, and
+    // a src/main/resources one only where neither Maven
+    // nor Gradle decides shipping through resource roots.
+    // A test-resources or docs copy ships in no artifact
+    // Boot reads and registers nothing.
+    for (const f of allFiles) {
+      if (path.basename(f) !== 'org.springframework.boot.autoconfigure.AutoConfiguration.imports'
+        || path.basename(path.dirname(f)) !== 'spring'
+        || path.basename(path.dirname(path.dirname(f))) !== 'META-INF') continue;
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      let moduleDir = null;
+      let label = '';
+      const grand = path.dirname(path.dirname(path.dirname(f)));
+      if (jvmModuleDirs.has(grand) || grand === absRoot) {
+        moduleDir = grand;
+        label = 'module root';
+      } else {
+        for (let i = 0; i + 5 < parts.length; i++) {
+          if (parts[i] === 'src' && parts[i + 1] === 'main'
+            && parts[i + 2] === 'resources' && parts[i + 3] === 'META-INF'
+            && parts[i + 4] === 'spring' && i + 5 === parts.length - 1) {
+            const dir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
+            if (mavenModuleDirs.has(dir) || altPomDirs.has(dir)
+              || gradleProjectDirs.has(dir)) break;
+            moduleDir = dir;
+            label = 'src/main/resources';
+            break;
+          }
+        }
+      }
+      if (!moduleDir) continue;
+      const substitute = mavenSubstituteFor(moduleDir);
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      for (const name of springAutoConfigClasses(readText(f))) {
+        const resolved = substitute(name).trim();
+        if (!resolved || resolved.includes('${')) continue;
+        for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+          noteBuildEntry({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})`, mainClass: resolved });
+        }
+      }
     }
     // Checked-in services files (batch 148): the shapes a
     // build ships without resource-root configuration

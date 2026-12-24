@@ -51,8 +51,51 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (10791 findings,
-76 SAFE / 9845 REVIEW / 870 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (10999 findings,
+76 SAFE / 10012 REVIEW / 911 KEEP, 0 in `src/`); that is expected.
+(Spring Boot auto-configuration registration — Boot loads an
+@AutoConfiguration class only when the published jar names it in
+META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+(one class name per line, '#' comments, nested classes with '$')
+and never component-scans it, so nothing in code references a
+starter library's entry class, and @AutoConfiguration was also
+missing from frameworks/spring.json, grading REVIEW where the
+@Configuration twin graded KEEP. Measured first on
+hidden_files/spring-autoconfig-measure-2026-12-24/ (9 packages):
+the imports file was completely unread, shipped and unshipped
+shapes identical, 0 false SAFE. A shipped imports file now
+registers each named class main-class-shaped on every surface a
+build ships it from — effective Maven/Gradle resource roots
+(targetPath landing on the Maven side), module-root
+META-INF/spring, no-build src/main/resources, a war's
+WEB-INF/classes classpath, and assembly descriptors shipping it
+to META-INF/spring (<file> and <fileSet>; a '.' outputDirectory
+segment no longer breaks the shipped path) — resolved inside
+its own module, nested '$' names to the outer file, Kotlin
+included. @AutoConfiguration and the AutoConfigureBefore/After/
+Order ordering annotations join the spring pack (and the web
+pack copy) as stereotypes: the annotation alone registers
+nothing, since Boot loads only through the file, but the class
+grades KEEP and its private members REVIEW at most. An
+unshipped copy (docs, test resources, a replaced or excluded
+resource root, a targetPath landing elsewhere), a different
+META-INF/spring/*.imports file, and the companion
+AutoConfiguration.replacements lookup file register nothing.
+Fixture spring-autoconfig-entries (26 packages); 26 tests, all
+26 bite-checked failing pre-fix (the pack change bites the
+controls too), plus the web pin. Suite 1781 (1780 pass,
+1 skipped); dogfood 0; --include-fixtures 10999
+(76/10012/911), 0 in src/. --fix smoke on e-imports-in-docs
+removes exactly the 1 planted SAFE, the auto-configuration
+class intact, re-scan 0 SAFE. Bench corpus byte-identical
+before/after, findings and reasons (gson 3086, junit5 12587,
+okio 1598, moshi 1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413, commons-lang 8524, guava 43094; no bench
+repo carries an AutoConfiguration imports file or annotation —
+grep this run). Limits recorded: spring.factories registration
+(EnvironmentPostProcessor and friends) is unread; the
+replacements file registers nothing; the web analyzer
+registers no auto-configurations (web pin).)
 (Felix @Component validity attributes — ds = false
 generates no Declarative Services descriptor and
 componentAbstract = true marks an abstract service

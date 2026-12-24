@@ -206,7 +206,7 @@ const FRAMEWORK_CLASS_ANNOTATIONS = new Set([
   'AllArgsConstructor', 'NoArgsConstructor', 'RequiredArgsConstructor',
   'EqualsAndHashCode', 'ToString',
   'Service', 'Component', 'Controller', 'RestController', 'Repository',
-  'SpringBootApplication', 'Configuration', 'Entity', 'Embeddable',
+  'SpringBootApplication', 'Configuration', 'AutoConfiguration', 'Entity', 'Embeddable',
   'MappedSuperclass',
 ]);
 

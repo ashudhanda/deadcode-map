@@ -2770,6 +2770,23 @@ test('felix validity gap (web): Felix validity attributes are CLI-only', () => {
   }
 });
 
+test('spring autoconfig gap (web): AutoConfiguration.imports registration is CLI-only', () => {
+  // The shipped-imports registration is CLI-only like the
+  // rest of build-file reading: the web analyzer does not
+  // register auto-configurations, so on the Java-only
+  // packages it reports nothing, while the CLI registers
+  // the named class (b-imports-no-build, 6 findings) and
+  // keeps the annotation-only class a stereotype KEEP
+  // (a-autoconfig-no-file, 7 findings, no entry). Pinned,
+  // not ported — web work is deprioritized (1 Dec 2026).
+  for (const [pkg, total] of [['b-imports-no-build', 6], ['a-autoconfig-no-file', 7]]) {
+    const web = webFindings(`spring-autoconfig-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'spring-autoconfig-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, total, `CLI: ${total} findings on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

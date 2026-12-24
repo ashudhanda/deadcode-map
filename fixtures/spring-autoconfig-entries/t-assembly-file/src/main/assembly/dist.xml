@@ -1,0 +1,1 @@
+<assembly><id>dist</id><formats><format>jar</format></formats><files><file><source>conf/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</source><outputDirectory>META-INF/spring</outputDirectory></file></files></assembly>
