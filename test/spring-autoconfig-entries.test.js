@@ -24,8 +24,11 @@
  * and its private members REVIEW at most, exactly like
  * @Configuration. An unshipped copy (docs, test
  * resources, a replaced or excluded resource root, a
- * targetPath landing elsewhere), a different
- * META-INF/spring/*.imports file registers nothing.
+ * targetPath landing elsewhere) registers nothing. A
+ * different META-INF/spring/*.imports file registers
+ * through the generic ImportCandidates reader (see
+ * test/spring-imports-entries.test.js), so the
+ * s-other-imports-file package registers too.
  * The companion AutoConfiguration.replacements file
  * registers its replacement class (the old name is only
  * a lookup key) — see
@@ -92,7 +95,9 @@ const PACKAGES = {
     registered: true, libFile: 'com/example/Outer.java',
   },
   'r-comments-blanks': { ...REGISTERED },
-  's-other-imports-file': { ...UNREGISTERED },
+  // com.example.Something is a valid annotation name:
+  // the generic imports reader registers it.
+  's-other-imports-file': { ...REGISTERED },
   't-assembly-file': { ...REGISTERED },
   'u-assembly-fileset': { ...REGISTERED },
   'v-war-webinf-classes': { ...REGISTERED },
@@ -125,7 +130,7 @@ for (const [pkg, spec] of Object.entries(PACKAGES)) {
     assert.equal(Boolean(libEntry), spec.registered,
       `${pkg}: LibAutoConfiguration ${spec.registered ? 'registers' : 'registers nothing'}`);
     if (spec.registered) {
-      assert.match(libEntry[1], /Spring Boot auto-configuration/,
+      assert.match(libEntry[1], /Spring (Boot auto-configuration|import candidates)/,
         `${pkg}: entry reason names the imports file`);
     }
     if (spec.siblingUnregistered) {

@@ -2821,6 +2821,25 @@ test('spring replacements gap (web): AutoConfiguration.replacements registration
   }
 });
 
+test('spring imports gap (web): generic META-INF/spring/*.imports registration is CLI-only', () => {
+  // The generic ImportCandidates registration is CLI-only
+  // like the rest of build-file reading: the web analyzer
+  // does not register import candidates, so on the
+  // Java-only packages it reports nothing, while the CLI
+  // registers the class named by a custom-annotation
+  // imports file (b-custom-no-build, 6 findings) and keeps
+  // the dead EnableAutoConfiguration name unregistered
+  // (x-enable-autoconfig-name, 7 findings, no entry).
+  // Pinned, not ported — web work is deprioritized
+  // (1 Dec 2026).
+  for (const [pkg, total] of [['b-custom-no-build', 6], ['x-enable-autoconfig-name', 7]]) {
+    const web = webFindings(`spring-imports-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'spring-imports-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, total, `CLI: ${total} findings on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

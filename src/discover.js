@@ -9273,11 +9273,9 @@ function webXmlClasses(text) {
 // first on hidden_files/spring-autoconfig-measure-
 // 2026-12-24/ (9 packages): the imports file was
 // completely unread, shipped and unshipped shapes
-// identical, 0 false SAFE. Only this exact file registers
-// — other META-INF/spring/*.imports files belong to other
-// @ImportCandidates annotations and need their own
-// evidence. The companion AutoConfiguration.replacements
-// file registers its replacement class (below); the old
+// identical, 0 false SAFE. The companion
+// AutoConfiguration.replacements file registers its
+// replacement class (below); the old
 // name there is only a lookup key. The annotation alone
 // registers nothing either (Boot loads only through the
 // file); it is a stereotype KEEP
@@ -9289,8 +9287,41 @@ function webXmlClasses(text) {
 // WEB-INF/classes classpath, and assembly descriptors
 // shipping it to META-INF/spring. Test resources and
 // docs register nothing.
-const SPRING_AUTOCONFIG_IMPORTS = 'META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports';
-function springAutoConfigClasses(text) {
+const SPRING_AUTOCONFIG_ANNOTATION = 'org.springframework.boot.autoconfigure.AutoConfiguration';
+// ImportCandidates (org.springframework.boot.context.
+// annotation, since Boot 2.7) is generic:
+// ImportCandidates.load(annotation, classLoader) reads
+// META-INF/spring/<fully-qualified annotation name>.imports
+// from every jar on the classpath, and a library's
+// ImportSelector imports the named configuration classes
+// the same way Boot's selector imports the auto-
+// configurations above. A shipped META-INF/spring/*.imports
+// file therefore registers each named class the same way,
+// whatever annotation names the file (a nested annotation
+// keeps its '$', as annotation.getName() spells it).
+// Measured first on hidden_files/spring-imports-measure-
+// 2026-12-25/ (9 packages): a custom-annotation imports
+// file graded exactly like the no-file control, 0 false
+// SAFE. The file name must be a dotted annotation name: a
+// name with no package, or a malformed segment, names no
+// annotation type and registers nothing. One dotted name
+// is dead — EnableAutoConfiguration: Boot's selector loads
+// candidates for the AutoConfiguration annotation, never
+// for EnableAutoConfiguration, so a file named for it is
+// the classic starter mistake and registers nothing,
+// exactly like the legacy spring.factories key below.
+const SPRING_IMPORTS_DEAD_ANNOTATION = 'org.springframework.boot.autoconfigure.EnableAutoConfiguration';
+function springImportsAnnotation(shipped) {
+  const m = /^META-INF\/spring\/([\w$]+(?:\.[\w$]+)+)\.imports$/.exec(shipped || '');
+  if (!m || m[1] === SPRING_IMPORTS_DEAD_ANNOTATION) return null;
+  return m[1];
+}
+function springImportsReasonHead(annotation) {
+  return annotation === SPRING_AUTOCONFIG_ANNOTATION
+    ? 'Spring Boot auto-configuration (AutoConfiguration.imports'
+    : `Spring import candidates (${annotation}.imports`;
+}
+function springImportsClasses(text) {
   const out = [];
   for (const line of String(text || '').split(/\r?\n/)) {
     const name = line.replace(/#.*$/, '').trim();
@@ -9636,20 +9667,25 @@ function webappEntries(opts) {
         }
       }
     }
-    // The same classpath root carries Spring Boot's
-    // auto-configuration imports file: Boot reads it from
+    // The same classpath root carries Spring's imports
+    // files: Boot and ImportCandidates read them from
     // WEB-INF/classes/META-INF/spring in a war exactly as
     // from a jar's META-INF/spring.
     {
-      const importsFile = path.join(webappDir, 'WEB-INF', 'classes',
-        'META-INF', 'spring',
-        'org.springframework.boot.autoconfigure.AutoConfiguration.imports');
-      const rel = `WEB-INF/classes/${SPRING_AUTOCONFIG_IMPORTS}`;
-      if (ships(rel) && inScan(importsFile)) {
+      const springDir = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'spring');
+      let springFiles = [];
+      try { springFiles = fs.readdirSync(springDir); } catch (_) { springFiles = []; }
+      for (const base of springFiles.sort()) {
+        const annotation = springImportsAnnotation(`META-INF/spring/${base}`);
+        if (!annotation) continue;
+        const importsFile = path.join(springDir, base);
+        const rel = `WEB-INF/classes/META-INF/spring/${base}`;
+        if (!ships(rel) || !inScan(importsFile)) continue;
         let itext = '';
         try { itext = fs.readFileSync(importsFile, 'utf8'); } catch (_) { itext = ''; }
-        for (const name of springAutoConfigClasses(itext)) {
-          addClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports in WEB-INF/classes of ${label})`);
+        for (const name of springImportsClasses(itext)) {
+          addClass(name, `${springImportsReasonHead(annotation)} in WEB-INF/classes of ${label})`);
         }
       }
     }
@@ -10821,15 +10857,15 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
-      // A Spring Boot auto-configuration imports file
-      // shipped to META-INF/spring registers the classes
-      // it names the same way.
-      if (shipped.join('/') === SPRING_AUTOCONFIG_IMPORTS) {
+      // A Spring imports file shipped to META-INF/spring
+      // registers the classes it names the same way.
+      const importsAnnotation = springImportsAnnotation(shipped.join('/'));
+      if (importsAnnotation) {
         if (!inScan(resolved)) continue;
         let itext = '';
         try { itext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
-        for (const name of springAutoConfigClasses(itext)) {
-          ctx.addMainClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports) via assembly descriptor <file> in ${ctx.label}`);
+        for (const name of springImportsClasses(itext)) {
+          ctx.addMainClass(name, `${springImportsReasonHead(importsAnnotation)}) via assembly descriptor <file> in ${ctx.label}`);
         }
         continue;
       }
@@ -10901,7 +10937,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         const isManifest = shipped.length >= 2
           && shipped[shipped.length - 2] === 'META-INF'
           && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf';
-        const isSpringImports = shipped.join('/') === SPRING_AUTOCONFIG_IMPORTS;
+        const importsAnnotation = springImportsAnnotation(shipped.join('/'));
+        const isSpringImports = Boolean(importsAnnotation);
         const isSpringReplacements = shipped.join('/') === SPRING_AUTOCONFIG_REPLACEMENTS;
         const isSpringFactories = shipped.join('/') === SPRING_FACTORIES;
         if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringReplacements && !isSpringFactories && !(shipped.length >= 3
@@ -10936,8 +10973,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
           continue;
         }
         if (isSpringImports) {
-          for (const name of springAutoConfigClasses(stext)) {
-            ctx.addMainClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports) via assembly descriptor <fileSet> in ${ctx.label}`);
+          for (const name of springImportsClasses(stext)) {
+            ctx.addMainClass(name, `${springImportsReasonHead(importsAnnotation)}) via assembly descriptor <fileSet> in ${ctx.label}`);
           }
           continue;
         }
@@ -11720,16 +11757,17 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
             }
             continue;
           }
-          // A shipped Spring Boot auto-configuration
-          // imports file registers the classes it names.
-          if (shipped === SPRING_AUTOCONFIG_IMPORTS && resourceShips(e, rel)) {
+          // A shipped Spring imports file registers the
+          // classes it names.
+          const importsAnnotation = springImportsAnnotation(shipped);
+          if (importsAnnotation && resourceShips(e, rel)) {
             let itext = '';
             try { itext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
-            for (const name of springAutoConfigClasses(itext)) {
+            for (const name of springImportsClasses(itext)) {
               const resolved = substitute(name).trim();
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
-                out.push({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})`, mainClass: resolved });
+                out.push({ file, reason: `${springImportsReasonHead(importsAnnotation)} in ${label})`, mainClass: resolved });
               }
             }
             continue;
@@ -15222,15 +15260,16 @@ function discover(root, opts) {
               }
               continue;
             }
-            // A shipped Spring Boot auto-configuration
-            // imports file registers the classes it names.
-            if (rel === SPRING_AUTOCONFIG_IMPORTS && ships(rel)) {
+            // A shipped Spring imports file registers the
+            // classes it names.
+            const importsAnnotation = springImportsAnnotation(rel);
+            if (importsAnnotation && ships(rel)) {
               const mainRoots = sourceState
                 ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
                 : undefined;
-              for (const name of springAutoConfigClasses(readText(f))) {
+              for (const name of springImportsClasses(readText(f))) {
                 for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
-                  noteBuildEntry({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})${suffix}`, mainClass: name });
+                  noteBuildEntry({ file, reason: `${springImportsReasonHead(importsAnnotation)} in ${label})${suffix}`, mainClass: name });
                 }
               }
               continue;
@@ -17203,8 +17242,8 @@ function discover(root, opts) {
         })),
       });
     }
-    // Checked-in Spring Boot auto-configuration imports,
-    // replacements and spring.factories files: the same
+    // Checked-in Spring imports, replacements and
+    // spring.factories files: the same
     // shipped shapes
     // as the web fragments
     // above — a module-root META-INF/spring/...imports
@@ -17219,8 +17258,10 @@ function discover(root, opts) {
       const isReplacements = path.basename(f) === 'org.springframework.boot.autoconfigure.AutoConfiguration.replacements'
         && path.basename(path.dirname(f)) === 'spring'
         && path.basename(path.dirname(path.dirname(f))) === 'META-INF';
+      const importsAnnotation = springImportsAnnotation(
+        `META-INF/spring/${path.basename(f)}`);
       if (!isFactories && !isReplacements
-        && (path.basename(f) !== 'org.springframework.boot.autoconfigure.AutoConfiguration.imports'
+        && (!importsAnnotation
           || path.basename(path.dirname(f)) !== 'spring'
           || path.basename(path.dirname(path.dirname(f))) !== 'META-INF')) continue;
       const rel = toPosix(path.relative(absRoot, f));
@@ -17272,11 +17313,11 @@ function discover(root, opts) {
         }
         continue;
       }
-      for (const name of springAutoConfigClasses(readText(f))) {
+      for (const name of springImportsClasses(readText(f))) {
         const resolved = substitute(name).trim();
         if (!resolved || resolved.includes('${')) continue;
         for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
-          noteBuildEntry({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})`, mainClass: resolved });
+          noteBuildEntry({ file, reason: `${springImportsReasonHead(importsAnnotation)} in ${label})`, mainClass: resolved });
         }
       }
     }

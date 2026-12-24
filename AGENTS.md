@@ -51,8 +51,60 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (11423 findings,
-76 SAFE / 10393 REVIEW / 954 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (11647 findings,
+76 SAFE / 10572 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Generic Spring import candidates — ImportCandidates
+(org.springframework.boot.context.annotation, since Boot
+2.7) is not auto-configuration-specific:
+ImportCandidates.load(annotation, classLoader) reads
+META-INF/spring/<fully-qualified annotation name>.imports
+from every jar on the classpath, and a library's
+ImportSelector imports the named configuration classes
+the same way Boot's selector imports the classes in
+AutoConfiguration.imports, so a starter for a custom
+@Enable* annotation names its entry classes only there.
+Measured first on
+hidden_files/spring-imports-measure-2026-12-25/
+(9 packages): a custom-annotation imports file graded
+exactly like the no-file control (7 findings, no entry),
+0 false SAFE. A shipped META-INF/spring/*.imports file
+now registers each named class main-class-shaped on
+every surface the auto-configuration reader uses —
+effective Maven/Gradle resource roots (targetPath
+landing on the Maven side), module-root META-INF/spring,
+no-build src/main/resources, a war's WEB-INF/classes
+classpath, and assembly descriptors shipping it to
+META-INF/spring (<file> and <fileSet>) — resolved inside
+its own module, nested '$' class and annotation names
+included, Kotlin included. The file name must be a
+dotted annotation name: a name with no package, or a
+malformed segment, registers nothing, and one dotted
+name is dead — EnableAutoConfiguration, since Boot's
+selector loads candidates for the AutoConfiguration
+annotation, never for EnableAutoConfiguration (the
+classic starter mistake, pinned as a control like the
+legacy spring.factories key). Unshipped copies (docs,
+test resources, a replaced or excluded resource root, a
+targetPath landing elsewhere) register nothing. The
+spring-autoconfig s-other-imports-file package now
+registers through this reader. Fixture
+spring-imports-entries (28 packages); 28 tests, 17
+bite-checked failing pre-fix (11 controls pass by
+design, one already registering through the
+AutoConfiguration file), plus the web pin. Suite 1864
+(1863 pass, 1 skipped); dogfood 0; --include-fixtures
+11647 (76/10572/999), 0 in src/. --fix smoke on e-docs
+removes exactly the 1 planted SAFE, the named class
+intact, re-scan 0 SAFE. Bench corpus byte-identical
+before/after, findings and reasons (gson 3086, junit5
+12587, okio 1598, moshi 1676, kotlinx-datetime 1515,
+vue2 1116, flask-sqlalchemy 413, commons-lang 8524,
+guava 43094; no bench repo carries a META-INF/spring
+imports file — find this run). Limits recorded: a
+shipped imports file whose selector was dropped still
+registers its classes (over-credit only hides REVIEWs);
+the web analyzer registers no import candidates (web
+pin).)
 (Spring Boot auto-configuration replacements — when a
 starter renames an auto-configuration class, Boot reads
 META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.replacements
