@@ -9276,10 +9276,11 @@ function webXmlClasses(text) {
 // identical, 0 false SAFE. Only this exact file registers
 // — other META-INF/spring/*.imports files belong to other
 // @ImportCandidates annotations and need their own
-// evidence, and the companion AutoConfiguration.
-// replacements file is a lookup key, not a registration.
-// The annotation alone registers nothing either (Boot
-// loads only through the file); it is a stereotype KEEP
+// evidence. The companion AutoConfiguration.replacements
+// file registers its replacement class (below); the old
+// name there is only a lookup key. The annotation alone
+// registers nothing either (Boot loads only through the
+// file); it is a stereotype KEEP
 // in frameworks/spring.json. Every shipped surface the
 // web-fragment / services readers use carries this file
 // the same way: effective Maven/Gradle resource roots
@@ -9330,9 +9331,11 @@ function springAutoConfigClasses(text) {
 // the factoriesClass entry flag.
 const SPRING_FACTORIES = 'META-INF/spring.factories';
 const SPRING_FACTORIES_DEAD_KEY = 'org.springframework.boot.autoconfigure.EnableAutoConfiguration';
-function springFactoriesClasses(text) {
+// The key/value entries of a Java properties file:
+// '#'/'!' comments, '=' or ':' or whitespace separators,
+// backslash line continuations.
+function propertiesEntries(text) {
   const out = [];
-  const seen = new Set();
   const logical = [];
   let pending = null;
   for (const raw of String(text || '').split(/\r?\n/)) {
@@ -9350,10 +9353,16 @@ function springFactoriesClasses(text) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
     const m = /^([\w$.]+)\s*(?:=|:|\s)\s*(.*)$/.exec(trimmed);
-    if (!m) continue;
-    const key = m[1];
+    if (m) out.push({ key: m[1], value: m[2] });
+  }
+  return out;
+}
+function springFactoriesClasses(text) {
+  const out = [];
+  const seen = new Set();
+  for (const { key, value } of propertiesEntries(text)) {
     if (key === SPRING_FACTORIES_DEAD_KEY) continue;
-    for (const part of m[2].split(',')) {
+    for (const part of value.split(',')) {
       const name = part.trim();
       if (!/^[\w$]+(\.[\w$]+)+$/.test(name)) continue;
       const id = `${key}\n${name}`;
@@ -9361,6 +9370,36 @@ function springFactoriesClasses(text) {
       seen.add(id);
       out.push({ key, name });
     }
+  }
+  return out;
+}
+
+// Spring Boot auto-configuration replacements: when a
+// starter renames an auto-configuration class, Boot reads
+// META-INF/spring/org.springframework.boot.autoconfigure.
+// AutoConfiguration.replacements from the jar to resolve
+// the old name in excludes and before/after ordering to
+// the new class (old=new, properties syntax). The Boot
+// docs say the imports file should also only reference
+// the replacement class, so in the usual shape the
+// imports reader above already registers it; a shipped
+// replacements file naming the new class is still
+// Boot-read registration evidence for that class when
+// the imports file is generated or ships in another
+// artifact (over-credit only hides REVIEWs if the
+// imports entry was dropped). The old name is only a
+// lookup key: a class still present under it registers
+// nothing, pinned as a control. Measured first on the
+// spring-autoconfig fixture (y-replacements-only graded
+// exactly like the no-file control, 0 false SAFE). The
+// same shipped surfaces as the imports file carry it;
+// test resources and docs register nothing.
+const SPRING_AUTOCONFIG_REPLACEMENTS = 'META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.replacements';
+function springReplacementClasses(text) {
+  const out = [];
+  for (const { value } of propertiesEntries(text)) {
+    const name = value.trim();
+    if (/^[\w$]+(\.[\w$]+)+$/.test(name) && !out.includes(name)) out.push(name);
   }
   return out;
 }
@@ -9611,6 +9650,21 @@ function webappEntries(opts) {
         try { itext = fs.readFileSync(importsFile, 'utf8'); } catch (_) { itext = ''; }
         for (const name of springAutoConfigClasses(itext)) {
           addClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports in WEB-INF/classes of ${label})`);
+        }
+      }
+    }
+    // The same classpath root carries the replacements
+    // file: its replacement class registers the same way.
+    {
+      const replacementsFile = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'spring',
+        'org.springframework.boot.autoconfigure.AutoConfiguration.replacements');
+      const rel = `WEB-INF/classes/${SPRING_AUTOCONFIG_REPLACEMENTS}`;
+      if (ships(rel) && inScan(replacementsFile)) {
+        let rtext = '';
+        try { rtext = fs.readFileSync(replacementsFile, 'utf8'); } catch (_) { rtext = ''; }
+        for (const name of springReplacementClasses(rtext)) {
+          addClass(name, `Spring Boot auto-configuration replacement (AutoConfiguration.replacements in WEB-INF/classes of ${label})`);
         }
       }
     }
@@ -10779,6 +10833,17 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // A replacements file shipped to META-INF/spring
+      // registers its replacement class the same way.
+      if (shipped.join('/') === SPRING_AUTOCONFIG_REPLACEMENTS) {
+        if (!inScan(resolved)) continue;
+        let rtext = '';
+        try { rtext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const name of springReplacementClasses(rtext)) {
+          ctx.addMainClass(name, `Spring Boot auto-configuration replacement (AutoConfiguration.replacements) via assembly descriptor <file> in ${ctx.label}`);
+        }
+        continue;
+      }
       // A spring.factories shipped to META-INF registers
       // its classes the same way.
       if (shipped.join('/') === SPRING_FACTORIES) {
@@ -10837,8 +10902,9 @@ function assemblyDescriptorEntries(text, ctx, visited) {
           && shipped[shipped.length - 2] === 'META-INF'
           && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf';
         const isSpringImports = shipped.join('/') === SPRING_AUTOCONFIG_IMPORTS;
+        const isSpringReplacements = shipped.join('/') === SPRING_AUTOCONFIG_REPLACEMENTS;
         const isSpringFactories = shipped.join('/') === SPRING_FACTORIES;
-        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringFactories && !(shipped.length >= 3
+        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringReplacements && !isSpringFactories && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
@@ -10872,6 +10938,12 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         if (isSpringImports) {
           for (const name of springAutoConfigClasses(stext)) {
             ctx.addMainClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports) via assembly descriptor <fileSet> in ${ctx.label}`);
+          }
+          continue;
+        }
+        if (isSpringReplacements) {
+          for (const name of springReplacementClasses(stext)) {
+            ctx.addMainClass(name, `Spring Boot auto-configuration replacement (AutoConfiguration.replacements) via assembly descriptor <fileSet> in ${ctx.label}`);
           }
           continue;
         }
@@ -11658,6 +11730,20 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
                 out.push({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})`, mainClass: resolved });
+              }
+            }
+            continue;
+          }
+          // A shipped replacements file registers its
+          // replacement class the same way.
+          if (shipped === SPRING_AUTOCONFIG_REPLACEMENTS && resourceShips(e, rel)) {
+            let rtext = '';
+            try { rtext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            for (const name of springReplacementClasses(rtext)) {
+              const resolved = substitute(name).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `Spring Boot auto-configuration replacement (AutoConfiguration.replacements in ${label})`, mainClass: resolved });
               }
             }
             continue;
@@ -15149,6 +15235,19 @@ function discover(root, opts) {
               }
               continue;
             }
+            // A shipped replacements file registers its
+            // replacement class the same way.
+            if (rel === SPRING_AUTOCONFIG_REPLACEMENTS && ships(rel)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const name of springReplacementClasses(readText(f))) {
+                for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `Spring Boot auto-configuration replacement (AutoConfiguration.replacements in ${label})${suffix}`, mainClass: name });
+                }
+              }
+              continue;
+            }
             // A shipped META-INF/spring.factories registers
             // the classes its live keys name.
             if (rel === SPRING_FACTORIES && ships(rel)) {
@@ -17104,8 +17203,9 @@ function discover(root, opts) {
         })),
       });
     }
-    // Checked-in Spring Boot auto-configuration imports
-    // and spring.factories files: the same shipped shapes
+    // Checked-in Spring Boot auto-configuration imports,
+    // replacements and spring.factories files: the same
+    // shipped shapes
     // as the web fragments
     // above — a module-root META-INF/spring/...imports
     // (the plain jar shape) registers in every module, and
@@ -17116,7 +17216,10 @@ function discover(root, opts) {
     for (const f of allFiles) {
       const isFactories = path.basename(f) === 'spring.factories'
         && path.basename(path.dirname(f)) === 'META-INF';
-      if (!isFactories
+      const isReplacements = path.basename(f) === 'org.springframework.boot.autoconfigure.AutoConfiguration.replacements'
+        && path.basename(path.dirname(f)) === 'spring'
+        && path.basename(path.dirname(path.dirname(f))) === 'META-INF';
+      if (!isFactories && !isReplacements
         && (path.basename(f) !== 'org.springframework.boot.autoconfigure.AutoConfiguration.imports'
           || path.basename(path.dirname(f)) !== 'spring'
           || path.basename(path.dirname(path.dirname(f))) !== 'META-INF')) continue;
@@ -17155,6 +17258,16 @@ function discover(root, opts) {
           if (!resolved || resolved.includes('${')) continue;
           for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
             noteBuildEntry({ file, reason: `Spring factories registration (${key} in spring.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
+          }
+        }
+        continue;
+      }
+      if (isReplacements) {
+        for (const name of springReplacementClasses(readText(f))) {
+          const resolved = substitute(name).trim();
+          if (!resolved || resolved.includes('${')) continue;
+          for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+            noteBuildEntry({ file, reason: `Spring Boot auto-configuration replacement (AutoConfiguration.replacements in ${label})`, mainClass: resolved });
           }
         }
         continue;

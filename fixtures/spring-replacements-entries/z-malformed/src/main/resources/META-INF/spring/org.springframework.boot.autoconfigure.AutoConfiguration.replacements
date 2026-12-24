@@ -1,0 +1,3 @@
+# com.example.OldAutoConfiguration=com.example.LibAutoConfiguration
+com.example.OldAutoConfiguration=
+=com.example.LibAutoConfiguration

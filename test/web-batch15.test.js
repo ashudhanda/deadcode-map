@@ -2804,6 +2804,23 @@ test('spring factories gap (web): spring.factories registration is CLI-only', ()
   }
 });
 
+test('spring replacements gap (web): AutoConfiguration.replacements registration is CLI-only', () => {
+  // The shipped-replacements registration is CLI-only
+  // like the rest of build-file reading: the web analyzer
+  // does not register replacement classes, so on the
+  // Java-only packages it reports nothing, while the CLI
+  // registers the replacement class (b-no-build, 6
+  // findings) and keeps the no-file class a stereotype
+  // KEEP (a-no-file, 7 findings, no entry). Pinned, not
+  // ported — web work is deprioritized (1 Dec 2026).
+  for (const [pkg, total] of [['b-no-build', 6], ['a-no-file', 7]]) {
+    const web = webFindings(`spring-replacements-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'spring-replacements-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, total, `CLI: ${total} findings on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

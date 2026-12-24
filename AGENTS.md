@@ -51,8 +51,51 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (11211 findings,
-76 SAFE / 10224 REVIEW / 911 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (11423 findings,
+76 SAFE / 10393 REVIEW / 954 KEEP, 0 in `src/`); that is expected.
+(Spring Boot auto-configuration replacements — when a
+starter renames an auto-configuration class, Boot reads
+META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.replacements
+from the jar to resolve the old name in excludes and
+before/after ordering to the new class (old=new,
+properties syntax), and the docs say the imports file
+should also only reference the replacement class.
+Measured first on the spring-autoconfig fixture:
+y-replacements-only graded exactly like the no-file
+control (7 findings, no entry), 0 false SAFE. A shipped
+replacements file now registers its replacement class
+main-class-shaped on every surface the imports reader
+uses — effective Maven/Gradle resource roots (targetPath
+landing on the Maven side), module-root META-INF/spring,
+no-build src/main/resources, a war's WEB-INF/classes
+classpath, and assembly descriptors shipping it to
+META-INF/spring (<file> and <fileSet>) — resolved inside
+its own module, nested '$' names to the outer file,
+Kotlin included, properties syntax honored ('#'/'!'
+comments, '=' or ':' or whitespace separators, backslash
+continuations; the properties parser is shared with
+spring.factories). The old name is only a lookup key: a
+class still present under it registers nothing, and
+unshipped copies (docs, test resources, a replaced or
+excluded resource root, a targetPath landing elsewhere),
+a different META-INF/spring/*.replacements file and a
+malformed entry register nothing. Fixture
+spring-replacements-entries (26 packages); 26 tests, 16
+bite-checked failing pre-fix (10 controls pass by
+design), plus the web pin. Suite 1835 (1834 pass,
+1 skipped); dogfood 0; --include-fixtures 11423
+(76/10393/954), 0 in src/. --fix smoke on d-docs
+removes exactly the 1 planted SAFE, the replacement
+class intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries a
+replacements file — find this run). Limits recorded: a
+replacements file whose imports entry was dropped still
+registers the replacement class (over-credit only hides
+REVIEWs); the web analyzer registers no replacement
+classes (web pin).)
 (Spring factories registration — a shipped
 META-INF/spring.factories is the reflective registry Boot
 and Spring Framework read from the jar:

@@ -25,9 +25,11 @@
  * @Configuration. An unshipped copy (docs, test
  * resources, a replaced or excluded resource root, a
  * targetPath landing elsewhere), a different
- * META-INF/spring/*.imports file, and the companion
- * AutoConfiguration.replacements lookup file register
- * nothing.
+ * META-INF/spring/*.imports file registers nothing.
+ * The companion AutoConfiguration.replacements file
+ * registers its replacement class (the old name is only
+ * a lookup key) — see
+ * test/spring-replacements-entries.test.js.
  *
  * Measured first on
  * hidden_files/spring-autoconfig-measure-2026-12-24/
@@ -98,7 +100,9 @@ const PACKAGES = {
     ...REGISTERED, libFile: 'com/example/LibAutoConfiguration.kt',
   },
   'x-order-no-file': { ...UNREGISTERED },
-  'y-replacements-only': { ...UNREGISTERED },
+  // A shipped replacements file registers its
+  // replacement class; the old name is a lookup key.
+  'y-replacements-only': { ...REGISTERED },
   // Only the module shipping the imports file registers;
   // the sibling's same-named class stays a KEEP.
   'z-sibling-modules': {

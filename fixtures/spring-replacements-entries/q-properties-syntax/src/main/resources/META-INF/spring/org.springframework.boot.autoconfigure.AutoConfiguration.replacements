@@ -1,0 +1,6 @@
+# renamed in 2.0
+! old name kept for excludes
+com.example.OldAutoConfiguration : com.example.LibAutoConfiguration
+com.example.OlderAutoConfiguration \
+    com.example.LibAutoConfiguration
+com.example.OldAutoConfiguration=com.example.LibAutoConfiguration
