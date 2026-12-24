@@ -1,0 +1,1 @@
+<assembly><id>dist</id><formats><format>jar</format></formats><files><file><source>conf/META-INF/spring.factories</source><outputDirectory>META-INF</outputDirectory></file></files></assembly>

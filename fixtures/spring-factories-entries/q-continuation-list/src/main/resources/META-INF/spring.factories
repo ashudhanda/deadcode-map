@@ -1,0 +1,6 @@
+# factories
+! another comment
+
+org.springframework.boot.env.EnvironmentPostProcessor=com.example.MyEnvPostProcessor,\
+    com.example.MissingProcessor
+org.springframework.boot.env.EnvironmentPostProcessor=com.example.MyEnvPostProcessor

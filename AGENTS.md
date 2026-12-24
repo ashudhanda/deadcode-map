@@ -51,8 +51,57 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (10999 findings,
-76 SAFE / 10012 REVIEW / 911 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (11211 findings,
+76 SAFE / 10224 REVIEW / 911 KEEP, 0 in `src/`); that is expected.
+(Spring factories registration — a shipped
+META-INF/spring.factories is the reflective registry Boot
+and Spring Framework read from the jar:
+EnvironmentPostProcessor, ApplicationListener,
+ApplicationContextInitializer, FailureAnalyzer,
+SpringApplicationRunListener, BootstrapRegistryInitializer
+and AutoConfigurationImportFilter are still loaded from
+it, and libraries define their own keys the same way, so
+every key's comma-separated class list names classes
+nothing in code references. Measured first on the
+spring-autoconfig probe (g/h packages): the file was
+completely unread, shipped and absent shapes identical,
+interface-method parameters REVIEW, 0 false SAFE. A
+shipped file now registers each named class
+main-class-shaped on every surface the imports reader
+uses — effective Maven/Gradle resource roots (targetPath
+landing on the Maven side), module-root META-INF,
+no-build src/main/resources, a war's WEB-INF/classes
+classpath, and assembly descriptors shipping it to
+META-INF (<file> and <fileSet>) — resolved inside its
+own module, nested '$' names to the outer file, Kotlin
+included, properties syntax honored ('#'/'!' comments,
+'=' or ':' separators, backslash continuations). Its
+non-private method parameters are framework contract,
+never unused-parameter findings (graph.js marks them via
+the factoriesClass entry flag). The legacy
+EnableAutoConfiguration key registers nothing: Boot 2.7
+moved auto-configuration to the imports file and Boot 3
+removed the factories key, so a class named only there
+stays unregistered rather than hiding a class current
+Boot never loads. Unshipped copies (docs, test
+resources, a replaced or excluded resource root, a
+targetPath landing elsewhere) register nothing. Fixture
+spring-factories-entries (26 packages); 26 tests, 18
+bite-checked failing pre-fix (8 controls pass by
+design), plus the web pin. Suite 1808 (1807 pass,
+1 skipped); dogfood 0; --include-fixtures 11211
+(76/10224/911), 0 in src/. --fix smoke on m-docs
+removes exactly the 2 planted SAFEs, the processor
+class intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries a
+spring.factories file — find this run). Limits recorded:
+a Boot 2.x-only starter's legacy-key entry stays a
+false REVIEW; the AutoConfiguration.replacements file
+registers nothing; the web analyzer registers no
+factories classes (web pin).)
 (Spring Boot auto-configuration registration — Boot loads an
 @AutoConfiguration class only when the published jar names it in
 META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports

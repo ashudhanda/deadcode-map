@@ -1,0 +1,2 @@
+org.springframework.boot.autoconfigure.EnableAutoConfiguration=com.example.MyEnvPostProcessor
+org.springframework.boot.env.EnvironmentPostProcessor=com.example.MyEnvPostProcessor

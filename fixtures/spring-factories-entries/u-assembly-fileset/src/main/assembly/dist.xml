@@ -1,0 +1,1 @@
+<assembly><id>dist</id><formats><format>jar</format></formats><fileSets><fileSet><directory>conf</directory><outputDirectory>.</outputDirectory></fileSet></fileSets></assembly>

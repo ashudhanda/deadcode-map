@@ -9298,6 +9298,73 @@ function springAutoConfigClasses(text) {
   return out;
 }
 
+// Spring factories registration: a shipped
+// META-INF/spring.factories is the other reflective
+// registry Boot and Spring Framework read from the jar —
+// EnvironmentPostProcessor, ApplicationListener,
+// ApplicationContextInitializer, FailureAnalyzer,
+// SpringApplicationRunListener, BootstrapRegistryInitializer
+// and AutoConfigurationImportFilter are still loaded from
+// it (the Boot docs require the file for the first two
+// kinds), and libraries define their own keys the same
+// way, so every key's comma-separated class list names
+// classes nothing in code references. Measured first on
+// the spring-autoconfig probe (g/h packages): the file was
+// completely unread, shipped and absent shapes identical,
+// the interface-method parameters REVIEW, 0 false SAFE.
+// The one dead key is the legacy
+// org.springframework.boot.autoconfigure.EnableAutoConfiguration:
+// Boot 2.7 moved auto-configuration to the imports file
+// above and Boot 3 removed the factories key, so naming a
+// class there alone registers nothing on a current Boot —
+// pinned as a control; a Boot 2.x-only starter's entry
+// stays a false REVIEW rather than hiding a class current
+// Boot never loads. Properties syntax: '#'/'!' comments,
+// '=' or ':' or whitespace separators, backslash line
+// continuations, nested classes with '$'. The same
+// shipped surfaces as the imports file carry it; test
+// resources and docs register nothing. A registered
+// class's non-private method parameters are framework
+// contract (the environment and application Boot passes
+// an EnvironmentPostProcessor), marked in graph.js via
+// the factoriesClass entry flag.
+const SPRING_FACTORIES = 'META-INF/spring.factories';
+const SPRING_FACTORIES_DEAD_KEY = 'org.springframework.boot.autoconfigure.EnableAutoConfiguration';
+function springFactoriesClasses(text) {
+  const out = [];
+  const seen = new Set();
+  const logical = [];
+  let pending = null;
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = pending === null ? raw : pending + raw.replace(/^\s+/, '');
+    const trailing = /\\+$/.exec(line);
+    if (trailing && trailing[0].length % 2 === 1) {
+      pending = line.slice(0, -1);
+      continue;
+    }
+    pending = null;
+    logical.push(line);
+  }
+  if (pending !== null) logical.push(pending);
+  for (const line of logical) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
+    const m = /^([\w$.]+)\s*(?:=|:|\s)\s*(.*)$/.exec(trimmed);
+    if (!m) continue;
+    const key = m[1];
+    if (key === SPRING_FACTORIES_DEAD_KEY) continue;
+    for (const part of m[2].split(',')) {
+      const name = part.trim();
+      if (!/^[\w$]+(\.[\w$]+)+$/.test(name)) continue;
+      const id = `${key}\n${name}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ key, name });
+    }
+  }
+  return out;
+}
+
 
 // Checked-in OSGi Declarative Services descriptors: the
 // annotation form registers in graph.js (the build
@@ -9491,11 +9558,11 @@ function webappEntries(opts) {
     if (excludes && excludes.some((p) => netlifyGlobMatch(p, rel))) return false;
     return true;
   };
-  const addClass = (fqcn, reason) => {
+  const addClass = (fqcn, reason, extra) => {
     const resolved = sub(fqcn).trim();
     if (!resolved || resolved.includes('${')) return;
     for (const file of resolveClass(resolved)) {
-      out.push({ file, reason, mainClass: resolved });
+      out.push({ file, reason, mainClass: resolved, ...(extra || {}) });
     }
   };
   if (webappDir) {
@@ -9544,6 +9611,22 @@ function webappEntries(opts) {
         try { itext = fs.readFileSync(importsFile, 'utf8'); } catch (_) { itext = ''; }
         for (const name of springAutoConfigClasses(itext)) {
           addClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports in WEB-INF/classes of ${label})`);
+        }
+      }
+    }
+    // The same classpath root carries META-INF/
+    // spring.factories: Boot reads its registration keys
+    // from WEB-INF/classes in a war exactly as from a jar.
+    {
+      const factoriesFile = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'spring.factories');
+      const rel = `WEB-INF/classes/${SPRING_FACTORIES}`;
+      if (ships(rel) && inScan(factoriesFile)) {
+        let ftext = '';
+        try { ftext = fs.readFileSync(factoriesFile, 'utf8'); } catch (_) { ftext = ''; }
+        for (const { key, name } of springFactoriesClasses(ftext)) {
+          addClass(name, `Spring factories registration (${key} in spring.factories in WEB-INF/classes of ${label})`,
+            { factoriesClass: name });
         }
       }
     }
@@ -10696,6 +10779,18 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // A spring.factories shipped to META-INF registers
+      // its classes the same way.
+      if (shipped.join('/') === SPRING_FACTORIES) {
+        if (!inScan(resolved)) continue;
+        let ftext = '';
+        try { ftext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const { key, name } of springFactoriesClasses(ftext)) {
+          ctx.addMainClass(name, `Spring factories registration (${key} in spring.factories) via assembly descriptor <file> in ${ctx.label}`,
+            { factoriesClass: name });
+        }
+        continue;
+      }
       // A services file shipped to META-INF/services/<iface>
       // (batch 148) names ServiceLoader providers the same
       // way a shipped manifest names launchers.
@@ -10742,7 +10837,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
           && shipped[shipped.length - 2] === 'META-INF'
           && shipped[shipped.length - 1].toLowerCase() === 'manifest.mf';
         const isSpringImports = shipped.join('/') === SPRING_AUTOCONFIG_IMPORTS;
-        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !(shipped.length >= 3
+        const isSpringFactories = shipped.join('/') === SPRING_FACTORIES;
+        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringFactories && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
@@ -10776,6 +10872,13 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         if (isSpringImports) {
           for (const name of springAutoConfigClasses(stext)) {
             ctx.addMainClass(name, `Spring Boot auto-configuration (AutoConfiguration.imports) via assembly descriptor <fileSet> in ${ctx.label}`);
+          }
+          continue;
+        }
+        if (isSpringFactories) {
+          for (const { key, name } of springFactoriesClasses(stext)) {
+            ctx.addMainClass(name, `Spring factories registration (${key} in spring.factories) via assembly descriptor <fileSet> in ${ctx.label}`,
+              { factoriesClass: name });
           }
           continue;
         }
@@ -11087,10 +11190,10 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
     slot.compiledRoots.push(...sourceRoots.compiledRoots);
     slot.complete = slot.complete && sourceRoots.complete;
   }
-  const addMainClass = (fqcn, source) => {
+  const addMainClass = (fqcn, source, extra) => {
     const resolved = substitute(fqcn);
     for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
-      out.push({ file, reason: `Maven main class (${source})`, mainClass: resolved });
+      out.push({ file, reason: `Maven main class (${source})`, mainClass: resolved, ...(extra || {}) });
     }
   };
   const addCommand = (cwd, command, source) => {
@@ -11555,6 +11658,20 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
                 out.push({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})`, mainClass: resolved });
+              }
+            }
+            continue;
+          }
+          // A shipped META-INF/spring.factories registers
+          // the classes its live keys name.
+          if (shipped === SPRING_FACTORIES && resourceShips(e, rel)) {
+            let ftext = '';
+            try { ftext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            for (const { key, name } of springFactoriesClasses(ftext)) {
+              const resolved = substitute(name).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `Spring factories registration (${key} in spring.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
               }
             }
             continue;
@@ -14513,6 +14630,11 @@ function discover(root, opts) {
   // then reads superclass @Activate / @Reference members
   // of a registered component as framework-invoked.
   const dsInheritDirs = new Set();
+  // Classes a shipped spring.factories names: file ->
+  // class names. They register main-class-shaped like the
+  // imports-file classes, and graph.js additionally marks
+  // their non-private method parameters framework contract.
+  const springFactoriesClassNames = new Map();
   const noteBuildEntry = (e, reason) => {
     if (e.metadataComplete) {
       metadataCompleteDirs.add(e.metadataComplete);
@@ -14528,6 +14650,11 @@ function discover(root, opts) {
       return;
     }
     if (!pkgEntries.has(e.file)) pkgEntries.set(e.file, reason || e.reason);
+    if (e.factoriesClass) {
+      const simple = String(e.factoriesClass).split('.').pop() || '';
+      if (!springFactoriesClassNames.has(e.file)) springFactoriesClassNames.set(e.file, new Set());
+      for (const name of simple.split('$')) if (name) springFactoriesClassNames.get(e.file).add(name);
+    }
     if (!e.mainClass) return;
     const simple = String(e.mainClass).split('.').pop() || '';
     if (!mainClasses.has(e.file)) mainClasses.set(e.file, new Set());
@@ -15018,6 +15145,19 @@ function discover(root, opts) {
               for (const name of springAutoConfigClasses(readText(f))) {
                 for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
                   noteBuildEntry({ file, reason: `Spring Boot auto-configuration (AutoConfiguration.imports in ${label})${suffix}`, mainClass: name });
+                }
+              }
+              continue;
+            }
+            // A shipped META-INF/spring.factories registers
+            // the classes its live keys name.
+            if (rel === SPRING_FACTORIES && ships(rel)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const { key, name } of springFactoriesClasses(readText(f))) {
+                for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `Spring factories registration (${key} in spring.factories in ${label})${suffix}`, mainClass: name, factoriesClass: name });
                 }
               }
               continue;
@@ -16965,7 +17105,8 @@ function discover(root, opts) {
       });
     }
     // Checked-in Spring Boot auto-configuration imports
-    // files: the same shipped shapes as the web fragments
+    // and spring.factories files: the same shipped shapes
+    // as the web fragments
     // above — a module-root META-INF/spring/...imports
     // (the plain jar shape) registers in every module, and
     // a src/main/resources one only where neither Maven
@@ -16973,22 +17114,29 @@ function discover(root, opts) {
     // A test-resources or docs copy ships in no artifact
     // Boot reads and registers nothing.
     for (const f of allFiles) {
-      if (path.basename(f) !== 'org.springframework.boot.autoconfigure.AutoConfiguration.imports'
-        || path.basename(path.dirname(f)) !== 'spring'
-        || path.basename(path.dirname(path.dirname(f))) !== 'META-INF') continue;
+      const isFactories = path.basename(f) === 'spring.factories'
+        && path.basename(path.dirname(f)) === 'META-INF';
+      if (!isFactories
+        && (path.basename(f) !== 'org.springframework.boot.autoconfigure.AutoConfiguration.imports'
+          || path.basename(path.dirname(f)) !== 'spring'
+          || path.basename(path.dirname(path.dirname(f))) !== 'META-INF')) continue;
       const rel = toPosix(path.relative(absRoot, f));
       const parts = rel.split('/');
       let moduleDir = null;
       let label = '';
-      const grand = path.dirname(path.dirname(path.dirname(f)));
+      const grand = isFactories
+        ? path.dirname(path.dirname(f))
+        : path.dirname(path.dirname(path.dirname(f)));
       if (jvmModuleDirs.has(grand) || grand === absRoot) {
         moduleDir = grand;
         label = 'module root';
       } else {
-        for (let i = 0; i + 5 < parts.length; i++) {
+        for (let i = 0; i + 4 < parts.length; i++) {
           if (parts[i] === 'src' && parts[i + 1] === 'main'
             && parts[i + 2] === 'resources' && parts[i + 3] === 'META-INF'
-            && parts[i + 4] === 'spring' && i + 5 === parts.length - 1) {
+            && (isFactories
+              ? i + 4 === parts.length - 1
+              : parts[i + 4] === 'spring' && i + 5 === parts.length - 1)) {
             const dir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
             if (mavenModuleDirs.has(dir) || altPomDirs.has(dir)
               || gradleProjectDirs.has(dir)) break;
@@ -17001,6 +17149,16 @@ function discover(root, opts) {
       if (!moduleDir) continue;
       const substitute = mavenSubstituteFor(moduleDir);
       const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      if (isFactories) {
+        for (const { key, name } of springFactoriesClasses(readText(f))) {
+          const resolved = substitute(name).trim();
+          if (!resolved || resolved.includes('${')) continue;
+          for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+            noteBuildEntry({ file, reason: `Spring factories registration (${key} in spring.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
+          }
+        }
+        continue;
+      }
       for (const name of springAutoConfigClasses(readText(f))) {
         const resolved = substitute(name).trim();
         if (!resolved || resolved.includes('${')) continue;
@@ -18022,7 +18180,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [

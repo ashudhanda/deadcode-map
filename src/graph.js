@@ -763,6 +763,33 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // Spring factories classes (a shipped META-INF/
+  // spring.factories names them under a registration key):
+  // Boot instantiates the class and calls its interface
+  // methods reflectively, so the parameters of its
+  // non-private methods are framework contract — the
+  // environment and application passed to an
+  // EnvironmentPostProcessor — never unused-parameter
+  // findings. The class itself already registers
+  // main-class-shaped through discovery.mainClasses.
+  for (const [f, names] of discovery.springFactoriesClasses || []) {
+    const info = files.get(f);
+    if (!info || !info.parsed) continue;
+    for (const d of info.parsed.definitions) {
+      if (d.kind !== 'method' || d.local || d.isConstructor) continue;
+      if (!d.className || !names.has(d.className)) continue;
+      if (d.visibility === 'private') continue;
+      if (!d.range) continue;
+      for (const param of info.parsed.definitions) {
+        if (!param.local || !param.isParameter || !param.range) continue;
+        if (param.range.startIndex >= d.range.startIndex
+          && param.range.endIndex <= d.range.endIndex) {
+          param.frameworkParam = true;
+        }
+      }
+    }
+  }
+
   // Test-classpath ServiceLoader providers (batch 148): a
   // services file the build copies to the test output
   // names classes the test runner instantiates by name.
