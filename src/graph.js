@@ -1113,9 +1113,10 @@ function analyze(root, discovery, opts) {
     // not inspect superclasses by default, so an @Activate
     // or @Reference in a base class registers nothing
     // unless the build opts into inheritance
-    // (-dsannotations-options: inherit, or Felix
-    // @Component(inherit = true)); that opt-in is read
-    // below. Measured first on
+    // (-dsannotations-options: inherit), while Felix
+    // @Component inherits base-class declarations by
+    // default (inherit = false opts out); both readings
+    // are below. Measured first on
     // hidden_files/ds-inherited-2026-12-23/ (18 packages at
     // HEAD cce67ac): every inherited companion/lifecycle
     // member graded REVIEW with its parameter, 0 false
@@ -1319,11 +1320,44 @@ function analyze(root, discovery, opts) {
       return null;
     };
     const providerSpecOf = (ann, imports, packageName) => specOf(PROVIDER_ANNOTATIONS, ann, imports, packageName);
+    // Which DS family an annotation in another file
+    // belongs to, from that file's imports: the qualified
+    // name, a single-type import, or a wildcard import
+    // proves it; another package's import or a same-named
+    // local annotation type proves the opposite, and a
+    // bare name nothing claims takes the caller's
+    // fallback.
+    const DS_REFERENCE_PKGS = {
+      osgi: 'org.osgi.service.component.annotations',
+      felix: 'org.apache.felix.scr.annotations',
+      bnd: 'aQute.bnd.annotation.component',
+    };
+    const dsKindIn = (ann, entryInfo, fallback) => {
+      if (ann.qualified !== ann.name) {
+        const pkg = ann.qualified.slice(0, ann.qualified.length - ann.name.length - 1);
+        return Object.keys(DS_REFERENCE_PKGS)
+          .find((k) => DS_REFERENCE_PKGS[k] === pkg) || null;
+      }
+      const entryImports = entryInfo.parsed.imports || [];
+      const imported = entryImports.find((i) => !i.onDemand
+        && typeof i.source === 'string'
+        && (i.source.split('.').pop() === ann.name
+          || (i.names || []).some((n) => n.local === ann.name)));
+      if (imported) {
+        return Object.keys(DS_REFERENCE_PKGS)
+          .find((k) => imported.source === `${DS_REFERENCE_PKGS[k]}.${ann.name}`) || null;
+      }
+      const wild = Object.keys(DS_REFERENCE_PKGS)
+        .find((k) => entryImports.some((i) => i.onDemand && i.source === DS_REFERENCE_PKGS[k]));
+      if (wild) return wild;
+      if (localAnnotationTypes.has(`${entryInfo.parsed.packageName || ''}.${ann.name}`)) return null;
+      return fallback || null;
+    };
     // The framework's own validity rule for the annotated
     // class. Returns the service label for the entry
     // reason, or null when the annotation registers
     // nothing on this class.
-    const registrationLabel = (spec, ann, d, imports, packageName) => {
+    const registrationLabel = (spec, ann, d, imports, packageName, ownerEntry) => {
       const elements = ann.elements || {};
       if (spec.kind === 'osgi' || spec.kind === 'component' || spec.kind === 'bnd') {
         // service= (OSGi) / provide= (bnd) name the service
@@ -1340,23 +1374,60 @@ function analyze(root, discovery, opts) {
       }
       if (spec.kind === 'felix') {
         // Felix declares the service with a separate
-        // @Service on the same class; without one the
-        // component provides no service but is still
-        // activated. A @Service naming a type the class
-        // does not provide registers nothing. Only a
-        // Felix-provenance @Service counts — a Spring
-        // @Service beside it is another framework's.
-        const svcAnn = (d.annotationDetails || []).find((a) => a.name === 'Service'
-          && (a.qualified === 'org.apache.felix.scr.annotations.Service'
-            || (a.qualified === a.name
-              && !imports.some((i) => !i.onDemand && typeof i.source === 'string'
-                && i.source.split('.').pop() === 'Service'
-                && i.source !== 'org.apache.felix.scr.annotations.Service')
-              && !localAnnotationTypes.has(`${packageName || ''}.Service`))));
-        if (!svcAnn) return (d.supertypes || [])[0] || d.name;
-        const argText = [svcAnn.positional, (svcAnn.elements || {}).value]
-          .filter(Boolean).join(' ');
-        const services = classLiteralsIn(argText);
+        // @Service; without one the component provides no
+        // service but is still activated. A @Service
+        // naming a type the class does not provide
+        // registers nothing. Only a Felix-provenance
+        // @Service counts — a Spring @Service beside it
+        // is another framework's. The declaration is
+        // inherited too: @Component's inherit attribute
+        // defaults to true, so a plain subclass takes
+        // the service (and reference) declarations of
+        // base classes that themselves carry @Component,
+        // and an inherited @Service naming an unprovided
+        // type puts the same invalid service list in
+        // the subclass's descriptor as an own one does.
+        // inherit = false opts out; a value that is
+        // neither absent nor the literal true is not
+        // read as opting in here, since unregistering a
+        // live component is the unsafe direction. A
+        // superclass that is not a component ends the
+        // walk — nothing above it is inherited through
+        // it. Measured first on
+        // hidden_files/felix-inherit-default-2026-12-24/
+        // (15 packages at HEAD 6a613b8): a plain
+        // @Component subclass graded its base reference
+        // members REVIEW like inherit = false, and an
+        // inherited unprovided @Service still
+        // registered, 0 false SAFE.
+        const felixServiceOf = (def, defImports, defPackage) => (def.annotationDetails || [])
+          .find((a) => a.name === 'Service'
+            && (a.qualified === 'org.apache.felix.scr.annotations.Service'
+              || (a.qualified === a.name
+                && !defImports.some((i) => !i.onDemand && typeof i.source === 'string'
+                  && i.source.split('.').pop() === 'Service'
+                  && i.source !== 'org.apache.felix.scr.annotations.Service')
+                && !localAnnotationTypes.has(`${defPackage || ''}.Service`))));
+        const servicesOf = (svcAnn) => (svcAnn
+          ? classLiteralsIn([svcAnn.positional, (svcAnn.elements || {}).value]
+            .filter(Boolean).join(' '))
+          : []);
+        const services = servicesOf(felixServiceOf(d, imports, packageName));
+        const inheritRaw = String(elements.inherit || '').trim();
+        if (ownerEntry && (inheritRaw === '' || inheritRaw === 'true')) {
+          for (const level of hierarchyLevels(ownerEntry).slice(1)) {
+            let blocked = false;
+            for (const entry of level) {
+              if (entry.def.classKind === 'interface_declaration') continue;
+              const isComponent = (entry.def.annotationDetails || []).some(
+                (a) => a.name === 'Component' && dsKindIn(a, entry.info, null) === 'felix');
+              if (!isComponent) { blocked = true; continue; }
+              services.push(...servicesOf(felixServiceOf(entry.def,
+                entry.info.parsed.imports || [], entry.info.parsed.packageName)));
+            }
+            if (blocked) break;
+          }
+        }
         if (!services.length) return (d.supertypes || [])[0] || d.name;
         return services.some((svc) => providesService(d, svc.split('.').pop()))
           ? services[0] : null;
@@ -1452,7 +1523,8 @@ function analyze(root, discovery, opts) {
           // inside Jenkins — core's own is a package-private
           // nested class — so visibility does not gate it.
           if (spec.kind !== 'option-handler' && d.visibility !== 'public') continue;
-          const label = registrationLabel(spec, ann, d, imports, info.parsed.packageName);
+          const label = registrationLabel(spec, ann, d, imports, info.parsed.packageName,
+            { def: d, file: f, info });
           if (!label) continue;
           d.isMainClass = true;
           d.serviceProvider = spec.name;
@@ -1570,11 +1642,6 @@ function analyze(root, discovery, opts) {
       // Felix's alone, a method is OSGi/bnd's, a field
       // with explicit names is either, so no defaults
       // are inferred for it).
-      const DS_REFERENCE_PKGS = {
-        osgi: 'org.osgi.service.component.annotations',
-        felix: 'org.apache.felix.scr.annotations',
-        bnd: 'aQute.bnd.annotation.component',
-      };
       const dsKindOf = (ann, fallback) => {
         if (ann.qualified !== ann.name) {
           const pkg = ann.qualified.slice(0, ann.qualified.length - ann.name.length - 1);
@@ -1724,56 +1791,42 @@ function analyze(root, discovery, opts) {
         if (!names.size) continue;
         markDsMembers({ def: owner, file: f, info }, names, ['method']);
       }
-      // Superclass DS annotations under an inheritance
-      // opt-in: by default neither bnd nor the Felix SCR
-      // plugin reads @Activate / @Reference declared in a
-      // base class, so those members register nothing
-      // (the controls above). Two opt-ins change that:
-      // bnd's -dsannotations-options: inherit (discovery
+      // Superclass DS annotations under inheritance:
+      // bnd does not inspect a component's superclasses
+      // by default, so @Activate / @Reference declared
+      // in a base class register nothing (the controls
+      // above) until the build opts in with
+      // -dsannotations-options: inherit (discovery
       // collects the module directories whose .bnd file,
       // pom bundle instructions or Gradle bnd instruction
-      // declare it) makes bnd use the DS annotations in
-      // the component's class hierarchy, and Felix's
-      // @Component(inherit = true) inherits the service,
-      // property and reference declarations of base
-      // classes — the Felix plugin requires the superclass
-      // itself to carry @Component, bnd does not. The
-      // inherited members are framework-invoked under the
-      // same accessibility table as descriptor-named
+      // declare it), which makes bnd use the DS
+      // annotations in the component's class hierarchy.
+      // Felix is the opposite default: @Component's
+      // inherit attribute defaults to true, so a plain
+      // subclass inherits the service, property and
+      // reference declarations of base classes unless
+      // it declares inherit = false — the Felix plugin
+      // requires each superclass itself to carry
+      // @Component, and a superclass that does not ends
+      // the walk, so nothing above it is inherited
+      // through it; bnd requires no such thing. The
+      // inherited members are framework-invoked under
+      // the same accessibility table as descriptor-named
       // members (a private @Activate in a base class is
       // still not callable on the component instance),
       // and an inherited @Reference names its companions
       // exactly as an own one does. Measured first on
       // hidden_files/ds-inherit-optin-2026-12-24/ (16
-      // packages at HEAD 4b4d1c2): every opt-in shape
-      // graded exactly like its no-opt-in control,
-      // 0 false SAFE.
-      const dsKindIn = (ann, entryInfo, fallback) => {
-        if (ann.qualified !== ann.name) {
-          const pkg = ann.qualified.slice(0, ann.qualified.length - ann.name.length - 1);
-          return Object.keys(DS_REFERENCE_PKGS)
-            .find((k) => DS_REFERENCE_PKGS[k] === pkg) || null;
-        }
-        const entryImports = entryInfo.parsed.imports || [];
-        const imported = entryImports.find((i) => !i.onDemand
-          && typeof i.source === 'string'
-          && (i.source.split('.').pop() === ann.name
-            || (i.names || []).some((n) => n.local === ann.name)));
-        if (imported) {
-          return Object.keys(DS_REFERENCE_PKGS)
-            .find((k) => imported.source === `${DS_REFERENCE_PKGS[k]}.${ann.name}`) || null;
-        }
-        const wild = Object.keys(DS_REFERENCE_PKGS)
-          .find((k) => entryImports.some((i) => i.onDemand && i.source === DS_REFERENCE_PKGS[k]));
-        if (wild) return wild;
-        if (localAnnotationTypes.has(`${entryInfo.parsed.packageName || ''}.${ann.name}`)) return null;
-        return fallback || null;
-      };
+      // packages at HEAD 4b4d1c2) and
+      // hidden_files/felix-inherit-default-2026-12-24/
+      // (15 packages at HEAD 6a613b8): every inheriting
+      // shape graded exactly like its no-inherit
+      // control, 0 false SAFE.
       for (const owner of info.parsed.definitions || []) {
         if (owner.kind !== 'class' || !owner.osgiComponent) continue;
         const felixInherit = owner.osgiKind === 'felix'
           && (owner.annotationDetails || []).some((ann) => ann.name === 'Component'
-            && String((ann.elements || {}).inherit || '').trim() === 'true');
+            && String((ann.elements || {}).inherit || '').trim() !== 'false');
         const bndInherit = (owner.osgiKind === 'osgi' || owner.osgiKind === 'bnd'
           || owner.osgiKind === 'component')
           && [...(discovery.dsInheritDirs || [])]
@@ -1801,11 +1854,20 @@ function analyze(root, discovery, opts) {
             names.add(`unbind${refName}`);
           }
         };
+        let felixBlocked = false;
         for (const level of hierarchyLevels(ownerEntry).slice(1)) {
+          if (felixInherit && felixBlocked) break;
+          let levelBlocked = false;
           for (const entry of level) {
             if (felixInherit && !(entry.def.annotationDetails || []).some(
               (ann) => ann.name === 'Component'
-                && dsKindIn(ann, entry.info, null) === 'felix')) continue;
+                && dsKindIn(ann, entry.info, null) === 'felix')) {
+              // A superclass that is not a component ends
+              // the Felix walk; an interface in the same
+              // level does not.
+              if (entry.def.classKind !== 'interface_declaration') levelBlocked = true;
+              continue;
+            }
             for (const ann of entry.def.annotationDetails || []) {
               if (ann.name === 'Reference') {
                 if (dsKindIn(ann, entry.info, 'felix') !== 'felix') continue;
@@ -1864,6 +1926,7 @@ function analyze(root, discovery, opts) {
               }
             }
           }
+          if (levelBlocked) felixBlocked = true;
         }
         if (names.size) markDsMembers(ownerEntry, names, ['method']);
       }

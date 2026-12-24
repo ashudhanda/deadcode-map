@@ -1,17 +1,21 @@
 'use strict';
 
 /**
- * DS superclass annotations under an inheritance opt-in.
- * By default neither bnd nor the Felix SCR plugin reads
- * @Activate / @Reference declared in a base class, so
- * those members register nothing. Two opt-ins change
- * that: bnd's -dsannotations-options: inherit (a .bnd
- * file, a pom bundle-plugin instruction, or a Gradle
- * bnd instruction) makes bnd use the DS annotations in
- * the component's class hierarchy, and Felix's
- * @Component(inherit = true) inherits the reference
- * declarations of base classes that themselves carry
- * @Component. Inherited members are framework-invoked
+ * DS superclass annotations under inheritance.
+ * By default bnd does not read @Activate / @Reference
+ * declared in a base class, so those members register
+ * nothing until the build opts in with
+ * -dsannotations-options: inherit (a .bnd file, a pom
+ * bundle-plugin instruction, or a Gradle bnd
+ * instruction), which makes bnd use the DS annotations
+ * in the component's class hierarchy. Felix is the
+ * opposite default: @Component's inherit attribute
+ * defaults to true, so a plain subclass inherits the
+ * reference declarations of base classes that
+ * themselves carry @Component, and inherit = false
+ * opts out (the Felix default and the inherited
+ * @Service validity rule are pinned in
+ * test/felix-inherit-entries.test.js). Inherited members are framework-invoked
  * under the DS accessibility table (a private @Activate
  * in a base class stays a finding), and an inherited
  * @Reference names its bind/unbind companions exactly
@@ -50,9 +54,8 @@ const PACKAGES = {
   'e-felix-inherit': {
     ...CLEAN, gone: [[BASE, 'api'], [BASE, 'bindApi'], [BASE, 'unbindApi']],
   },
-  'f-felix-no-inherit': {
-    total: 14, grades: { REVIEW: 12, SAFE: 2 },
-    kept: [[BASE, 'bindApi'], [BASE, 'unbindApi']],
+  'f-felix-plain-inherit': {
+    ...CLEAN, gone: [[BASE, 'api'], [BASE, 'bindApi'], [BASE, 'unbindApi']],
   },
   'g-felix-inherit-false': {
     total: 14, grades: { REVIEW: 12, SAFE: 2 },
