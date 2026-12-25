@@ -64,6 +64,26 @@
  * nothing. Measured first on
  * hidden_files/resource-bundle-measure-2026-12-25/
  * (8 packages): shipped identical to docs and no-file
+ * (9 findings), 0 false SAFE. The builder also picks up
+ * native-image.properties anywhere below
+ * META-INF/native-image and turns its Args property into
+ * command-line options: -H:Class names the entry-point
+ * class (its main method is framework-invoked),
+ * --initialize-at-build-time / --initialize-at-run-time
+ * and --link-at-build-time list packages and classes,
+ * --trace-class-initialization lists class names, and
+ * --features lists the feature implementation classes
+ * the builder instantiates — those register the same
+ * way. -H:IncludeResourceBundles names bundle base
+ * names (not classes, the resource-config name rule),
+ * -H:Name and ImageName name the output executable, and
+ * JavaArgs goes to the builder JVM, so none of those
+ * register; a package entry registers only an exact
+ * class-name match (packages are not expanded), and a
+ * repeated Args key keeps only its last value (Java
+ * properties semantics). Measured first on
+ * hidden_files/native-image-properties-measure-2026-12-26/
+ * (9 packages): shipped identical to docs and no-file
  * (9 findings), 0 false SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
@@ -368,6 +388,107 @@ const PACKAGES = {
     total: 6, grades: { REVIEW: 3, SAFE: 3 },
     registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
   },
+  // A shipped native-image.properties is picked up by
+  // the builder automatically; its Args options that
+  // name classes register them like a serialization
+  // types entry (no members named, public methods
+  // REVIEW, unnamed privates SAFE).
+  'cp-properties-init-build-time': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'cq-properties-init-run-time': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'cr-properties-link-at-build-time': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'cs-properties-trace-class-init': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'ct-properties-features': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  // -H:Class names the entry-point class: main is
+  // framework-invoked and getName is live through it, so
+  // only setName and unusedPublic grade REVIEW.
+  'cu-properties-h-class': {
+    total: 5, grades: { REVIEW: 2, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'cv-properties-docs': { ...REFLECT_UNREGISTERED },
+  'cw-properties-test-resources': { ...REFLECT_UNREGISTERED },
+  'cx-properties-maven': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'cy-properties-gradle': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'cz-properties-assembly-file': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'da-properties-assembly-fileset': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'db-properties-war': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'dc-properties-nested': {
+    total: 7, grades: { REVIEW: 3, SAFE: 4 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /native-image\.properties/,
+  },
+  'dd-properties-kotlin': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/MyDto.kt', reason: /native-image\.properties/,
+  },
+  'de-properties-sibling-modules': {
+    total: 17, grades: { REVIEW: 11, SAFE: 6 },
+    registered: true, libFile: 'one/src/main/java/com/example/MyDto.java',
+    siblingUnregistered: 'two/src/main/java/com/example/MyDto.java',
+    reason: /native-image\.properties/,
+  },
+  'df-properties-direct-root': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'dg-properties-module-root': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  // -H:IncludeResourceBundles names bundle base names
+  // and -H:IncludeResources resource patterns, not
+  // classes.
+  'dh-properties-include-bundles': { ...REFLECT_UNREGISTERED },
+  // A package entry registers only an exact class-name
+  // match; packages are not expanded.
+  'di-properties-package-only': { ...REFLECT_UNREGISTERED },
+  // ImageName and -H:Name name the output executable,
+  // not a class.
+  'dj-properties-imagename': { ...REFLECT_UNREGISTERED },
+  // A repeated Args key keeps only its last value (Java
+  // properties semantics).
+  'dk-properties-duplicate-args': { ...REFLECT_UNREGISTERED },
+  // Backslash continuations join the Args value, and
+  // every class in a comma list registers.
+  'dl-properties-continuation': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'dm-properties-maven-replaced-root': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // JavaArgs goes to the builder JVM, not the image.
+  'dn-properties-javaargs': { ...REFLECT_UNREGISTERED },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {

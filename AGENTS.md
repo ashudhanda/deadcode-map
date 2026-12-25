@@ -51,8 +51,50 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (12859 findings,
-76 SAFE / 11784 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (13111 findings,
+76 SAFE / 12036 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(GraalVM native-image.properties Args — the builder picks
+up native-image.properties anywhere below
+META-INF/native-image automatically and turns its Args
+property into command-line options, but the file was
+completely unread: a shipped copy graded exactly like
+the docs copy. The Args options that name classes now
+register them main-class-shaped on every surface the
+other native-image readers use, nested '$' names to the
+outer file, Kotlin included, resolved inside the owning
+module: -H:Class (the entry-point class, its main
+method framework-invoked), --initialize-at-build-time
+and --initialize-at-run-time, --link-at-build-time,
+--trace-class-initialization and --features (the
+feature implementation classes the builder
+instantiates). -H:IncludeResourceBundles names bundle
+base names, not classes (the resource-config name
+rule), -H:IncludeResources names resource patterns,
+-H:Name and the ImageName property name the output
+executable, and JavaArgs goes to the builder JVM — none
+register. A package entry in an initialization or link
+list registers only an exact class-name match (packages
+are not expanded), a repeated Args key keeps only its
+last value (Java properties semantics), and unshipped
+copies register nothing. Measured first on
+hidden_files/native-image-properties-measure-2026-12-26/
+(9 packages): shipped identical to docs and no-file
+(9 findings), 0 false SAFE. Fixture
+native-image-entries grows to 118 packages (25 new);
+25 tests, 17 bite-checked failing pre-fix (8 controls
+pass by design), plus the web pin. Suite 2025 (2024
+pass, 1 skipped); dogfood 0; --include-fixtures 13111
+(76/12036/999), 0 in src/. --fix smoke on
+cv-properties-docs removes exactly the 3 planted SAFEs,
+MyDto intact, re-scan 0 SAFE. Bench corpus not
+re-scanned this run (execution-risk notice on the
+external clones); a filename-only check found no
+META-INF/native-image/native-image.properties in the
+bench clones, so the reader cannot fire there. Limits
+recorded: package entries are not expanded to their
+classes; -H:Preserve and bare positional / --module
+main-class Args are unread; the web analyzer registers
+none of the files (web pin).)
 (Legacy GraalVM resource-config.json bundle classNames —
 the last legacy per-feature native-image file was read
 only as a control: its resources patterns and bundle

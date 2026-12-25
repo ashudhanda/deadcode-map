@@ -9573,9 +9573,42 @@ function springHandlersClasses(text) {
 // first on
 // hidden_files/resource-bundle-measure-2026-12-25/
 // (8 packages): shipped identical to docs and no-file
+// (9 findings), 0 false SAFE. The builder also picks up
+// native-image.properties anywhere below
+// META-INF/native-image automatically and turns its Args
+// property into command-line options (GraalVM reference,
+// Native Image Build Configuration). A few Args options
+// name classes nothing in code references: -H:Class is
+// the entry-point class whose main method the executable
+// runs; --initialize-at-build-time and
+// --initialize-at-run-time list the packages and classes
+// whose initializers run at build or run time;
+// --link-at-build-time lists the packages and classes
+// required to be fully defined at build time;
+// --trace-class-initialization lists class names;
+// --features lists the feature implementation classes the
+// builder instantiates. Those register like a
+// serialization types entry (the -H:Class main method is
+// framework-invoked). The other Args options name no
+// class: -H:IncludeResourceBundles names bundle base
+// names (the resource-config name rule above, not
+// classes), -H:IncludeResources names resource patterns,
+// -H:Name and the ImageName property name the output
+// executable, and JavaArgs goes to the builder JVM. A
+// package entry in an initialization or link list
+// registers only an exact class-name match — packages
+// are not expanded, so a package-only entry registers
+// nothing rather than crediting a whole package. The
+// file is a Java properties file, so a repeated Args key
+// keeps only its last value. Measured first on
+// hidden_files/native-image-properties-measure-2026-12-26/
+// (9 packages): shipped identical to docs and no-file
 // (9 findings), 0 false SAFE.
 function nativeImageConfigKind(shipped) {
   const s = String(shipped || '');
+  if (/^META-INF\/native-image\/(?:[^/]+\/)*native-image\.properties$/.test(s)) {
+    return 'properties';
+  }
   if (/^META-INF\/native-image\/(?:[^/]+\/)*reachability-metadata\.json$/.test(s)) {
     return 'reachability';
   }
@@ -9591,6 +9624,50 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
   'queryAllDeclaredConstructors', 'queryAllPublicConstructors',
 ];
 function nativeImageClasses(text, kind) {
+  if (kind === 'properties') {
+    // A Java properties file: a repeated Args key keeps
+    // only its last value, and Args is a whitespace-split
+    // option list (backslash continuations are joined by
+    // the properties parser).
+    let args = null;
+    for (const { key, value } of propertiesEntries(text)) {
+      if (key === 'Args') args = value;
+    }
+    if (args === null) return [];
+    const byName = new Map();
+    const add = (name, methods) => {
+      const trimmed = String(name || '').trim().replace(/^['"]|['"]$/g, '');
+      if (!/^[\w$]+(\.[\w$]+)*$/.test(trimmed)) return;
+      if (!byName.has(trimmed)) {
+        byName.set(trimmed, { name: trimmed, methods: [], fields: [], flags: [] });
+      }
+      const entry = byName.get(trimmed);
+      for (const m of methods) if (!entry.methods.includes(m)) entry.methods.push(m);
+    };
+    const LIST_OPTIONS = [
+      '--initialize-at-build-time', '--initialize-at-run-time',
+      '--link-at-build-time', '--trace-class-initialization',
+      '--features',
+    ];
+    for (const token of args.split(/\s+/)) {
+      if (!token) continue;
+      if (token.startsWith('-H:Class=')) {
+        add(token.slice('-H:Class='.length), ['main']);
+        continue;
+      }
+      for (const option of LIST_OPTIONS) {
+        if (token.startsWith(`${option}=`)) {
+          for (const name of token.slice(option.length + 1).split(',')) {
+            add(name, []);
+          }
+        }
+      }
+    }
+    // -H:IncludeResourceBundles names bundle base names,
+    // -H:IncludeResources resource patterns, -H:Name the
+    // output executable: none of them name a class.
+    return [...byName.values()];
+  }
   let parsed;
   try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
   if (kind === 'reachability' || kind === 'serialization' || kind === 'resource') {
@@ -9708,6 +9785,9 @@ function nativeImageReasonHead(kind) {
   }
   if (kind === 'resource') {
     return 'GraalVM native-image resource bundle registration (resource-config.json';
+  }
+  if (kind === 'properties') {
+    return 'GraalVM native-image build registration (native-image.properties';
   }
   return 'GraalVM native-image reflection registration (reflect-config.json';
 }

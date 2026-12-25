@@ -2859,7 +2859,7 @@ test('spring aot/handlers gap (web): aot.factories and spring.handlers registrat
   }
 });
 
-test('native-image gap (web): reflect/proxy/jni/serialization/resource/reachability config registration is CLI-only', () => {
+test('native-image gap (web): reflect/proxy/jni/serialization/resource/reachability/properties config registration is CLI-only', () => {
   // The shipped-metadata registration is CLI-only like
   // the rest of build-file reading: the web analyzer does
   // not register native-image classes, so on the Java-only
@@ -2870,11 +2870,13 @@ test('native-image gap (web): reflect/proxy/jni/serialization/resource/reachabil
   // the legacy jni-config.json, 4; bm-serialization-no-build,
   // the legacy serialization-config.json, 6;
   // bw-resource-no-build, the legacy
-  // resource-config.json bundle classNames, 6) and keeps the
+  // resource-config.json bundle classNames, 6;
+  // cp-properties-init-build-time, the
+  // native-image.properties Args registration, 6) and keeps the
   // malformed config unregistered (w-reflect-malformed,
   // 9 findings, no entry). Pinned, not ported — web work
   // is deprioritized (1 Dec 2026).
-  for (const [pkg, total] of [['b-reflect-no-build', 4], ['y-proxy-object', 3], ['w-reflect-malformed', 9], ['ae-reachability-no-build', 4], ['az-jni-no-build', 4], ['bm-serialization-no-build', 6], ['bw-resource-no-build', 6]]) {
+  for (const [pkg, total] of [['b-reflect-no-build', 4], ['y-proxy-object', 3], ['w-reflect-malformed', 9], ['ae-reachability-no-build', 4], ['az-jni-no-build', 4], ['bm-serialization-no-build', 6], ['bw-resource-no-build', 6], ['cp-properties-init-build-time', 6]]) {
     const web = webFindings(`native-image-entries/${pkg}`);
     const cli = scan(path.join(ROOT, 'fixtures', 'native-image-entries', pkg), { javaSafe: true }).findings;
     assert.equal(web.length, 0, `web: no findings on ${pkg}`);
