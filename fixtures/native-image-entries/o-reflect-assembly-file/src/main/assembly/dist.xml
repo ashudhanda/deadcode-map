@@ -1,0 +1,1 @@
+<assembly><id>dist</id><formats><format>jar</format></formats><files><file><source>conf/reflect-config.json</source><outputDirectory>META-INF/native-image/com.example/app</outputDirectory></file></files></assembly>

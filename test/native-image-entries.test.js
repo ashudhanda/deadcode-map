@@ -1,0 +1,169 @@
+'use strict';
+
+/**
+ * GraalVM native-image reachability metadata registration.
+ * The native-image builder searches META-INF/native-image
+ * and any subdirectory below it (conventionally
+ * <group.id>/<artifact.id>) for reflect-config.json and
+ * proxy-config.json and includes every file it finds. A
+ * reflect entry names a class plus the methods and fields
+ * accessed reflectively — private members included — or
+ * the allDeclared and allPublic flags covering whole member
+ * sets; a proxy entry names the interfaces a JDK dynamic
+ * proxy implements, as an object with an interfaces list
+ * or, in the legacy form, as a bare array of interface
+ * names. Nothing in code needs to reference a named class:
+ * a DTO a framework deserializes reflectively in the
+ * native binary is named only here. Both files register
+ * each named class main-class-shaped (class finding
+ * suppressed, non-private methods cascade roots, dead
+ * private members the entry does not name still SAFE) and
+ * the members a reflect entry names are framework-invoked,
+ * never findings, their parameters part of the reflective
+ * signature. The same shipped surfaces as the
+ * spring.factories reader carry both files: effective
+ * Maven/Gradle resource roots (targetPath landing on the
+ * Maven side), module-root META-INF, no-build
+ * src/main/resources, a war's WEB-INF/classes classpath,
+ * and assembly descriptors shipping them under
+ * META-INF/native-image.
+ *
+ * Controls: an unshipped copy (docs, test resources, a
+ * replaced or excluded resource root, a targetPath landing
+ * elsewhere) registers nothing; malformed JSON registers
+ * nothing; the companion resource-config.json names
+ * classpath resources, not classes; a condition only gates
+ * when an entry applies and does not stop registration.
+ *
+ * Measured first on
+ * hidden_files/native-image-measure-2026-12-25/
+ * (9 packages): both files were completely unread,
+ * shipped, docs and test-resources copies identical
+ * (reflect 9 findings, proxy 4), the named class REVIEW
+ * with no entry evidence, a named private method REVIEW
+ * only through string mention, 0 false SAFE. The web
+ * analyzer registers neither file (pinned in
+ * test/web-batch15.test.js, not ported — web work is
+ * deprioritized, 1 Dec 2026).
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { scan } = require('../src/index');
+
+const ROOT = path.join(__dirname, '..');
+const FIXTURE = path.join(ROOT, 'fixtures', 'native-image-entries');
+
+const DTO_LIB = 'com/example/MyDto.java';
+// Named by a shipped reflect-config.json: the class finding
+// is suppressed, the named setName/secret/field are
+// framework-invoked, getName and the unused public method
+// grade REVIEW, Helper is live through the cascade and
+// only the two dead private methods are SAFE.
+const REFLECT_REGISTERED = { total: 4, grades: { REVIEW: 2, SAFE: 2 }, registered: true, libFile: DTO_LIB, reason: /reflect-config\.json/ };
+// No shipped registration and no build file: the class,
+// its methods and Helper grade REVIEW, the private
+// methods SAFE.
+const REFLECT_UNREGISTERED = {
+  total: 9, grades: { REVIEW: 6, SAFE: 3 }, registered: false, libFile: DTO_LIB,
+};
+// A Maven/Gradle module whose build ships nothing from
+// the file's location: the string mention keeps the named
+// private method at REVIEW, but nothing registers.
+const REFLECT_UNSHIPPED_BUILD = {
+  total: 7, grades: { REVIEW: 5, SAFE: 2 }, registered: false, libFile: DTO_LIB,
+};
+// An unshipped copy with no build file grades like the
+// docs shape: string mention only.
+const REFLECT_UNSHIPPED = {
+  total: 9, grades: { REVIEW: 7, SAFE: 2 }, registered: false, libFile: DTO_LIB,
+};
+const PROXY_LIB = 'com/example/MyService.java';
+const PROXY_REGISTERED = { total: 3, grades: { REVIEW: 2, SAFE: 1 }, registered: true, libFile: PROXY_LIB, reason: /proxy-config\.json/ };
+const PROXY_UNREGISTERED = {
+  total: 4, grades: { REVIEW: 3, SAFE: 1 }, registered: false, libFile: PROXY_LIB,
+};
+const PACKAGES = {
+  'a-reflect-no-file': { ...REFLECT_UNREGISTERED },
+  'b-reflect-no-build': { ...REFLECT_REGISTERED },
+  'c-reflect-maven': { ...REFLECT_REGISTERED },
+  'd-reflect-maven-replaced-root': { ...REFLECT_UNSHIPPED_BUILD },
+  'e-reflect-maven-custom-root': { ...REFLECT_REGISTERED },
+  'f-reflect-maven-targetpath': { ...REFLECT_REGISTERED },
+  'g-reflect-maven-targetpath-off': { ...REFLECT_UNSHIPPED_BUILD },
+  'h-reflect-maven-excluded': { ...REFLECT_UNSHIPPED_BUILD },
+  'i-reflect-gradle': { ...REFLECT_REGISTERED },
+  'j-reflect-gradle-replaced-root': { ...REFLECT_UNSHIPPED_BUILD },
+  'k-reflect-gradle-custom-root': { ...REFLECT_REGISTERED },
+  'l-reflect-module-root': { ...REFLECT_REGISTERED },
+  'm-reflect-docs': { ...REFLECT_UNSHIPPED },
+  'n-reflect-test-resources': { ...REFLECT_UNSHIPPED },
+  'o-reflect-assembly-file': { ...REFLECT_REGISTERED },
+  'p-reflect-assembly-fileset': { ...REFLECT_REGISTERED },
+  'q-reflect-war-webinf-classes': { ...REFLECT_REGISTERED },
+  // A nested class named with '$' resolves to the outer
+  // file; the outer class's own members still grade.
+  'r-reflect-nested': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /reflect-config\.json/,
+  },
+  's-reflect-kotlin': { ...REFLECT_REGISTERED, libFile: 'com/example/MyDto.kt' },
+  // Only the module shipping the file registers; the
+  // sibling's same-named class stays unregistered.
+  't-reflect-sibling-modules': {
+    total: 15, grades: { REVIEW: 11, SAFE: 4 },
+    registered: true, libFile: 'one/src/main/java/com/example/MyDto.java',
+    siblingUnregistered: 'two/src/main/java/com/example/MyDto.java',
+    reason: /reflect-config\.json/,
+  },
+  // allDeclaredMethods/Fields cover the whole member set:
+  // every MyDto member is framework-invoked and only
+  // Helper's dead private method remains.
+  'u-reflect-all-declared': {
+    total: 1, grades: { SAFE: 1 },
+    registered: true, libFile: DTO_LIB, reason: /reflect-config\.json/,
+  },
+  // A typeReachable condition gates when the entry
+  // applies; it does not stop registration.
+  'v-reflect-condition': { ...REFLECT_REGISTERED },
+  // Malformed JSON registers nothing.
+  'w-reflect-malformed': { ...REFLECT_UNSHIPPED },
+  // resource-config.json names classpath resources, not
+  // classes.
+  'x-resource-only': { ...REFLECT_UNREGISTERED },
+  'y-proxy-object': { ...PROXY_REGISTERED },
+  // The legacy bare-array proxy form registers the same.
+  'z-proxy-array-legacy': { ...PROXY_REGISTERED },
+  'aa-proxy-no-file': { ...PROXY_UNREGISTERED },
+  'ab-proxy-docs': { ...PROXY_UNREGISTERED },
+  'ac-proxy-maven': { ...PROXY_REGISTERED },
+  // A config directly under META-INF/native-image, with
+  // no group/artifact subdirectory, registers the same.
+  'ad-reflect-direct-root': { ...REFLECT_REGISTERED },
+};
+
+for (const [pkg, spec] of Object.entries(PACKAGES)) {
+  test(`native-image-entries ${pkg}: shipped native-image config registers the named class`, () => {
+    const dir = path.join(FIXTURE, pkg);
+    const result = scan(dir, { javaSafe: true, kotlinSafe: true });
+    assert.equal(result.findings.length, spec.total, `${pkg} total`);
+    const grades = {};
+    for (const f of result.findings) grades[f.grade] = (grades[f.grade] || 0) + 1;
+    assert.deepEqual(grades, spec.grades, `${pkg} grades`);
+    const libEntry = [...result.discovery.entries.entries()]
+      .find(([f]) => f.endsWith(spec.libFile));
+    assert.equal(Boolean(libEntry), spec.registered,
+      `${pkg}: named class ${spec.registered ? 'registers' : 'registers nothing'}`);
+    if (spec.registered) {
+      assert.match(libEntry[1], spec.reason,
+        `${pkg}: entry reason names the config file`);
+    }
+    if (spec.siblingUnregistered) {
+      const sibling = [...result.discovery.entries.keys()]
+        .find((f) => f.endsWith(spec.siblingUnregistered));
+      assert.equal(sibling, undefined,
+        `${pkg}: the sibling module's class registers nothing`);
+    }
+  });
+}

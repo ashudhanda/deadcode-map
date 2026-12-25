@@ -9485,6 +9485,100 @@ function springHandlersClasses(text) {
   return out;
 }
 
+// GraalVM native-image reachability metadata: the
+// native-image builder searches META-INF/native-image and
+// any subdirectory below it (conventionally
+// <group.id>/<artifact.id>) for reflect-config.json and
+// proxy-config.json and includes every file it finds
+// (GraalVM reference, Reachability Metadata). A reflect
+// entry names a class plus the methods and fields accessed
+// reflectively — private members included — or the
+// allDeclared and allPublic flags covering whole member
+// sets; a proxy entry names the interfaces a JDK dynamic
+// proxy implements, either as an object with an interfaces
+// list or, in the legacy form, as a bare array of interface
+// names. Nothing in code needs to reference a named class:
+// a DTO a framework deserializes reflectively in the native
+// binary is named only here. Measured first on
+// hidden_files/native-image-measure-2026-12-25/ (9
+// packages): both files were completely unread — shipped,
+// docs and test-resources copies graded identically, the
+// named class and its cascade REVIEW with no entry
+// evidence, a named private method REVIEW only through
+// string mention, 0 false SAFE. A shipped file registers
+// each named class main-class-shaped on the same surfaces
+// as spring.factories; the members a reflect entry names
+// (and the member sets its flags cover) are
+// framework-invoked, marked in graph.js via the nativeImage
+// entry flag, and their parameters are part of the
+// reflective signature. The condition.typeReachable class
+// only gates when an entry applies, so it registers
+// nothing; parameterTypes name signature types the string
+// mention already protects. The companion
+// resource-config.json names classpath resources, not
+// classes, and registers nothing.
+function nativeImageConfigKind(shipped) {
+  const m = /^META-INF\/native-image\/(?:[^/]+\/)*(reflect|proxy)-config\.json$/
+    .exec(String(shipped || ''));
+  return m ? m[1] : null;
+}
+const NATIVE_IMAGE_MEMBER_FLAGS = [
+  'allDeclaredMethods', 'allPublicMethods',
+  'allDeclaredFields', 'allPublicFields',
+  'allDeclaredConstructors', 'allPublicConstructors',
+  'queryAllDeclaredMethods', 'queryAllPublicMethods',
+  'queryAllDeclaredConstructors', 'queryAllPublicConstructors',
+];
+function nativeImageClasses(text, kind) {
+  let parsed;
+  try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
+  if (!Array.isArray(parsed)) return [];
+  const byName = new Map();
+  const add = (name, methods, fields, flags) => {
+    if (typeof name !== 'string') return;
+    const trimmed = name.trim();
+    if (!/^[\w$]+(\.[\w$]+)*$/.test(trimmed)) return;
+    if (!byName.has(trimmed)) {
+      byName.set(trimmed, { name: trimmed, methods: [], fields: [], flags: [] });
+    }
+    const entry = byName.get(trimmed);
+    for (const m of methods) if (!entry.methods.includes(m)) entry.methods.push(m);
+    for (const f of fields) if (!entry.fields.includes(f)) entry.fields.push(f);
+    for (const f of flags) if (!entry.flags.includes(f)) entry.flags.push(f);
+  };
+  for (const item of parsed) {
+    if (kind === 'proxy') {
+      const interfaces = Array.isArray(item)
+        ? item
+        : (item && Array.isArray(item.interfaces) ? item.interfaces : []);
+      for (const name of interfaces) add(name, [], [], []);
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const methods = [];
+    for (const key of ['methods', 'queriedMethods']) {
+      if (!Array.isArray(item[key])) continue;
+      for (const m of item[key]) {
+        if (m && typeof m.name === 'string' && m.name) methods.push(m.name);
+      }
+    }
+    const fields = [];
+    if (Array.isArray(item.fields)) {
+      for (const f of item.fields) {
+        if (f && typeof f.name === 'string' && f.name) fields.push(f.name);
+      }
+    }
+    const flags = NATIVE_IMAGE_MEMBER_FLAGS.filter((f) => item[f] === true);
+    add(item.name, methods, fields, flags);
+  }
+  return [...byName.values()];
+}
+function nativeImageReasonHead(kind) {
+  return kind === 'proxy'
+    ? 'GraalVM native-image proxy registration (proxy-config.json'
+    : 'GraalVM native-image reflection registration (reflect-config.json';
+}
+
 // Spring Boot auto-configuration replacements: when a
 // starter renames an auto-configuration class, Boot reads
 // META-INF/spring/org.springframework.boot.autoconfigure.
@@ -9825,6 +9919,33 @@ function webappEntries(opts) {
             { factoriesClass: name });
         }
       }
+    }
+    // The same classpath root carries GraalVM native-image
+    // metadata under META-INF/native-image, at any depth
+    // below it.
+    {
+      const nativeDir = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'native-image');
+      const walkNative = (dir, relPrefix) => {
+        let names = [];
+        try { names = fs.readdirSync(dir); } catch (_) { return; }
+        for (const base of names.sort()) {
+          const f = path.join(dir, base);
+          const rel = `${relPrefix}/${base}`;
+          let stat = null;
+          try { stat = fs.statSync(f); } catch (_) { continue; }
+          if (stat.isDirectory()) { walkNative(f, rel); continue; }
+          const kind = nativeImageConfigKind(rel.slice('WEB-INF/classes/'.length));
+          if (!kind || !ships(rel) || !inScan(f)) continue;
+          let ntext = '';
+          try { ntext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+          for (const entry of nativeImageClasses(ntext, kind)) {
+            addClass(entry.name, `${nativeImageReasonHead(kind)} in WEB-INF/classes of ${label})`,
+              { nativeImage: entry });
+          }
+        }
+      };
+      walkNative(nativeDir, 'WEB-INF/classes/META-INF/native-image');
     }
     const prefix = `${webappDir}${path.sep}`;
     for (const file of codeFiles || []) {
@@ -11020,6 +11141,20 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // A native-image config shipped under
+      // META-INF/native-image registers its classes the
+      // same way.
+      const nativeKind = nativeImageConfigKind(shipped.join('/'));
+      if (nativeKind) {
+        if (!inScan(resolved)) continue;
+        let ntext = '';
+        try { ntext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const entry of nativeImageClasses(ntext, nativeKind)) {
+          ctx.addMainClass(entry.name, `${nativeImageReasonHead(nativeKind)}) via assembly descriptor <file> in ${ctx.label}`,
+            { nativeImage: entry });
+        }
+        continue;
+      }
       // A services file shipped to META-INF/services/<iface>
       // (batch 148) names ServiceLoader providers the same
       // way a shipped manifest names launchers.
@@ -11071,7 +11206,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         const isSpringFactories = shipped.join('/') === SPRING_FACTORIES;
         const isSpringAotFactories = shipped.join('/') === SPRING_AOT_FACTORIES;
         const isSpringHandlers = shipped.join('/') === SPRING_HANDLERS;
-        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringReplacements && !isSpringFactories && !isSpringAotFactories && !isSpringHandlers && !(shipped.length >= 3
+        const nativeKind = nativeImageConfigKind(shipped.join('/'));
+        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringReplacements && !isSpringFactories && !isSpringAotFactories && !isSpringHandlers && !nativeKind && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
@@ -11132,6 +11268,13 @@ function assemblyDescriptorEntries(text, ctx, visited) {
           for (const { namespace, name } of springHandlersClasses(stext)) {
             ctx.addMainClass(name, `Spring namespace handler (${namespace} in spring.handlers) via assembly descriptor <fileSet> in ${ctx.label}`,
               { factoriesClass: name });
+          }
+          continue;
+        }
+        if (nativeKind) {
+          for (const entry of nativeImageClasses(stext, nativeKind)) {
+            ctx.addMainClass(entry.name, `${nativeImageReasonHead(nativeKind)}) via assembly descriptor <fileSet> in ${ctx.label}`,
+              { nativeImage: entry });
           }
           continue;
         }
@@ -11966,6 +12109,21 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
                 out.push({ file, reason: `Spring namespace handler (${namespace} in spring.handlers in ${label})`, mainClass: resolved, factoriesClass: resolved });
+              }
+            }
+            continue;
+          }
+          // A shipped native-image config registers the
+          // classes it names the same way.
+          const nativeKind = nativeImageConfigKind(shipped);
+          if (nativeKind && resourceShips(e, rel)) {
+            let ntext = '';
+            try { ntext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            for (const entry of nativeImageClasses(ntext, nativeKind)) {
+              const resolved = substitute(entry.name).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `${nativeImageReasonHead(nativeKind)} in ${label})`, mainClass: resolved, nativeImage: entry });
               }
             }
             continue;
@@ -14929,6 +15087,12 @@ function discover(root, opts) {
   // imports-file classes, and graph.js additionally marks
   // their non-private method parameters framework contract.
   const springFactoriesClassNames = new Map();
+  // Classes a shipped native-image config names: file ->
+  // class simple name -> the reflectively accessed members
+  // the entry declares. They register main-class-shaped
+  // like the factories classes, and graph.js additionally
+  // marks the named members framework-invoked.
+  const nativeImageClassMembers = new Map();
   const noteBuildEntry = (e, reason) => {
     if (e.metadataComplete) {
       metadataCompleteDirs.add(e.metadataComplete);
@@ -14948,6 +15112,19 @@ function discover(root, opts) {
       const simple = String(e.factoriesClass).split('.').pop() || '';
       if (!springFactoriesClassNames.has(e.file)) springFactoriesClassNames.set(e.file, new Set());
       for (const name of simple.split('$')) if (name) springFactoriesClassNames.get(e.file).add(name);
+    }
+    if (e.nativeImage) {
+      const simple = String(e.mainClass || e.nativeImage.name || '').split('.').pop() || '';
+      if (!nativeImageClassMembers.has(e.file)) nativeImageClassMembers.set(e.file, new Map());
+      const byClass = nativeImageClassMembers.get(e.file);
+      for (const name of simple.split('$')) {
+        if (!name) continue;
+        if (!byClass.has(name)) byClass.set(name, { methods: new Set(), fields: new Set(), flags: new Set() });
+        const slot = byClass.get(name);
+        for (const m of e.nativeImage.methods || []) slot.methods.add(m);
+        for (const f of e.nativeImage.fields || []) slot.fields.add(f);
+        for (const f of e.nativeImage.flags || []) slot.flags.add(f);
+      }
     }
     if (!e.mainClass) return;
     const simple = String(e.mainClass).split('.').pop() || '';
@@ -15490,6 +15667,20 @@ function discover(root, opts) {
               for (const { namespace, name } of springHandlersClasses(readText(f))) {
                 for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
                   noteBuildEntry({ file, reason: `Spring namespace handler (${namespace} in spring.handlers in ${label})${suffix}`, mainClass: name, factoriesClass: name });
+                }
+              }
+              continue;
+            }
+            // A shipped native-image config registers the
+            // classes it names the same way.
+            const nativeKind = nativeImageConfigKind(rel);
+            if (nativeKind && ships(rel)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const entry of nativeImageClasses(readText(f), nativeKind)) {
+                for (const file of resolveJavaMainClass(projectDir, entry.name, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `${nativeImageReasonHead(nativeKind)} in ${label})${suffix}`, mainClass: entry.name, nativeImage: entry });
                 }
               }
               continue;
@@ -17541,6 +17732,53 @@ function discover(root, opts) {
         }
       }
     }
+    // Checked-in native-image configs: the same shipped
+    // shapes as the Spring registries above — a module-root
+    // META-INF/native-image/... config (the plain jar shape)
+    // registers in every module, and a src/main/resources
+    // one only where neither Maven nor Gradle decides
+    // shipping through resource roots. The config may sit
+    // directly under META-INF/native-image or in
+    // subdirectories below it.
+    for (const f of allFiles) {
+      const rel = toPosix(path.relative(absRoot, f));
+      const parts = rel.split('/');
+      const metaIdx = parts.indexOf('META-INF');
+      if (metaIdx < 0) continue;
+      const kind = nativeImageConfigKind(parts.slice(metaIdx).join('/'));
+      if (!kind) continue;
+      let moduleDir = null;
+      let label = '';
+      const before = parts.slice(0, metaIdx);
+      if (before.length >= 3
+        && before[before.length - 3] === 'src'
+        && before[before.length - 2] === 'main'
+        && before[before.length - 1] === 'resources') {
+        const dirParts = before.slice(0, -3);
+        const dir = dirParts.length ? path.join(absRoot, ...dirParts) : absRoot;
+        if (!mavenModuleDirs.has(dir) && !altPomDirs.has(dir)
+          && !gradleProjectDirs.has(dir)) {
+          moduleDir = dir;
+          label = 'src/main/resources';
+        }
+      } else {
+        const dir = before.length ? path.join(absRoot, ...before) : absRoot;
+        if (jvmModuleDirs.has(dir) || dir === absRoot) {
+          moduleDir = dir;
+          label = 'module root';
+        }
+      }
+      if (!moduleDir) continue;
+      const substitute = mavenSubstituteFor(moduleDir);
+      const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
+      for (const entry of nativeImageClasses(readText(f), kind)) {
+        const resolved = substitute(entry.name).trim();
+        if (!resolved || resolved.includes('${')) continue;
+        for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+          noteBuildEntry({ file, reason: `${nativeImageReasonHead(kind)} in ${label})`, mainClass: resolved, nativeImage: entry });
+        }
+      }
+    }
     // Checked-in services files (batch 148): the shapes a
     // build ships without resource-root configuration
     // naming them, mirroring the manifest shapes above. A
@@ -18554,7 +18792,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [

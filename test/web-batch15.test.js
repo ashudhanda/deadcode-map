@@ -2859,6 +2859,24 @@ test('spring aot/handlers gap (web): aot.factories and spring.handlers registrat
   }
 });
 
+test('native-image gap (web): reflect/proxy config registration is CLI-only', () => {
+  // The shipped-metadata registration is CLI-only like
+  // the rest of build-file reading: the web analyzer does
+  // not register native-image classes, so on the Java-only
+  // packages it reports nothing, while the CLI registers
+  // the named class (b-reflect-no-build, 4 findings;
+  // y-proxy-object, 3) and keeps the malformed config
+  // unregistered (w-reflect-malformed, 9 findings, no
+  // entry). Pinned, not ported — web work is
+  // deprioritized (1 Dec 2026).
+  for (const [pkg, total] of [['b-reflect-no-build', 4], ['y-proxy-object', 3], ['w-reflect-malformed', 9]]) {
+    const web = webFindings(`native-image-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'native-image-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, total, `CLI: ${total} findings on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

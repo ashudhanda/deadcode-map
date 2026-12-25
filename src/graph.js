@@ -790,6 +790,60 @@ function analyze(root, discovery, opts) {
     }
   }
 
+  // GraalVM native-image classes (a shipped
+  // META-INF/native-image/**/reflect-config.json names
+  // them): the members a reflect entry names — private
+  // included — are accessed reflectively in the native
+  // binary, and the allDeclared and allPublic flags cover
+  // whole member sets the same way, so those members are
+  // framework-invoked, never findings, and their
+  // parameters are part of the reflective signature. The
+  // class itself already registers main-class-shaped
+  // through discovery.mainClasses; unnamed members grade
+  // normally, so a dead private method the entry does not
+  // name stays SAFE.
+  for (const [f, byClass] of discovery.nativeImageClasses || []) {
+    const info = files.get(f);
+    if (!info || !info.parsed) continue;
+    for (const d of info.parsed.definitions) {
+      if (d.local || !d.className) continue;
+      const slot = byClass.get(d.className)
+        || byClass.get(String(d.className).split('.').pop());
+      if (!slot) continue;
+      const isPublic = d.visibility === 'public';
+      let named = false;
+      if (d.kind === 'method') {
+        if (d.isConstructor) {
+          named = slot.methods.has('<init>')
+            || slot.flags.has('allDeclaredConstructors')
+            || slot.flags.has('queryAllDeclaredConstructors')
+            || (isPublic && (slot.flags.has('allPublicConstructors')
+              || slot.flags.has('queryAllPublicConstructors')));
+        } else {
+          named = slot.methods.has(d.name)
+            || slot.flags.has('allDeclaredMethods')
+            || slot.flags.has('queryAllDeclaredMethods')
+            || (isPublic && (slot.flags.has('allPublicMethods')
+              || slot.flags.has('queryAllPublicMethods')));
+        }
+      } else if (d.kind === 'variable') {
+        named = slot.fields.has(d.name)
+          || slot.flags.has('allDeclaredFields')
+          || (isPublic && slot.flags.has('allPublicFields'));
+      }
+      if (!named) continue;
+      d.isFrameworkEntry = true;
+      if (d.kind !== 'method' || !d.range) continue;
+      for (const param of info.parsed.definitions) {
+        if (!param.local || !param.isParameter || !param.range) continue;
+        if (param.range.startIndex >= d.range.startIndex
+          && param.range.endIndex <= d.range.endIndex) {
+          param.frameworkParam = true;
+        }
+      }
+    }
+  }
+
   // Test-classpath ServiceLoader providers (batch 148): a
   // services file the build copies to the test output
   // names classes the test runner instantiates by name.

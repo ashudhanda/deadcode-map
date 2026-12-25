@@ -51,8 +51,60 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (12002 findings,
-76 SAFE / 10927 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (12248 findings,
+76 SAFE / 11173 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(GraalVM native-image metadata — the native-image builder
+searches META-INF/native-image and any subdirectory below
+it (conventionally <group.id>/<artifact.id>) for
+reflect-config.json and proxy-config.json and includes
+every file it finds, but neither registered. A reflect
+entry names a class plus the methods and fields accessed
+reflectively, private members included, or the
+allDeclared and allPublic flags covering whole member
+sets; a proxy entry names the interfaces a JDK dynamic
+proxy implements, as an interfaces object or the legacy
+bare array. Measured first on
+hidden_files/native-image-measure-2026-12-25/
+(9 packages): both files were completely unread —
+shipped, docs and test-resources copies identical
+(reflect 9 findings, proxy 4), the named class REVIEW
+with no entry evidence, a named private method REVIEW
+only through string mention, 0 false SAFE. Both files
+now register each named class main-class-shaped on
+every surface the spring.factories reader uses —
+effective Maven/Gradle resource roots (targetPath
+landing on the Maven side), module-root META-INF,
+no-build src/main/resources, a war's WEB-INF/classes
+classpath, and assembly descriptors shipping them
+under META-INF/native-image (<file> and <fileSet>) —
+resolved inside its own module, nested '$' names to
+the outer file, Kotlin included. The members a reflect
+entry names are framework-invoked via the nativeImage
+entry flag, their parameters part of the reflective
+signature; unnamed dead private members stay SAFE.
+Unshipped copies and malformed JSON register nothing;
+a typeReachable condition only gates when an entry
+applies; the companion resource-config.json names
+classpath resources, not classes. Fixture
+native-image-entries (30 packages); 30 tests, 19
+bite-checked failing pre-fix (11 controls pass by
+design), plus the web pin. Suite 1937 (1936 pass, 1
+skipped); dogfood 0; --include-fixtures 12248
+(76/11173/999), 0 in src/. --fix smoke on
+m-reflect-docs removes exactly the 2 planted SAFEs,
+the DTO class intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons
+(gson 3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy
+413, commons-lang 8524, guava 43094; no bench repo
+ships either file — gson's reflect-config.json sits in
+src/test/resources and junit5 carries the unified
+reachability-metadata.json, both found this run).
+Limits recorded: jni-config.json, serialization-config
+and the unified reachability-metadata.json are unread;
+parameterTypes classes register nothing beyond string
+mention; the web analyzer registers neither file
+(web pin).)
 (Spring AOT factories and namespace handlers — a shipped
 META-INF/spring/aot.factories is the AOT engine's reflective
 registry (RuntimeHintsRegistrar,
