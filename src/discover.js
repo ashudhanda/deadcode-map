@@ -9491,7 +9491,10 @@ function springHandlersClasses(text) {
 // <group.id>/<artifact.id>) for reflect-config.json,
 // proxy-config.json and the unified
 // reachability-metadata.json and includes every file it
-// finds (GraalVM reference, Reachability Metadata). The
+// finds (GraalVM reference, Reachability Metadata); the
+// legacy jni-config.json and serialization-config.json
+// sit in the same directory and are included the same
+// way. The
 // per-feature files were consolidated into the unified
 // file in GraalVM for JDK 23 and are deprecated but still
 // accepted; the tracing agent now writes the unified
@@ -9539,13 +9542,31 @@ function springHandlersClasses(text) {
 // hidden_files/reachability-metadata-measure-2026-12-25/
 // (10 packages): the shipped unified file graded exactly
 // like the docs copy, 0 false SAFE, while junit5 ships a
-// real one naming a nested serializable form.
+// real one naming a nested serializable form. The two
+// remaining legacy files register the same way: a
+// jni-config.json entry has the reflect-config shape
+// (the JDK 21 reference says its example is the same as
+// reflect-config's), because native code looks the class
+// and its named methods and fields up by name; a
+// serialization-config.json is an object whose types
+// name the classes Java serialization accesses
+// reflectively (a customTargetConstructorClass names
+// the class whose constructor deserialization calls, so
+// it registers too) and whose proxies name the
+// interfaces of a serializable dynamic proxy, while its
+// lambdaCapturingTypes name where a serialized lambda
+// is defined, not a loaded entry, and register nothing
+// (the lambda type object rule above). Measured first
+// on hidden_files/jni-serialization-measure-2026-12-25/
+// (9 packages): both files completely unread, shipped
+// identical to docs (jni 9 findings, serialization 9),
+// 0 false SAFE.
 function nativeImageConfigKind(shipped) {
   const s = String(shipped || '');
   if (/^META-INF\/native-image\/(?:[^/]+\/)*reachability-metadata\.json$/.test(s)) {
     return 'reachability';
   }
-  const m = /^META-INF\/native-image\/(?:[^/]+\/)*(reflect|proxy)-config\.json$/
+  const m = /^META-INF\/native-image\/(?:[^/]+\/)*(reflect|proxy|jni|serialization)-config\.json$/
     .exec(s);
   return m ? m[1] : null;
 }
@@ -9559,7 +9580,7 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
 function nativeImageClasses(text, kind) {
   let parsed;
   try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
-  if (kind === 'reachability') {
+  if (kind === 'reachability' || kind === 'serialization') {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
   } else if (!Array.isArray(parsed)) return [];
   const byName = new Map();
@@ -9616,6 +9637,24 @@ function nativeImageClasses(text, kind) {
     }
     return [...byName.values()];
   }
+  if (kind === 'serialization') {
+    const types = Array.isArray(parsed.types) ? parsed.types : [];
+    for (const item of types) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      add(item.name, [], [], []);
+      add(item.customTargetConstructorClass, [], [], []);
+    }
+    const proxies = Array.isArray(parsed.proxies) ? parsed.proxies : [];
+    for (const item of proxies) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (!Array.isArray(item.interfaces)) continue;
+      for (const name of item.interfaces) add(name, [], [], []);
+    }
+    // lambdaCapturingTypes register nothing: they name
+    // where a serialized lambda is defined, not a loaded
+    // entry.
+    return [...byName.values()];
+  }
   for (const item of parsed) {
     if (kind === 'proxy') {
       const interfaces = Array.isArray(item)
@@ -9636,6 +9675,12 @@ function nativeImageReasonHead(kind) {
   }
   if (kind === 'reachability') {
     return 'GraalVM native-image reachability registration (reachability-metadata.json';
+  }
+  if (kind === 'jni') {
+    return 'GraalVM native-image JNI registration (jni-config.json';
+  }
+  if (kind === 'serialization') {
+    return 'GraalVM native-image serialization registration (serialization-config.json';
   }
   return 'GraalVM native-image reflection registration (reflect-config.json';
 }

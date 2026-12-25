@@ -51,8 +51,44 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (12447 findings,
-76 SAFE / 11372 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (12666 findings,
+76 SAFE / 11591 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Legacy GraalVM jni/serialization config — the last two
+per-feature native-image files, deprecated since the
+JDK 23 consolidation but still accepted, were
+completely unread: a shipped copy graded exactly like
+the docs copy. A jni-config.json entry has the
+reflect-config shape (the JDK 21 reference says its
+example is the same), because native code looks the
+class and its named methods and fields up by name; a
+serialization-config.json object registers each types
+entry plus its customTargetConstructorClass (whose
+constructor deserialization calls) and each proxies
+interface, while lambdaCapturingTypes name where a
+serialized lambda is defined and register nothing.
+Both register main-class-shaped on every surface the
+other native-image readers use, nested '$' names to
+the outer file, Kotlin included, resolved inside the
+owning module; unshipped copies and malformed JSON
+register nothing, a condition only gates when an entry
+applies. Measured first on
+hidden_files/jni-serialization-measure-2026-12-25/
+(9 packages), 0 false SAFE. Fixture native-image-entries
+grows to 74 packages (23 new); 23 tests, 16
+bite-checked failing pre-fix (7 controls pass by
+design), plus the web pin. Suite 1981 (1980 pass, 1
+skipped); dogfood 0; --include-fixtures 12666
+(76/11591/999), 0 in src/. --fix smoke on ba-jni-docs
+removes exactly the 2 planted SAFEs, DTO intact,
+re-scan 0 SAFE. Bench corpus byte-identical
+before/after, findings and reasons hashed (gson 3086,
+junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy
+413, commons-lang 8524, guava 43094; no bench repo
+ships either file — find this run). Limits recorded:
+parameterTypes classes register nothing beyond string
+mention; the web analyzer registers none of the files
+(web pin).)
 (Unified GraalVM reachability metadata — the
 per-feature native-image files were consolidated into
 reachability-metadata.json in GraalVM for JDK 23 and

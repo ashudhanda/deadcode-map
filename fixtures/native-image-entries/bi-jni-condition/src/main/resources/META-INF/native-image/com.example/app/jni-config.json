@@ -1,0 +1,1 @@
+[{"condition": {"typeReachable": "com.example.Helper"}, "name": "com.example.MyDto", "methods": [{"name": "setName", "parameterTypes": ["java.lang.String"]}, {"name": "secret"}], "fields": [{"name": "name"}]}]

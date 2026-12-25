@@ -41,7 +41,21 @@
  * shipped, docs and test-resources copies identical
  * (reflect 9 findings, proxy 4), the named class REVIEW
  * with no entry evidence, a named private method REVIEW
- * only through string mention, 0 false SAFE. The web
+ * only through string mention, 0 false SAFE. The two
+ * remaining legacy files register the same way: a
+ * jni-config.json entry has the reflect-config shape
+ * (native code looks the class and its named methods
+ * and fields up by name), and a
+ * serialization-config.json object registers each
+ * types entry (plus its customTargetConstructorClass,
+ * whose constructor deserialization calls) and each
+ * proxies interface, while lambdaCapturingTypes name
+ * where a serialized lambda is defined and register
+ * nothing. Measured first on
+ * hidden_files/jni-serialization-measure-2026-12-25/
+ * (9 packages): both files completely unread, shipped
+ * identical to docs (jni 9 findings, serialization 9),
+ * 0 false SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
@@ -203,6 +217,71 @@ const PACKAGES = {
   },
   'ax-reachability-gradle': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
   'ay-reachability-maven-replaced-root': { ...REFLECT_UNSHIPPED_BUILD },
+  // The legacy jni-config.json has the reflect-config
+  // shape: native code looks the named class and its
+  // methods and fields up by name.
+  'az-jni-no-build': { ...REFLECT_REGISTERED, reason: /jni-config\.json/ },
+  'ba-jni-docs': { ...REFLECT_UNSHIPPED },
+  'bb-jni-maven': { ...REFLECT_REGISTERED, reason: /jni-config\.json/ },
+  'bc-jni-gradle': { ...REFLECT_REGISTERED, reason: /jni-config\.json/ },
+  'bd-jni-assembly-file': { ...REFLECT_REGISTERED, reason: /jni-config\.json/ },
+  'be-jni-war': { ...REFLECT_REGISTERED, reason: /jni-config\.json/ },
+  'bf-jni-nested': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /jni-config\.json/,
+  },
+  'bg-jni-kotlin': { ...REFLECT_REGISTERED, libFile: 'com/example/MyDto.kt', reason: /jni-config\.json/ },
+  'bh-jni-all-declared': {
+    total: 1, grades: { SAFE: 1 },
+    registered: true, libFile: DTO_LIB, reason: /jni-config\.json/,
+  },
+  // A typeReachable condition gates when the entry
+  // applies; it does not stop registration.
+  'bi-jni-condition': { ...REFLECT_REGISTERED, reason: /jni-config\.json/ },
+  'bj-jni-malformed': { ...REFLECT_UNSHIPPED },
+  'bk-jni-maven-replaced-root': { ...REFLECT_UNSHIPPED_BUILD },
+  'bl-jni-sibling-modules': {
+    total: 15, grades: { REVIEW: 11, SAFE: 4 },
+    registered: true, libFile: 'one/src/main/java/com/example/MyDto.java',
+    siblingUnregistered: 'two/src/main/java/com/example/MyDto.java',
+    reason: /jni-config\.json/,
+  },
+  // A serialization types entry names no members: the
+  // class registers, its public methods grade REVIEW,
+  // and the unnamed private members stay SAFE.
+  'bm-serialization-no-build': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /serialization-config\.json/,
+  },
+  'bn-serialization-maven': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /serialization-config\.json/,
+  },
+  // An unshipped serialization copy names no members, so
+  // it grades exactly like the no-file control.
+  'bo-serialization-docs': { ...REFLECT_UNREGISTERED },
+  'bp-serialization-test-resources': { ...REFLECT_UNREGISTERED },
+  // customTargetConstructorClass names the class whose
+  // constructor deserialization calls; it registers too.
+  'bq-serialization-custom-ctor': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/Helper.java', reason: /serialization-config\.json/,
+  },
+  // lambdaCapturingTypes name where a serialized lambda
+  // is defined, not a loaded entry.
+  'br-serialization-lambda-capturing': { ...REFLECT_UNREGISTERED },
+  // A serializable dynamic proxy registers its
+  // interfaces like proxy-config.json.
+  'bs-serialization-proxies': { ...PROXY_REGISTERED, reason: /serialization-config\.json/ },
+  'bt-serialization-nested': {
+    total: 7, grades: { REVIEW: 3, SAFE: 4 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /serialization-config\.json/,
+  },
+  'bu-serialization-malformed': { ...REFLECT_UNREGISTERED },
+  'bv-serialization-direct-root': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /serialization-config\.json/,
+  },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {
