@@ -1,0 +1,1 @@
+{"reflection": [{"type": "com.example.MyDto", "jniAccessible": true, "serializable": true, "unsafeAllocated": true, "allDeclaredConstructors": true, "methods": [{"name": "setName", "parameterTypes": ["java.lang.String"]}, {"name": "secret"}], "fields": [{"name": "name"}]}]}

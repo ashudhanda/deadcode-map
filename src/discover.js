@@ -9488,9 +9488,17 @@ function springHandlersClasses(text) {
 // GraalVM native-image reachability metadata: the
 // native-image builder searches META-INF/native-image and
 // any subdirectory below it (conventionally
-// <group.id>/<artifact.id>) for reflect-config.json and
-// proxy-config.json and includes every file it finds
-// (GraalVM reference, Reachability Metadata). A reflect
+// <group.id>/<artifact.id>) for reflect-config.json,
+// proxy-config.json and the unified
+// reachability-metadata.json and includes every file it
+// finds (GraalVM reference, Reachability Metadata). The
+// per-feature files were consolidated into the unified
+// file in GraalVM for JDK 23 and are deprecated but still
+// accepted; the tracing agent now writes the unified
+// file, whose schema allows exactly reflection,
+// resources and foreign top-level keys (JNI and
+// serialization are jniAccessible / serializable flags
+// on a reflection entry, not top-level arrays). A reflect
 // entry names a class plus the methods and fields accessed
 // reflectively — private members included — or the
 // allDeclared and allPublic flags covering whole member
@@ -9516,10 +9524,29 @@ function springHandlersClasses(text) {
 // nothing; parameterTypes name signature types the string
 // mention already protects. The companion
 // resource-config.json names classpath resources, not
-// classes, and registers nothing.
+// classes, and registers nothing. The unified file
+// registers the same way: a reflection entry's string
+// type (or each interface of a proxy type object) with
+// its named methods, fields and member-set flags, and a
+// foreign.directUpcalls entry's class with the method
+// native code calls. Its resources entries name
+// classpath resources and bundle base names, a lambda
+// type object names where a lambda is defined, and a
+// condition (typeReached in the current schema,
+// typeReachable in older metadata) only gates when an
+// entry applies — none of those register anything.
+// Measured first on
+// hidden_files/reachability-metadata-measure-2026-12-25/
+// (10 packages): the shipped unified file graded exactly
+// like the docs copy, 0 false SAFE, while junit5 ships a
+// real one naming a nested serializable form.
 function nativeImageConfigKind(shipped) {
+  const s = String(shipped || '');
+  if (/^META-INF\/native-image\/(?:[^/]+\/)*reachability-metadata\.json$/.test(s)) {
+    return 'reachability';
+  }
   const m = /^META-INF\/native-image\/(?:[^/]+\/)*(reflect|proxy)-config\.json$/
-    .exec(String(shipped || ''));
+    .exec(s);
   return m ? m[1] : null;
 }
 const NATIVE_IMAGE_MEMBER_FLAGS = [
@@ -9532,7 +9559,9 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
 function nativeImageClasses(text, kind) {
   let parsed;
   try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
-  if (!Array.isArray(parsed)) return [];
+  if (kind === 'reachability') {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  } else if (!Array.isArray(parsed)) return [];
   const byName = new Map();
   const add = (name, methods, fields, flags) => {
     if (typeof name !== 'string') return;
@@ -9546,15 +9575,7 @@ function nativeImageClasses(text, kind) {
     for (const f of fields) if (!entry.fields.includes(f)) entry.fields.push(f);
     for (const f of flags) if (!entry.flags.includes(f)) entry.flags.push(f);
   };
-  for (const item of parsed) {
-    if (kind === 'proxy') {
-      const interfaces = Array.isArray(item)
-        ? item
-        : (item && Array.isArray(item.interfaces) ? item.interfaces : []);
-      for (const name of interfaces) add(name, [], [], []);
-      continue;
-    }
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+  const membersOf = (item) => {
     const methods = [];
     for (const key of ['methods', 'queriedMethods']) {
       if (!Array.isArray(item[key])) continue;
@@ -9569,14 +9590,54 @@ function nativeImageClasses(text, kind) {
       }
     }
     const flags = NATIVE_IMAGE_MEMBER_FLAGS.filter((f) => item[f] === true);
+    return { methods, fields, flags };
+  };
+  if (kind === 'reachability') {
+    const reflection = Array.isArray(parsed.reflection) ? parsed.reflection : [];
+    for (const item of reflection) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (typeof item.type === 'string') {
+        const { methods, fields, flags } = membersOf(item);
+        add(item.type, methods, fields, flags);
+      } else if (item.type && Array.isArray(item.type.proxy)) {
+        for (const name of item.type.proxy) add(name, [], [], []);
+      }
+      // A lambda type object registers nothing: it names
+      // where a lambda is defined, not a loaded entry.
+    }
+    const foreign = parsed.foreign;
+    const upcalls = foreign && Array.isArray(foreign.directUpcalls)
+      ? foreign.directUpcalls : [];
+    for (const item of upcalls) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const methods = typeof item.method === 'string' && item.method
+        ? [item.method] : [];
+      add(item.class, methods, [], []);
+    }
+    return [...byName.values()];
+  }
+  for (const item of parsed) {
+    if (kind === 'proxy') {
+      const interfaces = Array.isArray(item)
+        ? item
+        : (item && Array.isArray(item.interfaces) ? item.interfaces : []);
+      for (const name of interfaces) add(name, [], [], []);
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const { methods, fields, flags } = membersOf(item);
     add(item.name, methods, fields, flags);
   }
   return [...byName.values()];
 }
 function nativeImageReasonHead(kind) {
-  return kind === 'proxy'
-    ? 'GraalVM native-image proxy registration (proxy-config.json'
-    : 'GraalVM native-image reflection registration (reflect-config.json';
+  if (kind === 'proxy') {
+    return 'GraalVM native-image proxy registration (proxy-config.json';
+  }
+  if (kind === 'reachability') {
+    return 'GraalVM native-image reachability registration (reachability-metadata.json';
+  }
+  return 'GraalVM native-image reflection registration (reflect-config.json';
 }
 
 // Spring Boot auto-configuration replacements: when a

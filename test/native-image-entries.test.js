@@ -42,7 +42,7 @@
  * (reflect 9 findings, proxy 4), the named class REVIEW
  * with no entry evidence, a named private method REVIEW
  * only through string mention, 0 false SAFE. The web
- * analyzer registers neither file (pinned in
+ * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
  */
@@ -141,6 +141,68 @@ const PACKAGES = {
   // A config directly under META-INF/native-image, with
   // no group/artifact subdirectory, registers the same.
   'ad-reflect-direct-root': { ...REFLECT_REGISTERED },
+  // The unified reachability-metadata.json (the format
+  // current GraalVM writes; the per-feature files above
+  // are deprecated since JDK 23) registers the same way:
+  // reflection entries name a type plus its reflective
+  // members, a proxy type object names the interfaces,
+  // and foreign.directUpcalls names a method native code
+  // calls. Measured first on
+  // hidden_files/reachability-metadata-measure-2026-12-25/
+  // (10 packages): the shipped file graded exactly like
+  // the docs copy, 0 false SAFE.
+  'ae-reachability-no-build': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'af-reachability-maven': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'ag-reachability-docs': { ...REFLECT_UNSHIPPED },
+  'ah-reachability-test-resources': { ...REFLECT_UNSHIPPED },
+  'ai-reachability-direct-root': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'aj-reachability-nested': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /reachability-metadata\.json/,
+  },
+  'ak-reachability-kotlin': { ...REFLECT_REGISTERED, libFile: 'com/example/MyDto.kt', reason: /reachability-metadata\.json/ },
+  'al-reachability-proxy': { ...PROXY_REGISTERED, reason: /reachability-metadata\.json/ },
+  // jniAccessible / serializable / unsafeAllocated are
+  // flags on a reflection entry; the type registers
+  // either way.
+  'am-reachability-jni-serializable': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'an-reachability-all-declared': {
+    total: 1, grades: { SAFE: 1 },
+    registered: true, libFile: DTO_LIB, reason: /reachability-metadata\.json/,
+  },
+  // A condition.typeReached gate does not stop
+  // registration, and the condition type itself is not
+  // an entry.
+  'ao-reachability-condition': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  // resources entries name classpath resources and bundle
+  // base names, not classes.
+  'ap-reachability-resources-only': { ...REFLECT_UNREGISTERED },
+  // A lambda type object names where a lambda is defined,
+  // not a reflectively loaded entry.
+  'aq-reachability-lambda': { ...REFLECT_UNREGISTERED },
+  // Top-level jni / serialization arrays are absent from
+  // the schema (additionalProperties: false); JNI and
+  // serialization are flags on a reflection entry.
+  'ar-reachability-toplevel-jni': { ...REFLECT_UNSHIPPED },
+  'as-reachability-malformed': { ...REFLECT_UNREGISTERED },
+  // foreign.directUpcalls: native code calls the named
+  // method, so the class registers and the method is
+  // framework-invoked; unnamed public methods still
+  // grade REVIEW and dead privates stay SAFE.
+  'at-reachability-foreign-upcall': {
+    total: 5, grades: { REVIEW: 3, SAFE: 2 },
+    registered: true, libFile: DTO_LIB, reason: /reachability-metadata\.json/,
+  },
+  'au-reachability-assembly-file': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'av-reachability-war': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'aw-reachability-sibling-modules': {
+    total: 15, grades: { REVIEW: 11, SAFE: 4 },
+    registered: true, libFile: 'one/src/main/java/com/example/MyDto.java',
+    siblingUnregistered: 'two/src/main/java/com/example/MyDto.java',
+    reason: /reachability-metadata\.json/,
+  },
+  'ax-reachability-gradle': { ...REFLECT_REGISTERED, reason: /reachability-metadata\.json/ },
+  'ay-reachability-maven-replaced-root': { ...REFLECT_UNSHIPPED_BUILD },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {

@@ -51,8 +51,53 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (12248 findings,
-76 SAFE / 11173 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (12447 findings,
+76 SAFE / 11372 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Unified GraalVM reachability metadata — the
+per-feature native-image files were consolidated into
+reachability-metadata.json in GraalVM for JDK 23 and
+are deprecated but still accepted, and the tracing
+agent now writes the unified file, but it was
+completely unread: a shipped copy graded exactly like
+the docs copy. Its schema allows exactly reflection,
+resources and foreign top-level keys — JNI and
+serialization are jniAccessible / serializable flags
+on a reflection entry, not top-level arrays. A shipped
+META-INF/native-image/**/reachability-metadata.json
+now registers each reflection entry's type (named
+methods, fields and allDeclared/allPublic member sets
+framework-invoked, private included), each interface
+of a proxy type object, and each
+foreign.directUpcalls class with the method native
+code calls, main-class-shaped on every surface the
+legacy reader uses, nested '$' names to the outer
+file, Kotlin included, resolved inside the owning
+module. Resources entries (classpath resources and
+bundle base names), a lambda type object, top-level
+jni/serialization arrays, unshipped copies and
+malformed JSON register nothing; a condition only
+gates when an entry applies. Measured first on
+hidden_files/reachability-metadata-measure-2026-12-25/
+(10 packages), 0 false SAFE. Fixture
+native-image-entries grows to 51 packages; 21 new
+tests, 14 bite-checked failing pre-fix (7 controls
+pass by design), plus the web pin. Suite 1958 (1957
+pass, 1 skipped); dogfood 0; --include-fixtures 12447
+(76/11372/999), 0 in src/. --fix smoke on
+ag-reachability-docs removes exactly the 2 planted
+SAFEs, the DTO class intact, re-scan 0 SAFE. Bench
+corpus byte-identical before/after, findings and
+reasons hashed (gson 3086, junit5 12587, okio 1598,
+moshi 1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413, commons-lang 8524, guava 43094;
+junit5 ships a real unified file naming
+UniqueId$SerializedForm, which now registers — the
+class was already referenced in code, so findings are
+unchanged). Limits recorded: legacy jni-config.json /
+serialization-config.json are unread;
+parameterTypes classes register nothing beyond string
+mention; the web analyzer registers none of the files
+(web pin).)
 (GraalVM native-image metadata — the native-image builder
 searches META-INF/native-image and any subdirectory below
 it (conventionally <group.id>/<artifact.id>) for

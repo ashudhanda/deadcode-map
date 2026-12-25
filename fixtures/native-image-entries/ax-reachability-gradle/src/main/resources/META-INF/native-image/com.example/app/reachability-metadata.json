@@ -1,0 +1,1 @@
+{"reflection": [{"type": "com.example.MyDto", "allDeclaredConstructors": true, "methods": [{"name": "setName", "parameterTypes": ["java.lang.String"]}, {"name": "secret"}], "fields": [{"name": "name"}]}]}
