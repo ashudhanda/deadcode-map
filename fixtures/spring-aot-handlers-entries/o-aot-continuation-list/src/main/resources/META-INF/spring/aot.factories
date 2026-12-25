@@ -1,0 +1,6 @@
+# aot factories
+! another comment
+
+org.springframework.aot.hint.RuntimeHintsRegistrar=com.example.MyHints,\
+    com.example.MissingHints
+org.springframework.aot.hint.RuntimeHintsRegistrar=com.example.MyHints

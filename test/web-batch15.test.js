@@ -2840,6 +2840,25 @@ test('spring imports gap (web): generic META-INF/spring/*.imports registration i
   }
 });
 
+test('spring aot/handlers gap (web): aot.factories and spring.handlers registration is CLI-only', () => {
+  // The shipped-registry registration is CLI-only like
+  // the rest of build-file reading: the web analyzer does
+  // not register AOT factories or namespace handler
+  // classes, so on the Java-only packages it reports
+  // nothing, while the CLI registers the named class
+  // (b-aot-no-build, 4 findings; x-handlers-no-build, 5)
+  // and keeps the unescaped-colon handlers line
+  // unregistered (am-handlers-unescaped-colon, 10
+  // findings, no entry). Pinned, not ported — web work
+  // is deprioritized (1 Dec 2026).
+  for (const [pkg, total] of [['b-aot-no-build', 4], ['x-handlers-no-build', 5], ['am-handlers-unescaped-colon', 10]]) {
+    const web = webFindings(`spring-aot-handlers-entries/${pkg}`);
+    const cli = scan(path.join(ROOT, 'fixtures', 'spring-aot-handlers-entries', pkg), { javaSafe: true }).findings;
+    assert.equal(web.length, 0, `web: no findings on ${pkg}`);
+    assert.equal(cli.length, total, `CLI: ${total} findings on ${pkg}`);
+  }
+});
+
 // --- Batch 126: Kotlin is CLI-only (pinned, not ported) --------------
 //
 // The CLI parses Kotlin with a vendored tree-sitter grammar; the web

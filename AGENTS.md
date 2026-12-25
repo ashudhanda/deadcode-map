@@ -51,8 +51,54 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (11647 findings,
-76 SAFE / 10572 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (12002 findings,
+76 SAFE / 10927 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Spring AOT factories and namespace handlers — a shipped
+META-INF/spring/aot.factories is the AOT engine's reflective
+registry (RuntimeHintsRegistrar,
+BeanRegistrationAotProcessor,
+BeanFactoryInitializationAotProcessor and library keys
+alike are loaded from it by interface name at build time)
+and a shipped META-INF/spring.handlers maps an XML schema
+namespace URI to the NamespaceHandler class Spring's XML
+parsing instantiates by name, but neither registered.
+Measured first on
+hidden_files/spring-aot-handlers-measure-2026-12-25/
+(9 packages): both files were completely unread, shipped
+and absent shapes identical (aot 9 findings, handlers 10),
+interface-method parameters REVIEW, 0 false SAFE. Both
+files now register each named class main-class-shaped on
+every surface the spring.factories reader uses — effective
+Maven/Gradle resource roots (targetPath landing on the
+Maven side), module-root META-INF, no-build
+src/main/resources, a war's WEB-INF/classes classpath, and
+assembly descriptors shipping them to META-INF (<file> and
+<fileSet>) — resolved inside its own module, nested '$'
+names to the outer file, Kotlin included, properties
+syntax honored ('#'/'!' comments, '=' or ':' separators,
+backslash continuations; the properties parser now reads
+backslash-escaped key characters, which is how a handlers
+URI spells its ':' delimiter). Non-private method
+parameters are framework contract via the factoriesClass
+entry flag. Unshipped copies register nothing; an
+unescaped ':' in a handlers URI is a properties separator
+and names no class, a comma in a handlers value is not a
+class name, and the companion spring.schemas file maps
+schema locations to classpath resources, not classes.
+Fixture spring-aot-handlers-entries (41 packages); 41
+tests, 27 bite-checked failing pre-fix (14 controls pass
+by design), plus the web pin. Suite 1906 (1905 pass, 1
+skipped); dogfood 0; --include-fixtures 12002
+(76/10927/999), 0 in src/. --fix smoke on
+ae-handlers-docs removes exactly the 2 planted SAFEs, the
+handler class intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons (gson
+3086, junit5 12587, okio 1598, moshi 1676,
+kotlinx-datetime 1515, vue2 1116, flask-sqlalchemy 413,
+commons-lang 8524, guava 43094; no bench repo carries an
+aot.factories or spring.handlers file — find this run).
+Limits recorded: the web analyzer registers neither file
+(web pin).)
 (Generic Spring import candidates — ImportCandidates
 (org.springframework.boot.context.annotation, since Boot
 2.7) is not auto-configuration-specific:

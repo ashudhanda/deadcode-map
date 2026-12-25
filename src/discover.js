@@ -9364,7 +9364,11 @@ const SPRING_FACTORIES = 'META-INF/spring.factories';
 const SPRING_FACTORIES_DEAD_KEY = 'org.springframework.boot.autoconfigure.EnableAutoConfiguration';
 // The key/value entries of a Java properties file:
 // '#'/'!' comments, '=' or ':' or whitespace separators,
-// backslash line continuations.
+// backslash line continuations. A backslash in the key
+// escapes the next character literally, which is how a
+// spring.handlers namespace URI spells its ':' delimiter
+// (http\://www.example.com/schema/widget=...); the key
+// ends at the first unescaped separator or whitespace.
 function propertiesEntries(text) {
   const out = [];
   const logical = [];
@@ -9383,8 +9387,24 @@ function propertiesEntries(text) {
   for (const line of logical) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
-    const m = /^([\w$.]+)\s*(?:=|:|\s)\s*(.*)$/.exec(trimmed);
-    if (m) out.push({ key: m[1], value: m[2] });
+    let key = '';
+    let i = 0;
+    while (i < trimmed.length) {
+      const ch = trimmed[i];
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        key += trimmed[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '=' || ch === ':' || /\s/.test(ch)) break;
+      key += ch;
+      i += 1;
+    }
+    if (!key) continue;
+    while (i < trimmed.length && /\s/.test(trimmed[i])) i += 1;
+    if (trimmed[i] === '=' || trimmed[i] === ':') i += 1;
+    while (i < trimmed.length && /\s/.test(trimmed[i])) i += 1;
+    out.push({ key, value: trimmed.slice(i) });
   }
   return out;
 }
@@ -9401,6 +9421,66 @@ function springFactoriesClasses(text) {
       seen.add(id);
       out.push({ key, name });
     }
+  }
+  return out;
+}
+
+// Spring AOT factories registration: a shipped
+// META-INF/spring/aot.factories is the AOT engine's
+// reflective registry — RuntimeHintsRegistrar,
+// BeanRegistrationAotProcessor,
+// BeanFactoryInitializationAotProcessor and library keys
+// alike are loaded from it by interface name at build
+// time (Spring Framework reference, Ahead of Time
+// Optimizations), so every key's comma-separated class
+// list names classes nothing in code references. The
+// companion META-INF/spring.handlers maps an XML schema
+// namespace URI to the NamespaceHandler class Spring's
+// XML parsing infrastructure instantiates by name
+// (Spring Framework reference, Extensible XML authoring);
+// the ':' in the URI is backslash-escaped in properties
+// syntax, and the value is the single handler class.
+// The spring.schemas companion maps schema locations to
+// classpath resources, not classes, and registers
+// nothing. Measured first on
+// hidden_files/spring-aot-handlers-measure-2026-12-25/
+// (9 packages): both files were completely unread,
+// shipped and absent shapes identical, the
+// interface-method parameters REVIEW, 0 false SAFE; an
+// unescaped ':' in a handlers URI is a properties
+// separator, so that malformed line names no class and
+// registers nothing. The same shipped surfaces as
+// spring.factories carry both files; test resources and
+// docs register nothing. A registered class's
+// non-private method parameters are framework contract,
+// marked via the factoriesClass entry flag.
+const SPRING_AOT_FACTORIES = 'META-INF/spring/aot.factories';
+const SPRING_HANDLERS = 'META-INF/spring.handlers';
+function springAotFactoriesClasses(text) {
+  const out = [];
+  const seen = new Set();
+  for (const { key, value } of propertiesEntries(text)) {
+    for (const part of value.split(',')) {
+      const name = part.trim();
+      if (!/^[\w$]+(\.[\w$]+)+$/.test(name)) continue;
+      const id = `${key}\n${name}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ key, name });
+    }
+  }
+  return out;
+}
+function springHandlersClasses(text) {
+  const out = [];
+  const seen = new Set();
+  for (const { key, value } of propertiesEntries(text)) {
+    const name = value.trim();
+    if (!/^[\w$]+(\.[\w$]+)+$/.test(name)) continue;
+    const id = `${key}\n${name}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ namespace: key, name });
   }
   return out;
 }
@@ -9716,6 +9796,32 @@ function webappEntries(opts) {
         try { ftext = fs.readFileSync(factoriesFile, 'utf8'); } catch (_) { ftext = ''; }
         for (const { key, name } of springFactoriesClasses(ftext)) {
           addClass(name, `Spring factories registration (${key} in spring.factories in WEB-INF/classes of ${label})`,
+            { factoriesClass: name });
+        }
+      }
+    }
+    // The same classpath root carries the AOT factories
+    // and namespace handlers registries.
+    {
+      const aotFile = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'spring', 'aot.factories');
+      const rel = `WEB-INF/classes/${SPRING_AOT_FACTORIES}`;
+      if (ships(rel) && inScan(aotFile)) {
+        let atext = '';
+        try { atext = fs.readFileSync(aotFile, 'utf8'); } catch (_) { atext = ''; }
+        for (const { key, name } of springAotFactoriesClasses(atext)) {
+          addClass(name, `Spring AOT factories registration (${key} in aot.factories in WEB-INF/classes of ${label})`,
+            { factoriesClass: name });
+        }
+      }
+      const handlersFile = path.join(webappDir, 'WEB-INF', 'classes',
+        'META-INF', 'spring.handlers');
+      const hrel = `WEB-INF/classes/${SPRING_HANDLERS}`;
+      if (ships(hrel) && inScan(handlersFile)) {
+        let htext = '';
+        try { htext = fs.readFileSync(handlersFile, 'utf8'); } catch (_) { htext = ''; }
+        for (const { namespace, name } of springHandlersClasses(htext)) {
+          addClass(name, `Spring namespace handler (${namespace} in spring.handlers in WEB-INF/classes of ${label})`,
             { factoriesClass: name });
         }
       }
@@ -10892,6 +10998,28 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         }
         continue;
       }
+      // An aot.factories or spring.handlers shipped to
+      // META-INF registers its classes the same way.
+      if (shipped.join('/') === SPRING_AOT_FACTORIES) {
+        if (!inScan(resolved)) continue;
+        let atext = '';
+        try { atext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const { key, name } of springAotFactoriesClasses(atext)) {
+          ctx.addMainClass(name, `Spring AOT factories registration (${key} in aot.factories) via assembly descriptor <file> in ${ctx.label}`,
+            { factoriesClass: name });
+        }
+        continue;
+      }
+      if (shipped.join('/') === SPRING_HANDLERS) {
+        if (!inScan(resolved)) continue;
+        let htext = '';
+        try { htext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
+        for (const { namespace, name } of springHandlersClasses(htext)) {
+          ctx.addMainClass(name, `Spring namespace handler (${namespace} in spring.handlers) via assembly descriptor <file> in ${ctx.label}`,
+            { factoriesClass: name });
+        }
+        continue;
+      }
       // A services file shipped to META-INF/services/<iface>
       // (batch 148) names ServiceLoader providers the same
       // way a shipped manifest names launchers.
@@ -10941,7 +11069,9 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         const isSpringImports = Boolean(importsAnnotation);
         const isSpringReplacements = shipped.join('/') === SPRING_AUTOCONFIG_REPLACEMENTS;
         const isSpringFactories = shipped.join('/') === SPRING_FACTORIES;
-        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringReplacements && !isSpringFactories && !(shipped.length >= 3
+        const isSpringAotFactories = shipped.join('/') === SPRING_AOT_FACTORIES;
+        const isSpringHandlers = shipped.join('/') === SPRING_HANDLERS;
+        if (!isFragment && !isDescriptor && !isManifest && !isSpringImports && !isSpringReplacements && !isSpringFactories && !isSpringAotFactories && !isSpringHandlers && !(shipped.length >= 3
           && shipped[shipped.length - 3] === 'META-INF'
           && shipped[shipped.length - 2] === 'services')) continue;
         if (includes.length && !includes.some((p) => netlifyGlobMatch(p, rel))) continue;
@@ -10987,6 +11117,20 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         if (isSpringFactories) {
           for (const { key, name } of springFactoriesClasses(stext)) {
             ctx.addMainClass(name, `Spring factories registration (${key} in spring.factories) via assembly descriptor <fileSet> in ${ctx.label}`,
+              { factoriesClass: name });
+          }
+          continue;
+        }
+        if (isSpringAotFactories) {
+          for (const { key, name } of springAotFactoriesClasses(stext)) {
+            ctx.addMainClass(name, `Spring AOT factories registration (${key} in aot.factories) via assembly descriptor <fileSet> in ${ctx.label}`,
+              { factoriesClass: name });
+          }
+          continue;
+        }
+        if (isSpringHandlers) {
+          for (const { namespace, name } of springHandlersClasses(stext)) {
+            ctx.addMainClass(name, `Spring namespace handler (${namespace} in spring.handlers) via assembly descriptor <fileSet> in ${ctx.label}`,
               { factoriesClass: name });
           }
           continue;
@@ -11796,6 +11940,32 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
                 out.push({ file, reason: `Spring factories registration (${key} in spring.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
+              }
+            }
+            continue;
+          }
+          // A shipped aot.factories / spring.handlers
+          // registers the classes it names the same way.
+          if (shipped === SPRING_AOT_FACTORIES && resourceShips(e, rel)) {
+            let atext = '';
+            try { atext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            for (const { key, name } of springAotFactoriesClasses(atext)) {
+              const resolved = substitute(name).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `Spring AOT factories registration (${key} in aot.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
+              }
+            }
+            continue;
+          }
+          if (shipped === SPRING_HANDLERS && resourceShips(e, rel)) {
+            let htext = '';
+            try { htext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+            for (const { namespace, name } of springHandlersClasses(htext)) {
+              const resolved = substitute(name).trim();
+              if (!resolved || resolved.includes('${')) continue;
+              for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
+                out.push({ file, reason: `Spring namespace handler (${namespace} in spring.handlers in ${label})`, mainClass: resolved, factoriesClass: resolved });
               }
             }
             continue;
@@ -15300,6 +15470,30 @@ function discover(root, opts) {
               }
               continue;
             }
+            // A shipped aot.factories / spring.handlers
+            // registers the classes it names the same way.
+            if (rel === SPRING_AOT_FACTORIES && ships(rel)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const { key, name } of springAotFactoriesClasses(readText(f))) {
+                for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `Spring AOT factories registration (${key} in aot.factories in ${label})${suffix}`, mainClass: name, factoriesClass: name });
+                }
+              }
+              continue;
+            }
+            if (rel === SPRING_HANDLERS && ships(rel)) {
+              const mainRoots = sourceState
+                ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
+                : undefined;
+              for (const { namespace, name } of springHandlersClasses(readText(f))) {
+                for (const file of resolveJavaMainClass(projectDir, name, scoped, mainRoots)) {
+                  noteBuildEntry({ file, reason: `Spring namespace handler (${namespace} in spring.handlers in ${label})${suffix}`, mainClass: name, factoriesClass: name });
+                }
+              }
+              continue;
+            }
             if (rel.toLowerCase().endsWith('.xml') && ships(rel)) {
               const components = osgiComponentDescriptors(readText(f));
               if (components.length) {
@@ -17242,8 +17436,9 @@ function discover(root, opts) {
         })),
       });
     }
-    // Checked-in Spring imports, replacements and
-    // spring.factories files: the same
+    // Checked-in Spring imports, replacements,
+    // spring.factories, aot.factories and spring.handlers
+    // files: the same
     // shipped shapes
     // as the web fragments
     // above — a module-root META-INF/spring/...imports
@@ -17255,12 +17450,17 @@ function discover(root, opts) {
     for (const f of allFiles) {
       const isFactories = path.basename(f) === 'spring.factories'
         && path.basename(path.dirname(f)) === 'META-INF';
+      const isHandlers = path.basename(f) === 'spring.handlers'
+        && path.basename(path.dirname(f)) === 'META-INF';
+      const isAotFactories = path.basename(f) === 'aot.factories'
+        && path.basename(path.dirname(f)) === 'spring'
+        && path.basename(path.dirname(path.dirname(f))) === 'META-INF';
       const isReplacements = path.basename(f) === 'org.springframework.boot.autoconfigure.AutoConfiguration.replacements'
         && path.basename(path.dirname(f)) === 'spring'
         && path.basename(path.dirname(path.dirname(f))) === 'META-INF';
       const importsAnnotation = springImportsAnnotation(
         `META-INF/spring/${path.basename(f)}`);
-      if (!isFactories && !isReplacements
+      if (!isFactories && !isHandlers && !isAotFactories && !isReplacements
         && (!importsAnnotation
           || path.basename(path.dirname(f)) !== 'spring'
           || path.basename(path.dirname(path.dirname(f))) !== 'META-INF')) continue;
@@ -17268,7 +17468,7 @@ function discover(root, opts) {
       const parts = rel.split('/');
       let moduleDir = null;
       let label = '';
-      const grand = isFactories
+      const grand = (isFactories || isHandlers)
         ? path.dirname(path.dirname(f))
         : path.dirname(path.dirname(path.dirname(f)));
       if (jvmModuleDirs.has(grand) || grand === absRoot) {
@@ -17278,7 +17478,7 @@ function discover(root, opts) {
         for (let i = 0; i + 4 < parts.length; i++) {
           if (parts[i] === 'src' && parts[i + 1] === 'main'
             && parts[i + 2] === 'resources' && parts[i + 3] === 'META-INF'
-            && (isFactories
+            && ((isFactories || isHandlers)
               ? i + 4 === parts.length - 1
               : parts[i + 4] === 'spring' && i + 5 === parts.length - 1)) {
             const dir = i === 0 ? absRoot : path.join(absRoot, ...parts.slice(0, i));
@@ -17299,6 +17499,26 @@ function discover(root, opts) {
           if (!resolved || resolved.includes('${')) continue;
           for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
             noteBuildEntry({ file, reason: `Spring factories registration (${key} in spring.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
+          }
+        }
+        continue;
+      }
+      if (isAotFactories) {
+        for (const { key, name } of springAotFactoriesClasses(readText(f))) {
+          const resolved = substitute(name).trim();
+          if (!resolved || resolved.includes('${')) continue;
+          for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+            noteBuildEntry({ file, reason: `Spring AOT factories registration (${key} in aot.factories in ${label})`, mainClass: resolved, factoriesClass: resolved });
+          }
+        }
+        continue;
+      }
+      if (isHandlers) {
+        for (const { namespace, name } of springHandlersClasses(readText(f))) {
+          const resolved = substitute(name).trim();
+          if (!resolved || resolved.includes('${')) continue;
+          for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {
+            noteBuildEntry({ file, reason: `Spring namespace handler (${namespace} in spring.handlers in ${label})`, mainClass: resolved, factoriesClass: resolved });
           }
         }
         continue;
