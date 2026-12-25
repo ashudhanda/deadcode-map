@@ -51,8 +51,42 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (12666 findings,
-76 SAFE / 11591 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (12859 findings,
+76 SAFE / 11784 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Legacy GraalVM resource-config.json bundle classNames —
+the last legacy per-feature native-image file was read
+only as a control: its resources patterns and bundle
+base name name classpath resources, but a bundles
+entry's classNames name the ResourceBundle subclasses
+(the locale classes, e.g. Messages_en) the runtime
+loads by name, and a shipped copy graded exactly like
+the docs copy. Each classNames entry now registers
+main-class-shaped on every surface the other
+native-image readers use, nested '$' names to the
+outer file, Kotlin included, resolved inside the
+owning module; patterns, the bundle base name (with
+locales), unshipped copies and malformed JSON
+register nothing, a condition only gates when an entry
+applies. Measured first on
+hidden_files/resource-bundle-measure-2026-12-25/
+(8 packages), 0 false SAFE. Fixture
+native-image-entries grows to 93 packages (19 new);
+19 tests, 14 bite-checked failing pre-fix (5 controls
+pass by design), plus the web pin. Suite 2000 (1999
+pass, 1 skipped); dogfood 0; --include-fixtures 12859
+(76/11784/999), 0 in src/. --fix smoke on
+bx-resource-docs removes exactly the 3 planted SAFEs,
+MyDto intact, re-scan 0 SAFE. Bench corpus
+byte-identical before/after, findings and reasons
+hashed (gson 3086, junit5 12587, okio 1598, moshi
+1676, kotlinx-datetime 1515, vue2 1116,
+flask-sqlalchemy 413, commons-lang 8524, guava 43094;
+no bench repo ships a resource-config.json — find
+this run). Limits recorded: the unified file's
+resources bundle entry names only a base name (no
+classNames in the current schema), so it stays a
+control; the web analyzer registers none of the
+files (web pin).)
 (Legacy GraalVM jni/serialization config — the last two
 per-feature native-image files, deprecated since the
 JDK 23 consolidation but still accepted, were

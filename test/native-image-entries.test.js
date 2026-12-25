@@ -31,8 +31,10 @@
  * Controls: an unshipped copy (docs, test resources, a
  * replaced or excluded resource root, a targetPath landing
  * elsewhere) registers nothing; malformed JSON registers
- * nothing; the companion resource-config.json names
- * classpath resources, not classes; a condition only gates
+ * nothing; a resource-config.json pattern or bundle base
+ * name names classpath resources, not classes, while a
+ * bundle entry's classNames name the ResourceBundle
+ * subclasses the runtime loads by name; a condition only gates
  * when an entry applies and does not stop registration.
  *
  * Measured first on
@@ -55,7 +57,14 @@
  * hidden_files/jni-serialization-measure-2026-12-25/
  * (9 packages): both files completely unread, shipped
  * identical to docs (jni 9 findings, serialization 9),
- * 0 false SAFE. The web
+ * 0 false SAFE. A shipped resource-config.json registers
+ * each bundles entry's classNames the same way (the
+ * locale bundle classes, e.g. Messages_en); its
+ * resources patterns and the bundle base name register
+ * nothing. Measured first on
+ * hidden_files/resource-bundle-measure-2026-12-25/
+ * (8 packages): shipped identical to docs and no-file
+ * (9 findings), 0 false SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
@@ -143,8 +152,8 @@ const PACKAGES = {
   'v-reflect-condition': { ...REFLECT_REGISTERED },
   // Malformed JSON registers nothing.
   'w-reflect-malformed': { ...REFLECT_UNSHIPPED },
-  // resource-config.json names classpath resources, not
-  // classes.
+  // A resource-config.json pattern names classpath
+  // resources, not classes.
   'x-resource-only': { ...REFLECT_UNREGISTERED },
   'y-proxy-object': { ...PROXY_REGISTERED },
   // The legacy bare-array proxy form registers the same.
@@ -281,6 +290,83 @@ const PACKAGES = {
   'bv-serialization-direct-root': {
     total: 6, grades: { REVIEW: 3, SAFE: 3 },
     registered: true, libFile: DTO_LIB, reason: /serialization-config\.json/,
+  },
+  // A bundles entry's classNames name the ResourceBundle
+  // subclasses the runtime loads by name (the locale
+  // classes of a bundle); no members are named, so the
+  // class registers like a serialization types entry.
+  'bw-resource-no-build': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'bx-resource-docs': { ...REFLECT_UNREGISTERED },
+  'by-resource-maven': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'bz-resource-gradle': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'ca-resource-assembly-file': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'cb-resource-assembly-fileset': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'cc-resource-war': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'cd-resource-nested': {
+    total: 7, grades: { REVIEW: 3, SAFE: 4 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /resource-config\.json/,
+  },
+  'ce-resource-kotlin': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/MyDto.kt', reason: /resource-config\.json/,
+  },
+  // The bundle base name (with locales) is a lookup key,
+  // not a class registration.
+  'cf-resource-name-only': { ...REFLECT_UNREGISTERED },
+  // Only classNames register: a base name that happens to
+  // match a class registers nothing for that class.
+  'cg-resource-name-is-not-class': {
+    total: 8, grades: { REVIEW: 5, SAFE: 3 },
+    registered: true, libFile: 'com/example/Helper.java', reason: /resource-config\.json/,
+  },
+  // A typeReachable condition gates when the entry
+  // applies; it does not stop registration.
+  'ch-resource-condition': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'ci-resource-malformed': { ...REFLECT_UNREGISTERED },
+  'cj-resource-test-resources': { ...REFLECT_UNREGISTERED },
+  'ck-resource-maven-replaced-root': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'cl-resource-sibling-modules': {
+    total: 17, grades: { REVIEW: 11, SAFE: 6 },
+    registered: true, libFile: 'one/src/main/java/com/example/MyDto.java',
+    siblingUnregistered: 'two/src/main/java/com/example/MyDto.java',
+    reason: /resource-config\.json/,
+  },
+  'cm-resource-direct-root': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  'cn-resource-module-root': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
+  },
+  // Every classNames entry registers.
+  'co-resource-multiple-classnames': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /resource-config\.json/,
   },
 };
 

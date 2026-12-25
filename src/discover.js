@@ -9526,8 +9526,9 @@ function springHandlersClasses(text) {
 // only gates when an entry applies, so it registers
 // nothing; parameterTypes name signature types the string
 // mention already protects. The companion
-// resource-config.json names classpath resources, not
-// classes, and registers nothing. The unified file
+// resource-config.json's patterns name classpath
+// resources, not classes, and register nothing (its
+// bundle classNames are the exception below). The unified file
 // registers the same way: a reflection entry's string
 // type (or each interface of a proxy type object) with
 // its named methods, fields and member-set flags, and a
@@ -9560,13 +9561,25 @@ function springHandlersClasses(text) {
 // on hidden_files/jni-serialization-measure-2026-12-25/
 // (9 packages): both files completely unread, shipped
 // identical to docs (jni 9 findings, serialization 9),
-// 0 false SAFE.
+// 0 false SAFE. The last legacy file,
+// resource-config.json, is an object whose resources
+// patterns name classpath resources and whose bundles
+// entries name a bundle base name with either locales
+// or classNames — the ResourceBundle subclasses (the
+// locale classes, e.g. Messages_en) the runtime loads
+// by name, so each classNames entry registers like a
+// serialization types entry, while the patterns and
+// the base name itself register nothing. Measured
+// first on
+// hidden_files/resource-bundle-measure-2026-12-25/
+// (8 packages): shipped identical to docs and no-file
+// (9 findings), 0 false SAFE.
 function nativeImageConfigKind(shipped) {
   const s = String(shipped || '');
   if (/^META-INF\/native-image\/(?:[^/]+\/)*reachability-metadata\.json$/.test(s)) {
     return 'reachability';
   }
-  const m = /^META-INF\/native-image\/(?:[^/]+\/)*(reflect|proxy|jni|serialization)-config\.json$/
+  const m = /^META-INF\/native-image\/(?:[^/]+\/)*(reflect|proxy|jni|serialization|resource)-config\.json$/
     .exec(s);
   return m ? m[1] : null;
 }
@@ -9580,7 +9593,7 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
 function nativeImageClasses(text, kind) {
   let parsed;
   try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
-  if (kind === 'reachability' || kind === 'serialization') {
+  if (kind === 'reachability' || kind === 'serialization' || kind === 'resource') {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
   } else if (!Array.isArray(parsed)) return [];
   const byName = new Map();
@@ -9637,6 +9650,17 @@ function nativeImageClasses(text, kind) {
     }
     return [...byName.values()];
   }
+  if (kind === 'resource') {
+    const bundles = Array.isArray(parsed.bundles) ? parsed.bundles : [];
+    for (const item of bundles) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (!Array.isArray(item.classNames)) continue;
+      for (const name of item.classNames) add(name, [], [], []);
+    }
+    // The bundle base name and the resources patterns
+    // name classpath resources, not classes.
+    return [...byName.values()];
+  }
   if (kind === 'serialization') {
     const types = Array.isArray(parsed.types) ? parsed.types : [];
     for (const item of types) {
@@ -9681,6 +9705,9 @@ function nativeImageReasonHead(kind) {
   }
   if (kind === 'serialization') {
     return 'GraalVM native-image serialization registration (serialization-config.json';
+  }
+  if (kind === 'resource') {
+    return 'GraalVM native-image resource bundle registration (resource-config.json';
   }
   return 'GraalVM native-image reflection registration (reflect-config.json';
 }

@@ -1,0 +1,1 @@
+{"resources": {"includes": [{"pattern": ".*\\.properties"}]}, "bundles": [{"name": "com.example.MyDto", "classNames": ["com.example.Helper"]}]}
