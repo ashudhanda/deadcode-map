@@ -1,0 +1,3 @@
+# native-image: value-continuations
+-H:Preserve=...
+    package=com.example

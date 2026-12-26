@@ -9643,6 +9643,24 @@ function springHandlersClasses(text) {
 // hidden_files/main-class-args-measure-2026-12-26/
 // (15 packages): every main-class form unread, shipped
 // identical to no-file (7 findings), 0 false SAFE.
+// Either surface can name an @argument file instead of
+// spelling the options out (GraalVM reference,
+// Command-line Options): the file holds options in Java
+// launcher argument-file syntax (comments, quoted
+// tokens), a first-line value-continuations marker lets
+// an option ending in =... join the following values
+// with commas, and an @file in properties Args resolves
+// relative to the properties file's directory inside
+// the same classpath entry — expanded options keep the
+// properties restrictions, so a bare class, --module or
+// -H:Preserve there still registers nothing, while the
+// same file named from buildArgs is command line and
+// registers all three. Measured first on
+// hidden_files/native-image-argfile-measure-2026-12-26/
+// (12 packages): no @file shape registered, 0 false
+// SAFE. A nested @file inside an argument file is not
+// opened (recursion is dev-docs only so far), and an
+// unreferenced .args file registers nothing.
 function nativeImageConfigKind(shipped) {
   const s = String(shipped || '');
   if (/^META-INF\/native-image\/(?:[^/]+\/)*native-image\.properties$/.test(s)) {
@@ -9662,6 +9680,134 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
   'queryAllDeclaredMethods', 'queryAllPublicMethods',
   'queryAllDeclaredConstructors', 'queryAllPublicConstructors',
 ];
+// Split a raw option string into tokens, honoring
+// single and double quotes (a quoted token keeps its
+// inner text, the quotes themselves drop).
+function nativeImageOptionTokens(raw) {
+  const tokens = [];
+  const text = String(raw || '');
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i >= text.length) break;
+    let token = '';
+    while (i < text.length && !/\s/.test(text[i])) {
+      const ch = text[i];
+      if (ch === '"' || ch === "'") {
+        i++;
+        while (i < text.length && text[i] !== ch) {
+          if (text[i] === '\\' && i + 1 < text.length
+            && (text[i + 1] === ch || text[i + 1] === '\\')) i++;
+          token += text[i++];
+        }
+        i++; // closing quote, if present
+      } else {
+        token += ch;
+        i++;
+      }
+    }
+    if (token) tokens.push(token);
+  }
+  return tokens;
+}
+// The tokens an @argument file holds: Java launcher
+// argument-file syntax — whitespace-separated, '#'
+// at a token start comments to end of line, quoted
+// tokens keep their inner text. With the exact
+// first-line marker '# native-image:
+// value-continuations', an option ending in '=...'
+// joins the following values with commas until a blank
+// line, another '=...' option, or end of file (the
+// reference's own preserve.args example).
+function argumentFileTokens(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const continuations = lines.length > 0
+    && lines[0].trim() === '# native-image: value-continuations';
+  const tokens = [];
+  let pending = null;
+  const flush = () => {
+    if (pending) {
+      tokens.push(pending.values.length
+        ? `${pending.head}${pending.values.join(',')}`
+        : pending.head);
+      pending = null;
+    }
+  };
+  for (let li = continuations ? 1 : 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (continuations && !line.trim()) { flush(); continue; }
+    // A comment line, or a trailing comment after tokens.
+    const uncommented = line.replace(/(^|\s)#.*$/, '$1');
+    for (const token of nativeImageOptionTokens(uncommented)) {
+      if (continuations && token.endsWith('=...')) {
+        flush();
+        pending = { head: token.slice(0, -3), values: [] };
+      } else if (pending) {
+        pending.values.push(token);
+      } else {
+        tokens.push(token);
+      }
+    }
+  }
+  flush();
+  return tokens;
+}
+// Expand @argument-file tokens in place, preserving
+// order (a -H:Preserve=none inside a file resets only
+// the selections before it). ctx.baseDir is where a
+// relative reference resolves (the module/project
+// directory for buildArgs, the properties file's
+// directory for Args); ctx.rootDir bounds the file a
+// reference may open, and ctx.shippedDir (properties
+// only) is the shipped directory the reference must
+// stay inside — an escaping reference registers
+// nothing, as the builder rejects it. A missing file
+// registers nothing. Expansion is one level: an @file
+// token inside an argument file is left as-is and
+// registers nothing downstream.
+function expandNativeImageArgFiles(rawTokens, ctx) {
+  const tokens = [];
+  for (const raw of rawTokens || []) {
+    tokens.push(...nativeImageOptionTokens(raw));
+  }
+  if (!ctx || !ctx.baseDir) return tokens;
+  const out = [];
+  for (const token of tokens) {
+    if (!/^@[^@]/.test(token)) { out.push(token); continue; }
+    const ref = token.slice(1);
+    if (ctx.shippedDir !== undefined) {
+      if (path.isAbsolute(ref)) continue;
+      const shipped = path.posix.normalize(
+        path.posix.join(ctx.shippedDir || '.', ref.split(path.sep).join('/')));
+      if (shipped === '..' || shipped.startsWith('../')) continue;
+    }
+    const resolved = path.resolve(ctx.baseDir, ref);
+    if (ctx.rootDir && resolved !== ctx.rootDir
+      && !resolved.startsWith(ctx.rootDir + path.sep)) continue;
+    let text;
+    try {
+      if (!fs.statSync(resolved).isFile()) continue;
+      text = fs.readFileSync(resolved, 'utf8');
+    } catch (_) { continue; }
+    out.push(...argumentFileTokens(text));
+  }
+  return out;
+}
+// The argument-file context for a shipped
+// native-image.properties: references resolve beside
+// the source file, bounded by the source directory
+// that maps to the classpath root, and must stay
+// inside the shipped classpath entry.
+function nativeImageArgFileContext(sourceFile, shippedPath) {
+  const segments = String(shippedPath || '').split('/').filter(Boolean);
+  let rootDir = path.dirname(sourceFile);
+  for (let i = 1; i < segments.length; i++) rootDir = path.dirname(rootDir);
+  return {
+    baseDir: path.dirname(sourceFile),
+    rootDir,
+    shippedDir: segments.slice(0, -1).join('/'),
+  };
+}
 // The classes a native-image command line names: the
 // main class (bare positional, or the class part of
 // --module / -m <module>/<mainclass>, or -H:Class) with
@@ -9671,9 +9817,11 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
 // name as the next bare token; options taking a
 // separate value consume it. -H:IncludeResourceBundles
 // names bundle base names, -H:IncludeResources resource
-// patterns, -H:Name the output executable, and an
-// @argument file is not opened here: none of those name
-// a class this reader registers.
+// patterns, and -H:Name the output executable: none of
+// those name a class this reader registers. An
+// @argument-file token reaching here unexpanded (a
+// nested reference, or no context to resolve it)
+// registers nothing either.
 function nativeImageArgClasses(rawTokens, commandLine) {
   const tokens = [];
   for (const raw of rawTokens || []) {
@@ -9749,7 +9897,7 @@ function nativeImageArgClasses(rawTokens, commandLine) {
   }
   return [...byName.values()];
 }
-function nativeImageClasses(text, kind) {
+function nativeImageClasses(text, kind, argFileCtx) {
   if (kind === 'properties') {
     // A Java properties file: a repeated Args key keeps
     // only its last value, and Args is a whitespace-split
@@ -9760,7 +9908,12 @@ function nativeImageClasses(text, kind) {
       if (key === 'Args') args = value;
     }
     if (args === null) return [];
-    return nativeImageArgClasses([args], false);
+    // An @file in Args expands under the properties
+    // restrictions: commandLine stays false, so a bare
+    // class, --module or -H:Preserve inside it registers
+    // nothing, exactly as spelled out in Args itself.
+    return nativeImageArgClasses(
+      expandNativeImageArgFiles([args], argFileCtx), false);
   }
   let parsed;
   try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
@@ -10368,7 +10521,8 @@ function webappEntries(opts) {
           if (!kind || !ships(rel) || !inScan(f)) continue;
           let ntext = '';
           try { ntext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
-          for (const entry of nativeImageClasses(ntext, kind)) {
+          for (const entry of nativeImageClasses(ntext, kind,
+            nativeImageArgFileContext(f, rel.slice('WEB-INF/classes/'.length)))) {
             addClass(entry.name, `${nativeImageReasonHead(kind)} in WEB-INF/classes of ${label})`,
               { nativeImage: entry });
           }
@@ -11578,7 +11732,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
         if (!inScan(resolved)) continue;
         let ntext = '';
         try { ntext = fs.readFileSync(resolved, 'utf8'); } catch (_) { continue; }
-        for (const entry of nativeImageClasses(ntext, nativeKind)) {
+        for (const entry of nativeImageClasses(ntext, nativeKind,
+            nativeImageArgFileContext(resolved, shipped.join('/')))) {
           ctx.addMainClass(entry.name, `${nativeImageReasonHead(nativeKind)}) via assembly descriptor <file> in ${ctx.label}`,
             { nativeImage: entry });
         }
@@ -11701,7 +11856,8 @@ function assemblyDescriptorEntries(text, ctx, visited) {
           continue;
         }
         if (nativeKind) {
-          for (const entry of nativeImageClasses(stext, nativeKind)) {
+          for (const entry of nativeImageClasses(stext, nativeKind,
+            nativeImageArgFileContext(file, shipped.join('/')))) {
             ctx.addMainClass(entry.name, `${nativeImageReasonHead(nativeKind)}) via assembly descriptor <fileSet> in ${ctx.label}`,
               { nativeImage: entry });
           }
@@ -12365,9 +12521,17 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
               if (value && !value.includes('${')) buildArgs.push(value);
             }
           }
+          // An @argument file in buildArgs expands in
+          // place, relative to the module directory (the
+          // builder's working directory), bounded by the
+          // topmost pom in the chain.
+          const expandedArgs = expandNativeImageArgFiles(buildArgs, {
+            baseDir: dir,
+            rootDir: chain.length ? chain[0].dir : dir,
+          });
           out.push(...preserveEntries(
             dir,
-            buildArgs,
+            expandedArgs,
             moduleFiles || codeFiles,
             sourceRoots.main,
             `GraalVM native-image preserve registration (-H:Preserve in pom.xml native-maven-plugin <buildArgs>${inheritedNote})`,
@@ -12377,7 +12541,7 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           // --module, -H:Class) and the class-list
           // options register like a shipped
           // native-image.properties Args.
-          for (const entry of nativeImageArgClasses(buildArgs, true)) {
+          for (const entry of nativeImageArgClasses(expandedArgs, true)) {
             for (const file of resolveJavaMainClass(dir, entry.name, moduleFiles || codeFiles, sourceRoots.main)) {
               out.push({
                 file,
@@ -12595,7 +12759,8 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
           if (nativeKind && resourceShips(e, rel)) {
             let ntext = '';
             try { ntext = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
-            for (const entry of nativeImageClasses(ntext, nativeKind)) {
+            for (const entry of nativeImageClasses(ntext, nativeKind,
+              nativeImageArgFileContext(f, shipped))) {
               const resolved = substitute(entry.name).trim();
               if (!resolved || resolved.includes('${')) continue;
               for (const file of resolveJavaMainClass(dir, resolved, moduleFiles || codeFiles, sourceRoots.main)) {
@@ -15096,9 +15261,15 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         const roots = sourceState
           ? gradleProjectSourceRoots(sourceState.get(baseDir), baseDir)
           : null;
+        // An @argument file in buildArgs expands in
+        // place, relative to the project directory,
+        // bounded by the settings root.
+        const expandedArgs = expandNativeImageArgFiles(
+          collected.map((c) => c.arg),
+          { baseDir, rootDir: rootDir || baseDir });
         out.push(...preserveEntries(
           baseDir,
-          collected.map((c) => c.arg),
+          expandedArgs,
           codeFiles,
           roots && roots.main,
           `GraalVM native-image preserve registration (-H:Preserve in build.gradle graalvmNative buildArgs${scopeLabel})`,
@@ -15108,7 +15279,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
         // --module, -H:Class) and the class-list options
         // register like a shipped native-image.properties
         // Args.
-        for (const entry of nativeImageArgClasses(collected.map((c) => c.arg), true)) {
+        for (const entry of nativeImageArgClasses(expandedArgs, true)) {
           for (const file of resolveJavaMainClass(baseDir, entry.name, codeFiles, roots && roots.main, roots && roots.custom)) {
             out.push({
               file,
@@ -16246,7 +16417,8 @@ function discover(root, opts) {
               const mainRoots = sourceState
                 ? gradleProjectSourceRoots(sourceState.get(projectDir), projectDir).main
                 : undefined;
-              for (const entry of nativeImageClasses(readText(f), nativeKind)) {
+              for (const entry of nativeImageClasses(readText(f), nativeKind,
+                nativeImageArgFileContext(f, rel))) {
                 for (const file of resolveJavaMainClass(projectDir, entry.name, scoped, mainRoots)) {
                   noteBuildEntry({ file, reason: `${nativeImageReasonHead(nativeKind)} in ${label})${suffix}`, mainClass: entry.name, nativeImage: entry });
                 }
@@ -18339,7 +18511,8 @@ function discover(root, opts) {
       if (!moduleDir) continue;
       const substitute = mavenSubstituteFor(moduleDir);
       const scoped = codeFiles.filter((cf) => (nearestJvmModuleDir(cf) || absRoot) === moduleDir);
-      for (const entry of nativeImageClasses(readText(f), kind)) {
+      for (const entry of nativeImageClasses(readText(f), kind,
+        nativeImageArgFileContext(f, parts.slice(metaIdx).join('/')))) {
         const resolved = substitute(entry.name).trim();
         if (!resolved || resolved.includes('${')) continue;
         for (const file of resolveJavaMainClass(moduleDir, resolved, scoped, mainRootsForModule(moduleDir))) {

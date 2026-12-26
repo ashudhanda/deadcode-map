@@ -123,7 +123,24 @@
  * options register from buildArgs too. Measured first
  * on hidden_files/main-class-args-measure-2026-12-26/
  * (15 packages): every main-class form unread, shipped
- * identical to no-file, 0 false SAFE. The web
+ * identical to no-file, 0 false SAFE. Either surface
+ * can name an @argument file instead of spelling the
+ * options out: the file holds options in Java launcher
+ * argument-file syntax (comments, quoted tokens), a
+ * first-line value-continuations marker lets an option
+ * ending in =... join the following values with
+ * commas, and an @file in properties Args resolves
+ * relative to the properties file's directory inside
+ * the same classpath entry, keeping the properties
+ * restrictions (a bare class, --module or -H:Preserve
+ * there registers nothing), while the same file named
+ * from buildArgs is command line and registers all
+ * three. An escaping properties reference, a missing
+ * or unreferenced file, another plugin's buildArgs and
+ * a nested @file register nothing. Measured first on
+ * hidden_files/native-image-argfile-measure-2026-12-26/
+ * (12 packages): no @file shape registered, 0 false
+ * SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
@@ -708,6 +725,126 @@ const PACKAGES = {
   'fa-maven-buildarg-kotlin': {
     total: 6, grades: { REVIEW: 3, SAFE: 3 },
     registered: true, libFile: 'com/example/MyDto.kt', reason: /native-maven-plugin <buildArgs>/,
+  },  // An @argument file named from buildArgs expands in
+  // place, relative to the module/project directory:
+  // the class-list options, a bare or --module main
+  // class, -H:Class and --features register like the
+  // direct buildArgs forms, and -H:Preserve registers
+  // like the direct selector (the subpackage still
+  // grades unregistered). The value-continuations
+  // marker joins an option ending in =... with the
+  // following values; comments and quoted tokens read
+  // as Java launcher argument files spell them.
+  'fb-maven-argfile-init': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'fc-gradle-argfile-init': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /graalvmNative buildArgs/,
+  },
+  'fd-maven-argfile-bare-main': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'fe-maven-argfile-module': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'ff-maven-argfile-preserve': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  'fg-maven-argfile-preserve-continuation': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  'fh-maven-argfile-quoted-comment': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  // An @file in properties Args resolves relative to
+  // the properties file's shipped directory (a parent
+  // directory inside the classpath entry included) on
+  // every shipped surface.
+  'fi-properties-argfile-init': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'fj-properties-argfile-parent': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  // A reference escaping the classpath entry is
+  // rejected by the builder and registers nothing;
+  // expanded options keep the properties restrictions,
+  // so -H:Preserve and a bare class there register
+  // nothing either.
+  'fk-properties-argfile-escape': { ...REFLECT_UNREGISTERED },
+  'fl-properties-argfile-preserve': { ...REFLECT_UNREGISTERED },
+  'fm-properties-argfile-bare-main': { ...REFLECT_UNREGISTERED },
+  // Only a buildArgs/Args reference makes an .args
+  // file part of the command line; another plugin's
+  // buildArgs, a missing file and a nested @file
+  // (recursion is not opened) register nothing.
+  'fn-argfile-unreferenced': { ...REFLECT_UNREGISTERED },
+  'fo-maven-other-plugin-argfile': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'fp-maven-argfile-missing': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'fq-maven-argfile-nested': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'fr-maven-argfile-subdir': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'fs-gradle-argfile-preserve': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in build\.gradle/,
+  },
+  'ft-properties-argfile-maven': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'fu-properties-argfile-gradle': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'fv-properties-argfile-war': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'fw-properties-argfile-assembly-fileset': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'fx-maven-argfile-kotlin': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/MyDto.kt', reason: /native-maven-plugin <buildArgs>/,
+  },
+  'fy-maven-argfile-h-class': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'fz-maven-argfile-init-continuation': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  // Expansion is in place: a -H:Preserve=none inside
+  // the file resets the selection before it.
+  'ga-maven-argfile-preserve-none': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'gb-maven-argfile-features': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
   },
 };
 

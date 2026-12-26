@@ -1,0 +1,2 @@
+# a comment naming com.example.Helper
+"--initialize-at-build-time=com.example.MyDto"

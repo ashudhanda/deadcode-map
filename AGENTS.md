@@ -51,8 +51,48 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (13292 findings,
-76 SAFE / 12217 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (13768 findings,
+76 SAFE / 12693 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(GraalVM native-image @argument files — either surface
+that names builder options can name an @file instead:
+the Maven native plugin's and the Gradle graalvmNative
+main/all binaries' buildArgs, and a shipped
+native-image.properties Args. The file holds options
+in Java launcher argument-file syntax (comments,
+quoted tokens), a first-line value-continuations
+marker joins an option ending in =... to the following
+values with commas, and expansion is in place, so a
+-H:Preserve=none inside a file resets only earlier
+selections. From buildArgs the file is command line:
+a bare or --module main class, -H:Class, the
+class-list options and -H:Preserve register like the
+direct forms, resolved relative to the module/project
+directory. From properties Args the reference resolves
+relative to the properties file's shipped directory
+inside the same classpath entry on every shipped
+surface, and expanded options keep the properties
+restrictions — a bare class, --module or -H:Preserve
+there registers nothing. An escaping properties
+reference, a missing or unreferenced file, another
+plugin's buildArgs and a nested @file (recursion is
+dev-docs only so far) register nothing. Measured
+first on
+hidden_files/native-image-argfile-measure-2026-12-26/
+(12 packages): no @file shape registered, 0 false
+SAFE. Fixture native-image-entries grows to 184
+packages (27 new); 27 tests, 20 bite-checked failing
+pre-fix (7 controls pass by design), plus the web
+pin. Suite 2091 (2090 pass, 1 skipped); dogfood 0;
+--include-fixtures 13768 (76/12693/999), 0 in src/.
+--fix smoke on fk-properties-argfile-escape removes
+exactly the 3 planted SAFEs, MyDto intact, re-scan
+0 SAFE. Bench clones not on disk this run, so no
+bench re-scan. Limits recorded: nested @file
+recursion and --disable-@files are unread; a
+properties-referenced .args file is read beside the
+source properties file whether or not the build ships
+it (over-credit only hides REVIEWs); the web analyzer
+registers none of the files (web pin).)
 (GraalVM -H:Preserve build arguments — GraalVM 25 keeps
 whole packages, modules or the classpath in the
 executable with -H:Preserve, but the option is
