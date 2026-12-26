@@ -1,0 +1,7 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: CI=true bash ci/build.sh

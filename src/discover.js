@@ -496,6 +496,19 @@ function scriptEntries(manifestDir, pkg) {
       mavenInvocationFromWords(words, manifestDir, resolveToken);
       gradleInvocationFromWords(words, manifestDir, resolveToken);
       nativeImageInvocationFromWords(words, manifestDir);
+      // A shell script file the npm script runs (`bash
+      // ci/build.sh`): follow it like a CI step's, so the code
+      // files and build invocations inside it register.
+      followShellScriptFile(words, {
+        root: manifestDir,
+        cwd: manifestDir,
+        out,
+        resolveToken: (cwdArg, token) => {
+          const pwdPrefix = token.match(/^(?:\$PWD|\$\{PWD\})\/(.*)$/);
+          if (pwdPrefix) return path.resolve(cwdArg, pwdPrefix[1]);
+          return token.includes('$') ? null : path.resolve(cwdArg, token);
+        },
+      });
     }
     for (let token of script.split(/[\s'"]+/)) {
       if (!token) continue;
@@ -709,12 +722,138 @@ function parseWorkflowSteps(text) {
   return { steps, workflowWd };
 }
 
+// Follow a shell script file a command surface names: a workflow
+// step, Makefile recipe, package.json script or any other scanned
+// command that runs `bash ci/build.sh`, `./ci/build.sh` or
+// `source ci/env.sh` executes the commands inside that file, but
+// the file itself was never read — a code file only the script
+// runs graded file + symbol SAFE, and a Maven/Gradle/native-image
+// invocation inside it recorded nothing. Measured first on
+// hidden_files/shell-script-follow-measure-2026-12-26/ (26
+// packages): every script-named shape (workflow, Makefile,
+// package.json, justfile, GitLab, Dockerfile, nested script,
+// source, cd inside the script, extensionless shebang script,
+// `sh -c`, flags, dirname-$0 shapes) graded exactly like the
+// unreferenced-script control, 2 false SAFE each; a
+// native-image command inside a script registered nothing.
+//
+// Only a script in command position is followed: leading env
+// assignments and command prefixes may precede it, an
+// interpreter (`bash -euo pipefail ci/build.sh`, `/bin/sh
+// ci/build`) or `source` / `.` names it, and a direct invocation
+// must carry a path (`./ci/build.sh`, `ci/build.sh` — a bare
+// `build.sh` is a PATH lookup, not this checkout). An echo, cat,
+// chmod or docker-run argument naming the file executes nothing
+// and follows nothing; a variable or missing file is skipped,
+// not guessed. The script's commands resolve from the invoking
+// command's working directory, as the shell runs them; a sourced
+// script shares the shell, so a `cd` inside it moves the caller,
+// an executed script's `cd` does not. Inside the script,
+// `$(dirname "$0")` / `${BASH_SOURCE[0]%/*}` and a variable
+// assigned from them name the script's own directory. Nesting is
+// bounded and a script already followed from the same working
+// directory is not read again, so include cycles terminate.
+function followShellScriptFile(words, ctx) {
+  const clean = (w) => String(w || '').replace(/^[({]+/, '').replace(/[)}`,:;]+$/, '');
+  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(']);
+  let idx = 0;
+  while (idx < words.length) {
+    const word = clean(words[idx]);
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || prefixes.has(word)) { idx++; continue; }
+    if (path.basename(word) === 'env') { idx++; continue; }
+    if (idx > 0 && word.startsWith('-') && path.basename(clean(words[idx - 1])) === 'env') { idx++; continue; }
+    break;
+  }
+  if (idx >= words.length) return null;
+  const first = clean(words[idx]);
+  const firstBase = path.basename(first);
+  let token = null;
+  let sourced = false;
+  let direct = false;
+  if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(word)) {
+        // `sh -c 'bash ci/build.sh'`: the rest of the segment is
+        // the inline command, already flattened by word splitting.
+        return followShellScriptFile(words.slice(i + 1), ctx);
+      }
+      if (word === '--') { i++; break; }
+      if (/^[-+]/.test(word)) {
+        if (['-o', '+o', '-O', '+O', '--rcfile', '--init-file'].includes(word)
+          || /^[-+][A-Za-z]*[oO]$/.test(word)) i++;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= words.length) return null;
+    token = clean(words[i]);
+  } else if (first === 'source' || first === '.') {
+    if (idx + 1 >= words.length) return null;
+    token = clean(words[idx + 1]);
+    sourced = true;
+  } else {
+    token = first;
+    direct = true;
+    if (!token.includes('/')) return null;
+  }
+  if (!token || /^https?:\/\//.test(token)) return null;
+  if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts|rb|pl|php)$/i.test(token)) return null;
+  const state = ctx.state || { depth: 0, seen: new Set(), scriptDir: null };
+  if (state.depth >= 16) return null;
+  const file = ctx.resolveToken(ctx.cwd, token);
+  if (!file) return null;
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch (_) {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > 1024 * 1024) return null;
+  const key = `${file}\0${ctx.cwd}\0${sourced ? 'source' : 'exec'}`;
+  if (state.seen.has(key)) return sourced ? ctx.cwd : null;
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (_) {
+    return null;
+  }
+  if (direct && !/\.(sh|bash|zsh|ksh|ash|dash)$/i.test(token)
+    && !/^#!.*\b(?:sh|bash|zsh|ksh|ash|dash)\b/.test(text)) return null;
+  state.seen.add(key);
+  const scriptDir = path.dirname(file);
+  if (!ctx.resolveOverride) {
+    // `$(dirname "$0")` and friends name the script's own
+    // directory; a variable assigned from them carries it too
+    // (`SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"`, then
+    // `node "$SCRIPT_DIR/runner.js"`).
+    const dirVars = new Set();
+    for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*(?:dirname[^\n]*(?:\$0|BASH_SOURCE)|BASH_SOURCE[^\n]*%\/\*)/gm)) {
+      dirVars.add(m[1]);
+    }
+    text = text
+      .replace(/\$\(\s*dirname\s+["']?(?:\$0|\$\{BASH_SOURCE\[0\]\}|\$BASH_SOURCE)["']?\s*\)/g, scriptDir)
+      .replace(/\$\{(?:BASH_SOURCE\[0\]|0)%\/\*\}/g, scriptDir);
+    for (const name of dirVars) {
+      text = text
+        .replace(new RegExp(`\\$\\{${name}\\}`, 'g'), scriptDir)
+        .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+    }
+  }
+  const endCwd = shellScriptEntries(ctx.root, ctx.cwd, text, ctx.out,
+    ctx.actionDir, ctx.resolveOverride,
+    { depth: state.depth + 1, seen: state.seen, scriptDir });
+  return sourced ? endCwd : null;
+}
+
 // Scan one shell script (a workflow `run:` value, a Makefile recipe)
 // for code files it executes, registering them in `out`. Tokens
 // resolve as paths from `cwd`; a `cd` segment moves it for the
 // segments after it. Returns the final cwd so a caller whose lines
 // share one shell (.ONESHELL recipes) can carry it across lines.
-function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) {
+function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, state) {
   const resolveToken = (cwdArg, token) => {
     // Container files (batch 102) resolve tokens through their
     // COPY mapping instead of the host filesystem layout.
@@ -794,6 +933,14 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) 
         // the host directory the COPY mapping roots at is
         // where its sources live in this checkout.
         nativeImageInvocationFromWords(words, resolveOverride ? root : cwd);
+        // A shell script file this command runs: follow it, so
+        // the code files and build invocations inside it
+        // register from this working directory. A sourced
+        // script shares the shell, so its `cd` moves us too.
+        const sourcedCwd = followShellScriptFile(words, {
+          root, cwd, out, actionDir, resolveOverride, resolveToken, state,
+        });
+        if (sourcedCwd) cwd = sourcedCwd;
         // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
         // via pkg/__init__.py's package) without naming the file.
         for (let w = 0; w + 1 < words.length; w++) {

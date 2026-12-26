@@ -51,8 +51,44 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (14023 findings,
-76 SAFE / 12948 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (14100 findings,
+76 SAFE / 13025 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Shell script files named by a command surface — a
+workflow step, Makefile recipe, package.json script,
+justfile recipe, GitLab script or Dockerfile RUN that
+runs `bash ci/build.sh`, `./ci/build.sh` or
+`source ci/env.sh` executes the commands inside that
+file, but the file itself was never read: a code file
+only the script runs graded file + symbol SAFE, and a
+Maven/Gradle/native-image invocation inside it recorded
+nothing. Only a script in command position is followed
+(env assignments and command prefixes may precede it, an
+interpreter with flags or `source` / `.` names it, a
+direct invocation must carry a path — a bare `build.sh`
+is a PATH lookup); echo/cat/chmod/comment/docker-run
+arguments, a variable and a missing file follow nothing.
+The script's commands resolve from the invoking
+command's working directory, a sourced script's `cd`
+moves the caller and an executed script's does not,
+`$(dirname "$0")` and a variable assigned from it name
+the script's own directory, and nesting is bounded with
+include cycles terminating. Measured first on
+hidden_files/shell-script-follow-measure-2026-12-26/
+(26 packages): every script-named shape graded exactly
+like the unreferenced-script control (4 findings, 2
+false SAFE, no entry) and native-image inside a script
+registered nothing. Fixture shell-script-entries (34
+packages); 35 tests, 24 bite-checked failing pre-fix
+(11 controls pass by design). Suite 2150 (2149 pass, 1
+skipped); dogfood 0; --include-fixtures 14100
+(76/13025/999), 0 in src/. --fix smoke on the
+unreferenced-script Java package removes exactly the 3
+planted SAFEs, MyDto intact, re-scan 0 SAFE. Bench
+clones not on disk this run, so no bench re-scan.
+Limits recorded: heredoc bodies and function-call
+reachability inside a script are read line-wise like
+every command surface; the web analyzer does not follow
+script files.)
 (Bare GraalVM native-image command lines — the builder
 also runs directly from a command surface: a workflow
 run step, Makefile recipe, GitLab script, Dockerfile

@@ -961,10 +961,10 @@ const PACKAGES = {
   // docker run image command) is not in command
   // position and registers nothing.
   'gu-workflow-docker-run': { ...REFLECT_UNREGISTERED },
-  // A plain shell script file is not a command surface
-  // (the same limit the Maven/Gradle invocation
-  // recording has); only commands a scanned surface
-  // declares are read.
+  // An unreferenced shell script file registers nothing;
+  // a script a command surface names is followed (see
+  // test/shell-script-entries.test.js), but nothing names
+  // this one.
   'gv-shell-script': { ...REFLECT_UNREGISTERED },
   // --version builds no image.
   'gw-workflow-version': { ...REFLECT_UNREGISTERED },
