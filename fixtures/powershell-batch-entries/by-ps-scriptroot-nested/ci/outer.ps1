@@ -1,0 +1,1 @@
+& "$PSScriptRoot/inner.ps1"

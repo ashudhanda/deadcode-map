@@ -51,8 +51,52 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (14100 findings,
-76 SAFE / 13025 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (14278 findings,
+76 SAFE / 13203 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(PowerShell and batch script files named by a command
+surface — the shell-script reader followed `bash
+ci/build.sh`, but the Windows spellings (`pwsh -File
+ci/build.ps1`, `powershell -ExecutionPolicy Bypass -File
+ci\build.ps1`, a `shell: pwsh` step's `./ci/build.ps1`,
+`pwsh -Command`, an Azure PowerShell task's filePath,
+`call ci\build.bat`, `cmd /c ci\build.bat`, Import-Module)
+were never read: a code file only the script runs graded
+file + symbol SAFE, and a Maven/Gradle/native-image
+invocation inside it recorded nothing. Each followed file
+is now parsed in its own language — PowerShell comments,
+Write-Host and Get-Content register nothing, batch rem /
+:: comments, echo and type register nothing, $PSScriptRoot
+/ %~dp0 and a variable assigned from them (and Join-Path)
+name the script's directory, Set-Location / Push-Location
+/ Pop-Location and cd /d move the working directory, and a
+dot-sourced or called script's cd moves the caller while a
+pwsh -File child process's does not. A bare `build.ps1` is
+a PATH lookup and follows nothing; a bare `build.bat`
+inside a batch file or after `call` does run, cmd searches
+the current directory first. Workflow and composite-action
+`shell:` values (step, job and workflow defaults), Azure
+pwsh/powershell/CmdLine kinds, Jenkins bat/powershell,
+AppVeyor cmd/ps maps and a Dockerfile SHELL
+powershell/cmd now scan in their own language, and an
+Azure Bash/PowerShell task's filePath script is followed.
+Measured first on
+hidden_files/powershell-batch-measure-2026-12-27/ (35
+packages): every shape graded exactly like the
+unreferenced-script control (4 findings, 2 false SAFE, no
+entry) and native-image inside a .ps1 registered nothing;
+only dot-sourcing registered, by accident. Fixture
+powershell-batch-entries (79 packages); 80 tests, 57
+bite-checked failing pre-fix (23 controls pass by design).
+Suite 2230 (2229 pass, 1 skipped); dogfood 0;
+--include-fixtures 14278 (76/13203/999), 0 in src/.
+--fix smoke on the native-image .ps1 package without its
+workflow removes exactly the 3 planted SAFEs, MyDto
+intact, re-scan 0 SAFE. Bench clones not on disk this
+run, so no bench re-scan. Limits recorded: an encoded
+command is not decoded, `start` and batch subroutine
+reachability are read line-wise like every command
+surface, and the web analyzer does not follow script
+files.)
 (Shell script files named by a command surface — a
 workflow step, Makefile recipe, package.json script,
 justfile recipe, GitLab script or Dockerfile RUN that

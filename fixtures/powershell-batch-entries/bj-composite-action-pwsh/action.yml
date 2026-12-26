@@ -1,0 +1,7 @@
+name: build
+description: build
+runs:
+  using: composite
+  steps:
+    - run: ./ci/build.ps1
+      shell: pwsh

@@ -1,0 +1,2 @@
+steps:
+  - pwsh: ./ci/build.ps1

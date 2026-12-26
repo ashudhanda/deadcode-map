@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          . ./ci/env.ps1
+          node runner.js
+        shell: pwsh

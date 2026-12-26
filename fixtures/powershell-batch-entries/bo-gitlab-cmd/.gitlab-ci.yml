@@ -1,0 +1,3 @@
+build:
+  script:
+    - call ci\build.bat

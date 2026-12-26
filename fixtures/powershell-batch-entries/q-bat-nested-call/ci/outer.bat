@@ -1,0 +1,1 @@
+call ci\inner.bat

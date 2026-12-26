@@ -1,0 +1,1 @@
+$script = "ci/runner.js"

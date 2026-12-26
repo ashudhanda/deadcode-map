@@ -1,0 +1,6 @@
+steps:
+  - task: PowerShell@2
+    inputs:
+      targetType: filePath
+      filePath: ci/build.ps1
+      arguments: -Configuration Release

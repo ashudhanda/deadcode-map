@@ -1,0 +1,4 @@
+build_script:
+  - ps: ./ci/build.ps1
+test_script:
+  - cmd: call ci\build.bat

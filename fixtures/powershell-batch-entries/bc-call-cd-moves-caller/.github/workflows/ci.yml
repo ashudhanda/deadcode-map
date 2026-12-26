@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          call ci\build.bat
+          node runner.js
+        shell: cmd

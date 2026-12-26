@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - run: call ci\outer.bat
+        shell: cmd

@@ -1,0 +1,1 @@
+& ./ci/inner.ps1

@@ -93,10 +93,10 @@ function mavenInvocationRecord(cwd, parsed, resolvePath) {
 // later `mvn` word is an argument to some other command.
 function mavenInvocationFromWords(words, cwd, resolvePath) {
   if (!mavenInvocationCollector) return;
-  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', 'then', 'do', 'else', '(']);
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'then', 'do', 'else', '(']);
   let idx = -1;
   for (let i = 0; i < words.length; i++) {
-    const base = path.basename(words[i].replace(/^\(+/, ''));
+    const base = words[i].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase();
     if (/^mvnw?(\.(cmd|bat|exe))?$/i.test(base)) { idx = i; break; }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) continue;
     if (prefixes.has(base)) continue;
@@ -186,10 +186,10 @@ function gradleInvocationRecord(cwd, parsed, resolvePath) {
 // nothing else.
 function gradleInvocationFromWords(words, cwd, resolvePath) {
   if (!gradleInvocationCollector) return;
-  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', 'then', 'do', 'else', '(']);
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'then', 'do', 'else', '(']);
   let idx = -1;
   for (let i = 0; i < words.length; i++) {
-    const base = path.basename(words[i].replace(/^\(+/, ''));
+    const base = words[i].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase();
     if (/^gradlew?(\.(cmd|bat|exe))?$/i.test(base)) { idx = i; break; }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) continue;
     if (prefixes.has(base)) continue;
@@ -234,10 +234,10 @@ let nativeImageInvocationCollector = null;
 // stays.
 function nativeImageInvocationFromWords(words, cwd) {
   if (!nativeImageInvocationCollector) return;
-  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', 'then', 'do', 'else', '(']);
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'then', 'do', 'else', '(']);
   let idx = -1;
   for (let i = 0; i < words.length; i++) {
-    const base = path.basename(words[i].replace(/^\(+/, ''));
+    const base = words[i].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase();
     if (/^native-image(\.(cmd|bat|exe))?$/i.test(base)) { idx = i; break; }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) continue;
     if (prefixes.has(base)) continue;
@@ -582,6 +582,7 @@ function parseWorkflowSteps(text) {
   const lines = String(text || '').split('\n');
   const steps = [];
   let workflowWd = '';
+  let workflowShell = '';
   let inJobs = false;
   let jobIndent = -1;
   let jobChildIndent = -1;
@@ -611,7 +612,7 @@ function parseWorkflowSteps(text) {
         if (stepsIndent !== -1 && (stepDashIndent === -1 || indent === stepDashIndent)) {
           stepDashIndent = indent;
           stepKeyIndent = indent + 2;
-          currentStep = { run: '', wd: '', job: currentJob };
+          currentStep = { run: '', wd: '', shell: '', job: currentJob };
           steps.push(currentStep);
         }
         continue;
@@ -661,6 +662,9 @@ function parseWorkflowSteps(text) {
       else if (key === 'working-directory' && defaults.runIndent !== -1 && indent > defaults.runIndent) {
         if (defaults.level === 'workflow') workflowWd = stripYamlScalar(scalar);
         else if (currentJob) currentJob.wd = stripYamlScalar(scalar);
+      } else if (key === 'shell' && defaults.runIndent !== -1 && indent > defaults.runIndent) {
+        if (defaults.level === 'workflow') workflowShell = stripYamlScalar(scalar);
+        else if (currentJob) currentJob.shell = stripYamlScalar(scalar);
       }
       continue;
     }
@@ -668,7 +672,7 @@ function parseWorkflowSteps(text) {
     if (!inJobs) continue;
     if (jobIndent === -1) jobIndent = indent;
     if (indent === jobIndent && !isDash) {
-      currentJob = { wd: '' };
+      currentJob = { wd: '', shell: '' };
       jobChildIndent = -1;
       stepsIndent = -1;
       currentStep = null;
@@ -681,11 +685,12 @@ function parseWorkflowSteps(text) {
       if (isDash && (stepDashIndent === -1 || indent === stepDashIndent)) {
         stepDashIndent = indent;
         stepKeyIndent = effectiveIndent;
-        currentStep = { run: '', wd: '', job: currentJob };
+        currentStep = { run: '', wd: '', shell: '', job: currentJob };
         steps.push(currentStep);
         // The dash line's own key is a step key (`- run: node x.js`).
         if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
         else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        else if (key === 'shell') currentStep.shell = stripYamlScalar(scalar);
         continue;
       } else if (!isDash && indent <= stepsIndent) {
         stepsIndent = -1;
@@ -694,6 +699,7 @@ function parseWorkflowSteps(text) {
       } else if (currentStep && !isDash && indent === stepKeyIndent) {
         if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
         else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        else if (key === 'shell') currentStep.shell = stripYamlScalar(scalar);
         continue;
       } else {
         // Nested step content (with:, env:, ...) or a list inside a
@@ -717,59 +723,99 @@ function parseWorkflowSteps(text) {
   // step's job working directory from its job once parsing is done.
   for (const step of steps) {
     step.jobWd = step.job ? step.job.wd : '';
+    step.jobShell = step.job ? step.job.shell : '';
     delete step.job;
   }
-  return { steps, workflowWd };
+  return { steps, workflowWd, workflowShell };
 }
 
-// Follow a shell script file a command surface names: a workflow
-// step, Makefile recipe, package.json script or any other scanned
+// Follow a script file a command surface names: a workflow step,
+// Makefile recipe, package.json script or any other scanned
 // command that runs `bash ci/build.sh`, `./ci/build.sh` or
 // `source ci/env.sh` executes the commands inside that file, but
 // the file itself was never read — a code file only the script
 // runs graded file + symbol SAFE, and a Maven/Gradle/native-image
 // invocation inside it recorded nothing. Measured first on
 // hidden_files/shell-script-follow-measure-2026-12-26/ (26
-// packages): every script-named shape (workflow, Makefile,
-// package.json, justfile, GitLab, Dockerfile, nested script,
-// source, cd inside the script, extensionless shebang script,
-// `sh -c`, flags, dirname-$0 shapes) graded exactly like the
+// packages): every script-named shape graded exactly like the
 // unreferenced-script control, 2 false SAFE each; a
 // native-image command inside a script registered nothing.
 //
+// The PowerShell and batch spellings of the same shape were
+// measured next (hidden_files/powershell-batch-measure-
+// 2026-12-27/, 35 packages): `pwsh -File ci/build.ps1`,
+// `powershell -ExecutionPolicy Bypass -File ci\build.ps1`, a
+// `shell: pwsh` step's `./ci/build.ps1`, `pwsh -Command
+// ./ci/build.ps1`, an Azure PowerShell task's filePath, `call
+// ci\build.bat`, `cmd /c ci\build.bat`, nested scripts,
+// $PSScriptRoot / %~dp0 paths, Set-Location / cd /d inside the
+// script and a native-image command inside a .ps1 all graded
+// exactly like the unreferenced-script control (4 findings,
+// 2 false SAFE, no entry); only dot-sourcing registered, by
+// accident of the shell reader. So the reader follows those
+// files too, each parsed in its own language: PowerShell
+// comments and Write-Host register nothing, batch rem / ::
+// comments and echo register nothing, and the script-directory
+// variables ($PSScriptRoot, %~dp0) name the script's directory.
+//
 // Only a script in command position is followed: leading env
 // assignments and command prefixes may precede it, an
-// interpreter (`bash -euo pipefail ci/build.sh`, `/bin/sh
-// ci/build`) or `source` / `.` names it, and a direct invocation
-// must carry a path (`./ci/build.sh`, `ci/build.sh` — a bare
-// `build.sh` is a PATH lookup, not this checkout). An echo, cat,
-// chmod or docker-run argument naming the file executes nothing
-// and follows nothing; a variable or missing file is skipped,
-// not guessed. The script's commands resolve from the invoking
-// command's working directory, as the shell runs them; a sourced
-// script shares the shell, so a `cd` inside it moves the caller,
-// an executed script's `cd` does not. Inside the script,
-// `$(dirname "$0")` / `${BASH_SOURCE[0]%/*}` and a variable
-// assigned from them name the script's own directory. Nesting is
-// bounded and a script already followed from the same working
-// directory is not read again, so include cycles terminate.
+// interpreter (`bash -euo pipefail ci/build.sh`, `pwsh -File
+// ci/build.ps1`, `cmd /c ci\build.bat`) or `source` / `.` /
+// `call` / Import-Module names it, and a direct invocation must
+// carry a path (`./ci/build.sh`, `ci\build.bat` — a bare
+// `build.sh` / `build.ps1` is a PATH lookup, not this checkout;
+// a bare `build.bat` inside a batch file or after `call` does
+// run from the current directory, cmd's search order). An echo,
+// cat, chmod or docker-run argument naming the file executes
+// nothing and follows nothing; a variable or missing file is
+// skipped, not guessed. The script's commands resolve from the
+// invoking command's working directory, as the shell runs them;
+// a sourced / dot-sourced / called script shares the session,
+// so a `cd` inside it moves the caller, an executed script's
+// `cd` does not. Inside the script, `$(dirname "$0")` /
+// `${BASH_SOURCE[0]%/*}` and a variable assigned from them name
+// the script's own directory, as do $PSScriptRoot and %~dp0 in
+// theirs. Nesting is bounded and a script already followed from
+// the same working directory is not read again, so include
+// cycles terminate.
+function scriptKindOf(token) {
+  if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
+  if (/\.(bat|cmd)$/i.test(token)) return 'batch';
+  return 'shell';
+}
+
 function followShellScriptFile(words, ctx) {
   const clean = (w) => String(w || '').replace(/^[({]+/, '').replace(/[)}`,:;]+$/, '');
-  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(']);
+  const baseOf = (w) => clean(w).split(/[\\/]/).pop().replace(/^@/, '').toLowerCase().replace(/\.exe$/, '');
+  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', '&']);
   let idx = 0;
   while (idx < words.length) {
     const word = clean(words[idx]);
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || prefixes.has(word)) { idx++; continue; }
-    if (path.basename(word) === 'env') { idx++; continue; }
-    if (idx > 0 && word.startsWith('-') && path.basename(clean(words[idx - 1])) === 'env') { idx++; continue; }
+    if (baseOf(word) === 'env') { idx++; continue; }
+    if (idx > 0 && word.startsWith('-') && baseOf(words[idx - 1]) === 'env') { idx++; continue; }
     break;
   }
   if (idx >= words.length) return null;
-  const first = clean(words[idx]);
-  const firstBase = path.basename(first);
+  const first = clean(words[idx]).replace(/^@/, '');
+  const firstBase = baseOf(words[idx]);
+  const state = ctx.state || { depth: 0, seen: new Set(), scriptDir: null, kind: null };
   let token = null;
   let sourced = false;
   let direct = false;
+  let kind = null;
+  // An inline command (`pwsh -Command ...`, `cmd /c ...`) runs in
+  // a child process: scan it in its own language so a script it
+  // names follows and its `cd` resolves its own later commands,
+  // but the caller's directory does not move.
+  const inline = (rest, inlineKind, inlineCwd) => {
+    if (!rest.length) return null;
+    shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, rest.join(' '), ctx.out,
+      ctx.actionDir, ctx.resolveOverride,
+      { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: inlineKind });
+    return null;
+  };
   if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
     let i = idx + 1;
     while (i < words.length) {
@@ -790,28 +836,145 @@ function followShellScriptFile(words, ctx) {
     }
     if (i >= words.length) return null;
     token = clean(words[i]);
+    kind = 'shell';
+  } else if (firstBase === 'pwsh' || firstBase === 'powershell') {
+    // pwsh [-File] <path> [args], pwsh -Command <command>: the
+    // switches that take a value consume it, so a value is never
+    // taken for the script path. An encoded command is base64
+    // this reader does not decode.
+    const valueFlags = new Set(['executionpolicy', 'inputformat', 'outputformat',
+      'windowstyle', 'workingdirectory', 'configurationname', 'settingsfile',
+      'custompipename', 'ep']);
+    let i = idx + 1;
+    let workingDir = null;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      const flag = word.match(/^-([A-Za-z?]+)(?::(.*))?$/);
+      if (!flag) break;
+      const name = flag[1].toLowerCase();
+      if (name === 'file' || name === 'fi' || name === 'fil' || name === 'f') { i++; break; }
+      if (name === 'command' || name === 'c' || name.startsWith('comm')) {
+        const inlineCwd = workingDir
+          ? ctx.resolveToken(ctx.cwd, workingDir.replace(/\\/g, '/')) : null;
+        return inline(words.slice(i + 1), 'powershell', inlineCwd);
+      }
+      if (name === 'encodedcommand' || name === 'e' || name === 'ec' || name.startsWith('enc')) return null;
+      if (name === 'workingdirectory') {
+        workingDir = flag[2] !== undefined ? flag[2] : clean(words[i + 1]);
+      }
+      if (valueFlags.has(name) && flag[2] === undefined) i++;
+      i++;
+    }
+    if (i >= words.length) return null;
+    token = clean(words[i]);
+    if (token === '-') return null;
+    kind = 'powershell';
+    // -WorkingDirectory <dir> starts the script in that
+    // directory: the script path and its relative commands
+    // resolve there, not in the caller's directory.
+    if (workingDir) {
+      const resolved = ctx.resolveToken(ctx.cwd, workingDir.replace(/\\/g, '/'));
+      if (!resolved) return null;
+      ctx = { ...ctx, cwd: resolved };
+    }
+  } else if (firstBase === 'cmd') {
+    // cmd only executes what /c or /k names; a bare `cmd
+    // ci\build.bat` opens an interactive session and runs
+    // nothing from the checkout.
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]).toLowerCase();
+      if (word === '/c' || word === '/k') return inline(words.slice(i + 1), 'batch');
+      if (!word.startsWith('/')) return null;
+      i++;
+    }
+    return null;
+  } else if (firstBase === 'call') {
+    // Batch `call ci\build.bat` runs the file in the same cmd
+    // session (its `cd` moves the caller); `call :label` is a
+    // subroutine in the same file, not a file at all.
+    if (idx + 1 >= words.length) return null;
+    token = clean(words[idx + 1]);
+    if (token.startsWith(':')) return null;
+    sourced = true;
+    kind = scriptKindOf(token);
+  } else if (firstBase === 'import-module' || firstBase === 'ipmo') {
+    // Import-Module ./ci/mod.psm1 executes the module's top
+    // level in this session.
+    const valueFlags = new Set(['scope', 'minimumversion', 'requiredversion',
+      'maximumversion', 'argumentlist', 'prefix', 'name']);
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      const flag = word.match(/^-([A-Za-z]+)(?::(.*))?$/);
+      if (!flag) break;
+      if (valueFlags.has(flag[1].toLowerCase()) && flag[2] === undefined) i++;
+      i++;
+    }
+    if (i >= words.length) return null;
+    token = clean(words[i]);
+    sourced = true;
+    kind = 'powershell';
   } else if (first === 'source' || first === '.') {
     if (idx + 1 >= words.length) return null;
     token = clean(words[idx + 1]);
     sourced = true;
+    kind = scriptKindOf(token);
   } else {
     token = first;
     direct = true;
-    if (!token.includes('/')) return null;
+    kind = scriptKindOf(token);
+    if (!/[\\/]/.test(token)) {
+      // A bare name is a PATH lookup, not this checkout — except
+      // a batch file named inside a batch file, where cmd
+      // searches the current directory first.
+      if (!(state.kind === 'batch' && kind === 'batch')) return null;
+    }
+    // A PowerShell script invoked from another PowerShell
+    // script shares the session location, so its Set-Location
+    // moves the caller (unlike a pwsh -File child process).
+    if (state.kind === 'powershell' && kind === 'powershell') sourced = true;
+    // A known shell does not execute another language's script
+    // by path: bash ./ci/build.ps1 and cmd's ci\build.ps1 run
+    // nothing (the interpreter spellings above are how those
+    // files are actually launched).
+    if (state.kind === 'shell' && kind !== 'shell') return null;
+    if (state.kind === 'batch' && kind === 'powershell') return null;
   }
   if (!token || /^https?:\/\//.test(token)) return null;
   if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts|rb|pl|php)$/i.test(token)) return null;
-  const state = ctx.state || { depth: 0, seen: new Set(), scriptDir: null };
   if (state.depth >= 16) return null;
-  const file = ctx.resolveToken(ctx.cwd, token);
+  // Windows spellings resolve on this host too: ci\build.ps1 is
+  // the ci/build.ps1 in the checkout.
+  const resolveName = (name) => ctx.resolveToken(ctx.cwd, name.replace(/\\/g, '/'));
+  let file = resolveName(token);
   if (!file) return null;
-  let stat;
-  try {
-    stat = fs.statSync(file);
-  } catch (_) {
-    return null;
+  let stat = null;
+  try { stat = fs.statSync(file); } catch (_) { stat = null; }
+  if (!stat || !stat.isFile()) {
+    // An extensionless invocation resolves the way the shell
+    // does: cmd tries PATHEXT (.bat/.cmd), PowerShell appends
+    // .ps1 (`./ci/build` runs ci/build.ps1).
+    if (path.extname(token)) return null;
+    const exts = kind === 'batch' ? ['.bat', '.cmd']
+      : kind === 'powershell' ? ['.ps1']
+        : ['.ps1', '.bat', '.cmd'];
+    let found = null;
+    for (const ext of exts) {
+      const candidate = resolveName(token + ext);
+      if (!candidate) continue;
+      try {
+        const candidateStat = fs.statSync(candidate);
+        if (candidateStat.isFile()) { found = { file: candidate, stat: candidateStat, ext }; break; }
+      } catch (_) { /* not this extension */ }
+    }
+    if (!found) return null;
+    file = found.file;
+    stat = found.stat;
+    kind = scriptKindOf(found.ext);
+    direct = false;
   }
-  if (!stat.isFile() || stat.size > 1024 * 1024) return null;
+  if (stat.size > 1024 * 1024) return null;
   const key = `${file}\0${ctx.cwd}\0${sourced ? 'source' : 'exec'}`;
   if (state.seen.has(key)) return sourced ? ctx.cwd : null;
   let text;
@@ -820,31 +983,61 @@ function followShellScriptFile(words, ctx) {
   } catch (_) {
     return null;
   }
-  if (direct && !/\.(sh|bash|zsh|ksh|ash|dash)$/i.test(token)
+  if (direct && kind === 'shell' && !/\.(sh|bash|zsh|ksh|ash|dash)$/i.test(token)
     && !/^#!.*\b(?:sh|bash|zsh|ksh|ash|dash)\b/.test(text)) return null;
   state.seen.add(key);
   const scriptDir = path.dirname(file);
   if (!ctx.resolveOverride) {
-    // `$(dirname "$0")` and friends name the script's own
-    // directory; a variable assigned from them carries it too
-    // (`SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"`, then
-    // `node "$SCRIPT_DIR/runner.js"`).
-    const dirVars = new Set();
-    for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*(?:dirname[^\n]*(?:\$0|BASH_SOURCE)|BASH_SOURCE[^\n]*%\/\*)/gm)) {
-      dirVars.add(m[1]);
-    }
-    text = text
-      .replace(/\$\(\s*dirname\s+["']?(?:\$0|\$\{BASH_SOURCE\[0\]\}|\$BASH_SOURCE)["']?\s*\)/g, scriptDir)
-      .replace(/\$\{(?:BASH_SOURCE\[0\]|0)%\/\*\}/g, scriptDir);
-    for (const name of dirVars) {
+    if (kind === 'powershell') {
+      // $PSScriptRoot is the script's own directory; a variable
+      // assigned from it (or from Join-Path $PSScriptRoot ...)
+      // carries it too.
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=[^\n]*\$PSScriptRoot/gm)) {
+        dirVars.add(m[1]);
+      }
+      text = text.replace(/\$PSScriptRoot\b/g, scriptDir);
+      for (const name of dirVars) {
+        text = text
+          .replace(new RegExp(`\\$\\{${name}\\}`, 'g'), scriptDir)
+          .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+      }
+      // Join-Path <dir> <name> names <dir>/<name>; flatten the
+      // two-argument form so the token scan sees the path.
+      text = text.replace(/Join-Path\s+(\S+)\s+["']?([^\s"')]+)["']?/gi, '$1/$2');
+    } else if (kind === 'batch') {
+      // %~dp0 is the script's own directory (with a trailing
+      // separator); a `set VAR=%~dp0...` variable carries it.
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*@?set\s+"?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*%~dp0/gim)) {
+        dirVars.add(m[1]);
+      }
+      text = text.replace(/%~dp0/gi, `${scriptDir}/`);
+      for (const name of dirVars) {
+        text = text.replace(new RegExp(`%${name}%`, 'gi'), `${scriptDir}/`);
+      }
+    } else {
+      // `$(dirname "$0")` and friends name the script's own
+      // directory; a variable assigned from them carries it too
+      // (`SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"`, then
+      // `node "$SCRIPT_DIR/runner.js"`).
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*(?:dirname[^\n]*(?:\$0|BASH_SOURCE)|BASH_SOURCE[^\n]*%\/\*)/gm)) {
+        dirVars.add(m[1]);
+      }
       text = text
-        .replace(new RegExp(`\\$\\{${name}\\}`, 'g'), scriptDir)
-        .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+        .replace(/\$\(\s*dirname\s+["']?(?:\$0|\$\{BASH_SOURCE\[0\]\}|\$BASH_SOURCE)["']?\s*\)/g, scriptDir)
+        .replace(/\$\{(?:BASH_SOURCE\[0\]|0)%\/\*\}/g, scriptDir);
+      for (const name of dirVars) {
+        text = text
+          .replace(new RegExp(`\\$\\{${name}\\}`, 'g'), scriptDir)
+          .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+      }
     }
   }
   const endCwd = shellScriptEntries(ctx.root, ctx.cwd, text, ctx.out,
     ctx.actionDir, ctx.resolveOverride,
-    { depth: state.depth + 1, seen: state.seen, scriptDir });
+    { depth: state.depth + 1, seen: state.seen, scriptDir, kind });
   return sourced ? endCwd : null;
 }
 
@@ -854,12 +1047,22 @@ function followShellScriptFile(words, ctx) {
 // segments after it. Returns the final cwd so a caller whose lines
 // share one shell (.ONESHELL recipes) can carry it across lines.
 function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, state) {
+  // The language this script is written in, when the surface or
+  // the followed file declares it ('shell' / 'powershell' /
+  // 'batch'); null keeps the generic reading every surface had.
+  const kind = state && state.kind ? state.kind : null;
   const resolveToken = (cwdArg, token) => {
+    // Windows spellings (ci\runner.js, $PWD\ci\runner.js)
+    // name the same checkout paths with forward slashes.
+    let t = String(token || '').replace(/\\/g, '/');
     // Container files (batch 102) resolve tokens through their
     // COPY mapping instead of the host filesystem layout.
-    if (resolveOverride) return resolveOverride(cwdArg, token);
-    let t = token;
+    if (resolveOverride) return resolveOverride(cwdArg, t);
     let base = cwdArg;
+    if (/^%CD%(\/|$)/i.test(t)) {
+      base = cwdArg;
+      t = t.slice(4).replace(/^\//, '') || '.';
+    }
     // A bare directory variable (`cd $GITHUB_ACTION_PATH`): the
     // directory itself, no trailing path.
     if (t === '$GITHUB_WORKSPACE' || t === '${GITHUB_WORKSPACE}') return root;
@@ -880,21 +1083,34 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         t = actionPrefix[1];
       }
     }
-    if (!t || t.includes('$') || t.includes('${{')) return null;
+    if (!t || t.includes('$') || t.includes('${{') || /%[A-Za-z_][A-Za-z0-9_]*%/.test(t)) return null;
     if (/^https?:\/\//.test(t)) return null;
     return path.resolve(base, t);
   };
   {
-    // A backslash-newline is a shell line continuation, not a
-    // command boundary: join it before splitting, so a wrapped
-    // `mvn -f x \` / `-D... verify` reads as one invocation
-    // (batch 136) and a wrapped script path stays one token.
-    const joined = String(script || '').replace(/\\[ \t]*\r?\n/g, ' ');
+    // A line continuation is not a command boundary: join it
+    // before splitting, so a wrapped `mvn -f x \` / `-D...
+    // verify` reads as one invocation (batch 136) and a wrapped
+    // script path stays one token. Each language spells it
+    // differently — shell backslash, PowerShell backtick, batch
+    // caret — and a batch path's trailing backslash is a path
+    // separator, never a continuation.
+    let joined = String(script || '');
+    if (kind === 'powershell') joined = joined.replace(/`[ \t]*\r?\n/g, ' ');
+    else if (kind === 'batch') joined = joined.replace(/\^[ \t]*\r?\n/g, ' ');
+    else joined = joined.replace(/\\[ \t]*\r?\n/g, ' ');
+    const locationStack = [];
     for (const line of joined.split('\n')) {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      // Strip a trailing shell comment (a ` #` outside the command).
-      const code = line.replace(/\s#.*$/, '');
+      if (!trimmed) continue;
+      if (kind === 'batch') {
+        // rem and :: are batch comments; a :label line names a
+        // subroutine, it executes nothing by itself.
+        if (/^@?rem(\s|$)/i.test(trimmed) || trimmed.startsWith(':')) continue;
+      } else if (trimmed.startsWith('#')) continue;
+      // Strip a trailing comment (a ` #` outside the command);
+      // batch has no # comment.
+      const code = kind === 'batch' ? line : line.replace(/\s#.*$/, '');
       for (const segment of code.split(/&&|\|\||[;|&]/)) {
         // Output redirections name files the command writes, not
         // files it runs.
@@ -907,16 +1123,36 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
             || ['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '('].includes(words[firstIdx]))) {
           firstIdx++;
         }
-        const first = firstIdx < words.length ? path.basename(words[firstIdx].replace(/^\(+/, '')) : '';
-        // echo/printf only print the name; rm deletes the file.
-        // Neither executes it, so neither registers an entry.
-        if (first === 'echo' || first === 'printf' || first === 'rm') continue;
-        if (first === 'cd' || first === 'pushd') {
-          const target = words[firstIdx + 1];
+        const first = firstIdx < words.length
+          ? words[firstIdx].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase()
+          : '';
+        // echo/printf/Write-Host only print the name; cat/type/
+        // Get-Content only read it; rm deletes the file. None of
+        // them executes it, so none registers an entry.
+        if (['echo', 'printf', 'rm', 'cat', 'type', 'write-host',
+          'write-output', 'get-content', 'gc'].includes(first)) continue;
+        // A batch `set VAR=path` or a PowerShell `$var = "path"`
+        // assignment names a value, it runs nothing.
+        if (kind === 'batch' && first === 'set') continue;
+        if (kind === 'powershell' && /^\$[A-Za-z_]/.test(words[firstIdx] || '')
+          && words[firstIdx + 1] === '=' && words.length - firstIdx <= 3) continue;
+        if (['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location'].includes(first)) {
+          let target = words[firstIdx + 1];
+          // cd /d <dir> also changes drive; Set-Location -Path
+          // <dir> names the target after the parameter.
+          if (target && /^\/[a-z]$/i.test(target)) target = words[firstIdx + 2];
+          if (target && /^-(path|literalpath)$/i.test(target)) target = words[firstIdx + 2];
           if (target && target !== '-') {
             const resolved = resolveToken(cwd, target.replace(/[()]+$/, ''));
-            if (resolved) cwd = resolved;
+            if (resolved) {
+              if (first === 'pushd' || first === 'push-location') locationStack.push(cwd);
+              cwd = resolved;
+            }
           }
+          continue;
+        }
+        if (first === 'popd' || first === 'pop-location') {
+          if (locationStack.length) cwd = locationStack.pop();
           continue;
         }
         // A Maven invocation (batch 136) or Gradle invocation
@@ -964,7 +1200,7 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
           if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts)$/.test(token)) {
             const p = resolveToken(cwd, token);
             if (p && fs.existsSync(p) && fs.statSync(p).isFile()) out.add(p);
-          } else if (token.includes('/') && !token.includes('$') && !path.extname(token)) {
+          } else if (/[\\/]/.test(token) && !token.includes('$') && !path.extname(token.replace(/\\/g, '/'))) {
             // Extensionless script path (`node ci/check`): Node
             // resolves the extension itself.
             for (const ext of ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts']) {
@@ -979,9 +1215,21 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
   return cwd;
 }
 
+// The script language a named shell runs: a `shell: pwsh` step's
+// run value is PowerShell, `shell: cmd` is batch, bash/sh is
+// POSIX shell. Anything else (python, a custom shell command)
+// keeps the generic reading.
+function shellKind(name) {
+  const base = String(name || '').trim().toLowerCase().split(/[\\/]/).pop().replace(/\.exe$/, '');
+  if (base === 'pwsh' || base === 'powershell') return 'powershell';
+  if (base === 'cmd') return 'batch';
+  if (['bash', 'sh', 'zsh', 'ksh', 'ash', 'dash'].includes(base)) return 'shell';
+  return null;
+}
+
 function workflowEntries(root, text) {
   const out = new Set();
-  const { steps, workflowWd } = parseWorkflowSteps(text);
+  const { steps, workflowWd, workflowShell } = parseWorkflowSteps(text);
   for (const step of steps) {
     if (!step.run) continue;
     const wdRaw = step.wd || step.jobWd || workflowWd;
@@ -993,7 +1241,9 @@ function workflowEntries(root, text) {
       if (wdRaw.includes('$') || path.isAbsolute(wdRaw)) continue;
       cwd = path.resolve(root, wdRaw);
     }
-    shellScriptEntries(root, cwd, step.run, out);
+    const kind = shellKind(step.shell || step.jobShell || workflowShell);
+    shellScriptEntries(root, cwd, step.run, out, null, null,
+      kind ? { depth: 0, seen: new Set(), scriptDir: null, kind } : undefined);
   }
   return out;
 }
@@ -1071,7 +1321,7 @@ function parseAction(text) {
         if (stepsIndent !== -1 && (stepDashIndent === -1 || indent === stepDashIndent)) {
           stepDashIndent = indent;
           stepKeyIndent = indent + 2;
-          currentStep = { run: '', wd: '' };
+          currentStep = { run: '', wd: '', shell: '' };
           action.steps.push(currentStep);
         }
         continue;
@@ -1115,10 +1365,11 @@ function parseAction(text) {
       if (isDash && (stepDashIndent === -1 || indent === stepDashIndent)) {
         stepDashIndent = indent;
         stepKeyIndent = effectiveIndent;
-        currentStep = { run: '', wd: '' };
+        currentStep = { run: '', wd: '', shell: '' };
         action.steps.push(currentStep);
         if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
         else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        else if (key === 'shell') currentStep.shell = stripYamlScalar(scalar);
         continue;
       } else if (!isDash && indent <= stepsIndent) {
         stepsIndent = -1;
@@ -1127,6 +1378,7 @@ function parseAction(text) {
       } else if (currentStep && !isDash && indent === stepKeyIndent) {
         if (key === 'run') currentStep.run = /^[|>]/.test(value) ? scalar : stripYamlScalar(scalar);
         else if (key === 'working-directory') currentStep.wd = stripYamlScalar(scalar);
+        else if (key === 'shell') currentStep.shell = stripYamlScalar(scalar);
         continue;
       } else {
         // Nested step content (with:, env:, ...) or a list inside a
@@ -1181,7 +1433,9 @@ function actionEntries(root, actionDir, text) {
     const script = step.run
       .replace(/\$\{\{\s*github\.action_path\s*\}\}/g, '$GITHUB_ACTION_PATH')
       .replace(/\$\{\{\s*github\.workspace\s*\}\}/g, '$GITHUB_WORKSPACE');
-    shellScriptEntries(root, cwd, script, out, actionDir);
+    const kind = shellKind(step.shell);
+    shellScriptEntries(root, cwd, script, out, actionDir, null,
+      kind ? { depth: 0, seen: new Set(), scriptDir: null, kind } : undefined);
   }
   return out;
 }
@@ -3260,9 +3514,24 @@ function containerFileEntries(dir, text, kind, opts) {
         if (Array.isArray(argv)) { scanCommand(argv.join(' ')); return; }
       } catch (_) { /* not exec form — fall through to shell */ }
     }
-    // A non-POSIX SHELL (powershell / cmd) does not run shell
-    // syntax; its tokens are not scanned as shell.
-    if (state.shell && !/(sh|bash|zsh|dash|ash|ksh)/.test(state.shell)) return;
+    // A non-POSIX SHELL (powershell / cmd) runs its own
+    // language: scan the command in that language, so a script
+    // file it names (./ci/build.ps1, ci\build.bat) follows
+    // through the COPY mapping like a shell script does. An
+    // unknown shell's tokens are not scanned at all.
+    if (state.shell && !/(sh|bash|zsh|dash|ash|ksh)/.test(state.shell)) {
+      const kind = shellKind(state.shell);
+      if (!kind) return;
+      const expanded = containerExpand(value, state.vars);
+      if (state.locally) {
+        shellScriptEntries(state.hostDir, state.hostDir, expanded, out, null, null,
+          { depth: 0, seen: new Set(), scriptDir: null, kind });
+      } else {
+        shellScriptEntries(state.hostDir, state.workdir, expanded, out, null,
+          resolveContainerToken, { depth: 0, seen: new Set(), scriptDir: null, kind });
+      }
+      return;
+    }
     scanCommand(value);
   };
   const stripFlags = (rest) => {
@@ -4309,8 +4578,11 @@ function yamlScalars(node, anchors) {
   return [];
 }
 
-function ciShell(root, cwd, script, out) {
-  if (cwd && script) shellScriptEntries(root, cwd, script, out);
+function ciShell(root, cwd, script, out, kind) {
+  if (cwd && script) {
+    shellScriptEntries(root, cwd, script, out, null, null,
+      kind ? { depth: 0, seen: new Set(), scriptDir: null, kind } : undefined);
+  }
 }
 
 // CircleCI (.circleci/config.yml, repo root only — the only place
@@ -4427,9 +4699,19 @@ function azurePipelinesEntries(root, text) {
 
   function registerFile(cwd, value) {
     if (!cwd || !value || value.includes('$') || value.includes('${{')) return;
-    const file = path.resolve(cwd, value);
+    const file = path.resolve(cwd, value.replace(/\\/g, '/'));
     if (isCodeFile(file) && fs.existsSync(file) && fs.statSync(file).isFile()) {
       out.add(file);
+      return;
+    }
+    // A Bash/PowerShell task's filePath names a script file the
+    // task executes (ci/build.sh, ci/build.ps1): follow it like
+    // a command naming it, so the code files inside register.
+    if (/\.(sh|bash|ps1|psm1|bat|cmd)$/i.test(value)) {
+      followShellScriptFile([value], {
+        root, cwd, out,
+        resolveToken: (base, token) => (token.includes('$') ? null : path.resolve(base, token)),
+      });
     }
   }
 
@@ -4445,7 +4727,9 @@ function azurePipelinesEntries(root, text) {
       const cwd = azureCwd(root, wd);
       for (const key of ['script', 'bash', 'pwsh', 'powershell']) {
         if (step.has(key)) {
-          ciShell(root, cwd, composeScalar(step.get(key), anchors) || '', out);
+          const kind = key === 'bash' ? 'shell'
+            : key === 'script' ? null : 'powershell';
+          ciShell(root, cwd, composeScalar(step.get(key), anchors) || '', out, kind);
         }
       }
       const task = composeScalar(step.get('task'), anchors) || '';
@@ -4494,7 +4778,10 @@ function azurePipelinesEntries(root, text) {
         if (inputs) {
           const inputWd = composeScalar(inputs.get('workingDirectory'), anchors) || '';
           const taskCwd = inputWd ? azureCwd(root, inputWd) : cwd;
-          ciShell(root, taskCwd, composeScalar(inputs.get('script'), anchors) || '', out);
+          const kind = /^PowerShell@/.test(task) ? 'powershell'
+            : /^CmdLine@/.test(task) ? 'batch'
+              : /^Bash@/.test(task) ? 'shell' : null;
+          ciShell(root, taskCwd, composeScalar(inputs.get('script'), anchors) || '', out, kind);
           registerFile(taskCwd, composeScalar(inputs.get('filePath'), anchors) || '');
           registerFile(taskCwd, composeScalar(inputs.get('scriptPath'), anchors) || '');
         }
@@ -4698,7 +4985,8 @@ function appveyorEntries(root, text) {
         const map = yamlEntries(item, anchors);
         if (!map) continue;
         for (const shell of ['cmd', 'sh', 'ps']) {
-          ciShell(root, root, composeScalar(map.get(shell), anchors) || '', out);
+          const kind = shell === 'cmd' ? 'batch' : shell === 'ps' ? 'powershell' : 'shell';
+          ciShell(root, root, composeScalar(map.get(shell), anchors) || '', out, kind);
         }
       }
     }
@@ -4892,9 +5180,10 @@ function jenkinsEntries(root, text) {
     if (['sh', 'bat', 'powershell', 'pwsh'].includes(token.value)) {
       const arg = stepArgument(i + 1, 'script');
       if (arg && cwd()) {
-        const script = token.value === 'sh'
-          ? arg.value : arg.value.replace(/\\/g, '/');
-        shellScriptEntries(root, cwd(), script, out);
+        const kind = token.value === 'sh' ? 'shell'
+          : token.value === 'bat' ? 'batch' : 'powershell';
+        shellScriptEntries(root, cwd(), arg.value, out, null, null,
+          { depth: 0, seen: new Set(), scriptDir: null, kind });
         i = arg.next - 1;
       }
     }
