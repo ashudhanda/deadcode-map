@@ -9603,7 +9603,16 @@ function springHandlersClasses(text) {
 // keeps only its last value. Measured first on
 // hidden_files/native-image-properties-measure-2026-12-26/
 // (9 packages): shipped identical to docs and no-file
-// (9 findings), 0 false SAFE.
+// (9 findings), 0 false SAFE. One Args option is
+// deliberately not read here: -H:Preserve (GraalVM 25,
+// keep whole packages/modules/classes in the executable)
+// is command-line only — GraalVM's PreserveHelp says it
+// "cannot be embedded in the native-image.properties
+// files" — so a Preserve token in Args registers nothing
+// (pinned control), and the preserve reader below reads
+// it where the command line is declared in the repo:
+// the Maven native plugin's and the Gradle plugin's
+// buildArgs.
 function nativeImageConfigKind(shipped) {
   const s = String(shipped || '');
   if (/^META-INF\/native-image\/(?:[^/]+\/)*native-image\.properties$/.test(s)) {
@@ -9769,6 +9778,128 @@ function nativeImageClasses(text, kind) {
     add(item.name, methods, fields, flags);
   }
   return [...byName.values()];
+}
+// -H:Preserve build arguments (GraalVM 25): the builder
+// keeps every class of the selected packages, modules or
+// classpath entries in the executable, with reflection
+// metadata, even when static analysis cannot discover
+// them — so a preserved class is kept surface exactly
+// like a reflect-config entry naming it with no members
+// (class suppressed, non-private methods cascade roots,
+// unnamed dead privates stay SAFE). The option is
+// command-line only and cannot be embedded in
+// native-image.properties (see above), so it is read
+// where the repo declares the native-image command line:
+// the Maven native-maven-plugin's <buildArgs> and the
+// Gradle graalvmNative binaries' buildArgs (the main and
+// all binaries; the test binary builds a test image and
+// registers nothing here). Selectors, comma-separated
+// and repeatable: all, none (disables every previous
+// selection), module=<module> (module=ALL-UNNAMED is the
+// whole classpath), package=<package> (that package
+// only) and package=<package>.* (the package and its
+// subpackages). path=<cp-entry> names a classpath entry
+// — in a repo that is build output or a dependency jar,
+// not checked-in sources — and registers nothing
+// (recorded limit). Measured first on
+// hidden_files/preserve-measure-2026-12-26/ (8 packages):
+// Preserve unread on every surface, the properties copy
+// identical to no-file, 0 false SAFE.
+function preserveSelectors(args) {
+  let selectors = [];
+  for (const arg of args || []) {
+    const token = String(arg || '').trim().replace(/^['"]|['"]$/g, '');
+    if (!token.startsWith('-H:Preserve=')) continue;
+    for (const raw of token.slice('-H:Preserve='.length).split(',')) {
+      const sel = raw.trim();
+      if (!sel) continue;
+      if (sel === 'none') { selectors = []; continue; }
+      if (sel === 'all') { selectors.push({ kind: 'all' }); continue; }
+      const pkg = /^package=([\w$]+(?:\.[\w$]+)*)(\.\*)?$/.exec(sel);
+      if (pkg) {
+        selectors.push({ kind: 'package', name: pkg[1], subpackages: Boolean(pkg[2]) });
+        continue;
+      }
+      const mod = /^module=([\w$]+(?:\.[\w$]+)*|ALL-UNNAMED)$/.exec(sel);
+      if (mod) selectors.push({ kind: 'module', name: mod[1] });
+      // path=<cp-entry> and anything unrecognized register
+      // nothing.
+    }
+  }
+  return selectors;
+}
+
+// Entry records for every class a Preserve selection
+// keeps, resolved inside the owning module: candidate
+// .java/.kt files under dir, narrowed to the declared
+// main source roots when any candidate sits under one
+// (a test-source copy of a preserved package ships in
+// no main image), otherwise excluding src/test shapes.
+// A module selector matches the module-info.java under
+// the candidates declaring that module name and keeps
+// the classes under its source root; ALL-UNNAMED and
+// all keep every candidate.
+function preserveEntries(dir, args, candidateFiles, mainRoots, reason) {
+  const selectors = preserveSelectors(args);
+  if (!selectors.length) return [];
+  const prefix = `${dir}${path.sep}`;
+  let candidates = (candidateFiles || []).filter((f) => f.startsWith(prefix)
+    && /\.(java|kt)$/i.test(f)
+    && path.basename(f) !== 'module-info.java');
+  if (mainRoots && mainRoots.length) {
+    const rooted = candidates.filter((f) => mainRoots.some(
+      (r) => f === r || f.startsWith(r + path.sep)));
+    if (rooted.length) candidates = rooted;
+  }
+  if (!mainRoots || !mainRoots.length) {
+    candidates = candidates.filter((f) => !toPosix(f).includes('/src/test/'));
+  }
+  // Module roots by declared module name.
+  const moduleRoots = new Map();
+  if (selectors.some((s) => s.kind === 'module' && s.name !== 'ALL-UNNAMED')) {
+    for (const f of candidateFiles || []) {
+      if (!f.startsWith(prefix) || path.basename(f) !== 'module-info.java') continue;
+      let text;
+      try { text = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
+      const m = /\bmodule\s+([\w$]+(?:\.[\w$]+)*)\s*\{/.exec(text);
+      if (m && !moduleRoots.has(m[1])) moduleRoots.set(m[1], path.dirname(f));
+    }
+  }
+  const out = [];
+  for (const file of candidates) {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+    const pm = /^\s*package\s+([\w$]+(?:\.[\w$]+)*)\s*;?/m.exec(text);
+    const pkg = pm ? pm[1] : '';
+    const kept = selectors.some((sel) => {
+      if (sel.kind === 'all') return true;
+      if (sel.kind === 'package') {
+        return pkg === sel.name
+          || (sel.subpackages && pkg.startsWith(`${sel.name}.`));
+      }
+      if (sel.name === 'ALL-UNNAMED') return true;
+      const root = moduleRoots.get(sel.name);
+      return Boolean(root) && (file === root || file.startsWith(root + path.sep));
+    });
+    if (!kept) continue;
+    const classNames = new Set();
+    const classRe = /\b(?:class|interface|enum|record|object)\s+([A-Za-z_$][\w$]*)/g;
+    let cm;
+    while ((cm = classRe.exec(text))) classNames.add(cm[1]);
+    if (!classNames.size) {
+      classNames.add(path.basename(file).replace(/\.(java|kt)$/i, ''));
+    }
+    for (const simple of classNames) {
+      const fqcn = pkg ? `${pkg}.${simple}` : simple;
+      out.push({
+        file,
+        reason,
+        mainClass: fqcn,
+        nativeImage: { name: fqcn, methods: [], fields: [], flags: [] },
+      });
+    }
+  }
+  return out;
 }
 function nativeImageReasonHead(kind) {
   if (kind === 'proxy') {
@@ -12125,6 +12256,38 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
         const argsText = effective(cfg, 'arguments');
         const goal = cfg.goals.find((g) => ['node', 'npm', 'yarn', 'npx', 'pnpm', 'bun'].includes(g));
         if (argsText && goal) addCommand(dir, `${goal} ${argsText}`, 'frontend-maven-plugin');
+      } else if (artifactId === 'native-maven-plugin'
+        && (plugin.groupId === 'org.graalvm.buildtools'
+          || plugin.groupId === 'org.graalvm.nativeimage')) {
+        // The GraalVM native plugin passes <buildArgs> to
+        // the native-image builder, so a -H:Preserve there
+        // is the command line the properties file cannot
+        // carry. The test goal builds a test image and
+        // registers nothing; skipNativeBuild builds none.
+        const goalsOk = !cfg.goals.length
+          || cfg.goals.some((g) => g === 'compile' || g === 'compile-no-fork');
+        if (goalsOk && effective(cfg, 'skipNativeBuild') !== 'true') {
+          const merged = mergeXmlConfig(pluginConfig, cfg.config);
+          const buildArgs = [];
+          for (const block of xmlBlocks(merged, 'buildArgs')) {
+            // <buildArg> and <arg> children in document
+            // order: a -H:Preserve=none resets only the
+            // selections before it.
+            const argRe = /<(?:buildArg|arg)>([^<]*)<\/(?:buildArg|arg)>/g;
+            let am;
+            while ((am = argRe.exec(block.inner))) {
+              const value = substitute(am[1]).trim();
+              if (value && !value.includes('${')) buildArgs.push(value);
+            }
+          }
+          out.push(...preserveEntries(
+            dir,
+            buildArgs,
+            moduleFiles || codeFiles,
+            sourceRoots.main,
+            `GraalVM native-image preserve registration (-H:Preserve in pom.xml native-maven-plugin <buildArgs>${inheritedNote})`,
+          ));
+        }
       }
     }
   }
@@ -14764,6 +14927,83 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     for (const re of mainClassRes) {
       let m;
       while ((m = re.exec(scopeText))) addMainClass(m[m.length - 1], 'build.gradle mainClass');
+    }
+    // GraalVM native plugin build arguments: a
+    // -H:Preserve in graalvmNative binaries buildArgs is
+    // the native-image command line the properties file
+    // cannot carry. The main and all binaries (and a
+    // custom-named binary) build the application image;
+    // the test binary builds a test image and registers
+    // nothing. Arguments keep textual order so a
+    // -H:Preserve=none resets only earlier selections.
+    {
+      const collected = [];
+      const collectBuildArgs = (block, offset) => {
+        const re = /\bbuildArgs\s*(?:\.\s*(addAll|add)\s*\(|\+=)/g;
+        let bm;
+        while ((bm = re.exec(block))) {
+          let exprs = [];
+          if (bm[1]) {
+            const open = re.lastIndex - 1;
+            const close = matchingParen(block, open);
+            if (close === -1) continue;
+            exprs = splitTopLevel(block.slice(open + 1, close), ',');
+            re.lastIndex = close + 1;
+          } else {
+            const lineEnd = block.indexOf('\n', re.lastIndex);
+            exprs = [block.slice(re.lastIndex, lineEnd === -1 ? block.length : lineEnd)];
+          }
+          for (const expr of exprs) {
+            for (const item of gradleArgList(expr, vars, baseDir, rootDir, resolveExpr)) {
+              if (item) collected.push({ index: offset + bm.index, arg: item });
+            }
+          }
+        }
+      };
+      const binaryBlocks = (binariesInner, offset) => {
+        const headerRe = /\b(main|test|all)\s*\{|\b(?:named|create|register)\s*\(\s*(['"])([^'"]+)\2\s*\)\s*\{/g;
+        let hm;
+        while ((hm = headerRe.exec(binariesInner))) {
+          const name = hm[1] || hm[3];
+          const open = binariesInner.indexOf('{', hm.index);
+          const close = matchingBrace(binariesInner, open);
+          if (close === -1) continue;
+          if (name !== 'test') {
+            collectBuildArgs(binariesInner.slice(open + 1, close), offset + open + 1);
+          }
+          headerRe.lastIndex = close + 1;
+        }
+      };
+      for (const gm of scopeText.matchAll(/\bgraalvmNative\s*\{/g)) {
+        const open = scopeText.indexOf('{', gm.index);
+        const close = matchingBrace(scopeText, open);
+        if (close === -1) continue;
+        const inner = scopeText.slice(open + 1, close);
+        for (const bm2 of inner.matchAll(/\bbinaries\s*(?:\.\s*(main|test|all)\s*\{|\.\s*(?:named|create|register)\s*\(\s*(['"])([^'"]+)\2\s*\)\s*\{|\{)/g)) {
+          const bOpen = inner.indexOf('{', bm2.index);
+          const bClose = matchingBrace(inner, bOpen);
+          if (bClose === -1) continue;
+          const directName = bm2[1] || bm2[3] || null;
+          if (directName === null) {
+            binaryBlocks(inner.slice(bOpen + 1, bClose), open + 1 + bOpen + 1);
+          } else if (directName !== 'test') {
+            collectBuildArgs(inner.slice(bOpen + 1, bClose), open + 1 + bOpen + 1);
+          }
+        }
+      }
+      if (collected.length) {
+        collected.sort((a, b) => a.index - b.index);
+        const roots = sourceState
+          ? gradleProjectSourceRoots(sourceState.get(baseDir), baseDir)
+          : null;
+        out.push(...preserveEntries(
+          baseDir,
+          collected.map((c) => c.arg),
+          codeFiles,
+          roots && roots.main,
+          `GraalVM native-image preserve registration (-H:Preserve in build.gradle graalvmNative buildArgs${scopeLabel})`,
+        ));
+      }
     }
     // Checked-in manifest files (batch 140): manifest.from
     // merges a manifest file into the jar manifest (the merged

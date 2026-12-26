@@ -1,0 +1,7 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>probe</artifactId>
+  <version>1.0</version>
+  <build><plugins><plugin><groupId>org.example</groupId><artifactId>other-plugin</artifactId><configuration><buildArgs><buildArg>-H:Preserve=package=com.example</buildArg></buildArgs></configuration></plugin></plugins></build>
+</project>

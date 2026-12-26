@@ -51,8 +51,46 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (13111 findings,
-76 SAFE / 12036 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (13292 findings,
+76 SAFE / 12217 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(GraalVM -H:Preserve build arguments — GraalVM 25 keeps
+whole packages, modules or the classpath in the
+executable with -H:Preserve, but the option is
+command-line only: GraalVM's PreserveHelp says it
+"cannot be embedded in the native-image.properties
+files", so the ranked properties-Args surface is a
+control, pinned as one. The reader reads the declared
+command line instead — the Maven native-maven-plugin's
+<buildArgs> (<buildArg> and <arg> forms, property
+substitution, parent-inherited config) and the Gradle
+graalvmNative main/all binaries' buildArgs.add/addAll
+(Groovy and Kotlin DSL) — and registers every class a
+selector keeps main-class-shaped, resolved inside the
+owning module, Kotlin included: all, module=<module>
+(the module-info.java declaring it; ALL-UNNAMED is the
+classpath), package=<package> and package=<package>.*
+(the package and its subpackages); none resets earlier
+selections in order. The test binary, the Maven test
+goal and skipNativeBuild build no application image
+and register nothing; another plugin's buildArgs never
+reach the builder; path=<cp-entry> names build output
+or a dependency jar, not checked-in sources. Measured
+first on hidden_files/preserve-measure-2026-12-26/
+(8 packages): Preserve unread on every surface, the
+properties copy identical to no-file, 0 false SAFE.
+Fixture native-image-entries grows to 134 packages
+(16 new); 16 tests, 8 bite-checked failing pre-fix
+(8 controls pass by design), plus the web pin. Suite
+2041 (2040 pass, 1 skipped); dogfood 0;
+--include-fixtures 13292 (76/12217/999), 0 in src/.
+--fix smoke on dt-maven-preserve-none removes exactly
+the 4 planted SAFEs, MyDto intact, re-scan 0 SAFE.
+Bench clones not on disk this run, so no bench
+re-scan. Limits recorded: path= selectors, Preserve
+on a bare native-image command line in CI/scripts,
+and preserved members beyond the class shape (public
+methods REVIEW, dead privates SAFE) are unread; the
+web analyzer registers none of the files (web pin).)
 (GraalVM native-image.properties Args — the builder picks
 up native-image.properties anywhere below
 META-INF/native-image automatically and turns its Args

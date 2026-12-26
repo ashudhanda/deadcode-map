@@ -1,0 +1,8 @@
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>probe</artifactId>
+  <version>1.0</version>
+  <properties><preserve.pkg>com.example</preserve.pkg></properties>
+  <build><plugins><plugin><groupId>org.graalvm.buildtools</groupId><artifactId>native-maven-plugin</artifactId><configuration><buildArgs><arg>-H:Preserve=package=${preserve.pkg}</arg></buildArgs></configuration></plugin></plugins></build>
+</project>

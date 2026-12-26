@@ -84,7 +84,25 @@
  * properties semantics). Measured first on
  * hidden_files/native-image-properties-measure-2026-12-26/
  * (9 packages): shipped identical to docs and no-file
- * (9 findings), 0 false SAFE. The web
+ * (9 findings), 0 false SAFE. -H:Preserve (GraalVM 25,
+ * keep whole packages/modules/classpath in the
+ * executable) is command-line only and cannot be
+ * embedded in native-image.properties, so it registers
+ * from where the repo declares the command line: the
+ * Maven native-maven-plugin's <buildArgs> and the
+ * Gradle graalvmNative main/all binaries' buildArgs
+ * (the test binary and the Maven test goal build a
+ * test image; skipNativeBuild builds none). Selectors:
+ * all, none (resets previous selections),
+ * module=<module> (ALL-UNNAMED is the classpath),
+ * package=<package> and package=<package>.* (the
+ * package and its subpackages); path=<cp-entry> names
+ * build output, not sources, and registers nothing.
+ * Preserved classes register like a serialization types
+ * entry. Measured first on
+ * hidden_files/preserve-measure-2026-12-26/
+ * (8 packages): Preserve unread on every surface,
+ * 0 false SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
@@ -489,6 +507,93 @@ const PACKAGES = {
   },
   // JavaArgs goes to the builder JVM, not the image.
   'dn-properties-javaargs': { ...REFLECT_UNREGISTERED },
+  // -H:Preserve (GraalVM 25) keeps whole packages,
+  // modules or the classpath in the executable, but it
+  // is command-line only and cannot be embedded in
+  // native-image.properties, so a Preserve token in
+  // Args registers nothing.
+  'do-properties-preserve': { ...REFLECT_UNREGISTERED },
+  // The preserve reader reads the declared command
+  // line instead: the Maven native plugin's buildArgs.
+  // package=com.example keeps MyDto and Helper (the
+  // subpackage's SubDto still grades unregistered);
+  // the .* form keeps the subpackage too. Preserved
+  // classes register like a serialization types entry:
+  // public methods REVIEW, dead privates SAFE.
+  'dp-maven-preserve-package': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  'dq-maven-preserve-wildcard': {
+    total: 8, grades: { REVIEW: 4, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  'dr-gradle-preserve-package': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in build\.gradle/,
+  },
+  'ds-maven-preserve-all': {
+    total: 8, grades: { REVIEW: 4, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  // -H:Preserve=none disables every previous selection;
+  // a build file's presence alone seeds the Helper
+  // cascade, so the controls grade 10, not 12.
+  'dt-maven-preserve-none': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // Only the GraalVM native plugin's buildArgs reach
+  // the builder; another plugin's buildArgs do not.
+  'du-maven-other-plugin-preserve': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // The Gradle test binary builds a test image.
+  'dv-gradle-preserve-test-binary': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // module=<name> keeps the classes under the
+  // module-info.java declaring that module.
+  'dw-maven-preserve-module': {
+    total: 8, grades: { REVIEW: 4, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  'dx-gradle-kts-preserve-wildcard': {
+    total: 8, grades: { REVIEW: 4, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in build\.gradle/,
+  },
+  // The <arg> child form and ${property} substitution.
+  'dy-maven-preserve-arg-property': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in pom\.xml/,
+  },
+  // Preserve in Args beside a real Args registration:
+  // only the initialize list registers.
+  'dz-properties-preserve-with-init': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image\.properties/,
+  },
+  'ea-maven-skip-native-build': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // The Maven test goal builds a test image.
+  'eb-maven-preserve-test-goal': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'ec-gradle-preserve-all-binaries': {
+    total: 8, grades: { REVIEW: 4, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve in build\.gradle/,
+  },
+  // path=<cp-entry> names build output or a dependency
+  // jar, not checked-in sources.
+  'ed-maven-preserve-path': {
+    total: 10, grades: { REVIEW: 6, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {
