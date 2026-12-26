@@ -200,6 +200,62 @@ function gradleInvocationFromWords(words, cwd, resolvePath) {
   if (invocation) recordGradleInvocation(invocation);
 }
 
+// Bare native-image command lines: a CI step, Makefile
+// recipe, Dockerfile RUN, package.json script or any other
+// command surface the shell readers already scan can run
+// the GraalVM builder directly — `native-image -cp
+// target/classes com.example.Main`, `--shared
+// -H:Preserve=package=...`, `@native.args` — naming the
+// main class and the kept packages on a command line no
+// build file declares. The shell readers record each
+// invocation they see here while discover() runs; discover
+// applies them after the file dispatch, through the same
+// argument readers the Maven/Gradle buildArgs use. Outside
+// a discover() run the collector is null and recording is
+// a no-op. Measured first on
+// hidden_files/native-image-command-measure-2026-12-26/
+// (14 packages): every bare-command shape graded exactly
+// like the no-file control (9 findings, no entry),
+// 0 false SAFE.
+let nativeImageInvocationCollector = null;
+
+// Record a native-image invocation from one shell
+// command's words, if the command runs the builder — the
+// same command-position rule as the Maven/Gradle
+// recording: leading env assignments and command prefixes
+// may precede the token (a $GRAALVM_HOME/bin/native-image
+// path counts by basename), nothing else, so a later
+// `native-image` word is an argument to some other command
+// and registers nothing. An argument carrying a shell or
+// CI expression ($MAIN_CLASS, ${{ inputs.main }}) names a
+// value this checkout cannot see and is dropped, never
+// taken for a class name; a nested-class '$' after a name
+// character (Outer$Inner) is part of the class name and
+// stays.
+function nativeImageInvocationFromWords(words, cwd) {
+  if (!nativeImageInvocationCollector) return;
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', 'then', 'do', 'else', '(']);
+  let idx = -1;
+  for (let i = 0; i < words.length; i++) {
+    const base = path.basename(words[i].replace(/^\(+/, ''));
+    if (/^native-image(\.(cmd|bat|exe))?$/i.test(base)) { idx = i; break; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) continue;
+    if (prefixes.has(base)) continue;
+    break;
+  }
+  if (idx === -1) return;
+  const args = [];
+  for (const raw of words.slice(idx + 1)) {
+    const token = raw.replace(/^[({]+/, '').replace(/[)}`,]+$/, '');
+    if (!token) continue;
+    if (token.includes('${{') || /(^|[=/:,.])\$/.test(token)) continue;
+    args.push(token);
+  }
+  // --version / --help build no image.
+  if (args[0] === '--version' || args[0] === '--help' || args[0] === '-h') return;
+  nativeImageInvocationCollector.push({ cwd, args });
+}
+
 function isCodeFile(p) {
   // Gradle Kotlin-DSL build scripts (build.gradle.kts,
   // settings.gradle.kts, precompiled script plugins) are build
@@ -439,6 +495,7 @@ function scriptEntries(manifestDir, pkg) {
       const resolveToken = (cwd, token) => (token.includes('$') ? null : path.resolve(cwd, token));
       mavenInvocationFromWords(words, manifestDir, resolveToken);
       gradleInvocationFromWords(words, manifestDir, resolveToken);
+      nativeImageInvocationFromWords(words, manifestDir);
     }
     for (let token of script.split(/[\s'"]+/)) {
       if (!token) continue;
@@ -730,6 +787,13 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride) 
         // command names directly.
         mavenInvocationFromWords(words, cwd, resolveToken);
         gradleInvocationFromWords(words, cwd, resolveToken);
+        // A bare native-image invocation: record its
+        // arguments for discover() to apply through the
+        // native-image argument readers. In a container
+        // file the working directory is a container path;
+        // the host directory the COPY mapping roots at is
+        // where its sources live in this checkout.
+        nativeImageInvocationFromWords(words, resolveOverride ? root : cwd);
         // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
         // via pkg/__init__.py's package) without naming the file.
         for (let w = 0; w + 1 < words.length; w++) {
@@ -15737,6 +15801,8 @@ function discover(root, opts) {
   mavenInvocationCollector = [];
   // Gradle invocations likewise (batch 139).
   gradleInvocationCollector = [];
+  // Bare native-image invocations likewise.
+  nativeImageInvocationCollector = [];
   const includeFixtures = Boolean(opts && opts.includeFixtures);
   const respectGitignore = !(opts && opts.noGitignore);
   let allFiles = walk(absRoot, [], includeFixtures, respectGitignore, []);
@@ -19118,6 +19184,70 @@ function discover(root, opts) {
   }
   gradleInvocationCollector = null;
   mavenInvocationCollector = null;
+  // Bare native-image command lines the shell readers
+  // recorded: the builder's own command line, so a bare or
+  // --module main class, -H:Class, the class-list options
+  // and -H:Preserve register exactly as they do from the
+  // Maven/Gradle buildArgs, and an @argument file expands
+  // relative to the command's working directory, bounded
+  // by the scan root. Classes resolve under the working
+  // directory first — a step that cd's into a module names
+  // that module's class, not a sibling's — and fall back
+  // to the scan root when nothing resolves there (a step
+  // that cd's into target/ still builds the sources above
+  // it). A working directory outside the scan root names
+  // sources this checkout cannot see and registers
+  // nothing. A plain shell script file is not a command
+  // surface here (the same limit the Maven/Gradle
+  // invocation recording has): only commands a scanned
+  // surface declares are read.
+  {
+    const appliedNativeImage = new Set();
+    while (nativeImageInvocationCollector.length) {
+      const invocation = nativeImageInvocationCollector.shift();
+      const key = `${invocation.cwd}\n${invocation.args.join(' ')}`;
+      if (appliedNativeImage.has(key)) continue;
+      appliedNativeImage.add(key);
+      const cwd = invocation.cwd;
+      if (!(cwd === absRoot || cwd.startsWith(absRoot + path.sep))) continue;
+      const expandedArgs = expandNativeImageArgFiles(invocation.args, {
+        baseDir: cwd,
+        rootDir: absRoot,
+      });
+      let preserved = preserveEntries(
+        cwd,
+        expandedArgs,
+        codeFiles,
+        null,
+        'GraalVM native-image preserve registration (-H:Preserve on native-image command line)',
+      );
+      if (!preserved.length && cwd !== absRoot) {
+        preserved = preserveEntries(
+          absRoot,
+          expandedArgs,
+          codeFiles,
+          null,
+          'GraalVM native-image preserve registration (-H:Preserve on native-image command line)',
+        );
+      }
+      for (const e of preserved) noteBuildEntry(e);
+      for (const entry of nativeImageArgClasses(expandedArgs, true)) {
+        let files = resolveJavaMainClass(cwd, entry.name, codeFiles);
+        if (!files.length && cwd !== absRoot) {
+          files = resolveJavaMainClass(absRoot, entry.name, codeFiles);
+        }
+        for (const file of files) {
+          noteBuildEntry({
+            file,
+            reason: 'GraalVM native-image command registration (native-image command line)',
+            mainClass: entry.name,
+            nativeImage: entry,
+          });
+        }
+      }
+    }
+    nativeImageInvocationCollector = null;
+  }
   // OSGi DS descriptor matching: a shipped descriptor
   // registers its implementation classes only when a
   // Service-Component header in the same module names its

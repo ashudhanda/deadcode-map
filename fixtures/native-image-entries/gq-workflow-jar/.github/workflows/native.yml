@@ -1,0 +1,7 @@
+name: native
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: native-image -jar target/app.jar com.example.MyDto

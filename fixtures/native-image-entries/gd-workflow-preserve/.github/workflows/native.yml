@@ -1,0 +1,7 @@
+name: native
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: native-image --shared -H:Preserve=package=com.example

@@ -51,8 +51,46 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (13768 findings,
-76 SAFE / 12693 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (14023 findings,
+76 SAFE / 12948 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Bare GraalVM native-image command lines — the builder
+also runs directly from a command surface: a workflow
+run step, Makefile recipe, GitLab script, Dockerfile
+RUN, package.json script or justfile recipe spelling
+out `native-image -cp target/classes com.example.Main`
+names the main class on a command line no build file
+declares, and it was completely unread. The shell
+readers now record a native-image invocation in command
+position (a $GRAALVM_HOME/bin/native-image path counts
+by basename; an echo segment, a docker run argument
+and --version register nothing) and discover() applies
+it through the same argument readers as the
+Maven/Gradle buildArgs: a bare or --module main class,
+-H:Class, the class-list options, --features and
+-H:Preserve (none resets earlier selections) register,
+an @argument file expands relative to the command's
+working directory bounded by the scan root, and
+classes resolve under that directory first — a step
+that cd's into a module names its class, not a
+sibling's — falling back to the scan root. A shell
+variable is never taken for a class name, and a plain
+shell script file is not a command surface (the same
+limit the Maven/Gradle invocation recording has).
+Measured first on
+hidden_files/native-image-command-measure-2026-12-26/
+(14 packages): every shape graded exactly like the
+no-file control (9 findings, no entry), 0 false SAFE.
+Fixture native-image-entries grows to 208 packages
+(24 new); 24 tests, 16 bite-checked failing pre-fix
+(8 controls pass by design), plus the web pin. Suite
+2115 (2114 pass, 1 skipped); dogfood 0;
+--include-fixtures 14023 (76/12948/999), 0 in src/.
+--fix smoke on gq-workflow-jar removes exactly the 3
+planted SAFEs, MyDto intact, re-scan 0 SAFE. Bench
+clones not on disk this run, so no bench re-scan.
+Limits recorded: a plain shell script file a CI step
+names is not followed; the web analyzer registers
+none of the files (web pin).)
 (GraalVM native-image @argument files — either surface
 that names builder options can name an @file instead:
 the Maven native plugin's and the Gradle graalvmNative

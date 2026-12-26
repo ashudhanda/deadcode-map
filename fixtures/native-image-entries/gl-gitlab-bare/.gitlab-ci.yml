@@ -1,0 +1,3 @@
+native:
+  script:
+    - native-image com.example.MyDto

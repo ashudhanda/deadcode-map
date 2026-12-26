@@ -140,7 +140,27 @@
  * a nested @file register nothing. Measured first on
  * hidden_files/native-image-argfile-measure-2026-12-26/
  * (12 packages): no @file shape registered, 0 false
- * SAFE. The web
+ * SAFE. The builder also runs directly from a command
+ * surface — a workflow run step, Makefile recipe, GitLab
+ * script, Dockerfile RUN, package.json script or
+ * justfile recipe spelling out `native-image -cp
+ * target/classes com.example.Main` — and that bare
+ * command line registers through the same argument
+ * readers: bare/--module main class, -H:Class, the
+ * class-list options, --features, -H:Preserve (none
+ * resets earlier selections) and @argument files
+ * relative to the working directory, classes resolved
+ * under that directory first so a cd into a module
+ * names its class, not a sibling's. The token must sit
+ * in command position (a $GRAALVM_HOME/bin/native-image
+ * path counts by basename; an echo segment, a docker
+ * run argument and --version register nothing), a shell
+ * variable is never taken for a class name, and a plain
+ * shell script file is not a command surface. Measured
+ * first on
+ * hidden_files/native-image-command-measure-2026-12-26/
+ * (14 packages): every shape graded exactly like the
+ * no-file control, 0 false SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
@@ -845,6 +865,121 @@ const PACKAGES = {
   'gb-maven-argfile-features': {
     total: 6, grades: { REVIEW: 3, SAFE: 3 },
     registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  // A bare native-image command line on a command
+  // surface the shell readers already scan (workflow run
+  // step, Makefile recipe, GitLab script, Dockerfile
+  // RUN, package.json script, justfile recipe) is the
+  // builder's own command line: a bare or --module main
+  // class, -H:Class, the class-list options, --features
+  // and -H:Preserve register like the buildArgs forms,
+  // and an @argument file expands relative to the
+  // command's working directory. Measured first on
+  // hidden_files/native-image-command-measure-2026-12-26/
+  // (14 packages): every shape graded exactly like the
+  // no-file control (9 findings, no entry), 0 false SAFE.
+  'gc-workflow-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  'gd-workflow-preserve': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve on native-image command line/,
+  },
+  'ge-makefile-argfile': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  'gf-workflow-module': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  'gg-workflow-init-hclass': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  'gh-dockerfile-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  'gi-package-json-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  // A $GRAALVM_HOME/bin/native-image path counts by
+  // basename.
+  'gj-workflow-env-path': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  // A step that cd's into a module names that module's
+  // class; the sibling's same-named class stays
+  // unregistered.
+  'gk-workflow-cd-module': {
+    total: 17, grades: { REVIEW: 11, SAFE: 6 },
+    registered: true, libFile: 'one/src/main/java/com/example/MyDto.java',
+    siblingUnregistered: 'two/src/main/java/com/example/MyDto.java',
+    reason: /native-image command line/,
+  },
+  'gl-gitlab-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  'gm-workflow-kotlin': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/MyDto.kt', reason: /native-image command line/,
+  },
+  'gn-workflow-nested': {
+    total: 7, grades: { REVIEW: 3, SAFE: 4 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /native-image command line/,
+  },
+  'go-workflow-features': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
+  },
+  // -H:Preserve=none resets the earlier selection, on
+  // the bare command line too.
+  'gp-workflow-preserve-none': {
+    total: 12, grades: { REVIEW: 8, SAFE: 4 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // -jar's manifest names the class; the image-name
+  // positional registers nothing.
+  'gq-workflow-jar': { ...REFLECT_UNREGISTERED },
+  // An echo segment only prints the command.
+  'gr-workflow-echo': { ...REFLECT_UNREGISTERED },
+  // The second positional is the image name, not a
+  // class: Helper registers, MyDto does not.
+  'gs-workflow-second-positional': {
+    total: 8, grades: { REVIEW: 5, SAFE: 3 },
+    registered: true, libFile: 'com/example/Helper.java', reason: /native-image command line/,
+  },
+  // A shell variable names a value this checkout cannot
+  // see; it is never taken for a class name.
+  'gt-workflow-variable': { ...REFLECT_UNREGISTERED },
+  // native-image as another command's argument (a
+  // docker run image command) is not in command
+  // position and registers nothing.
+  'gu-workflow-docker-run': { ...REFLECT_UNREGISTERED },
+  // A plain shell script file is not a command surface
+  // (the same limit the Maven/Gradle invocation
+  // recording has); only commands a scanned surface
+  // declares are read.
+  'gv-shell-script': { ...REFLECT_UNREGISTERED },
+  // --version builds no image.
+  'gw-workflow-version': { ...REFLECT_UNREGISTERED },
+  // An @argument file on the bare command line expands
+  // in place, value-continuations included.
+  'gx-workflow-argfile-preserve': {
+    total: 9, grades: { REVIEW: 5, SAFE: 4 },
+    registered: true, libFile: DTO_LIB, reason: /-H:Preserve on native-image command line/,
+  },
+  // A -cp value that looks like a class name is a
+  // classpath entry, never the main class.
+  'gy-workflow-cp-value': { ...REFLECT_UNREGISTERED },
+  'gz-justfile-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-image command line/,
   },
 };
 

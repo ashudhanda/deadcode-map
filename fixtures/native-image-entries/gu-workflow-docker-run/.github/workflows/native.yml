@@ -1,0 +1,7 @@
+name: native
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker run --rm ghcr.io/graalvm/native-image:latest native-image com.example.MyDto

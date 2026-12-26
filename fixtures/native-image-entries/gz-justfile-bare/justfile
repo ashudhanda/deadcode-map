@@ -1,0 +1,2 @@
+native:
+    native-image com.example.MyDto

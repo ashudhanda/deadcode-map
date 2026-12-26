@@ -1,0 +1,6 @@
+{
+  "name": "probe",
+  "scripts": {
+    "native": "native-image com.example.MyDto"
+  }
+}
