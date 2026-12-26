@@ -9612,7 +9612,37 @@ function springHandlersClasses(text) {
 // (pinned control), and the preserve reader below reads
 // it where the command line is declared in the repo:
 // the Maven native plugin's and the Gradle plugin's
-// buildArgs.
+// buildArgs. The main class itself can be named three
+// ways on that command line (GraalVM reference, Native
+// Image Build Overview; the builder's own usage line):
+// a bare positional class (native-image [options] class
+// [imagename] [options] — a second bare token is the
+// output image name, not a class), -jar <jarfile>
+// [imagename] (the manifest names the class, so neither
+// token registers), and --module / -m
+// <module>[/<mainclass>] (the class part registers; a
+// module alone names no class here). Those forms are
+// command-line forms: the properties Args property is
+// documented as command-line *options* (the documented
+// in-properties main-class form is -H:Class, which is
+// what Spring AOT and Micronaut emit there), and module
+// options are considered before the module path is
+// scanned — before an embedded properties file is even
+// found — so a bare class or --module in Args registers
+// nothing (pinned controls, like -H:Preserve there).
+// The same parser reads the buildArgs the Maven and
+// Gradle native plugins pass to the builder, which is
+// the declared command line: there the bare and
+// --module forms register, and so do -H:Class and the
+// class-list options, which were unread from buildArgs.
+// Options that take a separate value (-cp, -p,
+// --module-path, --add-modules and friends) consume
+// their value, so a classpath entry that happens to
+// look like a class name is never taken for the main
+// class. Measured first on
+// hidden_files/main-class-args-measure-2026-12-26/
+// (15 packages): every main-class form unread, shipped
+// identical to no-file (7 findings), 0 false SAFE.
 function nativeImageConfigKind(shipped) {
   const s = String(shipped || '');
   if (/^META-INF\/native-image\/(?:[^/]+\/)*native-image\.properties$/.test(s)) {
@@ -9632,6 +9662,93 @@ const NATIVE_IMAGE_MEMBER_FLAGS = [
   'queryAllDeclaredMethods', 'queryAllPublicMethods',
   'queryAllDeclaredConstructors', 'queryAllPublicConstructors',
 ];
+// The classes a native-image command line names: the
+// main class (bare positional, or the class part of
+// --module / -m <module>/<mainclass>, or -H:Class) with
+// its main method framework-invoked, and the class-list
+// options. A second bare token is the output image
+// name; -jar consumes its jarfile and leaves the image
+// name as the next bare token; options taking a
+// separate value consume it. -H:IncludeResourceBundles
+// names bundle base names, -H:IncludeResources resource
+// patterns, -H:Name the output executable, and an
+// @argument file is not opened here: none of those name
+// a class this reader registers.
+function nativeImageArgClasses(rawTokens, commandLine) {
+  const tokens = [];
+  for (const raw of rawTokens || []) {
+    for (const token of String(raw || '').split(/\s+/)) {
+      if (token) tokens.push(token.replace(/^['"]|['"]$/g, ''));
+    }
+  }
+  const byName = new Map();
+  const add = (name, methods) => {
+    const trimmed = String(name || '').trim().replace(/^['"]|['"]$/g, '');
+    if (!/^[\w$]+(\.[\w$]+)*$/.test(trimmed)) return;
+    if (!byName.has(trimmed)) {
+      byName.set(trimmed, { name: trimmed, methods: [], fields: [], flags: [] });
+    }
+    const entry = byName.get(trimmed);
+    for (const m of methods) if (!entry.methods.includes(m)) entry.methods.push(m);
+  };
+  const LIST_OPTIONS = [
+    '--initialize-at-build-time', '--initialize-at-run-time',
+    '--link-at-build-time', '--trace-class-initialization',
+    '--features',
+  ];
+  const VALUE_OPTIONS = new Set([
+    '-cp', '-classpath', '--class-path', '-p', '--module-path',
+    '--add-modules', '--add-exports', '--add-opens', '--add-reads',
+    '--patch-module', '-o', '--configurations-path',
+  ]);
+  let positionalSeen = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === '-jar') {
+      // The manifest names the main class; the jarfile is
+      // consumed and a following bare token is the image
+      // name.
+      i++;
+      positionalSeen = true;
+      continue;
+    }
+    const moduleMatch = /^(?:--module|-m)(?:=(.*))?$/.exec(token);
+    if (moduleMatch) {
+      const value = moduleMatch[1] !== undefined ? moduleMatch[1] : tokens[++i];
+      const slash = String(value || '').indexOf('/');
+      // Only on the declared command line (buildArgs):
+      // in properties Args the module option arrives too
+      // late to select the main class.
+      if (commandLine && slash > 0) add(String(value).slice(slash + 1), ['main']);
+      positionalSeen = true;
+      continue;
+    }
+    if (token.startsWith('-H:Class=')) {
+      add(token.slice('-H:Class='.length), ['main']);
+      continue;
+    }
+    let handled = false;
+    for (const option of LIST_OPTIONS) {
+      if (token.startsWith(`${option}=`)) {
+        for (const name of token.slice(option.length + 1).split(',')) add(name, []);
+        handled = true;
+      } else if (token === option && tokens[i + 1] && !tokens[i + 1].startsWith('-')) {
+        for (const name of tokens[++i].split(',')) add(name, []);
+        handled = true;
+      }
+    }
+    if (handled) continue;
+    if (VALUE_OPTIONS.has(token)) { i++; continue; }
+    if (token.startsWith('-') || token.startsWith('@')) continue;
+    // A bare token: on the declared command line the
+    // first is the main class and the second the output
+    // image name; in properties Args a bare token is not
+    // an option and registers nothing.
+    if (commandLine && !positionalSeen) add(token, ['main']);
+    positionalSeen = true;
+  }
+  return [...byName.values()];
+}
 function nativeImageClasses(text, kind) {
   if (kind === 'properties') {
     // A Java properties file: a repeated Args key keeps
@@ -9643,39 +9760,7 @@ function nativeImageClasses(text, kind) {
       if (key === 'Args') args = value;
     }
     if (args === null) return [];
-    const byName = new Map();
-    const add = (name, methods) => {
-      const trimmed = String(name || '').trim().replace(/^['"]|['"]$/g, '');
-      if (!/^[\w$]+(\.[\w$]+)*$/.test(trimmed)) return;
-      if (!byName.has(trimmed)) {
-        byName.set(trimmed, { name: trimmed, methods: [], fields: [], flags: [] });
-      }
-      const entry = byName.get(trimmed);
-      for (const m of methods) if (!entry.methods.includes(m)) entry.methods.push(m);
-    };
-    const LIST_OPTIONS = [
-      '--initialize-at-build-time', '--initialize-at-run-time',
-      '--link-at-build-time', '--trace-class-initialization',
-      '--features',
-    ];
-    for (const token of args.split(/\s+/)) {
-      if (!token) continue;
-      if (token.startsWith('-H:Class=')) {
-        add(token.slice('-H:Class='.length), ['main']);
-        continue;
-      }
-      for (const option of LIST_OPTIONS) {
-        if (token.startsWith(`${option}=`)) {
-          for (const name of token.slice(option.length + 1).split(',')) {
-            add(name, []);
-          }
-        }
-      }
-    }
-    // -H:IncludeResourceBundles names bundle base names,
-    // -H:IncludeResources resource patterns, -H:Name the
-    // output executable: none of them name a class.
-    return [...byName.values()];
+    return nativeImageArgClasses([args], false);
   }
   let parsed;
   try { parsed = JSON.parse(String(text || '')); } catch (_) { return []; }
@@ -12287,6 +12372,21 @@ function mavenEntries(dir, text, codeFiles, layers, ancestors, moduleFiles, allF
             sourceRoots.main,
             `GraalVM native-image preserve registration (-H:Preserve in pom.xml native-maven-plugin <buildArgs>${inheritedNote})`,
           ));
+          // The same buildArgs are the builder command
+          // line, so a main class named there (bare,
+          // --module, -H:Class) and the class-list
+          // options register like a shipped
+          // native-image.properties Args.
+          for (const entry of nativeImageArgClasses(buildArgs, true)) {
+            for (const file of resolveJavaMainClass(dir, entry.name, moduleFiles || codeFiles, sourceRoots.main)) {
+              out.push({
+                file,
+                reason: `GraalVM native-image build registration (pom.xml native-maven-plugin <buildArgs>${inheritedNote})`,
+                mainClass: entry.name,
+                nativeImage: entry,
+              });
+            }
+          }
         }
       }
     }
@@ -15003,6 +15103,21 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
           roots && roots.main,
           `GraalVM native-image preserve registration (-H:Preserve in build.gradle graalvmNative buildArgs${scopeLabel})`,
         ));
+        // The same buildArgs are the builder command
+        // line, so a main class named there (bare,
+        // --module, -H:Class) and the class-list options
+        // register like a shipped native-image.properties
+        // Args.
+        for (const entry of nativeImageArgClasses(collected.map((c) => c.arg), true)) {
+          for (const file of resolveJavaMainClass(baseDir, entry.name, codeFiles, roots && roots.main, roots && roots.custom)) {
+            out.push({
+              file,
+              reason: `GraalVM native-image build registration (build.gradle graalvmNative buildArgs${scopeLabel})`,
+              mainClass: entry.name,
+              nativeImage: entry,
+            });
+          }
+        }
       }
     }
     // Checked-in manifest files (batch 140): manifest.from

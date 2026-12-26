@@ -1,0 +1,2 @@
+plugins { id 'java'; id 'org.graalvm.buildtools.native' }
+graalvmNative { binaries { main { buildArgs.add('--features=com.example.MyDto') } } }

@@ -102,7 +102,28 @@
  * entry. Measured first on
  * hidden_files/preserve-measure-2026-12-26/
  * (8 packages): Preserve unread on every surface,
- * 0 false SAFE. The web
+ * 0 false SAFE. The main class itself is named on the
+ * builder command line as a bare positional class
+ * (native-image [options] class [imagename] [options]),
+ * as -jar <jarfile> [imagename], or as --module / -m
+ * <module>[/<mainclass>]. Those are command-line forms:
+ * the properties Args property is documented as
+ * command-line options (the in-properties main-class
+ * form is -H:Class, what Spring AOT and Micronaut emit)
+ * and module options are considered before the module
+ * path is scanned, so a bare class or --module in Args
+ * registers nothing. The Maven and Gradle native
+ * plugins' buildArgs are the declared command line, so
+ * there the bare and --module forms register the main
+ * class (its main method framework-invoked), a second
+ * bare token is the image name, -jar's jarfile and
+ * image name register nothing, a module alone names no
+ * class, and an option value (-cp and friends) is never
+ * taken for the main class; -H:Class and the class-list
+ * options register from buildArgs too. Measured first
+ * on hidden_files/main-class-args-measure-2026-12-26/
+ * (15 packages): every main-class form unread, shipped
+ * identical to no-file, 0 false SAFE. The web
  * analyzer registers none of the files (pinned in
  * test/web-batch15.test.js, not ported — web work is
  * deprioritized, 1 Dec 2026).
@@ -593,6 +614,100 @@ const PACKAGES = {
   'ed-maven-preserve-path': {
     total: 10, grades: { REVIEW: 6, SAFE: 4 },
     registered: false, libFile: DTO_LIB,
+  },
+  // A bare class or --module in properties Args is not
+  // a command-line option and registers nothing; the
+  // documented in-properties form is -H:Class. A real
+  // Args option beside the bare token still registers.
+  'ee-properties-bare-main': { ...REFLECT_UNREGISTERED },
+  'ef-properties-module-main': { ...REFLECT_UNREGISTERED },
+  'eg-properties-m-short-main': { ...REFLECT_UNREGISTERED },
+  'eh-properties-bare-with-init': {
+    total: 8, grades: { REVIEW: 5, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  // buildArgs is the declared builder command line: a
+  // bare positional class, or the class part of
+  // --module / -m, is the main class. A module alone, a
+  // -jar image name, a second positional (the image
+  // name) and a -cp value name no main class.
+  'ei-maven-buildarg-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'ej-maven-buildarg-bare-with-options': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'ek-maven-buildarg-module-eq': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'el-maven-buildarg-module-space': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'em-maven-buildarg-m-short': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'en-maven-buildarg-module-no-class': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'eo-maven-buildarg-jar-imagename': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'ep-maven-buildarg-second-positional': {
+    total: 8, grades: { REVIEW: 5, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'eq-maven-buildarg-cp-value': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'er-maven-buildarg-cp-then-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  // -H:Class and the class-list options register from
+  // buildArgs the same way they register from Args.
+  'es-maven-buildarg-h-class': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'et-maven-buildarg-init-list': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /native-maven-plugin <buildArgs>/,
+  },
+  'eu-maven-other-plugin-bare': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'ev-gradle-buildarg-bare': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /graalvmNative buildArgs/,
+  },
+  'ew-gradle-buildarg-module': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /graalvmNative buildArgs/,
+  },
+  'ex-gradle-buildarg-features': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: DTO_LIB, reason: /graalvmNative buildArgs/,
+  },
+  'ey-gradle-test-binary-bare': {
+    total: 7, grades: { REVIEW: 4, SAFE: 3 },
+    registered: false, libFile: DTO_LIB,
+  },
+  'ez-maven-buildarg-nested': {
+    total: 7, grades: { REVIEW: 3, SAFE: 4 },
+    registered: true, libFile: 'com/example/Outer.java', reason: /native-maven-plugin <buildArgs>/,
+  },
+  'fa-maven-buildarg-kotlin': {
+    total: 6, grades: { REVIEW: 3, SAFE: 3 },
+    registered: true, libFile: 'com/example/MyDto.kt', reason: /native-maven-plugin <buildArgs>/,
   },
 };
 

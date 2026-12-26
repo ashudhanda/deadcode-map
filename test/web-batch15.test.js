@@ -2874,11 +2874,12 @@ test('native-image gap (web): reflect/proxy/jni/serialization/resource/reachabil
   // cp-properties-init-build-time, the
   // native-image.properties Args registration, 6;
   // dp-maven-preserve-package, the -H:Preserve buildArgs
-  // registration, 9) and keeps the
+  // registration, 9; ei-maven-buildarg-bare, the bare
+  // main-class buildArgs registration, 6) and keeps the
   // malformed config unregistered (w-reflect-malformed,
   // 9 findings, no entry). Pinned, not ported — web work
   // is deprioritized (1 Dec 2026).
-  for (const [pkg, total] of [['b-reflect-no-build', 4], ['y-proxy-object', 3], ['w-reflect-malformed', 9], ['ae-reachability-no-build', 4], ['az-jni-no-build', 4], ['bm-serialization-no-build', 6], ['bw-resource-no-build', 6], ['cp-properties-init-build-time', 6], ['dp-maven-preserve-package', 9]]) {
+  for (const [pkg, total] of [['b-reflect-no-build', 4], ['y-proxy-object', 3], ['w-reflect-malformed', 9], ['ae-reachability-no-build', 4], ['az-jni-no-build', 4], ['bm-serialization-no-build', 6], ['bw-resource-no-build', 6], ['cp-properties-init-build-time', 6], ['dp-maven-preserve-package', 9], ['ei-maven-buildarg-bare', 6]]) {
     const web = webFindings(`native-image-entries/${pkg}`);
     const cli = scan(path.join(ROOT, 'fixtures', 'native-image-entries', pkg), { javaSafe: true }).findings;
     assert.equal(web.length, 0, `web: no findings on ${pkg}`);
