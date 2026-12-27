@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: Start-Job -WorkingDirectory app -ScriptBlock { node ci/runner.js }

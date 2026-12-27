@@ -1,0 +1,7 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: csh -c 'csh ci/build.csh'

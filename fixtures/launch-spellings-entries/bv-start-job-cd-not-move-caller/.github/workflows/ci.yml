@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Start-Job -ScriptBlock { Set-Location app; node ci/runner.js }
+          node ci/runner.js

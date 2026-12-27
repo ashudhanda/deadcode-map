@@ -49,9 +49,9 @@ test('CLI: --json - writes the whole large report to a pipe without truncating',
   // Regression: the parse worker pool leaves stdout non-blocking, so a
   // report larger than the 64 KiB pipe buffer was truncated mid-string
   // when process.exit() ran before the stream drained. Scan this repo
-  // with fixtures included: the report is ~600 KiB, far past the buffer.
+  // with fixtures included: the report is tens of MiB, far past the buffer.
   const r = spawnSync(process.execPath, [BIN, ROOT, '--include-fixtures', '--json', '-', '--no-cache'],
-    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   assert.equal(r.status, 0, r.stderr);
   const report = JSON.parse(r.stdout); // throws if the JSON was truncated
   assert.ok(report.findings.length > 500, 'fixture scan must report hundreds of findings');
