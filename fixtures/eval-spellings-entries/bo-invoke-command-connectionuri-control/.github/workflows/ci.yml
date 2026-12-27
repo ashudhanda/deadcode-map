@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: Invoke-Command -ConnectionUri https://server01:5986/wsman -ScriptBlock { ./ci/build.ps1 }

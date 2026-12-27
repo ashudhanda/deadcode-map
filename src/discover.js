@@ -840,6 +840,32 @@ function parseWorkflowSteps(text) {
 // a child process from -WorkingDirectory (the caller's
 // directory by default in PowerShell 7), and elvish
 // eval evaluates the string slurp read from the file.
+//
+// The remaining in-session eval spellings were measured
+// next (hidden_files/eval-spellings-measure-2026-12-27/,
+// 30 packages): bash `eval "$(cat ci/build.sh)"` (also
+// the backtick and `$(<file)` spellings), `source
+// <(cat ci/build.sh)`, fish `eval (cat ci/build.fish)`,
+// `source (cat ci/build.fish | psub)` and `cat
+// ci/build.fish | source`, a local Invoke-Command
+// script block naming a .ps1, and a Start-ThreadJob
+// script block / -FilePath all graded exactly like the
+// unreferenced control, while `eval "echo node
+// ci/runner.js"`, the same Invoke-Command /
+// Start-ThreadJob text in a bash step, and a
+// Start-ThreadJob -WorkingDirectory (a parameter the
+// cmdlet does not have) wrongly registered through the
+// generic token scan. Each is now read in its own
+// language: eval and a sourced process substitution
+// evaluate in this session (their `cd` moves the
+// caller), fish has no `<(...)` or backticks (its
+// process substitution is `(command | psub)` and its
+// `source` reads stdin), Invoke-Command with no remote
+// target runs its block locally while -FilePath is
+// remoting-only and alone is a parameter-binding error,
+// and Start-ThreadJob runs in a separate runspace from
+// the caller's directory (it has no -WorkingDirectory
+// or -LiteralPath).
 function scriptKindOf(token) {
   if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
   if (/\.(bat|cmd)$/i.test(token)) return 'batch';
@@ -962,6 +988,185 @@ function followShellScriptFile(words, ctx) {
         scriptDir: state.scriptDir, kind: contentKind,
         pyExportedPythonPath: state.pyExportedPythonPath });
   };
+  // A script block's text is only intact in the raw
+  // segment — word splitting has flattened its quotes
+  // and separators — so extract brace-balanced blocks
+  // from there, in order.
+  const extractBlocks = () => {
+    const blocks = [];
+    if (!ctx.segment) return blocks;
+    const seg = String(ctx.segment);
+    for (let at = 0; at < seg.length; at++) {
+      if (seg[at] !== '{') continue;
+      let depth = 0;
+      let quote = null;
+      for (let j = at; j < seg.length; j++) {
+        const ch = seg[j];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === "'" || ch === '"') quote = ch;
+        else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) {
+          blocks.push(seg.slice(at + 1, j));
+          at = j;
+          break;
+        }
+      }
+    }
+    return blocks;
+  };
+  // Walk a PowerShell launch cmdlet's arguments
+  // (Start-Job, Start-ThreadJob, Invoke-Command):
+  // parameter names may be abbreviated to an unambiguous
+  // prefix, script-block parameters take the next
+  // brace-balanced block from the raw segment, array
+  // parameters run to the next parameter name, and a
+  // bare block or word is positional. An unknown or
+  // ambiguous parameter name is a parameter-binding
+  // error in PowerShell — the command runs nothing —
+  // so it is reported, not guessed at.
+  const walkPsLaunch = (paramNames, switchNames) => {
+    const blocks = extractBlocks();
+    let blockAt = 0;
+    const paramOf = (word) => {
+      const m = String(word || '').match(/^-([A-Za-z]+)(?::(.*))?$/);
+      if (!m) return null;
+      const name = m[1].toLowerCase();
+      const hits = paramNames.filter((p) => p.startsWith(name));
+      return hits.length === 1 ? { name: hits[0], value: m[2] } : null;
+    };
+    const skipBlockWords = (i) => {
+      let depth = 0;
+      let started = false;
+      while (i < words.length) {
+        const w = String(words[i]);
+        if (w.includes('{')) started = true;
+        depth += (w.match(/\{/g) || []).length
+          - (w.match(/\}/g) || []).length;
+        i++;
+        if (started && depth <= 0) break;
+        if (!started) break;
+      }
+      return i;
+    };
+    const result = {
+      blocks: {}, values: {}, positionals: [], error: false,
+    };
+    let i = idx + 1;
+    while (i < words.length) {
+      const raw = String(words[i]);
+      const word = clean(raw).replace(/,$/, '');
+      if (raw.startsWith('{')) {
+        result.positionals.push(blockAt < blocks.length
+          ? { block: blocks[blockAt++] } : { block: null });
+        i = skipBlockWords(i);
+        continue;
+      }
+      if (/^-[A-Za-z]/.test(word)) {
+        const param = paramOf(word);
+        if (!param) { result.error = true; return result; }
+        if (switchNames.has(param.name)) {
+          result.values[param.name] = true;
+          i++;
+          continue;
+        }
+        if (param.name === 'scriptblock'
+          || param.name === 'initializationscript') {
+          const next = String(words[i + 1] || '');
+          if (next.startsWith('{')) {
+            result.blocks[param.name] = blockAt < blocks.length
+              ? blocks[blockAt++] : null;
+            i = skipBlockWords(i + 1);
+          } else {
+            // A variable script block names code this
+            // checkout cannot see.
+            result.blocks[param.name] = null;
+            i += 2;
+          }
+          continue;
+        }
+        if (param.name === 'argumentlist'
+          || param.name === 'inputobject') {
+          i++;
+          while (i < words.length
+            && !/^-[A-Za-z]/.test(clean(words[i]))
+            && !String(words[i]).startsWith('{')) i++;
+          continue;
+        }
+        const nextRaw = String(words[i + 1] || '');
+        if (param.value === undefined && nextRaw.startsWith('{')) {
+          // A hashtable value (e.g. -SessionOption
+          // @{...}): consume its block so the blocks
+          // after it stay aligned, scan nothing of it.
+          if (blockAt < blocks.length) blockAt++;
+          result.values[param.name] = '{...}';
+          i = skipBlockWords(i + 1);
+          continue;
+        }
+        result.values[param.name] = param.value !== undefined
+          ? param.value : clean(words[i + 1]).replace(/,$/, '');
+        i += param.value !== undefined ? 1 : 2;
+        continue;
+      }
+      result.positionals.push({ word });
+      i++;
+    }
+    return result;
+  };
+  // The files a `cat` read inside an eval / process
+  // substitution names: eval "$(cat ci/build.sh)",
+  // eval "`cat ci/build.sh`", eval "$(<ci/build.sh)",
+  // source <(cat ci/build.sh), fish eval (cat
+  // ci/build.fish) / source (cat ci/build.fish | psub).
+  // Returns the file list, 'unknown' for a substitution
+  // whose output this reader cannot see (curl, a
+  // variable), or null when the words hold no
+  // substitution at all (a literal command).
+  const catReadFiles = (rest, evalKind) => {
+    const strip = (w) => String(w || '')
+      .replace(/^[({]+/, '').replace(/[)}`,;]+$/, '');
+    const firstWord = rest[0] || '';
+    // eval "$(<ci/build.sh)" reads the file directly.
+    const direct = firstWord.match(/^\$\(<(.+?)[)"'`]*$/)
+      || (firstWord === '$(<' && rest[1]
+        ? [null, strip(rest[1])] : null);
+    if (direct && evalKind === 'shell') return [direct[1]];
+    const openers = evalKind === 'fish'
+      ? ['$(cat', '(cat'] : ['$(cat', '`cat'];
+    if (!openers.includes(firstWord)) {
+      if (firstWord.includes('$(') || firstWord.startsWith('`')
+        || (evalKind === 'fish' && firstWord.startsWith('('))) {
+        return 'unknown';
+      }
+      return null;
+    }
+    const files = [];
+    for (let j = 1; j < rest.length; j++) {
+      const word = rest[j];
+      if (word === '|' || word.startsWith('|')) break;
+      if (word === '--') continue;
+      if (/^-[A-Za-z]+$/.test(word)) continue;
+      const file = strip(word);
+      if (!file) continue;
+      if (file.includes('$')) return 'unknown';
+      files.push(file);
+      if (/[)`]$/.test(word)) break;
+    }
+    return files.length ? files : 'unknown';
+  };
+  // Evaluate the files a cat read names, in this
+  // session, in order; a file of another language's
+  // script extension is not this shell's code.
+  const evalCatRead = (files, evalKind) => {
+    let endCwd = ctx.cwd;
+    for (const file of files) {
+      if (scriptExtKind(file)
+        && scriptExtKind(file) !== evalKind) return null;
+      const next = evalFileContent(file, evalKind, endCwd);
+      if (next) endCwd = next;
+    }
+    return endCwd;
+  };
   if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
     let i = idx + 1;
     while (i < words.length) {
@@ -983,6 +1188,15 @@ function followShellScriptFile(words, ctx) {
     }
     if (i >= words.length) return null;
     token = clean(words[i]);
+    // bash <(cat ci/build.sh) runs the file's text in a
+    // child process; zsh spells it =(cat ci/build.sh).
+    if (/^[<=]\(/.test(token)) {
+      const rest = words.slice(i).map((w) => clean(w));
+      rest[0] = rest[0].replace(/^[<=]\(/, '$(');
+      const files = catReadFiles(rest, 'shell');
+      if (Array.isArray(files)) evalCatRead(files, 'shell');
+      return null;
+    }
     // An interpreter handed another language's script runs
     // nothing this reader credits: bash ci/build.fish and
     // bash ci/build.ps1 are not shell scripts.
@@ -1572,138 +1786,60 @@ function followShellScriptFile(words, ctx) {
     // iex "./ci/build.ps1" runs that script as a command
     // in this session; iex 'node ci/runner.js' is code.
     return inlineSourced(rest, 'powershell');
-  } else if (firstBase === 'start-job' || firstBase === 'sajb') {
+  } else if (firstBase === 'start-job' || firstBase === 'sajb'
+    || firstBase === 'start-threadjob') {
     // PowerShell Start-Job (alias sajb) runs a script
     // block or a script file in a child process:
     // Start-Job [-ScriptBlock] { ... } / [-FilePath]
     // <script> [-InitializationScript { ... }]
     // [-WorkingDirectory <dir>] [-Name <name>] ...
-    // Parameter names may be abbreviated to an
-    // unambiguous prefix. The job starts in
-    // -WorkingDirectory, or the caller's directory
-    // (PowerShell 7; Windows PowerShell 5.1 hardcodes
-    // $HOME\Documents, so a relative path there is
-    // over-credited, never a false SAFE). A
-    // -ComputerName job runs on another machine and a
-    // -DefinitionName names a scheduled-job definition;
-    // neither runs a file from this checkout. In a
-    // POSIX shell or batch file the cmdlet does not
-    // exist.
+    // The job starts in -WorkingDirectory, or the
+    // caller's directory (PowerShell 7; Windows
+    // PowerShell 5.1 hardcodes $HOME\Documents, so a
+    // relative path there is over-credited, never a
+    // false SAFE). A -ComputerName job runs on another
+    // machine and a -DefinitionName names a
+    // scheduled-job definition; neither runs a file
+    // from this checkout. Start-ThreadJob runs the same
+    // shapes in a separate thread/runspace of this
+    // process, from the caller's directory: it has no
+    // -WorkingDirectory and no -LiteralPath (those are
+    // Start-Job parameters, and naming one is a
+    // parameter-binding error that runs nothing). In a
+    // POSIX shell or batch file neither cmdlet exists.
     if (state.kind && state.kind !== 'powershell') return null;
-    const params = ['scriptblock', 'filepath', 'literalpath',
-      'initializationscript', 'name', 'credential',
-      'authentication', 'runas32', 'psversion', 'inputobject',
-      'argumentlist', 'workingdirectory', 'computername',
-      'definitionname', 'definitionpath', 'type'];
-    const switches = new Set(['runas32']);
-    const paramOf = (word) => {
-      const m = String(word || '').match(/^-([A-Za-z]+)(?::(.*))?$/);
-      if (!m) return null;
-      const name = m[1].toLowerCase();
-      const hits = params.filter((p) => p.startsWith(name));
-      return hits.length === 1 ? { name: hits[0], value: m[2] } : null;
-    };
-    // A script block's text is only intact in the raw
-    // segment — word splitting has flattened its quotes
-    // and separators — so extract brace-balanced blocks
-    // from there, in order.
-    const blocks = [];
-    if (ctx.segment) {
-      const seg = String(ctx.segment);
-      for (let at = 0; at < seg.length; at++) {
-        if (seg[at] !== '{') continue;
-        let depth = 0;
-        let quote = null;
-        for (let j = at; j < seg.length; j++) {
-          const ch = seg[j];
-          if (quote) {
-            if (ch === quote) quote = null;
-          } else if (ch === "'" || ch === '"') quote = ch;
-          else if (ch === '{') depth++;
-          else if (ch === '}' && --depth === 0) {
-            blocks.push(seg.slice(at + 1, j));
-            at = j;
-            break;
-          }
-        }
+    const threadJob = firstBase === 'start-threadjob';
+    const params = threadJob
+      ? ['scriptblock', 'filepath', 'name',
+        'initializationscript', 'inputobject',
+        'argumentlist', 'throttlelimit', 'streaminghost']
+      : ['scriptblock', 'filepath', 'literalpath',
+        'initializationscript', 'name', 'credential',
+        'authentication', 'runas32', 'psversion',
+        'inputobject', 'argumentlist', 'workingdirectory',
+        'computername', 'definitionname',
+        'definitionpath', 'type'];
+    const launch = walkPsLaunch(params, new Set(['runas32']));
+    if (launch.error) return null;
+    if (launch.values.computername !== undefined
+      || launch.values.definitionname !== undefined) return null;
+    let scriptBlock = launch.blocks.scriptblock !== undefined
+      ? launch.blocks.scriptblock : null;
+    const initScript = launch.blocks.initializationscript !== undefined
+      ? launch.blocks.initializationscript : null;
+    let fileToken = launch.values.filepath
+      || launch.values.literalpath || null;
+    for (const pos of launch.positionals) {
+      if (pos.block !== undefined && scriptBlock === null
+        && !fileToken) scriptBlock = pos.block;
+      else if (pos.word && !fileToken && scriptBlock === null) {
+        fileToken = pos.word;
       }
     }
-    let blockAt = 0;
-    let scriptBlock = null;
-    let initScript = null;
-    let fileToken = null;
-    let workingDir = null;
-    let remote = false;
-    let definition = false;
-    let i = idx + 1;
-    while (i < words.length) {
-      const word = clean(words[i]).replace(/,$/, '');
-      if (String(words[i]).startsWith('{')) {
-        // A positional script block.
-        if (scriptBlock === null && blockAt < blocks.length) {
-          scriptBlock = blocks[blockAt++];
-        }
-        // Skip to the closing brace in the word stream.
-        let depth = 0;
-        while (i < words.length) {
-          const w = String(words[i]);
-          depth += (w.match(/\{/g) || []).length
-            - (w.match(/\}/g) || []).length;
-          i++;
-          if (depth <= 0) break;
-        }
-        continue;
-      }
-      const param = paramOf(word);
-      if (param) {
-        if (switches.has(param.name)) { i++; continue; }
-        if (param.name === 'scriptblock'
-          || param.name === 'initializationscript') {
-          const block = blockAt < blocks.length ? blocks[blockAt++] : null;
-          if (param.name === 'scriptblock') scriptBlock = block;
-          else initScript = block;
-          i++;
-          // Skip the block's words in the word stream.
-          let depth = 0;
-          let started = false;
-          while (i < words.length) {
-            const w = String(words[i]);
-            if (w.includes('{')) started = true;
-            depth += (w.match(/\{/g) || []).length
-              - (w.match(/\}/g) || []).length;
-            i++;
-            if (started && depth <= 0) break;
-            if (!started) break;
-          }
-          continue;
-        }
-        const value = param.value !== undefined
-          ? param.value : clean(words[i + 1]).replace(/,$/, '');
-        if (param.name === 'filepath' || param.name === 'literalpath') {
-          fileToken = value;
-        } else if (param.name === 'workingdirectory') workingDir = value;
-        else if (param.name === 'computername') remote = true;
-        else if (param.name === 'definitionname') definition = true;
-        i += param.value !== undefined ? 1 : 2;
-        // An -ArgumentList / -InputObject array runs to
-        // the next parameter name.
-        if (param.name === 'argumentlist' || param.name === 'inputobject') {
-          while (i < words.length && !paramOf(clean(words[i]))) i++;
-        }
-        continue;
-      }
-      if (!fileToken && scriptBlock === null) {
-        // A positional script path.
-        fileToken = word;
-        i++;
-        continue;
-      }
-      i++;
-    }
-    if (remote || definition) return null;
     let jobCwd = ctx.cwd;
-    if (workingDir) {
-      const resolved = ctx.resolveToken(ctx.cwd, workingDir.replace(/\\/g, '/'));
+    if (launch.values.workingdirectory) {
+      const resolved = ctx.resolveToken(ctx.cwd,
+        launch.values.workingdirectory.replace(/\\/g, '/'));
       if (!resolved) return null;
       jobCwd = resolved;
     }
@@ -1728,33 +1864,120 @@ function followShellScriptFile(words, ctx) {
       && scriptExtKind(fileToken) !== 'powershell') return null;
     evalFileContent(fileToken, 'powershell', jobCwd);
     return null;
-  } else if (first === 'eval' || first === 'builtin:eval') {
-    // Elvish eval evaluates a string as elvish code in
-    // this session: eval "node ci/runner.js", or
-    // eval (slurp < ci/helper.elv) for a file's text.
-    // Options follow the code (&ns=..., &on-end=...).
-    // In every other shell eval is that shell's own
-    // builtin and the generic reading already applies.
-    if (state.kind !== 'elvish') return null;
-    const rest = words.slice(idx + 1).map((w) => clean(w));
+  } else if (firstBase === 'invoke-command' || firstBase === 'icm') {
+    // PowerShell Invoke-Command (alias icm) with no
+    // remote target runs its script block locally, in a
+    // child scope (-NoNewScope: the current scope);
+    // either way it is this session, so a Set-Location
+    // inside moves the caller. Naming a remote target
+    // (-ComputerName, -ConnectionUri, -Session,
+    // -VMName, -VMId, -ContainerId, -HostName,
+    // -SSHConnection, or a positional computer name)
+    // runs the block on that machine, and -FilePath
+    // only exists in the remoting parameter sets —
+    // alone it is a parameter-binding error. Neither
+    // runs a file from this checkout. Parameters that
+    // only exist in a remoting set (-Credential,
+    // -AsJob, -UseSSL, ...) likewise never reach a
+    // local run. In a POSIX shell or batch file the
+    // cmdlet does not exist.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const params = ['scriptblock', 'filepath',
+      'computername', 'connectionuri', 'session',
+      'credential', 'port', 'usessl', 'configurationname',
+      'applicationname', 'throttlelimit', 'asjob',
+      'jobname', 'sessionname', 'sessionoption',
+      'authentication', 'certificatethumbprint',
+      'allowredirection', 'enablenetworkaccess',
+      'hidecomputername', 'indisconnectedsession',
+      'inputobject', 'argumentlist', 'nonewscope',
+      'strictmode', 'vmname', 'vmid', 'containerid',
+      'runasadministrator', 'hostname', 'username',
+      'keyfilepath', 'sshconnection', 'sshtransport',
+      'remotedebug'];
+    const switches = new Set(['usessl', 'asjob',
+      'allowredirection', 'enablenetworkaccess',
+      'hidecomputername', 'indisconnectedsession',
+      'nonewscope', 'runasadministrator', 'sshtransport',
+      'remotedebug']);
+    const launch = walkPsLaunch(params, switches);
+    if (launch.error) return null;
+    const localParams = new Set(['scriptblock',
+      'inputobject', 'argumentlist', 'nonewscope',
+      'strictmode']);
+    for (const name of Object.keys(launch.values)) {
+      if (!localParams.has(name)) return null;
+    }
+    if (launch.values.filepath !== undefined) return null;
+    let scriptBlock = launch.blocks.scriptblock !== undefined
+      ? launch.blocks.scriptblock : null;
+    for (const pos of launch.positionals) {
+      if (pos.block !== undefined && scriptBlock === null) {
+        scriptBlock = pos.block;
+      } else {
+        // A positional computer name (or a second
+        // block): the run is not the local one.
+        return null;
+      }
+    }
+    if (scriptBlock === null) return null;
+    return shellScriptEntries(ctx.root, ctx.cwd, scriptBlock, ctx.out,
+      ctx.actionDir, ctx.resolveOverride,
+      { depth: state.depth, seen: state.seen,
+        scriptDir: state.scriptDir, kind: 'powershell',
+        pyExportedPythonPath: state.pyExportedPythonPath });
+  } else if (first === 'eval' || first === 'builtin:eval'
+    || (first === 'builtin'
+      && clean(words[idx + 1] || '') === 'eval')) {
+    // eval evaluates a string as code in this session:
+    // a literal command (eval "node ci/runner.js"), or
+    // a file's text read into the string (bash eval
+    // "$(cat ci/build.sh)" / "`cat ci/build.sh`" /
+    // "$(<ci/build.sh)", fish eval (cat ci/build.fish)
+    // / "$(cat ci/build.fish)", elvish eval (slurp <
+    // ci/helper.elv)). Its `cd` moves the caller, like
+    // a sourced script's. A variable or a remote string
+    // names code this checkout cannot see. In
+    // PowerShell, batch, Nushell and xonsh there is no
+    // eval builtin; csh's eval is not read here.
+    const evalIdx = first === 'builtin' ? idx + 1 : idx;
+    const rest = words.slice(evalIdx + 1).map((w) => clean(w));
     if (!rest.length) return null;
-    const slurpAt = rest.findIndex((w) => w.replace(/^\(+/, '') === 'slurp');
-    if (slurpAt !== -1) {
-      const ltAt = rest.indexOf('<', slurpAt);
-      const fileToken = ltAt === -1 ? null
-        : (rest[ltAt + 1] || '').replace(/[)]+$/, '');
-      if (!fileToken) return null;
-      if (scriptExtKind(fileToken)
-        && scriptExtKind(fileToken) !== 'elvish') return null;
-      return evalFileContent(fileToken, 'elvish', ctx.cwd);
+    if (state.kind === 'elvish') {
+      const slurpAt = rest.findIndex((w) => w.replace(/^\(+/, '') === 'slurp');
+      if (slurpAt !== -1) {
+        const ltAt = rest.indexOf('<', slurpAt);
+        const fileToken = ltAt === -1 ? null
+          : (rest[ltAt + 1] || '').replace(/[)]+$/, '');
+        if (!fileToken) return null;
+        if (scriptExtKind(fileToken)
+          && scriptExtKind(fileToken) !== 'elvish') return null;
+        return evalFileContent(fileToken, 'elvish', ctx.cwd);
+      }
+      if (rest[0].startsWith('$')) return null;
+      const code = [];
+      for (const word of rest) {
+        if (word.startsWith('&')) break;
+        code.push(word);
+      }
+      return inlineSourced(code, 'elvish');
     }
-    if (rest[0].startsWith('$')) return null;
-    const code = [];
-    for (const word of rest) {
-      if (word.startsWith('&')) break;
-      code.push(word);
-    }
-    return inlineSourced(code, 'elvish');
+    if (state.kind && state.kind !== 'shell'
+      && state.kind !== 'fish') return null;
+    const evalKind = state.kind === 'fish' ? 'fish' : 'shell';
+    if (rest[0].startsWith('$')
+      && !rest[0].startsWith('$(')) return null;
+    // The raw words keep the substitution opener
+    // (`(cat`, `$(cat`) that clean() strips.
+    const files = catReadFiles(words.slice(evalIdx + 1), evalKind);
+    if (files === 'unknown') return null;
+    if (Array.isArray(files)) return evalCatRead(files, evalKind);
+    // A literal command string, already flattened by
+    // word splitting. An unrecognized substitution
+    // inside it names output this reader cannot see.
+    if (rest.some((w) => w.includes('$(')
+      || (evalKind === 'shell' && w.includes('`')))) return null;
+    return inlineSourced(rest, evalKind);
   } else if (first === 'source' || first === '.' || first === 'source-env'
     || (first === 'use' && (state.kind === 'nushell' || state.kind === 'elvish'))
     || (first === 'overlay' && state.kind === 'nushell'
@@ -1800,6 +2023,42 @@ function followShellScriptFile(words, ctx) {
       // commands on the history list.
       if (state.kind === 'csh' && first === '.') return null;
       if (state.kind === 'csh' && clean(words[i] || '') === '-h') return null;
+      // A sourced process substitution evaluates the
+      // command's output in this session: bash/zsh
+      // `source <(cat ci/build.sh)` (zsh also `=(...)`),
+      // fish `source (cat ci/build.fish | psub)`. Fish
+      // has no `<(...)` spelling, and a POSIX shell has
+      // no psub; each in the other shell runs nothing
+      // this reader credits.
+      const psubWord = String(words[i] || '');
+      if (/^[<=]\(/.test(psubWord)) {
+        if (state.kind && state.kind !== 'shell') return null;
+        const rest = words.slice(i).map((w) => clean(w));
+        rest[0] = rest[0].replace(/^[<=]\(/, '$(');
+        const files = catReadFiles(rest, 'shell');
+        if (Array.isArray(files)) return evalCatRead(files, 'shell');
+        if (rest[0] === '$(echo' || rest[0] === '$(printf') {
+          return inlineSourced(rest.slice(1)
+            .map((w) => w.replace(/[)]+$/, '')), 'shell');
+        }
+        return null;
+      }
+      if (state.kind === 'fish' && psubWord.startsWith('(')) {
+        const rest = words.slice(i);
+        const psubAt = rest.findIndex((w) => w.replace(/[)]+$/, '') === 'psub');
+        if (psubAt === -1) return null;
+        const files = catReadFiles(rest, 'fish');
+        if (Array.isArray(files)) return evalCatRead(files, 'fish');
+        if (rest[0] === '(echo' || rest[0] === '(printf') {
+          const literal = [];
+          for (const word of rest.slice(1)) {
+            if (word === '|') break;
+            literal.push(word.replace(/[)]+$/, ''));
+          }
+          return inlineSourced(literal, 'fish');
+        }
+        return null;
+      }
       // xonsh `source -e file` ignores the extension check.
       if (state.kind === 'xonsh' && ['-e', '--ignore-ext'].includes(clean(words[i] || ''))) i++;
       if (i >= words.length) return null;
@@ -2886,7 +3145,12 @@ function pythonCommandLineEntries(line, ctx, heredocBody) {
 // node ci/runner.js } is one command here, and its
 // block is scanned as its own script by the caller.
 function splitCommandSegments(code, kind) {
-  if (kind !== 'powershell') return code.split(/&&|\|\||[;|&]/);
+  if (kind !== 'powershell' && kind !== 'fish') {
+    return code.split(/&&|\|\||[;|&]/);
+  }
+  // Fish parentheses are command substitution, never a
+  // subshell: source (cat ci/build.fish | psub) is one
+  // command, and its pipe belongs to the substitution.
   const segments = [];
   let current = '';
   let depth = 0;
@@ -2996,9 +3260,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
     const pyCwd = cwd;
     let scriptLines = joined.split('\n');
     if (kind === 'powershell') {
-      // A Start-Job script block may span lines; join
-      // them (with the statement separator the line
-      // break implied) so the block reads whole.
+      // A job / Invoke-Command script block may span
+      // lines; join them (with the statement separator
+      // the line break implied) so the block reads whole.
       const braceDepth = (text) => {
         const bare = text.replace(/'[^']*'|"[^"]*"/g, '');
         return (bare.match(/\{/g) || []).length
@@ -3007,7 +3271,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
       const merged = [];
       for (const line of scriptLines) {
         if (merged.length && braceDepth(merged[merged.length - 1]) > 0
-          && /\b(start-job|sajb)\b/i.test(merged[merged.length - 1])) {
+          && /\b(start-job|sajb|start-threadjob|invoke-command|icm)\b/i
+            .test(merged[merged.length - 1])) {
           merged[merged.length - 1] += `; ${line.trim()}`;
         } else {
           merged.push(line);
@@ -3107,20 +3372,35 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // assignment and an `alias` definition name a
         // value, they run nothing.
         if (kind === 'csh' && ['set', 'setenv', 'alias'].includes(first)) continue;
-        // Invoke-Expression and Start-Job are PowerShell
-        // cmdlets; in a shell that has neither, the text
-        // runs nothing.
-        if (['invoke-expression', 'iex', 'start-job', 'sajb'].includes(first)
+        // Invoke-Expression, Start-Job, Start-ThreadJob
+        // and Invoke-Command are PowerShell cmdlets; in a
+        // shell that has none of them, the text runs
+        // nothing. eval is a shell builtin with no
+        // PowerShell / batch / Nushell / xonsh spelling.
+        if (['invoke-expression', 'iex', 'start-job', 'sajb',
+          'start-threadjob', 'invoke-command', 'icm'].includes(first)
           && kind && kind !== 'powershell') continue;
+        if (first === 'eval'
+          && ['powershell', 'batch', 'nushell', 'xonsh'].includes(kind)) continue;
         // A launch this reader parses in its own language
-        // (iex / Start-Job code, an elvish eval, a csh -c
-        // command) is scanned by that parse; the generic
-        // token scan below would also register names the
-        // code only prints or passes as arguments, from
-        // the wrong directory.
-        const handledLaunch = (['invoke-expression', 'iex', 'start-job', 'sajb']
+        // (iex / job / Invoke-Command code, an eval, a
+        // sourced process substitution, a csh -c command)
+        // is scanned by that parse; the generic token
+        // scan below would also register names the code
+        // only prints or passes as arguments, from the
+        // wrong directory.
+        const handledLaunch = (['invoke-expression', 'iex', 'start-job', 'sajb',
+            'start-threadjob', 'invoke-command', 'icm']
             .includes(first) && (!kind || kind === 'powershell'))
-          || (kind === 'elvish' && (first === 'eval' || first === 'builtin:eval'))
+          || (first === 'eval'
+            && (!kind || ['shell', 'fish', 'elvish'].includes(kind)))
+          || (first === 'builtin'
+            && words[firstIdx + 1] === 'eval'
+            && (!kind || kind === 'shell'))
+          || (['source', '.'].includes(first)
+            && (/^[<=]\(/.test(words[firstIdx + 1] || '')
+              || (kind === 'fish'
+                && (words[firstIdx + 1] || '').startsWith('('))))
           || (['csh', 'tcsh'].includes(first)
             && words.slice(firstIdx + 1, firstIdx + 4)
               .some((w) => /^-[A-Za-z]*[cn][A-Za-z]*$/.test(w)));
@@ -3164,6 +3444,19 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // Get-Content ci/build.ps1 -Raw | iex evaluates
         // the file the previous pipeline stage read.
         let followWords = words;
+        // cat ci/build.fish | source evaluates the file
+        // the previous pipeline stage read: fish source
+        // with no file reads stdin, in this session.
+        if (kind === 'fish' && first === 'source'
+          && words.length - firstIdx <= 1 && segIdx > 0) {
+          const prev = segInfos[segIdx - 1].words;
+          const prevFirst = prev.length
+            ? prev[0].replace(/^\(+/, '').split(/[\\/]/).pop().toLowerCase()
+            : '';
+          if (prevFirst === 'cat') {
+            followWords = [first, '(cat', ...prev.slice(1), '|', 'psub)'];
+          }
+        }
         if (['invoke-expression', 'iex'].includes(first)
           && words.length - firstIdx <= 1 && segIdx > 0) {
           const prev = segInfos[segIdx - 1].words;
