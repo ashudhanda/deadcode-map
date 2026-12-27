@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: python
+        run: |
+          import sys
+          sys.path.insert(0, 'src')
+          import ci.runner

@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: fish
+        run: |
+          set -x PYTHONPATH src
+          python3 -c "import ci.runner"

@@ -122,7 +122,8 @@ test('gitlab-ci-entries: reader applies defaults, templates and variables precis
   // The fixture config itself: exactly the live files, no controls.
   const fixtureYaml = fs.readFileSync(path.join(FIXTURE, '.gitlab-ci.yml'), 'utf8');
   assert.deepEqual(entriesOf(fixtureYaml), [
-    'after-root.js', 'ci/after.js', 'ci/anchored.js', 'ci/before.js',
+    'after-root.js', 'ci/__init__.py', 'ci/after.js', 'ci/anchored.js',
+    'ci/before.js',
     'ci/block.js', 'ci/check.py', 'ci/child.js', 'ci/default-before.js',
     'ci/extends-own.js', 'ci/extra.js', 'ci/fallback.js', 'ci/flow.js',
     'ci/glob.js', 'ci/hidden.js', 'ci/hooks-main.js', 'ci/hooks.js',

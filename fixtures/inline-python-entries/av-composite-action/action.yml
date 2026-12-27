@@ -1,0 +1,7 @@
+name: probe
+description: probe
+runs:
+  using: composite
+  steps:
+    - shell: python
+      run: import ci.runner

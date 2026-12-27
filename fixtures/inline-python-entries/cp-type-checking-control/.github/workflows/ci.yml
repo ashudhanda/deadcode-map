@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: python
+        run: |
+          from typing import TYPE_CHECKING
+          if TYPE_CHECKING:
+              import ci.runner

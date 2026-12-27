@@ -487,6 +487,13 @@ function scriptEntries(manifestDir, pkg) {
   if (!pkg || !pkg.scripts) return out;
   for (const script of Object.values(pkg.scripts)) {
     if (typeof script !== 'string') continue;
+    const pyState = { exportedPythonPath: undefined, shellVars: {},
+      prefix: '', cwdUnknown: false };
+    for (const line of script.split('\n')) {
+      pythonCommandLineEntries(line, {
+        cwd: manifestDir, root: manifestDir, out, kind: null, pyState,
+      });
+    }
     // A script that builds with Maven (batch 136) or Gradle
     // (batch 139): record the invocation like a CI step's,
     // resolved from this directory.
@@ -857,14 +864,23 @@ function followShellScriptFile(words, ctx) {
   const baseOf = (w) => clean(w).split(/[\\/]/).pop().replace(/^[@^]/, '').toLowerCase().replace(/\.exe$/, '');
   const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', '&', 'and', 'or', 'not']);
   let idx = 0;
+  const prefixEnv = {};
   while (idx < words.length) {
     const word = clean(words[idx]);
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || prefixes.has(word)) { idx++; continue; }
+    const assign = word.match(/^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/);
+    if (assign) { prefixEnv[assign[1]] = assign[2]; idx++; continue; }
+    if (prefixes.has(word)) { idx++; continue; }
     if (baseOf(word) === 'env') { idx++; continue; }
     if (idx > 0 && word.startsWith('-') && baseOf(words[idx - 1]) === 'env') { idx++; continue; }
     break;
   }
   if (idx >= words.length) return null;
+  if (ctx.segment) {
+    const trueWords = shellLineTokens(ctx.segment, ctx.state && ctx.state.kind)
+      .filter((t) => t.value !== undefined).map((t) => t.value);
+    if (trueWords.length && trueWords.every(
+      (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w))) return null;
+  }
   const first = clean(words[idx]).replace(/^@/, '');
   const firstBase = baseOf(words[idx]);
   const state = ctx.state || { depth: 0, seen: new Set(), scriptDir: null, kind: null };
@@ -880,7 +896,8 @@ function followShellScriptFile(words, ctx) {
     if (!rest.length) return null;
     shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, rest.join(' '), ctx.out,
       ctx.actionDir, ctx.resolveOverride,
-      { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: inlineKind });
+      { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: inlineKind,
+        pyExportedPythonPath: state.pyExportedPythonPath });
     return null;
   };
   if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
@@ -890,7 +907,8 @@ function followShellScriptFile(words, ctx) {
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(word)) {
         // `sh -c 'bash ci/build.sh'`: the rest of the segment is
         // the inline command, already flattened by word splitting.
-        return followShellScriptFile(words.slice(i + 1), ctx);
+        return followShellScriptFile(words.slice(i + 1),
+          { ...ctx, segment: null });
       }
       if (word === '--') { i++; break; }
       if (/^[-+]/.test(word)) {
@@ -1246,6 +1264,7 @@ function followShellScriptFile(words, ctx) {
       ...ctx,
       cwd: startCwd,
       segment: null,
+      exactArgv: !pyIsInterpreter(baseOf(program)),
       state: { ...state, kind: 'powershell' },
     });
   } else if (firstBase === 'start' && (state.kind === 'batch' || !state.kind)) {
@@ -1303,6 +1322,7 @@ function followShellScriptFile(words, ctx) {
         ...ctx,
         cwd: startCwd,
         segment: null,
+        exactArgv: true,
         state: { ...state, kind: 'batch' },
       });
   } else if (firstBase === 'pwsh' || firstBase === 'powershell') {
@@ -1336,7 +1356,8 @@ function followShellScriptFile(words, ctx) {
         if (workingDir && !inlineCwd) return null;
         shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, decoded, ctx.out,
           ctx.actionDir, ctx.resolveOverride,
-          { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: 'powershell' });
+          { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: 'powershell',
+            pyExportedPythonPath: state.pyExportedPythonPath });
         return null;
       }
       if (name === 'workingdirectory') {
@@ -1477,6 +1498,32 @@ function followShellScriptFile(words, ctx) {
         ctx = { ...ctx, resolveBase: state.scriptDir };
       }
     }
+  } else if (pyIsInterpreter(firstBase)
+    || (['uv', 'poetry', 'pipenv', 'pdm', 'hatch', 'rye'].includes(firstBase)
+      && clean(words[idx + 1] || '') === 'run')) {
+    // A python invocation reached through a launch spelling
+    // whose argv is exact (Start-Process -ArgumentList, batch
+    // `start python -c ...`) or flattened by word splitting
+    // (`sh -c 'python3 -c "import ci.runner"'`): its inline
+    // code / -m module registers like a direct command's.
+    // A script file argument registers through the token
+    // scan, not here.
+    let start = idx;
+    if (!pyIsInterpreter(firstBase)) {
+      start = words.findIndex((w, at) => at > idx + 1
+        && pyIsInterpreter(baseOf(w)));
+      if (start === -1) return null;
+    }
+    pythonInvocationEntries(words.slice(start).map((w) => clean(w)), {
+      cwd: ctx.cwd,
+      out: ctx.out,
+      resolveOverride: ctx.resolveOverride,
+      env: prefixEnv,
+      exportedPythonPath: state.pyExportedPythonPath,
+      currentPrefix: '',
+      exactArgv: Boolean(ctx.exactArgv),
+    });
+    return null;
   } else {
     token = first;
     direct = true;
@@ -1695,8 +1742,778 @@ function followShellScriptFile(words, ctx) {
   }
   const endCwd = shellScriptEntries(ctx.root, ctx.cwd, text, ctx.out,
     ctx.actionDir, ctx.resolveOverride,
-    { depth: state.depth + 1, seen: state.seen, scriptDir, kind });
+    { depth: state.depth + 1, seen: state.seen, scriptDir, kind,
+      pyExportedPythonPath: state.pyExportedPythonPath });
   return sourced ? endCwd : null;
+}
+
+// Inline Python code: code that never touches a file still
+// executes the modules it imports. Measured first on
+// hidden_files/inline-interpreter-measure-2026-12-27/ (24
+// packages): JS inline code (`node -e "require('./ci/runner.js')"`)
+// already registers through the path-token scan, but every
+// Python shape — `python3 -c "import ci.runner"`, a
+// `shell: python` run block, a python heredoc,
+// `runpy.run_module` inside -c, `cd ci && python3 -c "import
+// runner"`, `PYTHONPATH=. python3 -c ...` — graded exactly
+// like the unreferenced control (4 findings, 2 SAFE), so a
+// --fix would delete live code. Python's own rules decide
+// where an import resolves: for -c and stdin the current
+// directory is sys.path[0] (unless -I / -P / PYTHONSAFEPATH
+// removes it), PYTHONPATH entries follow (ignored under -I
+// and -E), and a literal sys.path.insert/append in the code
+// adds its directory. A dotted import registers the module
+// file and every package __init__.py on the way, because
+// importing executes all of them; a `from pkg import name`
+// registers pkg/name.py when that submodule exists. Strings
+// and comments name nothing: print("import ci.runner") and
+// a `# import ci.runner` comment register nothing, while
+// exec("import ci.runner") and a literal
+// importlib.import_module / __import__ / runpy call do run.
+// A TYPE_CHECKING or `if False:` block never runs, so its
+// imports register nothing either.
+function pyJoinPosix(a, b) {
+  const absolute = String(a || '').startsWith('/');
+  const parts = [];
+  for (const part of `${a || ''}/${b || ''}`.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length && parts[parts.length - 1] !== '..') parts.pop();
+      else parts.push('..');
+    } else parts.push(part);
+  }
+  const joined = parts.join('/');
+  return absolute ? `/${joined}` : joined;
+}
+
+function pyCandidate(ctx, rel) {
+  if (ctx.resolveOverride) return ctx.resolveOverride(ctx.cwd, rel);
+  return path.resolve(ctx.cwd, rel);
+}
+
+function pyStat(ctx, rel) {
+  const p = pyCandidate(ctx, rel);
+  if (!p) return null;
+  try {
+    const stat = fs.statSync(p);
+    return { path: p, isFile: stat.isFile(), isDir: stat.isDirectory() };
+  } catch (_) {
+    return null;
+  }
+}
+
+// Resolve a dotted module name against the sys.path bases in
+// order. Returns { files, complete } for the first base that
+// holds the top-level name (a regular package or module there
+// shadows later bases, as in CPython), or null when no base
+// holds it. A partial hit still lists the package __init__
+// files that executed before the import failed.
+function pyModuleFiles(ctx, dotted, wantMain) {
+  const parts = dotted.split('.');
+  let namespaceResult = null;
+  for (const base of ctx.bases) {
+    let prefix;
+    if (base.abs) prefix = base.abs.replace(/\\/g, '/').replace(/\/$/, '');
+    else if (ctx.cwdUnknown) continue;
+    else prefix = pyJoinPosix(ctx.currentPrefix, base.rel || '');
+    const files = [];
+    let foundTop = false;
+    let namespaceOnly = false;
+    let complete = false;
+    let mainFile = null;
+    for (let i = 0; i < parts.length; i++) {
+      const relPart = pyJoinPosix(prefix, parts.slice(0, i + 1).join('/'));
+      const init = pyStat(ctx, `${relPart}/__init__.py`);
+      if (init && init.isFile) {
+        foundTop = true;
+        files.push(init.path);
+        if (i === parts.length - 1) {
+          complete = true;
+          if (wantMain) {
+            const main = pyStat(ctx, `${relPart}/__main__.py`);
+            if (main && main.isFile) mainFile = main.path;
+          }
+        }
+        continue;
+      }
+      const mod = pyStat(ctx, `${relPart}.py`);
+      if (mod && mod.isFile) {
+        foundTop = true;
+        files.push(mod.path);
+        complete = i === parts.length - 1;
+        break;
+      }
+      const dir = pyStat(ctx, relPart);
+      if (dir && dir.isDir) {
+        // A namespace package portion: it merges across
+        // sys.path entries, and a regular package in a later
+        // base still wins, so keep looking.
+        foundTop = true;
+        namespaceOnly = true;
+        if (i === parts.length - 1) {
+          complete = true;
+          if (wantMain) {
+            const main = pyStat(ctx, `${relPart}/__main__.py`);
+            if (main && main.isFile) mainFile = main.path;
+          }
+        }
+        continue;
+      }
+      break;
+    }
+    if (!foundTop) continue;
+    if (mainFile) files.push(mainFile);
+    const result = { files, complete };
+    if (namespaceOnly && !files.length) {
+      if (!namespaceResult) namespaceResult = result;
+      continue;
+    }
+    return result;
+  }
+  return namespaceResult;
+}
+
+function pyRegisterModule(ctx, dotted, wantMain) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(dotted)) return;
+  const result = pyModuleFiles(ctx, dotted, wantMain);
+  if (result) for (const file of result.files) ctx.out.add(file);
+}
+
+function pyRegisterFile(ctx, rel) {
+  if (!rel || rel.includes('$') || /%[A-Za-z_][A-Za-z0-9_]*%/.test(rel)) return;
+  const clean = rel.replace(/\\/g, '/');
+  const joined = clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)
+    ? clean : pyJoinPosix(ctx.currentPrefix, clean);
+  const stat = pyStat(ctx, joined);
+  if (stat && stat.isFile) ctx.out.add(stat.path);
+}
+
+// Blank comments and replace every string literal with a
+// \x00N\x00 placeholder (strings[N] is its value), so an
+// import named inside a string or comment is never read as
+// code, while a literal argument to import_module /
+// sys.path.insert / exec is still recoverable.
+function pyBlankStrings(code) {
+  const strings = [];
+  let out = '';
+  let i = 0;
+  const s = String(code || '');
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '#') {
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    const prefix = s.slice(i, i + 3).match(/^([rRbBfFuU]{0,2})('''|"""|'|")/);
+    const prev = out[out.length - 1] || '';
+    if (prefix && !/[A-Za-z0-9_]/.test(prev)) {
+      const raw = /[rR]/.test(prefix[1]);
+      const quote = prefix[2];
+      let j = i + prefix[0].length;
+      let value = '';
+      while (j < s.length) {
+        if (!raw && s[j] === '\\' && j + 1 < s.length) {
+          const esc = s[j + 1];
+          value += { n: '\n', t: '\t', r: '\r' }[esc] || esc;
+          j += 2;
+          continue;
+        }
+        if (s.startsWith(quote, j)) { j += quote.length; break; }
+        if (quote.length === 1 && s[j] === '\n') break;
+        value += s[j];
+        j++;
+      }
+      out += `\x00${strings.length}\x00`;
+      strings.push(value);
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return { code: out, strings };
+}
+
+// Drop `if TYPE_CHECKING:` / `if False:` blocks: their
+// imports never execute. The same-line suite after the colon
+// goes too; the indented body goes until dedent.
+function pyDropDeadBlocks(code) {
+  const lines = code.split('\n');
+  const kept = [];
+  let deadIndent = -1;
+  for (const line of lines) {
+    const indent = line.length - line.trimStart().length;
+    if (deadIndent !== -1) {
+      if (!line.trim() || indent > deadIndent) continue;
+      deadIndent = -1;
+    }
+    const dead = line.match(/^(\s*)if\s+(?:typing\.)?TYPE_CHECKING\s*:|^(\s*)if\s+False\s*:/);
+    if (dead) {
+      deadIndent = (dead[1] || dead[2] || '').length;
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
+function pythonInlineEntries(code, ctx, depth) {
+  const level = depth || 0;
+  if (level > 4) return;
+  const blanked = pyBlankStrings(code);
+  const text = pyDropDeadBlocks(blanked.code);
+  const strings = blanked.strings;
+  const events = [];
+  const collect = (re, make) => {
+    let m;
+    while ((m = re.exec(text)) !== null) events.push({ at: m.index, ...make(m) });
+  };
+  collect(/(?:^|[;:\n])\s*import\s+([^\n;]+)/g,
+    (m) => ({ type: 'import', body: m[1] }));
+  collect(/(?:^|[;:\n])\s*from\s+(\.*)([A-Za-z_][\w.]*)?\s+import\s+(\([^)]*\)|[^\n;]+)/g,
+    (m) => ({ type: 'from', dots: m[1], module: m[2] || '', body: m[3] }));
+  collect(/\b(?:importlib\.import_module|import_module|__import__)\s*\(\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'module', value: strings[Number(m[1])] }));
+  collect(/\b(?:runpy\.run_module|run_module)\s*\(\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'run-module', value: strings[Number(m[1])] }));
+  collect(/\b(?:runpy\.run_path|run_path)\s*\(\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'run-path', value: strings[Number(m[1])] }));
+  collect(/\bsys\.path\.(?:insert\s*\(\s*-?\d+\s*,|append\s*\(|extend\s*\(\s*\[)\s*([^\n;]*?)(?:\]\)|\]|\))\s*(?=[;\n]|$)/g,
+    (m) => ({ type: 'syspath', body: m[1] }));
+  collect(/\bsys\.path\s*(?:\+=|=)\s*\[([^\]]*)\]/g,
+    (m) => ({ type: 'syspath', body: m[1] }));
+  collect(/\b(?:os\.chdir|chdir)\s*\(\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'chdir', value: strings[Number(m[1])] }));
+  collect(/\b(?:exec|eval)\s*\(\s*open\s*\(\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'run-path', value: strings[Number(m[1])] }));
+  collect(/\b(?:exec|eval)\s*\(\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'exec-code', value: strings[Number(m[1])] }));
+  collect(/\bspec_from_file_location\s*\(\s*\x00\d+\x00\s*,\s*\x00(\d+)\x00/g,
+    (m) => ({ type: 'run-path', value: strings[Number(m[1])] }));
+  events.sort((a, b) => a.at - b.at);
+  for (const event of events) {
+    if (event.type === 'import') {
+      for (const part of event.body.split(',')) {
+        const name = part.trim().split(/\s+as\s+/)[0].trim();
+        if (name) pyRegisterModule(ctx, name, false);
+      }
+    } else if (event.type === 'from') {
+      // A relative import has no package to resolve against
+      // in inline code; it fails before loading anything.
+      if (event.dots || !event.module) continue;
+      const names = event.body.replace(/[()]/g, ' ').split(',')
+        .map((n) => n.trim().split(/\s+as\s+/)[0].trim())
+        .filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+      let registered = false;
+      for (const name of names) {
+        const sub = pyModuleFiles(ctx, `${event.module}.${name}`, false);
+        if (sub && sub.complete) {
+          for (const file of sub.files) ctx.out.add(file);
+          registered = true;
+        }
+      }
+      if (!registered) pyRegisterModule(ctx, event.module, false);
+    } else if (event.type === 'module') {
+      pyRegisterModule(ctx, event.value || '', false);
+    } else if (event.type === 'run-module') {
+      pyRegisterModule(ctx, event.value || '', true);
+    } else if (event.type === 'run-path') {
+      pyRegisterFile(ctx, event.value || '');
+    } else if (event.type === 'exec-code') {
+      pythonInlineEntries(event.value || '', ctx, level + 1);
+    } else if (event.type === 'chdir') {
+      const target = String(event.value || '').replace(/\\/g, '/');
+      if (target.startsWith('/') || /^[A-Za-z]:\//.test(target)) {
+        ctx.currentPrefix = target;
+      } else if (target && !target.includes('$')) {
+        ctx.currentPrefix = pyJoinPosix(ctx.currentPrefix, target);
+      }
+    } else if (event.type === 'syspath') {
+      const values = [...event.body.matchAll(/\x00(\d+)\x00/g)]
+        .map((m) => strings[Number(m[1])]);
+      // os.path.join('src', 'lib') is one directory, not two.
+      const dirs = /\bjoin\s*\(/.test(event.body) && values.length > 1
+        ? [values.join('/')] : values;
+      for (const dir of dirs) {
+        if (!dir || dir.includes('$')) continue;
+        const clean = dir.replace(/\\/g, '/');
+        if (clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) {
+          ctx.bases.push({ abs: clean });
+        } else {
+          // A relative sys.path entry is read against the
+          // working directory at import time; pyModuleFiles
+          // joins it onto the prefix in force at the import.
+          ctx.bases.push({ rel: pyJoinPosix('', clean) });
+        }
+      }
+    }
+  }
+}
+
+// The sys.path bases a python invocation starts with, from
+// its flags and environment. -I isolates (no cwd, no
+// PYTHONPATH); -E ignores PYTHONPATH; -P / PYTHONSAFEPATH
+// drops the cwd entry only.
+function pyInvocationBases(env, exportedPythonPath, flags, cwdUnknown) {
+  const bases = [];
+  const safePath = flags.safePath
+    || /^(1|true|yes)$/i.test(env.PYTHONSAFEPATH || '');
+  if (!flags.isolated && !safePath && !cwdUnknown) bases.push({ rel: '' });
+  if (!flags.isolated && !flags.ignoreEnv) {
+    let pythonPath = env.PYTHONPATH;
+    if (pythonPath === undefined) pythonPath = exportedPythonPath;
+    if (pythonPath) {
+      const expanded = pythonPath
+        .replace(/\$\{PYTHONPATH\}|\$PYTHONPATH|%PYTHONPATH%/gi,
+          exportedPythonPath || '');
+      for (const entry of expanded.split(/;|:(?![\\/])/)) {
+        const clean = entry.trim().replace(/\\/g, '/');
+        if (!clean) {
+          if (!cwdUnknown) bases.push({ rel: '' });
+          continue;
+        }
+        if (clean.includes('$') || /%[A-Za-z_][A-Za-z0-9_]*%/.test(clean)) continue;
+        if (clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) {
+          bases.push({ abs: clean });
+        } else if (!cwdUnknown) {
+          bases.push({ rel: clean });
+        }
+      }
+    }
+  }
+  return bases;
+}
+
+function pyIsInterpreter(base) {
+  return /^python(\d+(\.\d+)?)?$/.test(base) || base === 'py' || base === 'pyw';
+}
+
+// Parse one python invocation's argument words (exact argv,
+// or words flattened by shell splitting when exactArgv is
+// false — then a -c code argument is the rest of the words
+// rejoined, which can only over-credit a contrived argv
+// string, never hide a live module). stdinCode is code fed
+// on stdin (heredoc body, herestring, echo pipe); stdinFile
+// is a file redirected or piped into stdin.
+function pythonInvocationEntries(words, ctx) {
+  const base = words[0].toLowerCase().split(/[\\/]/).pop().replace(/\.exe$/, '');
+  let i = 1;
+  if (base === 'py' || base === 'pyw') {
+    while (i < words.length && /^-\d+(\.\d+)?$/.test(words[i])) i++;
+    if (i < words.length && ['-32', '-64'].includes(words[i])) i++;
+  }
+  const flags = { isolated: false, ignoreEnv: false, safePath: false };
+  let code = null;
+  let module = null;
+  let script = null;
+  let stdinDash = false;
+  let stdinCode = ctx.stdinCode || null;
+  let stdinFile = ctx.stdinFile || null;
+  while (i < words.length) {
+    const word = words[i];
+    if (word === '<<<') { stdinCode = words[i + 1] || ''; i += 2; continue; }
+    if (word === '<') { stdinFile = words[i + 1] || ''; i += 2; continue; }
+    if (/^\d*>>?$/.test(word) || word === '<<') { i += 2; continue; }
+    if (script !== null || code !== null || module !== null || stdinDash) break;
+    if (word === '--') { i++; continue; }
+    if (word === '-') { stdinDash = true; i++; continue; }
+    if (word === '--help' || word === '--version') return;
+    if (word === '--check-hash-based-pycs') { i += 2; continue; }
+    if (word.startsWith('--')) return; // unknown long option: python exits
+    const short = word.match(/^-([A-Za-z?]+)([\s\S]*)$/);
+    if (short && word.length > 1) {
+      const letters = short[1];
+      let consumedNext = false;
+      let bad = false;
+      for (let k = 0; k < letters.length; k++) {
+        const letter = letters[k];
+        const rest = letters.slice(k + 1) + short[2];
+        if (letter === 'c' || letter === 'm') {
+          const value = rest || words[i + 1];
+          if (value === undefined) return;
+          if (letter === 'c') {
+            code = rest || ctx.exactArgv
+              ? value : words.slice(i + 1).join(' ');
+          } else {
+            module = value;
+          }
+          consumedNext = !rest;
+          break;
+        }
+        if (letter === 'W' || letter === 'X') {
+          consumedNext = !rest;
+          break;
+        }
+        if (letter === 'h' || letter === '?') return;
+        if (letter === 'I') flags.isolated = true;
+        else if (letter === 'E') flags.ignoreEnv = true;
+        else if (letter === 'P') flags.safePath = true;
+        else if (!'bBdiOqRsSuvx'.includes(letter)) { bad = true; break; }
+      }
+      if (bad) return;
+      i += consumedNext ? 2 : 1;
+      continue;
+    }
+    script = word;
+    i++;
+  }
+  const bases = pyInvocationBases(ctx.env || {}, ctx.exportedPythonPath,
+    flags, ctx.cwdUnknown);
+  const inner = {
+    cwd: ctx.cwd,
+    out: ctx.out,
+    resolveOverride: ctx.resolveOverride,
+    bases,
+    currentPrefix: ctx.currentPrefix || '',
+    cwdUnknown: ctx.cwdUnknown,
+  };
+  if (code !== null) {
+    pythonInlineEntries(code, inner);
+  } else if (module !== null) {
+    pyRegisterModule(inner, module, true);
+  } else if (script === null) {
+    if (stdinCode) pythonInlineEntries(stdinCode, inner);
+    else if (stdinFile) pyRegisterFile(inner, stdinFile);
+  }
+}
+
+// Quote-aware shell tokenizing for one command line: words
+// keep their quoted value as one token, operators and
+// redirections are their own tokens, and a # at a word
+// boundary starts a comment (batch has no # comment).
+function shellLineTokens(line, kind) {
+  const tokens = [];
+  let i = 0;
+  const s = String(line || '');
+  const pushWord = (value) => tokens.push({ value });
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '#' && kind !== 'batch') break;
+    if (s.startsWith('<<<', i)) { tokens.push({ op: '<<<' }); i += 3; continue; }
+    if (s.startsWith('<<', i)) { tokens.push({ op: '<<' }); i += 2; continue; }
+    if (s.startsWith('&&', i) || s.startsWith('||', i)) {
+      tokens.push({ op: s.slice(i, i + 2) }); i += 2; continue;
+    }
+    if (';|&()'.includes(ch)) { tokens.push({ op: ch }); i++; continue; }
+    if (ch === '`' && kind !== 'powershell' && kind !== 'batch') {
+      tokens.push({ op: ';' }); i++; continue;
+    }
+    if (s.startsWith('$(', i)) { tokens.push({ op: '(' }); i += 2; continue; }
+    const redir = s.slice(i).match(/^(\d*)(>>?|<)(?![<])/);
+    if (redir && (redir[1] || '<>'.includes(redir[2]))) {
+      tokens.push({ op: redir[2] });
+      i += redir[0].length;
+      continue;
+    }
+    let value = '';
+    while (i < s.length) {
+      const c = s[i];
+      if (/\s/.test(c) || ';|&()'.includes(c)) break;
+      if (s.startsWith('&&', i) || s.startsWith('||', i)
+        || s.startsWith('<<', i) || s.startsWith('$(', i)) break;
+      if (c === '<' || c === '>') break;
+      if (c === "'" && kind !== 'batch') {
+        i++;
+        while (i < s.length && s[i] !== "'") {
+          if (kind === 'fish' && s[i] === '\\' && (s[i + 1] === "'" || s[i + 1] === '\\')) {
+            value += s[i + 1]; i += 2;
+          } else if (kind === 'powershell' && s[i] === "'" && s[i + 1] === "'") {
+            value += "'"; i += 2;
+          } else {
+            value += s[i]; i++;
+          }
+        }
+        i++;
+        continue;
+      }
+      if (c === '"') {
+        i++;
+        while (i < s.length && s[i] !== '"') {
+          if (kind === 'powershell' && s[i] === '`' && i + 1 < s.length) {
+            value += s[i + 1]; i += 2;
+          } else if (kind !== 'batch' && s[i] === '\\'
+            && ['"', '\\', '$', '`'].includes(s[i + 1])) {
+            value += s[i + 1]; i += 2;
+          } else {
+            value += s[i]; i++;
+          }
+        }
+        i++;
+        continue;
+      }
+      if (c === '$' && s[i + 1] === "'" && kind !== 'batch' && kind !== 'powershell') {
+        i += 2;
+        while (i < s.length && s[i] !== "'") {
+          if (s[i] === '\\' && i + 1 < s.length) {
+            value += { n: '\n', t: '\t', r: '\r' }[s[i + 1]] || s[i + 1];
+            i += 2;
+          } else {
+            value += s[i]; i++;
+          }
+        }
+        i++;
+        continue;
+      }
+      if (c === '\\' && kind !== 'batch' && kind !== 'powershell'
+        && i + 1 < s.length) {
+        value += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (c === '^' && kind === 'batch' && i + 1 < s.length) {
+        value += s[i + 1];
+        i += 2;
+        continue;
+      }
+      value += c;
+      i++;
+    }
+    if (value) pushWord(value);
+    else i++;
+  }
+  return tokens;
+}
+
+// Read one command line for python invocations in command
+// position, tracking cd / export across the line and, through
+// the mutable pyState, across the lines of one script.
+function pythonCommandLineEntries(line, ctx, heredocBody) {
+  const tokens = shellLineTokens(line, ctx.kind);
+  const segments = [[]];
+  const separators = [];
+  for (const token of tokens) {
+    if (token.op && !['<', '>', '>>', '<<', '<<<'].includes(token.op)) {
+      segments.push([]);
+      separators.push(token.op);
+    } else {
+      segments[segments.length - 1].push(token);
+    }
+  }
+  let prefix = ctx.pyState.prefix || '';
+  let cwdUnknown = Boolean(ctx.pyState.cwdUnknown);
+  let prevSegment = null;
+  let prevSeparator = null;
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const segment = segments[sIdx];
+    const separatorBefore = sIdx === 0 ? null : separators[sIdx - 1];
+    const words = segment.map((t) => (t.op ? t.op : t.value));
+    let i = 0;
+    const env = {};
+    let aborted = false;
+    const baseOf = (w) => String(w || '').split(/[\\/]/).pop()
+      .replace(/^[@^]/, '').toLowerCase().replace(/\.exe$/, '');
+    while (i < words.length) {
+      const word = words[i];
+      const assign = word.match(/^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/);
+      if (assign) { env[assign[1]] = assign[2]; i++; continue; }
+      const base = baseOf(word);
+      if (['then', 'do', 'else', 'if', 'while', 'until', '!', '{',
+        'time', 'exec', 'nohup'].includes(base)) { i++; continue; }
+      if (base === 'command') {
+        if (['-v', '-V'].includes(words[i + 1])) { aborted = true; break; }
+        i++;
+        continue;
+      }
+      if (base === 'sudo') {
+        i++;
+        while (i < words.length && words[i].startsWith('-')) {
+          if (['-u', '-g', '-p', '-C', '-T', '-h', '-D'].includes(words[i])) i++;
+          i++;
+        }
+        continue;
+      }
+      if (base === 'env') {
+        i++;
+        while (i < words.length && words[i].startsWith('-')) {
+          if (['-u', '--unset', '-C', '--chdir'].includes(words[i])) {
+            if (words[i] === '-C' || words[i] === '--chdir') {
+              const dir = words[i + 1] || '';
+              if (dir && !dir.includes('$')) prefix = pyJoinPosix(prefix, dir);
+              else cwdUnknown = true;
+            }
+            i++;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (base === 'timeout') {
+        i++;
+        while (i < words.length && words[i].startsWith('-')) {
+          if (['-k', '--kill-after', '-s', '--signal'].includes(words[i])) i++;
+          i++;
+        }
+        i++; // the duration
+        continue;
+      }
+      if (base === 'nice') {
+        i++;
+        if (words[i] === '-n') i += 2;
+        else if (/^-\d+$/.test(words[i] || '')) i++;
+        continue;
+      }
+      if (base === 'stdbuf') {
+        i++;
+        while (i < words.length && /^-[ioe]/.test(words[i])) {
+          i += words[i].length > 2 ? 1 : 2;
+        }
+        continue;
+      }
+      if (base === 'xargs') {
+        i++;
+        while (i < words.length && words[i].startsWith('-')) {
+          if (['-I', '-L', '-n', '-P', '-s', '-d', '-a', '-E'].includes(words[i])) i++;
+          i++;
+        }
+        continue;
+      }
+      break;
+    }
+    if (!aborted && i >= words.length && Object.keys(env).length) {
+      // A bare assignment segment: a shell variable, exported
+      // only when a later export names it.
+      for (const [name, value] of Object.entries(env)) {
+        ctx.pyState.shellVars[name] = value;
+      }
+    } else if (!aborted && i < words.length
+      && /^\$env[:.]PYTHONPATH$/i.test(words[i]) && words[i + 1] === '=') {
+      // PowerShell $env:PYTHONPATH = "src" and Nushell
+      // $env.PYTHONPATH = "src" export to child processes.
+      ctx.pyState.exportedPythonPath = words[i + 2] || '';
+    } else if (!aborted && i < words.length) {
+      const command = baseOf(words[i]);
+      if (command === 'popd' || command === 'pop-location') {
+        const saved = (ctx.pyState.stack || []).pop();
+        if (saved) { prefix = saved.prefix; cwdUnknown = saved.cwdUnknown; }
+      } else if (['cd', 'chdir', 'pushd', 'set-location', 'sl'].includes(command)) {
+        if (command === 'pushd') {
+          (ctx.pyState.stack = ctx.pyState.stack || [])
+            .push({ prefix, cwdUnknown });
+        }
+        let target = words[i + 1];
+        if (target && /^\/[a-z]$/i.test(target)) target = words[i + 2];
+        if (target && /^-(path|literalpath)$/i.test(target)) target = words[i + 2];
+        if (target === '$PWD' || target === '${PWD}') {
+          // stays where it is
+        } else if (target === '$GITHUB_WORKSPACE'
+          || target === '${GITHUB_WORKSPACE}'
+          || target === '${{github.workspace}}') {
+          prefix = ctx.root ? path.relative(ctx.cwd, ctx.root)
+            .split(path.sep).join('/') : '';
+          cwdUnknown = false;
+        } else if ((target === '$GITHUB_ACTION_PATH'
+          || target === '${GITHUB_ACTION_PATH}') && ctx.actionDir) {
+          prefix = path.relative(ctx.cwd, ctx.actionDir)
+            .split(path.sep).join('/');
+          cwdUnknown = false;
+        } else if (!target || target === '-' || target.startsWith('~')
+          || target.includes('$') || /%[A-Za-z_][A-Za-z0-9_]*%/.test(target)) {
+          cwdUnknown = true;
+        } else if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
+          prefix = target.replace(/\\/g, '/');
+          cwdUnknown = false;
+        } else {
+          prefix = pyJoinPosix(prefix, target.replace(/\\/g, '/'));
+          cwdUnknown = false;
+        }
+      } else if (command === 'set' && ctx.kind === 'fish') {
+        const args = words.slice(i + 1).filter((w) => !w.startsWith('-'));
+        if (args[0] === 'PYTHONPATH') {
+          ctx.pyState.exportedPythonPath = args.slice(1).join(':');
+        }
+      } else if (command === 'export' || command === 'set') {
+        for (const word of words.slice(i + 1)) {
+          const assign = word.match(/^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/);
+          if (assign) {
+            if (assign[1] === 'PYTHONPATH') {
+              ctx.pyState.exportedPythonPath = assign[2];
+            }
+            ctx.pyState.shellVars[assign[1]] = assign[2];
+          } else if (word === 'PYTHONPATH'
+            && ctx.pyState.shellVars.PYTHONPATH !== undefined) {
+            ctx.pyState.exportedPythonPath = ctx.pyState.shellVars.PYTHONPATH;
+          }
+        }
+      } else if (pyIsInterpreter(command)) {
+        let stdinCode = null;
+        let stdinFile = null;
+        const heredocAt = words.indexOf('<<');
+        if (heredocAt !== -1 && heredocBody !== undefined) {
+          stdinCode = heredocBody;
+        }
+        if (separatorBefore === '|' && prevSegment) {
+          const prevWords = prevSegment.map((t) => (t.op ? t.op : t.value));
+          const prevCommand = baseOf(prevWords.find(
+            (w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) || '');
+          if (prevCommand === 'echo' || prevCommand === 'printf') {
+            const args = prevWords.slice(prevWords.findIndex(
+              (w) => baseOf(w) === prevCommand) + 1)
+              .filter((w) => !/^-[neE]+$/.test(w));
+            stdinCode = args.join(' ')
+              .replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+          } else if (prevCommand === 'cat' && prevWords.length === 2) {
+            stdinFile = prevWords[1];
+          }
+        }
+        pythonInvocationEntries(words.slice(i), {
+          cwd: ctx.cwd,
+          out: ctx.out,
+          resolveOverride: ctx.resolveOverride,
+          env,
+          exportedPythonPath: ctx.pyState.exportedPythonPath,
+          currentPrefix: prefix,
+          cwdUnknown,
+          exactArgv: true,
+          stdinCode,
+          stdinFile,
+        });
+      } else if (['uv', 'poetry', 'pipenv', 'pdm', 'hatch', 'rye'].includes(command)
+        && words[i + 1] === 'run') {
+        // `uv run python -c ...`: the runner starts python in
+        // this directory (or its --directory), with the
+        // project environment on sys.path; the cwd entry and
+        // PYTHONPATH still apply as spelled.
+        let j = i + 2;
+        let runPrefix = prefix;
+        let runUnknown = cwdUnknown;
+        while (j < words.length && words[j].startsWith('-')) {
+          const flag = words[j];
+          const eq = flag.indexOf('=');
+          const name = eq === -1 ? flag : flag.slice(0, eq);
+          const value = eq === -1 ? words[j + 1] : flag.slice(eq + 1);
+          if (['--directory', '--project', '-C'].includes(name)) {
+            if (value && !value.includes('$')) {
+              runPrefix = pyJoinPosix(prefix, value.replace(/\\/g, '/'));
+              runUnknown = false;
+            } else runUnknown = true;
+          }
+          if (eq === -1 && ['--with', '--with-editable', '--python',
+            '--directory', '--project', '-C', '--package',
+            '--extra', '--group', '--env-file', '--index',
+            '--default-index', '--find-links'].includes(name)) j++;
+          j++;
+        }
+        if (j < words.length && pyIsInterpreter(baseOf(words[j]))) {
+          pythonInvocationEntries(words.slice(j), {
+            cwd: ctx.cwd,
+            out: ctx.out,
+            resolveOverride: ctx.resolveOverride,
+            env,
+            exportedPythonPath: ctx.pyState.exportedPythonPath,
+            currentPrefix: runPrefix,
+            cwdUnknown: runUnknown,
+            exactArgv: true,
+          });
+        }
+      }
+    }
+    prevSegment = segment;
+    prevSeparator = separatorBefore;
+    void prevSeparator;
+  }
+  ctx.pyState.prefix = prefix;
+  ctx.pyState.cwdUnknown = cwdUnknown;
 }
 
 // Scan one shell script (a workflow `run:` value, a Makefile recipe)
@@ -1709,6 +2526,18 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
   // the followed file declares it ('shell' / 'powershell' /
   // 'batch'); null keeps the generic reading every surface had.
   const kind = state && state.kind ? state.kind : null;
+  if (kind === 'python') {
+    // A `shell: python` block runs as a temporary script
+    // file, so sys.path[0] is the temp directory, not the
+    // working directory; crediting the working directory
+    // can only hide a REVIEW, never create a false SAFE,
+    // and a block that inserts the path itself (the shape
+    // that works on a runner) registers either way.
+    pythonInlineEntries(script, {
+      cwd, out, resolveOverride, bases: [{ rel: '' }], currentPrefix: '',
+    });
+    return cwd;
+  }
   const resolveToken = (cwdArg, token) => {
     // Windows spellings (ci\runner.js, $PWD\ci\runner.js)
     // name the same checkout paths with forward slashes.
@@ -1758,9 +2587,52 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
     else if (kind === 'batch') joined = joined.replace(/\^[ \t]*\r?\n/g, ' ');
     else joined = joined.replace(/\\[ \t]*\r?\n/g, ' ');
     const locationStack = [];
-    for (const line of joined.split('\n')) {
+    const pyState = {
+      exportedPythonPath: state ? state.pyExportedPythonPath : undefined,
+      shellVars: {}, prefix: '', cwdUnknown: false, stack: [],
+    };
+    const pyCwd = cwd;
+    const scriptLines = joined.split('\n');
+    for (let lineIdx = 0; lineIdx < scriptLines.length; lineIdx++) {
+      const line = scriptLines[lineIdx];
       const trimmed = line.trim();
       if (!trimmed) continue;
+      // A python heredoc (`python3 <<'PY'` ... `PY`) feeds
+      // the body to the interpreter as code: read it as
+      // Python and do not scan its lines as shell commands.
+      // A heredoc feeding anything else, or a python script
+      // file / -c command whose stdin is data, keeps the
+      // generic line reading.
+      let heredocBody;
+      if (line.includes('<<')) {
+        const tokens = shellLineTokens(line, kind);
+        const at = tokens.findIndex((t) => t.op === '<<');
+        if (at !== -1 && tokens[at + 1] && tokens[at + 1].value) {
+          const before = tokens.slice(0, at)
+            .filter((t) => t.value !== undefined)
+            .map((t) => t.value);
+          const interpAt = before.findIndex((w) => pyIsInterpreter(
+            w.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '')));
+          const after = interpAt === -1 ? [] : before.slice(interpAt + 1);
+          const readsStdin = interpAt !== -1 && after.every(
+            (w) => w === '-' || /^-[A-Za-z]+$/.test(w));
+          if (readsStdin) {
+            const delim = tokens[at + 1].value.replace(/^-/, '');
+            const body = [];
+            let j = lineIdx + 1;
+            while (j < scriptLines.length
+              && scriptLines[j].trim() !== delim) {
+              body.push(scriptLines[j]);
+              j++;
+            }
+            heredocBody = body.join('\n');
+            lineIdx = j;
+          }
+        }
+      }
+      pythonCommandLineEntries(line, {
+        cwd: pyCwd, root, actionDir, out, resolveOverride, kind, pyState,
+      }, heredocBody);
       if (kind === 'batch') {
         // rem and :: are batch comments; a :label line names a
         // subroutine, it executes nothing by itself.
@@ -1844,10 +2716,21 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // register from this working directory. A sourced
         // script shares the shell, so its `cd` moves us too.
         const sourcedCwd = followShellScriptFile(words, {
-          root, cwd, out, actionDir, resolveOverride, resolveToken, state,
+          root, cwd, out, actionDir, resolveOverride, resolveToken,
+          state: state
+            ? { ...state, pyExportedPythonPath: pyState.exportedPythonPath }
+            : { depth: 0, seen: new Set(), scriptDir: null, kind,
+              pyExportedPythonPath: pyState.exportedPythonPath },
           segment: cleaned,
         });
-        if (sourcedCwd) cwd = sourcedCwd;
+        if (sourcedCwd) {
+          cwd = sourcedCwd;
+          // A sourced script's cd moves this shell too; keep
+          // the python reader's prefix in step with it.
+          pyState.prefix = path.relative(pyCwd, cwd)
+            .split(path.sep).join('/');
+          pyState.cwdUnknown = false;
+        }
         // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
         // via pkg/__init__.py's package) without naming the file.
         for (let w = 0; w + 1 < words.length; w++) {
@@ -1888,8 +2771,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
 
 // The script language a named shell runs: a `shell: pwsh` step's
 // run value is PowerShell, `shell: cmd` is batch, bash/sh is
-// POSIX shell. Anything else (python, a custom shell command)
-// keeps the generic reading.
+// POSIX shell, and `shell: python` (or a custom
+// `python {0}` template) is Python code, read by the inline
+// Python reader. Anything else keeps the generic reading.
 function shellKind(name) {
   // A custom shell names its command first (`shell: fish {0}`,
   // `shell: pwsh -File {0}`); the interpreter is that word.
@@ -1902,6 +2786,7 @@ function shellKind(name) {
   if (base === 'elvish') return 'elvish';
   if (base === 'xonsh') return 'xonsh';
   if (['bash', 'sh', 'zsh', 'ksh', 'ash', 'dash'].includes(base)) return 'shell';
+  if (pyIsInterpreter(base)) return 'python';
   return null;
 }
 
@@ -4153,10 +5038,14 @@ function containerFileEntries(dir, text, kind, opts) {
   const scanCommand = (command) => {
     if (!command) return;
     const expanded = containerExpand(command, state.vars);
+    const pyState = { depth: 0, seen: new Set(), scriptDir: null,
+      kind: null, pyExportedPythonPath: state.vars.get('PYTHONPATH') };
     if (state.locally) {
-      shellScriptEntries(state.hostDir, state.hostDir, expanded, out);
+      shellScriptEntries(state.hostDir, state.hostDir, expanded, out,
+        null, null, pyState);
     } else {
-      shellScriptEntries(state.hostDir, state.workdir, expanded, out, null, resolveContainerToken);
+      shellScriptEntries(state.hostDir, state.workdir, expanded, out,
+        null, resolveContainerToken, pyState);
     }
   };
   // Dynamic expressions `$(...)` execute in the build
@@ -5458,7 +6347,8 @@ function azurePipelinesEntries(root, text) {
           const taskCwd = inputWd ? azureCwd(root, inputWd) : cwd;
           const kind = /^PowerShell@/.test(task) ? 'powershell'
             : /^CmdLine@/.test(task) ? 'batch'
-              : /^Bash@/.test(task) ? 'shell' : null;
+              : /^Bash@/.test(task) ? 'shell'
+                : /^PythonScript@/.test(task) ? 'python' : null;
           ciShell(root, taskCwd, composeScalar(inputs.get('script'), anchors) || '', out, kind);
           registerFile(taskCwd, composeScalar(inputs.get('filePath'), anchors) || '');
           registerFile(taskCwd, composeScalar(inputs.get('scriptPath'), anchors) || '');

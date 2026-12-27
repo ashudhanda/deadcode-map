@@ -1,0 +1,3 @@
+build:
+  script:
+    - python3 -c "import ci.runner"

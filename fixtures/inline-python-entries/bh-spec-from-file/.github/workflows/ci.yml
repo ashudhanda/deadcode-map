@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('runner', 'ci/runner.py'); spec.loader.exec_module(importlib.util.module_from_spec(spec))"

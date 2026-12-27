@@ -1,0 +1,11 @@
+name: ci
+on: push
+defaults:
+  run:
+    shell: python
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          import ci.runner
