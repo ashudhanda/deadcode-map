@@ -779,16 +779,49 @@ function parseWorkflowSteps(text) {
 // theirs. Nesting is bounded and a script already followed from
 // the same working directory is not read again, so include
 // cycles terminate.
+//
+// The remaining launch spellings were measured next
+// (hidden_files/script-launch-measure-2026-12-27/, 20
+// packages): a PowerShell encoded command (`pwsh
+// -EncodedCommand <base64 UTF-16LE>`), a batch `start
+// [/wait] ci\\build.bat` launch and a fish script (`fish
+// ci/build.fish`, a `shell: fish` step's `./ci/build.fish`)
+// all graded exactly like the unreferenced-script control.
+// An encoded command decodes exactly and scans as
+// PowerShell in a child process; `start` launches a batch
+// file or an interpreter command in a new process (a .ps1
+// or .fish name only opens its file association); a fish
+// script is followed and parsed as fish, `(status
+// dirname)` naming its own directory.
 function scriptKindOf(token) {
   if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
   if (/\.(bat|cmd)$/i.test(token)) return 'batch';
+  if (/\.fish$/i.test(token)) return 'fish';
   return 'shell';
+}
+
+// A PowerShell encoded command is base64 of the UTF-16LE
+// command text. Decode it exactly: strict base64 (a
+// variable, a truncated payload or invalid characters
+// decode to nothing, not a guess) and a printable
+// UTF-16LE result — a UTF-8 payload decodes to gibberish
+// that names no file either way.
+function decodeEncodedCommand(token) {
+  const text = String(token || '');
+  if (!text || text.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(text)) return null;
+  const bytes = Buffer.from(text, 'base64');
+  if (!bytes.length || bytes.length % 2 !== 0
+    || bytes.toString('base64') !== text) return null;
+  const decoded = bytes.toString('utf16le');
+  if (!decoded || /[\u0000-\u0008\u000e-\u001f\ufffd]/.test(decoded)) return null;
+  return decoded;
 }
 
 function followShellScriptFile(words, ctx) {
   const clean = (w) => String(w || '').replace(/^[({]+/, '').replace(/[)}`,:;]+$/, '');
   const baseOf = (w) => clean(w).split(/[\\/]/).pop().replace(/^@/, '').toLowerCase().replace(/\.exe$/, '');
-  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', '&']);
+  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', '&', 'and', 'or', 'not']);
   let idx = 0;
   while (idx < words.length) {
     const word = clean(words[idx]);
@@ -836,12 +869,122 @@ function followShellScriptFile(words, ctx) {
     }
     if (i >= words.length) return null;
     token = clean(words[i]);
+    // An interpreter handed another language's script runs
+    // nothing this reader credits: bash ci/build.fish and
+    // bash ci/build.ps1 are not shell scripts.
+    if (/\.(fish|ps1|psm1|bat|cmd)$/i.test(token)) return null;
     kind = 'shell';
+  } else if (firstBase === 'fish') {
+    // fish [options] [FILE [ARG...]]; -c runs its argument
+    // as fish commands instead of a file, -C runs an init
+    // command before the file, and -n only checks syntax —
+    // it executes nothing.
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      if (word === '--') { i++; break; }
+      const long = word.match(/^--([a-z-]+)(?:=(.*))?$/);
+      if (long) {
+        const name = long[1];
+        if (name === 'no-execute') return null;
+        if (name === 'command') {
+          const rest = long[2] !== undefined
+            ? [long[2], ...words.slice(i + 1)] : words.slice(i + 1);
+          return inline(rest, 'fish');
+        }
+        if (name === 'init-command') {
+          const rest = long[2] !== undefined ? [long[2]] : words.slice(i + 1, i + 2);
+          inline(rest, 'fish');
+          i += long[2] !== undefined ? 1 : 2;
+          continue;
+        }
+        if (['debug-level', 'debug-output', 'profile', 'profile-startup', 'features'].includes(name)
+          && long[2] === undefined) i++;
+        i++;
+        continue;
+      }
+      if (/^-[A-Za-z]+$/.test(word)) {
+        if (/n/.test(word)) return null;
+        if (/c$/.test(word)) return inline(words.slice(i + 1), 'fish');
+        if (/C$/.test(word)) {
+          inline(words.slice(i + 1, i + 2), 'fish');
+          i += 2;
+          continue;
+        }
+        if (/[dp]$/.test(word)) i++;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= words.length) return null;
+    token = clean(words[i]);
+    if (token === '-') return null;
+    if (/\.(sh|bash|zsh|ksh|ash|dash|ps1|psm1|bat|cmd)$/i.test(token)) return null;
+    kind = 'fish';
+  } else if (firstBase === 'start' && (state.kind === 'batch' || !state.kind)) {
+    // Batch `start` launches a program in a new process:
+    // start ["title"] [/wait] [/b] [/d <dir>] <program>
+    // [args]. In PowerShell `start` is the Start-Process
+    // alias and in a POSIX shell it is not cmd's builtin,
+    // so only a batch (or undeclared) surface reads it.
+    // The quoted title is only visible in the raw segment —
+    // word splitting has already stripped its quotes — so
+    // re-tokenize that when the caller kept it.
+    let raw = null;
+    if (ctx.segment) {
+      raw = [...String(ctx.segment).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)]
+        .map((m) => ({
+          value: m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3],
+          quoted: m[1] !== undefined || m[2] !== undefined,
+        }));
+      const at = raw.findIndex((t) => baseOf(t.value) === 'start');
+      raw = at >= 0 ? raw.slice(at + 1) : null;
+    }
+    if (!raw) {
+      raw = words.slice(idx + 1).map((w) => ({ value: clean(w), quoted: false }));
+    }
+    let startCwd = ctx.cwd;
+    let i = 0;
+    let titleSeen = false;
+    while (i < raw.length) {
+      const word = raw[i].value.replace(/^@/, '');
+      const lower = word.toLowerCase();
+      if (!titleSeen && raw[i].quoted && i === 0) { titleSeen = true; i++; continue; }
+      if (['/wait', '/b', '/min', '/max', '/separate', '/shared', '/low',
+        '/normal', '/high', '/realtime', '/abovenormal', '/belownormal',
+        '/node'].includes(lower)) { i++; continue; }
+      if (lower === '/affinity') { i += 2; continue; }
+      if (lower === '/d') {
+        const dir = raw[i + 1] && raw[i + 1].value;
+        if (!dir) return null;
+        const resolved = ctx.resolveToken(ctx.cwd, dir.replace(/\\/g, '/'));
+        if (!resolved) return null;
+        startCwd = resolved;
+        i += 2;
+        continue;
+      }
+      break;
+    }
+    if (i >= raw.length) return null;
+    const program = raw[i].value.replace(/^@/, '');
+    // Naming a .ps1 / .fish / .sh file only opens its file
+    // association; an interpreter command is how those run.
+    if (/\.(ps1|psm1|fish|sh|bash|zsh)$/i.test(program)) return null;
+    return followShellScriptFile(
+      [program, ...raw.slice(i + 1).map((t) => t.value)],
+      {
+        ...ctx,
+        cwd: startCwd,
+        segment: null,
+        state: { ...state, kind: 'batch' },
+      });
   } else if (firstBase === 'pwsh' || firstBase === 'powershell') {
     // pwsh [-File] <path> [args], pwsh -Command <command>: the
     // switches that take a value consume it, so a value is never
     // taken for the script path. An encoded command is base64
-    // this reader does not decode.
+    // UTF-16LE; it decodes exactly and scans as PowerShell in
+    // a child process, like -Command.
     const valueFlags = new Set(['executionpolicy', 'inputformat', 'outputformat',
       'windowstyle', 'workingdirectory', 'configurationname', 'settingsfile',
       'custompipename', 'ep']);
@@ -858,7 +1001,18 @@ function followShellScriptFile(words, ctx) {
           ? ctx.resolveToken(ctx.cwd, workingDir.replace(/\\/g, '/')) : null;
         return inline(words.slice(i + 1), 'powershell', inlineCwd);
       }
-      if (name === 'encodedcommand' || name === 'e' || name === 'ec' || name.startsWith('enc')) return null;
+      if (name === 'encodedcommand' || name === 'e' || name === 'ec' || name.startsWith('enc')) {
+        const payload = flag[2] !== undefined ? flag[2] : clean(words[i + 1]);
+        const decoded = decodeEncodedCommand(payload);
+        if (!decoded) return null;
+        const inlineCwd = workingDir
+          ? ctx.resolveToken(ctx.cwd, workingDir.replace(/\\/g, '/')) : null;
+        if (workingDir && !inlineCwd) return null;
+        shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, decoded, ctx.out,
+          ctx.actionDir, ctx.resolveOverride,
+          { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: 'powershell' });
+        return null;
+      }
       if (name === 'workingdirectory') {
         workingDir = flag[2] !== undefined ? flag[2] : clean(words[i + 1]);
       }
@@ -868,6 +1022,7 @@ function followShellScriptFile(words, ctx) {
     if (i >= words.length) return null;
     token = clean(words[i]);
     if (token === '-') return null;
+    if (/\.(fish|sh|bash|bat|cmd)$/i.test(token)) return null;
     kind = 'powershell';
     // -WorkingDirectory <dir> starts the script in that
     // directory: the script path and its relative commands
@@ -938,8 +1093,11 @@ function followShellScriptFile(words, ctx) {
     // by path: bash ./ci/build.ps1 and cmd's ci\build.ps1 run
     // nothing (the interpreter spellings above are how those
     // files are actually launched).
-    if (state.kind === 'shell' && kind !== 'shell') return null;
-    if (state.kind === 'batch' && kind === 'powershell') return null;
+    // A direct ./ci/build.fish runs through its shebang from
+    // any POSIX shell; a .ps1 / .bat name does not.
+    if (state.kind === 'shell' && kind !== 'shell' && kind !== 'fish') return null;
+    if (state.kind === 'fish' && kind !== 'fish' && kind !== 'shell') return null;
+    if (state.kind === 'batch' && (kind === 'powershell' || kind === 'fish')) return null;
   }
   if (!token || /^https?:\/\//.test(token)) return null;
   if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts|rb|pl|php)$/i.test(token)) return null;
@@ -956,9 +1114,10 @@ function followShellScriptFile(words, ctx) {
     // does: cmd tries PATHEXT (.bat/.cmd), PowerShell appends
     // .ps1 (`./ci/build` runs ci/build.ps1).
     if (path.extname(token)) return null;
-    const exts = kind === 'batch' ? ['.bat', '.cmd']
+    const exts = kind === 'batch' || state.kind === 'batch' ? ['.bat', '.cmd']
       : kind === 'powershell' ? ['.ps1']
-        : ['.ps1', '.bat', '.cmd'];
+        : kind === 'fish' ? []
+          : ['.ps1', '.bat', '.cmd'];
     let found = null;
     for (const ext of exts) {
       const candidate = resolveName(token + ext);
@@ -1015,6 +1174,23 @@ function followShellScriptFile(words, ctx) {
       text = text.replace(/%~dp0/gi, `${scriptDir}/`);
       for (const name of dirVars) {
         text = text.replace(new RegExp(`%${name}%`, 'gi'), `${scriptDir}/`);
+      }
+    } else if (kind === 'fish') {
+      // `(status dirname)` and `(path dirname (status
+      // filename))` name the script's own directory; a
+      // variable set from them carries it too (`set -l dir
+      // (status dirname)`, then `node $dir/runner.js`).
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*set\s+(?:-\S+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b[^\n]*\(status\b/gm)) {
+        dirVars.add(m[1]);
+      }
+      text = text
+        .replace(/\(\s*(?:path\s+)?dirname\s+\(\s*status\s+(?:--current-)?filename\s*\)\s*\)/g, scriptDir)
+        .replace(/\(\s*status\s+dirname\s*\)/g, scriptDir);
+      for (const name of dirVars) {
+        text = text
+          .replace(new RegExp(`\\$${name}\\[1\\]`, 'g'), scriptDir)
+          .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
       }
     } else {
       // `$(dirname "$0")` and friends name the script's own
@@ -1120,7 +1296,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         let firstIdx = 0;
         while (firstIdx < words.length
           && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[firstIdx])
-            || ['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '('].includes(words[firstIdx]))) {
+            || ['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '('].includes(words[firstIdx])
+            || (kind === 'fish' && ['and', 'or', 'not'].includes(words[firstIdx])))) {
           firstIdx++;
         }
         const first = firstIdx < words.length
@@ -1134,6 +1311,10 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // A batch `set VAR=path` or a PowerShell `$var = "path"`
         // assignment names a value, it runs nothing.
         if (kind === 'batch' && first === 'set') continue;
+        // A fish `set VAR value` assignment names a value, it
+        // runs nothing (`set -l dir (status dirname)` is
+        // rewritten to the directory before this scan).
+        if (kind === 'fish' && first === 'set') continue;
         if (kind === 'powershell' && /^\$[A-Za-z_]/.test(words[firstIdx] || '')
           && words[firstIdx + 1] === '=' && words.length - firstIdx <= 3) continue;
         if (['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location'].includes(first)) {
@@ -1175,6 +1356,7 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // script shares the shell, so its `cd` moves us too.
         const sourcedCwd = followShellScriptFile(words, {
           root, cwd, out, actionDir, resolveOverride, resolveToken, state,
+          segment: cleaned,
         });
         if (sourcedCwd) cwd = sourcedCwd;
         // `python -m pkg.mod` executes pkg/mod.py (or pkg/__main__.py
@@ -1220,9 +1402,13 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
 // POSIX shell. Anything else (python, a custom shell command)
 // keeps the generic reading.
 function shellKind(name) {
-  const base = String(name || '').trim().toLowerCase().split(/[\\/]/).pop().replace(/\.exe$/, '');
+  // A custom shell names its command first (`shell: fish {0}`,
+  // `shell: pwsh -File {0}`); the interpreter is that word.
+  const firstWord = String(name || '').trim().split(/\s+/)[0] || '';
+  const base = firstWord.toLowerCase().split(/[\\/]/).pop().replace(/\.exe$/, '');
   if (base === 'pwsh' || base === 'powershell') return 'powershell';
   if (base === 'cmd') return 'batch';
+  if (base === 'fish') return 'fish';
   if (['bash', 'sh', 'zsh', 'ksh', 'ash', 'dash'].includes(base)) return 'shell';
   return null;
 }
@@ -3519,7 +3705,7 @@ function containerFileEntries(dir, text, kind, opts) {
     // file it names (./ci/build.ps1, ci\build.bat) follows
     // through the COPY mapping like a shell script does. An
     // unknown shell's tokens are not scanned at all.
-    if (state.shell && !/(sh|bash|zsh|dash|ash|ksh)/.test(state.shell)) {
+    if (state.shell && !/(^|[\\/])(sh|bash|zsh|dash|ash|ksh)(\.exe)?$/i.test(state.shell.trim())) {
       const kind = shellKind(state.shell);
       if (!kind) return;
       const expanded = containerExpand(value, state.vars);

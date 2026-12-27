@@ -1,0 +1,7 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pwsh -EncodedCommand UwBlAHQALQBMAG8AYwBhAHQAaQBvAG4AIABhAHAAcAA7ACAAbgBvAGQAZQAgAHIAdQBuAG4AZQByAC4AagBzAA==

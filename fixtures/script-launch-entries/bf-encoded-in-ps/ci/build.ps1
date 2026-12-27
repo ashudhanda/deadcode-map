@@ -1,0 +1,1 @@
+pwsh -EncodedCommand bgBvAGQAZQAgAGMAaQAvAHIAdQBuAG4AZQByAC4AagBzAA==

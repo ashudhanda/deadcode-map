@@ -51,8 +51,43 @@ node bin/deadcode-map.js .
 
 It must report **0 findings**. If your change introduces a finding, fix the
 code (or the analyzer) — do not add a baseline to hide it. With
-`--include-fixtures` the planted fixture data still reports (14278 findings,
-76 SAFE / 13203 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+`--include-fixtures` the planted fixture data still reports (14416 findings,
+76 SAFE / 13341 REVIEW / 999 KEEP, 0 in `src/`); that is expected.
+(Remaining script-launch spellings — a PowerShell encoded
+command (`pwsh -EncodedCommand <base64 UTF-16LE>`), a batch
+`start [/wait] ci\build.bat` launch and a fish script
+(`fish ci/build.fish`, a `shell: fish` step) were never
+read: a code file only the launched script runs graded
+file + symbol SAFE. An encoded command now decodes exactly
+(strict base64, UTF-16LE; invalid or UTF-8 payloads register
+nothing) and scans as PowerShell in a child process, so a
+script it names follows and -WorkingDirectory / Set-Location
+resolve its commands. Batch `start` launches a batch file
+or an interpreter command in a new process — /wait, /b, a
+quoted title, /d <dir> and /affinity are read, a bare batch
+name resolves in the current directory, and naming a .ps1
+or .fish file only opens its file association. A fish
+script is followed and parsed as fish: comments and echo
+register nothing, cd moves the working directory, (status
+dirname) and a variable set from it name the script's
+directory, `fish -n` executes nothing, and an interpreter
+handed another language's script (bash ci/build.fish, fish
+ci/build.sh) registers nothing. Measured first on
+hidden_files/script-launch-measure-2026-12-27/ (20
+packages): every shape graded exactly like the
+unreferenced-script control (4 findings, 2 false SAFE).
+Fixture script-launch-entries (58 packages); 59 tests, 40
+bite-checked failing pre-fix (19 controls pass by design).
+Suite 2289 (2288 pass, 1 skipped); dogfood 0;
+--include-fixtures 14416 (76/13341/999), 0 in src/.
+--fix smoke on the fish native-image package without its
+workflow removes exactly the 3 planted SAFEs, MyDto
+intact, re-scan 0 SAFE. Bench clones not on disk this
+run, so no bench re-scan. Limits recorded: PowerShell
+`start` (the Start-Process alias) is not read as a batch
+launch, fish function bodies are read line-wise like every
+command surface, and the web analyzer does not follow
+script files.)
 (PowerShell and batch script files named by a command
 surface — the shell-script reader followed `bash
 ci/build.sh`, but the Windows spellings (`pwsh -File
