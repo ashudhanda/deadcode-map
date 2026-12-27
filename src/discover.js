@@ -866,6 +866,31 @@ function parseWorkflowSteps(text) {
 // and Start-ThreadJob runs in a separate runspace from
 // the caller's directory (it has no -WorkingDirectory
 // or -LiteralPath).
+//
+// The remaining script-block spellings were measured
+// next (hidden_files/script-block-measure-2026-12-28/,
+// 36 packages): a PowerShell call- or dot-sourced block
+// (`& { ./ci/build.ps1 }`, `. { ./ci/build.ps1 }`), a
+// ForEach-Object block (pipelined, -Process, -Begin /
+// -End, the `%` alias, -Parallel) and a csh
+// `eval \`cat ci/build.csh\`` all graded exactly like
+// the unreferenced control, while a literal `node
+// ci/runner.js` inside any of them already registered
+// through the generic token scan with no regard for
+// the surface (`& { Write-Host node ci/runner.js }`,
+// the same block text in a bash step, and a csh
+// `eval "echo node ci/runner.js"` all wrongly
+// registered; a Set-Location / cd inside a block did
+// not move the caller). Each is now read in its own
+// language: `& { ... }` runs in a child scope and
+// `. { ... }` in the current scope, but the session
+// location either moves is the caller's; a sequential
+// ForEach-Object block runs in this session, while
+// -Parallel blocks run in separate runspaces from the
+// caller's directory and their Set-Location does not
+// move the caller; csh eval reads its arguments as
+// csh input, and its command substitution is the
+// backquote spelling only (no `$(...)`).
 function scriptKindOf(token) {
   if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
   if (/\.(bat|cmd)$/i.test(token)) return 'batch';
@@ -908,7 +933,14 @@ function decodeEncodedCommand(token) {
 function followShellScriptFile(words, ctx) {
   const clean = (w) => String(w || '').replace(/^[({]+/, '').replace(/[)}`,:;]+$/, '');
   const baseOf = (w) => clean(w).split(/[\\/]/).pop().replace(/^[@^]/, '').toLowerCase().replace(/\.exe$/, '');
-  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', '&', 'and', 'or', 'not']);
+  const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', 'and', 'or', 'not']);
+  // A bare PowerShell script block (`{ ./ci/build.ps1 }`,
+  // `$block = { ... }`) is a value, not a run; only
+  // the call / dot-source operators and the cmdlets
+  // that take a block execute it. (A POSIX brace group
+  // `{ node ci/runner.js; }` does run, in this shell.)
+  if (ctx.state && ctx.state.kind === 'powershell'
+    && String(words[0] || '').startsWith('{')) return null;
   let idx = 0;
   const prefixEnv = {};
   while (idx < words.length) {
@@ -916,6 +948,31 @@ function followShellScriptFile(words, ctx) {
     const assign = word.match(/^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/);
     if (assign) { prefixEnv[assign[1]] = assign[2]; idx++; continue; }
     if (prefixes.has(word)) { idx++; continue; }
+    // A PowerShell param(...) declaration at the head
+    // of a block or script names its parameters; the
+    // command after it is the launch.
+    if (/^param\(/i.test(word)) {
+      while (idx < words.length && !words[idx].includes(')')) idx++;
+      idx++;
+      continue;
+    }
+    // A PowerShell assignment or return whose value is
+    // the launch (`$result = & { ... }`, `$x =
+    // ForEach-Object { ... } -InputObject 1`) runs it
+    // all the same; a bare block value (`$block =
+    // { ... }`) only stores the block and runs nothing.
+    const launchHeads = ['&', '&{', '.', '.{', 'foreach-object',
+      '%', 'foreach', 'invoke-command', 'icm', 'start-job',
+      'sajb', 'start-threadjob', 'invoke-expression', 'iex'];
+    if (/^\$[A-Za-z_][A-Za-z0-9_:]*$/.test(word)
+      && clean(words[idx + 1] || '') === '='
+      && launchHeads.includes(clean(words[idx + 2] || '').toLowerCase())) {
+      idx += 2; continue;
+    }
+    if (word === 'return'
+      && launchHeads.includes(clean(words[idx + 1] || '').toLowerCase())) {
+      idx++; continue;
+    }
     if (baseOf(word) === 'env') { idx++; continue; }
     if (idx > 0 && word.startsWith('-') && baseOf(words[idx - 1]) === 'env') { idx++; continue; }
     break;
@@ -1025,7 +1082,7 @@ function followShellScriptFile(words, ctx) {
   // ambiguous parameter name is a parameter-binding
   // error in PowerShell — the command runs nothing —
   // so it is reported, not guessed at.
-  const walkPsLaunch = (paramNames, switchNames) => {
+  const walkPsLaunch = (paramNames, switchNames, blockNames) => {
     const blocks = extractBlocks();
     let blockAt = 0;
     const paramOf = (word) => {
@@ -1070,8 +1127,8 @@ function followShellScriptFile(words, ctx) {
           i++;
           continue;
         }
-        if (param.name === 'scriptblock'
-          || param.name === 'initializationscript') {
+        if ((blockNames || ['scriptblock',
+          'initializationscript']).includes(param.name)) {
           const next = String(words[i + 1] || '');
           if (next.startsWith('{')) {
             result.blocks[param.name] = blockAt < blocks.length
@@ -1131,8 +1188,11 @@ function followShellScriptFile(words, ctx) {
       || (firstWord === '$(<' && rest[1]
         ? [null, strip(rest[1])] : null);
     if (direct && evalKind === 'shell') return [direct[1]];
+    // C shell command substitution is the backquote
+    // spelling only; `$(cat ...)` there is not one.
     const openers = evalKind === 'fish'
-      ? ['$(cat', '(cat'] : ['$(cat', '`cat'];
+      ? ['$(cat', '(cat']
+      : evalKind === 'csh' ? ['`cat'] : ['$(cat', '`cat'];
     if (!openers.includes(firstWord)) {
       if (firstWord.includes('$(') || firstWord.startsWith('`')
         || (evalKind === 'fish' && firstWord.startsWith('('))) {
@@ -1167,7 +1227,117 @@ function followShellScriptFile(words, ctx) {
     }
     return endCwd;
   };
-  if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
+  if ((first === '&' || first === '&{' || first === '.{'
+      || (first === '.' && String(words[idx + 1] || '').startsWith('{')))) {
+    // PowerShell `& { ... }` runs the block in a child
+    // scope and `. { ... }` in the current scope; the
+    // session location either moves is the caller's,
+    // so the end directory comes back like a sourced
+    // script's. A POSIX `& { ...; }` is a background
+    // brace group: it runs, in a subshell whose `cd`
+    // does not move the caller. `. { ... }` outside
+    // PowerShell sources a file named `{`, which runs
+    // nothing here. `& <command>` / `& ./ci/build.ps1`
+    // is the call operator on a command, read as that
+    // command; `& $block` names code this checkout
+    // cannot see.
+    const dotBlock = first.startsWith('.');
+    const nextWord = first.endsWith('{') ? '{'
+      : String(words[idx + 1] || '');
+    if (!nextWord.startsWith('{')) {
+      if (dotBlock) return null;
+      return followShellScriptFile(words.slice(idx + 1), ctx);
+    }
+    if (dotBlock && state.kind && state.kind !== 'powershell') return null;
+    if (!dotBlock && state.kind
+      && !['powershell', 'shell'].includes(state.kind)) return null;
+    const block = extractBlocks()[0];
+    if (block === undefined) return null;
+    const blockKind = state.kind === 'shell' ? 'shell' : 'powershell';
+    const endCwd = shellScriptEntries(ctx.root, ctx.cwd, block, ctx.out,
+      ctx.actionDir, ctx.resolveOverride,
+      { depth: state.depth, seen: state.seen,
+        scriptDir: state.scriptDir, kind: blockKind,
+        pyExportedPythonPath: state.pyExportedPythonPath });
+    return blockKind === 'shell' ? null : endCwd;
+  } else if (firstBase === 'foreach-object' || first === '%'
+      || firstBase === 'foreach') {
+    // PowerShell ForEach-Object (alias %) runs its
+    // -Process block (also -Begin / -End /
+    // -RemainingScripts, or positional blocks) in this
+    // session for each input object, so a Set-Location
+    // inside moves the caller. -Parallel (PowerShell 7)
+    // runs each block in a separate runspace from the
+    // caller's working directory; its Set-Location does
+    // not move the caller, and it cannot combine with
+    // the sequential blocks or -MemberName. A bare
+    // property name (`ForEach-Object Name`) runs no
+    // block. The `foreach ($i in ...) { ... }`
+    // statement block likewise runs in this session.
+    // In a shell with no such cmdlet the text runs
+    // nothing.
+    if (state.kind && state.kind !== 'powershell') return null;
+    if (firstBase === 'foreach') {
+      const blocks = extractBlocks();
+      if (!blocks.length) return null;
+      return shellScriptEntries(ctx.root, ctx.cwd,
+        blocks[blocks.length - 1], ctx.out,
+        ctx.actionDir, ctx.resolveOverride,
+        { depth: state.depth, seen: state.seen,
+          scriptDir: state.scriptDir, kind: 'powershell',
+          pyExportedPythonPath: state.pyExportedPythonPath });
+    }
+    const params = ['process', 'begin', 'end',
+      'remainingscripts', 'parallel', 'membername',
+      'argumentlist', 'inputobject', 'throttlelimit',
+      'timeoutseconds', 'asjob', 'usenewrunspace',
+      'whatif', 'confirm'];
+    const launch = walkPsLaunch(params,
+      new Set(['asjob', 'usenewrunspace', 'whatif', 'confirm']),
+      ['process', 'begin', 'end', 'remainingscripts', 'parallel']);
+    if (launch.error) return null;
+    const sequential = ['begin', 'process', 'end',
+      'remainingscripts'].filter(
+        (name) => launch.blocks[name] !== undefined);
+    const positionalBlocks = [];
+    let memberName = launch.values.membername !== undefined;
+    for (const pos of launch.positionals) {
+      if (pos.block !== undefined) positionalBlocks.push(pos.block);
+      else if (pos.word) memberName = true;
+    }
+    if (launch.blocks.parallel !== undefined) {
+      if (sequential.length || positionalBlocks.length
+        || memberName) return null;
+      if (launch.blocks.parallel !== null) {
+        shellScriptEntries(ctx.root, ctx.cwd,
+          launch.blocks.parallel, ctx.out,
+          ctx.actionDir, ctx.resolveOverride,
+          { depth: state.depth, seen: state.seen,
+            scriptDir: state.scriptDir, kind: 'powershell',
+            pyExportedPythonPath: state.pyExportedPythonPath });
+      }
+      return null;
+    }
+    if (memberName && (sequential.length
+      || positionalBlocks.length)) return null;
+    let endCwd = ctx.cwd;
+    const ordered = [
+      ...['begin', 'process', 'end', 'remainingscripts']
+        .map((name) => launch.blocks[name])
+        .filter((block) => block !== undefined),
+      ...positionalBlocks,
+    ];
+    for (const block of ordered) {
+      if (block === null) continue;
+      const next = shellScriptEntries(ctx.root, endCwd, block,
+        ctx.out, ctx.actionDir, ctx.resolveOverride,
+        { depth: state.depth, seen: state.seen,
+          scriptDir: state.scriptDir, kind: 'powershell',
+          pyExportedPythonPath: state.pyExportedPythonPath });
+      if (next) endCwd = next;
+    }
+    return ordered.length ? endCwd : null;
+  } else if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
     let i = idx + 1;
     while (i < words.length) {
       const word = clean(words[i]);
@@ -1939,7 +2109,11 @@ function followShellScriptFile(words, ctx) {
     // a sourced script's. A variable or a remote string
     // names code this checkout cannot see. In
     // PowerShell, batch, Nushell and xonsh there is no
-    // eval builtin; csh's eval is not read here.
+    // eval builtin. C shell eval reads its arguments
+    // as csh input; its command substitution is the
+    // backquote spelling only, so `eval \`cat
+    // ci/build.csh\`` evaluates the file's text while
+    // `eval "$(cat ci/build.csh)"` names no file.
     const evalIdx = first === 'builtin' ? idx + 1 : idx;
     const rest = words.slice(evalIdx + 1).map((w) => clean(w));
     if (!rest.length) return null;
@@ -1963,8 +2137,9 @@ function followShellScriptFile(words, ctx) {
       return inlineSourced(code, 'elvish');
     }
     if (state.kind && state.kind !== 'shell'
-      && state.kind !== 'fish') return null;
-    const evalKind = state.kind === 'fish' ? 'fish' : 'shell';
+      && state.kind !== 'fish' && state.kind !== 'csh') return null;
+    const evalKind = state.kind === 'fish' ? 'fish'
+      : state.kind === 'csh' ? 'csh' : 'shell';
     if (rest[0].startsWith('$')
       && !rest[0].startsWith('$(')) return null;
     // The raw words keep the substitution opener
@@ -1976,7 +2151,7 @@ function followShellScriptFile(words, ctx) {
     // word splitting. An unrecognized substitution
     // inside it names output this reader cannot see.
     if (rest.some((w) => w.includes('$(')
-      || (evalKind === 'shell' && w.includes('`')))) return null;
+      || (evalKind !== 'fish' && w.includes('`')))) return null;
     return inlineSourced(rest, evalKind);
   } else if (first === 'source' || first === '.' || first === 'source-env'
     || (first === 'use' && (state.kind === 'nushell' || state.kind === 'elvish'))
@@ -3172,6 +3347,17 @@ function splitCommandSegments(code, kind) {
       continue;
     }
     if (depth === 0 && ';|&'.includes(ch)) {
+      // A PowerShell `&` at the start of a statement, or
+      // before a script block (`& { ... }`, `$x = &
+      // { ... }`), is the call operator, not the
+      // background separator; a trailing `&` after a
+      // command still separates.
+      if (ch === '&' && kind === 'powershell'
+        && (!current.trim() || /[=(]\s*$/.test(current)
+          || /^\s*\{/.test(code.slice(i + 1)))) {
+        current += ch;
+        continue;
+      }
       segments.push(current);
       current = '';
       continue;
@@ -3271,8 +3457,10 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
       const merged = [];
       for (const line of scriptLines) {
         if (merged.length && braceDepth(merged[merged.length - 1]) > 0
-          && /\b(start-job|sajb|start-threadjob|invoke-command|icm)\b/i
-            .test(merged[merged.length - 1])) {
+          && (/\b(start-job|sajb|start-threadjob|invoke-command|icm|foreach-object|foreach)\b/i
+              .test(merged[merged.length - 1])
+            || /(^|[;|=(]\s*)(&|\.|%)\s*\{/
+              .test(merged[merged.length - 1]))) {
           merged[merged.length - 1] += `; ${line.trim()}`;
         } else {
           merged.push(line);
@@ -3328,6 +3516,47 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
       // Strip a trailing comment (a ` #` outside the command);
       // batch has no # comment.
       const code = kind === 'batch' ? line : line.replace(/\s#.*$/, '');
+      // A POSIX brace group at the head of a line
+      // (`{ cd app; node ci/runner.js; }`, backgrounded
+      // with a leading `&`) runs in this shell (a
+      // subshell when backgrounded, so its `cd` does
+      // not move the caller); its separators belong to
+      // the group, not to this line.
+      if ((!kind || kind === 'shell')
+        && /^\s*(&\s*)?\{(\s|$)/.test(code)) {
+        const background = /^\s*&/.test(code);
+        const openAt = code.indexOf('{');
+        let depth = 0;
+        let quote = null;
+        let closeAt = -1;
+        for (let at = openAt; at < code.length; at++) {
+          const ch = code[at];
+          if (quote) {
+            if (ch === quote) quote = null;
+          } else if (ch === "'" || ch === '"') quote = ch;
+          else if (ch === '{') depth++;
+          else if (ch === '}' && --depth === 0) { closeAt = at; break; }
+        }
+        if (closeAt !== -1) {
+          const innerState = state
+            ? { ...state, depth: (state.depth || 0) + 1,
+              pyExportedPythonPath: pyState.exportedPythonPath }
+            : { depth: 1, seen: new Set(), scriptDir: null,
+              kind: 'shell',
+              pyExportedPythonPath: pyState.exportedPythonPath };
+          const endCwd = shellScriptEntries(root, cwd,
+            code.slice(openAt + 1, closeAt), out, actionDir,
+            resolveOverride, innerState);
+          if (!background && endCwd) cwd = endCwd;
+          const rest = code.slice(closeAt + 1)
+            .replace(/^\s*(;|&&|\|\||&)\s*/, '');
+          if (rest.trim()) {
+            cwd = shellScriptEntries(root, cwd, rest, out,
+              actionDir, resolveOverride, innerState) || cwd;
+          }
+          continue;
+        }
+      }
       const segInfos = splitCommandSegments(code, kind).map((segment) => {
         // Output redirections name files the command writes, not
         // files it runs.
@@ -3378,7 +3607,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // nothing. eval is a shell builtin with no
         // PowerShell / batch / Nushell / xonsh spelling.
         if (['invoke-expression', 'iex', 'start-job', 'sajb',
-          'start-threadjob', 'invoke-command', 'icm'].includes(first)
+          'start-threadjob', 'invoke-command', 'icm',
+          'foreach-object', '%', 'foreach'].includes(first)
           && kind && kind !== 'powershell') continue;
         if (first === 'eval'
           && ['powershell', 'batch', 'nushell', 'xonsh'].includes(kind)) continue;
@@ -3390,10 +3620,19 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // only prints or passes as arguments, from the
         // wrong directory.
         const handledLaunch = (['invoke-expression', 'iex', 'start-job', 'sajb',
-            'start-threadjob', 'invoke-command', 'icm']
+            'start-threadjob', 'invoke-command', 'icm',
+            'foreach-object', '%', 'foreach']
             .includes(first) && (!kind || kind === 'powershell'))
+          || first.startsWith('{')
+          || ((first === '&' || first === '&{' || first === '.{'
+              || (first === '.'
+                && (words[firstIdx + 1] || '').startsWith('{')))
+            && (!kind || ['powershell', 'shell'].includes(kind)))
+          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b)/i
+              .test(cleaned)
+            && (!kind || kind === 'powershell'))
           || (first === 'eval'
-            && (!kind || ['shell', 'fish', 'elvish'].includes(kind)))
+            && (!kind || ['shell', 'fish', 'elvish', 'csh'].includes(kind)))
           || (first === 'builtin'
             && words[firstIdx + 1] === 'eval'
             && (!kind || kind === 'shell'))
