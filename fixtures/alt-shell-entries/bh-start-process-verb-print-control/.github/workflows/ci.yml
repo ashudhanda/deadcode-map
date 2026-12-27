@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: Start-Process ci\build.bat -Verb Print

@@ -1,0 +1,8 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: Start-Process pwsh -ArgumentList '-File','ci/build.ps1'

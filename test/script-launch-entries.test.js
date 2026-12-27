@@ -85,7 +85,7 @@ const PACKAGES = {
   'x-start-ps1-control': { ...UNREGISTERED },
   'y-start-bare-bat': { ...REGISTERED },
   'z-start-package-json': { ...REGISTERED },
-  'aa-start-in-powershell-control': { ...UNREGISTERED },
+  'aa-start-in-powershell': { ...REGISTERED },
   'ab-start-missing-control': { ...UNREGISTERED },
   'ac-start-affinity': { ...REGISTERED },
   'ad-fish-file': { ...REGISTERED },

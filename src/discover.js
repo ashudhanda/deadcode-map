@@ -93,7 +93,7 @@ function mavenInvocationRecord(cwd, parsed, resolvePath) {
 // later `mvn` word is an argument to some other command.
 function mavenInvocationFromWords(words, cwd, resolvePath) {
   if (!mavenInvocationCollector) return;
-  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'then', 'do', 'else', '(']);
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'fish', 'nu', 'elvish', 'xonsh', 'then', 'do', 'else', '(']);
   let idx = -1;
   for (let i = 0; i < words.length; i++) {
     const base = words[i].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase();
@@ -186,7 +186,7 @@ function gradleInvocationRecord(cwd, parsed, resolvePath) {
 // nothing else.
 function gradleInvocationFromWords(words, cwd, resolvePath) {
   if (!gradleInvocationCollector) return;
-  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'then', 'do', 'else', '(']);
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'fish', 'nu', 'elvish', 'xonsh', 'then', 'do', 'else', '(']);
   let idx = -1;
   for (let i = 0; i < words.length; i++) {
     const base = words[i].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase();
@@ -234,7 +234,7 @@ let nativeImageInvocationCollector = null;
 // stays.
 function nativeImageInvocationFromWords(words, cwd) {
   if (!nativeImageInvocationCollector) return;
-  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'then', 'do', 'else', '(']);
+  const prefixes = new Set(['env', 'sudo', 'command', 'exec', 'time', 'sh', 'bash', 'cmd', '-c', '/c', '/k', 'call', 'pwsh', 'powershell', '-command', 'fish', 'nu', 'elvish', 'xonsh', 'then', 'do', 'else', '(']);
   let idx = -1;
   for (let i = 0; i < words.length; i++) {
     const base = words[i].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase();
@@ -793,11 +793,45 @@ function parseWorkflowSteps(text) {
 // or .fish name only opens its file association); a fish
 // script is followed and parsed as fish, `(status
 // dirname)` naming its own directory.
+//
+// The remaining shells were measured next
+// (hidden_files/alt-shell-measure-2026-12-27/, 20
+// packages): a Nushell, elvish or xonsh script
+// (`nu ci/build.nu`, `elvish ci/build.elv`,
+// `xonsh ci/build.xsh`, a `shell: nu` step's
+// `./ci/build.nu`) and a PowerShell Start-Process launch
+// (`Start-Process pwsh -ArgumentList '-File',
+// 'ci/build.ps1'`, its `start` alias naming a .bat) all
+// graded exactly like the unreferenced-script control,
+// while `bash ci/build.nu` wrongly registered through
+// the generic shell reading. Each is now followed in
+// its own language — `source` / `use` inside Nushell
+// resolve from the containing file's directory, as
+// Nushell looks them up; elvish `-compileonly` and
+// xonsh `-n` only check syntax and execute nothing;
+// Start-Process reads -FilePath / -ArgumentList /
+// -WorkingDirectory and launches in a child process (a
+// .ps1 / .nu name only opens its file association) —
+// and an interpreter handed another language's script
+// registers nothing, whichever pair it is.
 function scriptKindOf(token) {
   if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
   if (/\.(bat|cmd)$/i.test(token)) return 'batch';
   if (/\.fish$/i.test(token)) return 'fish';
+  if (/\.nu$/i.test(token)) return 'nushell';
+  if (/\.elv$/i.test(token)) return 'elvish';
+  if (/\.xsh$/i.test(token)) return 'xonsh';
   return 'shell';
+}
+
+// The language a script extension declares, or null when
+// the name carries no known script extension. An
+// interpreter handed a script of another language runs
+// nothing this reader credits.
+function scriptExtKind(token) {
+  if (/\.(sh|bash|zsh|ksh|ash|dash)$/i.test(token)) return 'shell';
+  const kind = scriptKindOf(token);
+  return kind === 'shell' ? null : kind;
 }
 
 // A PowerShell encoded command is base64 of the UTF-16LE
@@ -820,7 +854,7 @@ function decodeEncodedCommand(token) {
 
 function followShellScriptFile(words, ctx) {
   const clean = (w) => String(w || '').replace(/^[({]+/, '').replace(/[)}`,:;]+$/, '');
-  const baseOf = (w) => clean(w).split(/[\\/]/).pop().replace(/^@/, '').toLowerCase().replace(/\.exe$/, '');
+  const baseOf = (w) => clean(w).split(/[\\/]/).pop().replace(/^[@^]/, '').toLowerCase().replace(/\.exe$/, '');
   const prefixes = new Set(['then', 'do', 'else', 'time', 'sudo', 'command', 'exec', '!', '{', '(', '&', 'and', 'or', 'not']);
   let idx = 0;
   while (idx < words.length) {
@@ -872,7 +906,7 @@ function followShellScriptFile(words, ctx) {
     // An interpreter handed another language's script runs
     // nothing this reader credits: bash ci/build.fish and
     // bash ci/build.ps1 are not shell scripts.
-    if (/\.(fish|ps1|psm1|bat|cmd)$/i.test(token)) return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'shell') return null;
     kind = 'shell';
   } else if (firstBase === 'fish') {
     // fish [options] [FILE [ARG...]]; -c runs its argument
@@ -920,8 +954,300 @@ function followShellScriptFile(words, ctx) {
     if (i >= words.length) return null;
     token = clean(words[i]);
     if (token === '-') return null;
-    if (/\.(sh|bash|zsh|ksh|ash|dash|ps1|psm1|bat|cmd)$/i.test(token)) return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'fish') return null;
     kind = 'fish';
+  } else if (firstBase === 'nu') {
+    // nu [flags] [script file] [script arguments]: -c /
+    // --commands runs its argument as Nushell code instead
+    // of a file, -e / --execute runs its argument before
+    // the REPL (ignored when -c or a script file is given),
+    // and --config / --env-config name startup files that
+    // load (and run) before either, unless -n skips them.
+    // The server modes (--lsp / --mcp / --dap) and the
+    // --ide-* queries execute no script.
+    const valueLongs = new Set(['table-mode', 'error-style',
+      'include-path', 'plugin-config', 'config-home', 'plugins',
+      'experimental-options', 'log-level', 'log-target',
+      'log-file', 'log-include', 'log-exclude', 'mcp-transport',
+      'mcp-port', 'mcp-host', 'mcp-allowed-hosts',
+      'mcp-allowed-origins']);
+    const configFiles = [];
+    let executeCode = null;
+    // Word splitting flattens the quoted --execute code
+    // into the words after it, so a script file following
+    // the code is only visible in the raw segment. When
+    // one follows, --execute is ignored (Nushell's rule):
+    // jump to the trailing words and parse them as flags
+    // and the script file.
+    const executeJump = () => {
+      if (!ctx.segment) return -1;
+      const m = String(ctx.segment).match(
+        /(?:^|\s)(?:-e|--execute)(?:=|\s+)(['"])(.+?)\1\s+(\S[\s\S]*)$/);
+      if (!m) return -1;
+      const trailing = m[3].trim().split(/\s+/).filter(Boolean);
+      return words.length - trailing.length;
+    };
+    let noConfig = false;
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      if (word === '--') { i++; break; }
+      const long = word.match(/^--([a-z-]+)(?:=(.*))?$/);
+      if (long) {
+        const name = long[1];
+        if (name === 'commands') {
+          const rest = long[2] !== undefined
+            ? [long[2], ...words.slice(i + 1)] : words.slice(i + 1);
+          for (const file of noConfig ? [] : configFiles) {
+            followShellScriptFile(['source', file],
+              { ...ctx, state: { ...state, kind: 'nushell' } });
+          }
+          return inline(rest, 'nushell');
+        }
+        if (name === 'execute') {
+          const jump = executeJump();
+          if (jump > i) { i = jump; continue; }
+          executeCode = long[2] !== undefined
+            ? [long[2]] : words.slice(i + 1, i + 2);
+          i += long[2] !== undefined ? 1 : 2;
+          continue;
+        }
+        if (name === 'config' || name === 'env-config') {
+          const file = long[2] !== undefined ? long[2] : clean(words[i + 1]);
+          if (file) configFiles.push(file);
+          i += long[2] !== undefined ? 1 : 2;
+          continue;
+        }
+        if (name === 'no-config-file') noConfig = true;
+        if (['lsp', 'mcp', 'dap', 'help', 'version'].includes(name)
+          || name.startsWith('ide-')) return null;
+        if (valueLongs.has(name) && long[2] === undefined) i++;
+        i++;
+        continue;
+      }
+      const short = word.match(/^-([A-Za-z]+)(?:=(.*))?$/);
+      if (short) {
+        const letters = short[1];
+        if (/[hv]/.test(letters)) return null;
+        if (letters.includes('n')) noConfig = true;
+        if (/c$/.test(letters)) {
+          const rest = short[2] !== undefined
+            ? [short[2], ...words.slice(i + 1)] : words.slice(i + 1);
+          for (const file of noConfig ? [] : configFiles) {
+            followShellScriptFile(['source', file],
+              { ...ctx, state: { ...state, kind: 'nushell' } });
+          }
+          return inline(rest, 'nushell');
+        }
+        if (/e$/.test(letters)) {
+          const jump = executeJump();
+          if (jump > i) { i = jump; continue; }
+          executeCode = short[2] !== undefined
+            ? [short[2]] : words.slice(i + 1, i + 2);
+          i += short[2] !== undefined ? 1 : 2;
+          continue;
+        }
+        if (/[Im]$/.test(letters) && short[2] === undefined) i++;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= words.length) {
+      // No script file: an --execute argument still runs
+      // (before the REPL), after the startup files.
+      if (executeCode) {
+        for (const file of noConfig ? [] : configFiles) {
+          followShellScriptFile(['source', file],
+            { ...ctx, state: { ...state, kind: 'nushell' } });
+        }
+        return inline(executeCode, 'nushell');
+      }
+      return null;
+    }
+    token = clean(words[i]);
+    if (token === '-') return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'nushell') return null;
+    kind = 'nushell';
+    // Startup files run before the script, in its session:
+    // a `cd` in one moves where the script's relative
+    // commands resolve.
+    for (const file of noConfig ? [] : configFiles) {
+      const endCwd = followShellScriptFile(['source', file],
+        { ...ctx, state: { ...state, kind: 'nushell' } });
+      if (endCwd) ctx = { ...ctx, cwd: endCwd };
+    }
+  } else if (firstBase === 'elvish') {
+    // elvish [flags] [script] [args]: -c treats the first
+    // argument as code instead of a filename, -compileonly
+    // parses and compiles without executing, and -rc names
+    // the interactive RC file, which a script run does not
+    // evaluate.
+    const valueFlags = new Set(['log', 'rc', 'db', 'sock', 'bin',
+      'cpuprofile', 'deprecation-level']);
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      if (word === '--') { i++; break; }
+      const flag = word.match(/^-([a-z][a-z-]*)(?:=(.*))?$/);
+      if (!flag) break;
+      const name = flag[1];
+      if (name === 'c') return inline(words.slice(i + 1), 'elvish');
+      if (['compileonly', 'version', 'buildinfo', 'help', 'lsp',
+        'daemon', 'web'].includes(name)) return null;
+      if (valueFlags.has(name) && flag[2] === undefined) i++;
+      i++;
+    }
+    if (i >= words.length) return null;
+    token = clean(words[i]);
+    if (token === '-') return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'elvish') return null;
+    kind = 'elvish';
+  } else if (firstBase === 'xonsh' || (firstBase === 'xxonsh' && state.kind === 'xonsh')) {
+    // xonsh [-c COMMAND] [-n] [--rc RC ...] [script-file]:
+    // -c runs a single command, -n / --no-execute only
+    // checks syntax, --rc files load before the script
+    // (argparse takes every following name as an RC file),
+    // and the format / check / lint subcommands run no
+    // script.
+    let i = idx + 1;
+    let scriptCwd = ctx.cwd;
+    while (i < words.length) {
+      const word = clean(words[i]);
+      if (word === '--') { i++; break; }
+      if (['format', 'check', 'lint'].includes(word) && i === idx + 1) return null;
+      if (word === '-c' || word === '--command') {
+        return inline(words.slice(i + 1), 'xonsh', scriptCwd);
+      }
+      if (word === '-n' || word === '--no-execute'
+        || word === '-h' || word === '--help'
+        || word === '-V' || word === '--version') return null;
+      if (word === '--rc') {
+        i++;
+        while (i < words.length && !clean(words[i]).startsWith('-')) {
+          const endCwd = followShellScriptFile(['source', clean(words[i])],
+            { ...ctx, cwd: scriptCwd, state: { ...state, kind: 'xonsh' } });
+          if (endCwd) scriptCwd = endCwd;
+          i++;
+        }
+        continue;
+      }
+      const flag = word.match(/^-{1,2}([A-Za-z][A-Za-z-]*)(?:=(.*))?$/);
+      if (flag) {
+        if (['D', 'st', 'shell-type', 'config-path'].includes(flag[1])
+          && flag[2] === undefined) i++;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= words.length) return null;
+    token = clean(words[i]);
+    if (token === '-') return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'xonsh') return null;
+    kind = 'xonsh';
+    if (scriptCwd !== ctx.cwd) ctx = { ...ctx, cwd: scriptCwd };
+  } else if (firstBase === 'start-process' || firstBase === 'saps'
+    || (firstBase === 'start' && state.kind === 'powershell')) {
+    // PowerShell Start-Process (aliases saps, start)
+    // launches a program in a new process:
+    // Start-Process [-FilePath] <program>
+    // [[-ArgumentList] <args>] [-WorkingDirectory <dir>]
+    // [-Wait] ... Parameter names may be abbreviated to an
+    // unambiguous prefix. Naming a .ps1 / .nu / .sh file
+    // only opens its file association; an interpreter
+    // command is how those run. In a POSIX shell or batch
+    // file the cmdlet does not exist.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const params = ['filepath', 'argumentlist', 'workingdirectory',
+      'credential', 'loaduserprofile', 'nonewwindow', 'passthru',
+      'redirectstandarderror', 'redirectstandardinput',
+      'redirectstandardoutput', 'usenewenvironment', 'verb',
+      'wait', 'windowstyle', 'useshellexecute'];
+    const paramOf = (word) => {
+      const m = String(word || '').match(/^-([A-Za-z]+)(?::(.*))?$/);
+      if (!m) return null;
+      const name = m[1].toLowerCase();
+      const alias = { path: 'filepath', pspath: 'filepath', args: 'argumentlist' }[name];
+      if (alias) return { name: alias, value: m[2] };
+      const hits = params.filter((p) => p.startsWith(name));
+      return hits.length === 1 ? { name: hits[0], value: m[2] } : null;
+    };
+    const switches = new Set(['loaduserprofile', 'nonewwindow',
+      'passthru', 'usenewenvironment', 'wait', 'useshellexecute']);
+    // Inside an ArgumentList array, a word like -File is the
+    // launched program's argument, not an abbreviated
+    // -FilePath: only an exact parameter name (or a switch)
+    // ends the array.
+    const endsArgs = (word) => {
+      const param = paramOf(word);
+      if (!param) return false;
+      const name = String(word).match(/^-([A-Za-z]+)/)[1].toLowerCase();
+      return switches.has(param.name) || params.includes(name)
+        || ['path', 'pspath', 'args'].includes(name);
+    };
+    let program = null;
+    let argWords = [];
+    let workingDir = null;
+    let verb = null;
+    let i = idx + 1;
+    while (i < words.length) {
+      const word = clean(words[i]).replace(/,$/, '');
+      const param = paramOf(word);
+      if (param) {
+        if (switches.has(param.name)) { i++; continue; }
+        if (param.name === 'argumentlist') {
+          i++;
+          if (param.value !== undefined) argWords.push(param.value);
+          while (i < words.length && !endsArgs(clean(words[i]))) {
+            const arg = clean(words[i]).replace(/,$/, '');
+            if (arg && arg !== ',') argWords.push(arg);
+            i++;
+          }
+          continue;
+        }
+        const value = param.value !== undefined
+          ? param.value : clean(words[i + 1]).replace(/,$/, '');
+        if (param.name === 'filepath') program = value;
+        else if (param.name === 'workingdirectory') workingDir = value;
+        else if (param.name === 'verb') verb = value;
+        i += param.value !== undefined ? 1 : 2;
+        continue;
+      }
+      if (!program) { program = word; i++; continue; }
+      // The second positional is the ArgumentList.
+      while (i < words.length && !endsArgs(clean(words[i]))) {
+        const arg = clean(words[i]).replace(/,$/, '');
+        if (arg && arg !== ',') argWords.push(arg);
+        i++;
+      }
+    }
+    if (!program) return null;
+    if (verb && !/^(runas|open)$/i.test(verb)) return null;
+    if (/\.(ps1|psm1|fish|sh|bash|zsh|nu|elv|xsh)$/i.test(program)) return null;
+    let startCwd = ctx.cwd;
+    if (workingDir) {
+      const resolved = ctx.resolveToken(ctx.cwd, workingDir.replace(/\\/g, '/'));
+      if (!resolved) return null;
+      startCwd = resolved;
+    }
+    // An interpreter program runs the code file its
+    // arguments name, from the working directory.
+    if (['node', 'nodejs', 'python', 'python3', 'deno', 'bun',
+      'ruby', 'php', 'perl'].includes(baseOf(program))) {
+      for (const arg of argWords) {
+        if (!/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|rb|php|pl)$/i.test(arg)) continue;
+        const p = ctx.resolveToken(startCwd, arg.replace(/\\/g, '/'));
+        if (p && fs.existsSync(p) && fs.statSync(p).isFile()) ctx.out.add(p);
+        break;
+      }
+    }
+    return followShellScriptFile([program, ...argWords], {
+      ...ctx,
+      cwd: startCwd,
+      segment: null,
+      state: { ...state, kind: 'powershell' },
+    });
   } else if (firstBase === 'start' && (state.kind === 'batch' || !state.kind)) {
     // Batch `start` launches a program in a new process:
     // start ["title"] [/wait] [/b] [/d <dir>] <program>
@@ -970,7 +1296,7 @@ function followShellScriptFile(words, ctx) {
     const program = raw[i].value.replace(/^@/, '');
     // Naming a .ps1 / .fish / .sh file only opens its file
     // association; an interpreter command is how those run.
-    if (/\.(ps1|psm1|fish|sh|bash|zsh)$/i.test(program)) return null;
+    if (/\.(ps1|psm1|fish|sh|bash|zsh|nu|elv|xsh)$/i.test(program)) return null;
     return followShellScriptFile(
       [program, ...raw.slice(i + 1).map((t) => t.value)],
       {
@@ -1022,7 +1348,7 @@ function followShellScriptFile(words, ctx) {
     if (i >= words.length) return null;
     token = clean(words[i]);
     if (token === '-') return null;
-    if (/\.(fish|sh|bash|bat|cmd)$/i.test(token)) return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'powershell') return null;
     kind = 'powershell';
     // -WorkingDirectory <dir> starts the script in that
     // directory: the script path and its relative commands
@@ -1051,8 +1377,10 @@ function followShellScriptFile(words, ctx) {
     if (idx + 1 >= words.length) return null;
     token = clean(words[idx + 1]);
     if (token.startsWith(':')) return null;
+    if (state.kind && state.kind !== 'batch') return null;
+    if (scriptExtKind(token) && scriptExtKind(token) !== 'batch') return null;
     sourced = true;
-    kind = scriptKindOf(token);
+    kind = 'batch';
   } else if (firstBase === 'import-module' || firstBase === 'ipmo') {
     // Import-Module ./ci/mod.psm1 executes the module's top
     // level in this session.
@@ -1070,11 +1398,85 @@ function followShellScriptFile(words, ctx) {
     token = clean(words[i]);
     sourced = true;
     kind = 'powershell';
-  } else if (first === 'source' || first === '.') {
-    if (idx + 1 >= words.length) return null;
-    token = clean(words[idx + 1]);
-    sourced = true;
-    kind = scriptKindOf(token);
+  } else if (first === 'source' || first === '.' || first === 'source-env'
+    || (first === 'use' && (state.kind === 'nushell' || state.kind === 'elvish'))
+    || (first === 'overlay' && state.kind === 'nushell'
+      && clean(words[idx + 1] || '').toLowerCase() === 'use')
+    || (first === 'run' && state.kind === 'nushell')
+    || (state.kind === 'xonsh' && ['source-foreign', 'source-bash',
+      'source-zsh', 'source-sh', 'source-cmd'].includes(first))) {
+    // Sourcing runs the file in this session (its `cd`
+    // moves the caller): POSIX / fish `source`, Nushell
+    // `source` / `source-env`, xonsh `source`. Nushell
+    // `use` / `overlay use` load a module (its top level
+    // and export-env run) and `run` runs a script as a
+    // pipeline stage in a child; elvish `use ./lib/helper`
+    // imports helper.elv. A relative Nushell / elvish
+    // source or use path is looked up from the directory
+    // of the file that contains the call, not the working
+    // directory. xonsh source-foreign runs a foreign
+    // shell's file in that shell and imports its
+    // environment; --dry-run only shows the command.
+    let i = idx + 1;
+    if (first === 'overlay') i++;
+    if (['source-foreign', 'source-bash', 'source-zsh',
+        'source-sh', 'source-cmd'].includes(first)) {
+      if (words.some((w) => ['-d', '--dry-run'].includes(clean(w)))) return null;
+      if (first === 'source-foreign') {
+        const shellName = clean(words[i] || '').toLowerCase();
+        kind = shellName === 'cmd' ? 'batch' : 'shell';
+        i++;
+      } else {
+        kind = first === 'source-cmd' ? 'batch' : 'shell';
+      }
+      while (i < words.length && clean(words[i]).startsWith('-')) {
+        if (['--envcmd', '--aliascmd', '--sourcer', '--extra-args',
+          '--prevcmd', '--postcmd', '--funcscmd'].includes(clean(words[i]))) i++;
+        i++;
+      }
+      if (i >= words.length) return null;
+      token = clean(words[i]);
+      sourced = true;
+    } else {
+      // xonsh `source -e file` ignores the extension check.
+      if (state.kind === 'xonsh' && ['-e', '--ignore-ext'].includes(clean(words[i] || ''))) i++;
+      if (i >= words.length) return null;
+      token = clean(words[i]);
+      if (token === 'null' && state.kind === 'nushell') return null;
+      kind = scriptKindOf(token);
+      if (first === 'use' || first === 'overlay') {
+        // `use ci/helper` names helper.nu / helper.elv
+        // beside the containing file; a Nushell module
+        // directory carries a mod.nu.
+        if (!path.extname(token)) {
+          const ext = state.kind === 'nushell' ? '.nu' : '.elv';
+          const base = state.scriptDir || ctx.cwd;
+          const plain = ctx.resolveToken(base, (token + ext).replace(/\\/g, '/'));
+          if (plain && fs.existsSync(plain)) token += ext;
+          else if (state.kind === 'nushell') token += '/mod.nu';
+          else token += ext;
+        }
+        kind = state.kind;
+        if (scriptExtKind(token) !== kind) return null;
+      } else if (first === 'run') {
+        if (scriptExtKind(token) && scriptExtKind(token) !== 'nushell') return null;
+        kind = 'nushell';
+      } else {
+        // Elvish has no `source` builtin (`use` is its
+        // import), and a known shell sources only its own
+        // language: bash `source ci/build.nu` runs Nushell
+        // code as bash, which this reader does not credit.
+        if (state.kind === 'elvish') return null;
+        if (state.kind && scriptExtKind(token)
+          && scriptExtKind(token) !== state.kind) return null;
+        if (state.kind && !scriptExtKind(token)) kind = state.kind;
+        sourced = true;
+      }
+      if ((state.kind === 'nushell' || state.kind === 'elvish')
+        && state.scriptDir && !path.isAbsolute(token)) {
+        ctx = { ...ctx, resolveBase: state.scriptDir };
+      }
+    }
   } else {
     token = first;
     direct = true;
@@ -1093,18 +1495,24 @@ function followShellScriptFile(words, ctx) {
     // by path: bash ./ci/build.ps1 and cmd's ci\build.ps1 run
     // nothing (the interpreter spellings above are how those
     // files are actually launched).
-    // A direct ./ci/build.fish runs through its shebang from
-    // any POSIX shell; a .ps1 / .bat name does not.
-    if (state.kind === 'shell' && kind !== 'shell' && kind !== 'fish') return null;
-    if (state.kind === 'fish' && kind !== 'fish' && kind !== 'shell') return null;
-    if (state.kind === 'batch' && (kind === 'powershell' || kind === 'fish')) return null;
+    // A direct ./ci/build.fish (or .nu / .elv / .xsh) runs
+    // through its shebang from any POSIX-like shell; a .ps1
+    // / .bat name does not, and in cmd / PowerShell naming
+    // one of those files only opens its association.
+    const shebangKinds = ['shell', 'fish', 'nushell', 'elvish', 'xonsh'];
+    if (shebangKinds.includes(state.kind)
+      && !shebangKinds.includes(kind)) return null;
+    if (state.kind === 'batch' && kind === 'powershell') return null;
+    if ((state.kind === 'batch' || state.kind === 'powershell')
+      && shebangKinds.includes(kind)
+      && /\.(sh|bash|zsh|ksh|ash|dash|fish|nu|elv|xsh)$/i.test(token)) return null;
   }
   if (!token || /^https?:\/\//.test(token)) return null;
   if (/\.(js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts|rb|pl|php)$/i.test(token)) return null;
   if (state.depth >= 16) return null;
   // Windows spellings resolve on this host too: ci\build.ps1 is
   // the ci/build.ps1 in the checkout.
-  const resolveName = (name) => ctx.resolveToken(ctx.cwd, name.replace(/\\/g, '/'));
+  const resolveName = (name) => ctx.resolveToken(ctx.resolveBase || ctx.cwd, name.replace(/\\/g, '/'));
   let file = resolveName(token);
   if (!file) return null;
   let stat = null;
@@ -1116,7 +1524,7 @@ function followShellScriptFile(words, ctx) {
     if (path.extname(token)) return null;
     const exts = kind === 'batch' || state.kind === 'batch' ? ['.bat', '.cmd']
       : kind === 'powershell' ? ['.ps1']
-        : kind === 'fish' ? []
+        : ['fish', 'nushell', 'elvish', 'xonsh'].includes(kind) ? []
           : ['.ps1', '.bat', '.cmd'];
     let found = null;
     for (const ext of exts) {
@@ -1142,8 +1550,18 @@ function followShellScriptFile(words, ctx) {
   } catch (_) {
     return null;
   }
-  if (direct && kind === 'shell' && !/\.(sh|bash|zsh|ksh|ash|dash)$/i.test(token)
-    && !/^#!.*\b(?:sh|bash|zsh|ksh|ash|dash)\b/.test(text)) return null;
+  if (direct && !scriptExtKind(token)) {
+    // An extensionless script runs through its shebang,
+    // which names its language; without one a direct
+    // invocation is a binary or a document, not a script
+    // this reader follows.
+    const shebang = text.match(/^#!.*\b(sh|bash|zsh|ksh|ash|dash|fish|nu|elvish|xonsh)\b/);
+    if (!shebang) return null;
+    kind = { nu: 'nushell' }[shebang[1]] || scriptKindOf(`x.${shebang[1]}`);
+    if (kind === 'shell' && !['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(shebang[1])) {
+      kind = shebang[1];
+    }
+  }
   state.seen.add(key);
   const scriptDir = path.dirname(file);
   if (!ctx.resolveOverride) {
@@ -1191,6 +1609,70 @@ function followShellScriptFile(words, ctx) {
         text = text
           .replace(new RegExp(`\\$${name}\\[1\\]`, 'g'), scriptDir)
           .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+      }
+    } else if (kind === 'nushell') {
+      // $env.FILE_PWD is the running file's directory and
+      // `path self "."` names it at parse time; a variable
+      // bound from either carries it too (`let dir =
+      // $env.FILE_PWD`, then `node ($dir | path join
+      // runner.js)`).
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*(?:let|const|mut)\s+\$?([A-Za-z_][A-Za-z0-9_]*)\b[^\n]*(?:FILE_PWD|path self)/gm)) {
+        dirVars.add(m[1]);
+      }
+      text = text
+        .replace(/\(\s*\$env\.CURRENT_FILE\s*\|\s*path dirname\s*\)/g, scriptDir)
+        .replace(/\$env\.FILE_PWD\b/g, scriptDir)
+        .replace(/\bpath self\s+["']\.["']/g, scriptDir)
+        .replace(/\(\s*path self\s*\|\s*path dirname\s*\)/g, scriptDir);
+      for (const name of dirVars) {
+        text = text.replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+      }
+      // `<dir> | path join <name>` names <dir>/<name>;
+      // flatten it so the token scan sees the path.
+      const escaped = scriptDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      text = text.replace(
+        new RegExp(`${escaped}\\s*\\|\\s*path join\\s+["']?([^\\s"')]+)["']?`, 'g'),
+        `${scriptDir}/$1`);
+    } else if (kind === 'elvish') {
+      // `(path:dir (src)[name])` is the running file's
+      // directory; a variable bound from it carries it too
+      // (`var dir = (path:dir (src)[name])`, then
+      // `node $dir/runner.js`).
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*(?:var|set)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^\n]*\(src\)/gm)) {
+        dirVars.add(m[1]);
+      }
+      text = text.replace(/\(\s*path:dir\s+\(src\)\[name\]\s*\)/g, scriptDir);
+      for (const name of dirVars) {
+        text = text.replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir);
+      }
+    } else if (kind === 'xonsh') {
+      // os.path.dirname(__file__) and Path(__file__).parent
+      // name the script's own directory; a variable
+      // assigned from either carries it too.
+      const dirVars = new Set();
+      for (const m of text.matchAll(/^\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*=[^\n]*__file__/gm)) {
+        dirVars.add(m[1]);
+      }
+      text = text
+        .replace(/os\.path\.dirname\(\s*os\.path\.abspath\(\s*__file__\s*\)\s*\)/g, scriptDir)
+        .replace(/os\.path\.dirname\(\s*__file__\s*\)/g, scriptDir)
+        .replace(/(?:pathlib\.)?Path\(\s*__file__\s*\)(?:\.resolve\(\))?\.parent/g, scriptDir);
+      // os.path.join(<dir>, <name>) names <dir>/<name>.
+      const escaped = scriptDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      text = text.replace(
+        new RegExp(`os\\.path\\.join\\(\\s*${escaped}\\s*,\\s*["']([^"']+)["']\\s*\\)`, 'g'),
+        `${scriptDir}/$1`);
+      // @(<expr>) inserts a Python value as a subprocess
+      // argument; the parenthesis alone reads the same.
+      text = text.replace(/@\(/g, '(');
+      for (const name of dirVars) {
+        text = text
+          .replace(new RegExp(`\\$\\{${name}\\}`, 'g'), scriptDir)
+          .replace(new RegExp(`\\$${name}(?![A-Za-z0-9_])`, 'g'), scriptDir)
+          .replace(new RegExp(`\\b${name}\\s*\\+\\s*["'](/[^"']*)["']`, 'g'),
+            `${scriptDir}$1`);
       }
     } else {
       // `$(dirname "$0")` and friends name the script's own
@@ -1306,8 +1788,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // echo/printf/Write-Host only print the name; cat/type/
         // Get-Content only read it; rm deletes the file. None of
         // them executes it, so none registers an entry.
-        if (['echo', 'printf', 'rm', 'cat', 'type', 'write-host',
-          'write-output', 'get-content', 'gc'].includes(first)) continue;
+        if (['echo', 'printf', 'print', 'put', 'rm', 'cat', 'type',
+          'write-host', 'write-output', 'get-content', 'gc'].includes(first)) continue;
         // A batch `set VAR=path` or a PowerShell `$var = "path"`
         // assignment names a value, it runs nothing.
         if (kind === 'batch' && first === 'set') continue;
@@ -1315,6 +1797,13 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // runs nothing (`set -l dir (status dirname)` is
         // rewritten to the directory before this scan).
         if (kind === 'fish' && first === 'set') continue;
+        // A Nushell `let $x = ...`, an elvish `var x = ...`
+        // / `set x = ...` and a xonsh Python assignment
+        // name a value, they run nothing.
+        if (kind === 'nushell' && ['let', 'const', 'mut'].includes(first)) continue;
+        if (kind === 'elvish' && ['var', 'set'].includes(first)) continue;
+        if ((kind === 'xonsh' || kind === 'nushell' || kind === 'elvish')
+          && /^\$?[A-Za-z_][A-Za-z0-9_.]*\s*=[^=]/.test(cleaned.trim())) continue;
         if (kind === 'powershell' && /^\$[A-Za-z_]/.test(words[firstIdx] || '')
           && words[firstIdx + 1] === '=' && words.length - firstIdx <= 3) continue;
         if (['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location'].includes(first)) {
@@ -1409,6 +1898,9 @@ function shellKind(name) {
   if (base === 'pwsh' || base === 'powershell') return 'powershell';
   if (base === 'cmd') return 'batch';
   if (base === 'fish') return 'fish';
+  if (base === 'nu') return 'nushell';
+  if (base === 'elvish') return 'elvish';
+  if (base === 'xonsh') return 'xonsh';
   if (['bash', 'sh', 'zsh', 'ksh', 'ash', 'dash'].includes(base)) return 'shell';
   return null;
 }
@@ -3346,7 +3838,7 @@ function justfileEntries(dir, text) {
     ? path.resolve(dir, workingDirectory) : dir;
   const expand = (line) => line.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}/g,
     (whole, name) => (variables.has(name) ? variables.get(name) : whole));
-  const shellInterpreters = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'fish']);
+  const shellInterpreters = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'fish', 'nu', 'elvish', 'xonsh']);
   const isShellInterpreter = (command) => {
     if (!command) return true; // [script] with no argument: sh -eu by default
     const first = String(command).trim().split(/\s+/)[0];
