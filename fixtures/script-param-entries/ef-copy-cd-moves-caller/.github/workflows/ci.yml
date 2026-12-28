@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Get-ChildItem | Copy-Item -Destination { Set-Location app; $_.Name }
+          node ci/runner.js

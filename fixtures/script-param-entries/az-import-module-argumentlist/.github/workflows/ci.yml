@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Import-Module ./ci/mod.psm1 -ArgumentList { ./ci/build.ps1 }

@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $p = @{ Block = { ./ci/build.ps1 } }
+          ./ci/tool.ps1 @p

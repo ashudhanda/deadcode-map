@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-WithBlock { param([scriptblock]$Block = { ./ci/build.ps1 }) & $Block }
+          Invoke-WithBlock

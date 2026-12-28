@@ -1070,15 +1070,44 @@ function followShellScriptFile(words, ctx) {
       'format-custom', 'fc', 'register-objectevent',
       'register-engineevent', 'register-wmievent',
       'register-cimindicationevent', 'convertto-html',
-      'rename-item', 'ren', 'rni',
+      'copy-item', 'move-item', 'rename-item', 'new-item', 'remove-item',
+      'get-item', 'get-childitem', 'get-content', 'set-content',
+      'add-content', 'clear-content', 'test-path', 'resolve-path',
+      'convert-path', 'split-path', 'join-path', 'set-location',
+      'push-location', 'pop-location', 'invoke-item', 'clear-item',
+      'get-itemproperty', 'set-itemproperty', 'new-itemproperty',
+      'remove-itemproperty', 'copy-itemproperty', 'move-itemproperty',
+      'rename-itemproperty', 'get-process', 'stop-process', 'wait-process',
+      'get-service', 'start-service', 'stop-service', 'restart-service',
+      'get-job', 'wait-job', 'receive-job', 'remove-job', 'stop-job',
+      'get-history', 'invoke-history', 'get-alias', 'set-alias',
+      'new-alias', 'get-module', 'remove-module', 'get-command',
+      'select-string', 'export-csv', 'import-csv', 'tee-object',
+      'get-date', 'start-sleep', 'get-random', 'convertto-json',
+      'get-member', 'new-object', 'write-verbose', 'write-warning',
+      'write-debug', 'get-psdrive', 'new-psdrive', 'remove-psdrive',
+      'get-variable', 'cpi', 'cp', 'copy', 'mi', 'mv', 'move', 'ren',
+      'rni', 'ni', 'ri', 'rm', 'rmdir', 'del', 'erase', 'rd', 'gi', 'gci',
+      'dir', 'ls', 'gc', 'cat', 'type', 'sc', 'ac', 'clc', 'rvpa', 'cvpa',
+      'sl', 'cd', 'chdir', 'pushd', 'popd', 'ii', 'cli', 'gp', 'sp', 'rp',
+      'cpp', 'mp', 'rnp', 'gps', 'ps', 'spps', 'kill', 'gsv', 'sasv',
+      'spsv', 'gjb', 'wjb', 'rcjb', 'rjb', 'spjb', 'h', 'history', 'ihy',
+      'r', 'gal', 'sal', 'nal', 'gmo', 'rmo', 'gcm', 'sls', 'epcsv',
+      'ipcsv', 'tee', 'sleep', 'gm', 'gdr', 'mount', 'ndr', 'rdr', 'gv',,
       ...(ctx.state && ctx.state.psFunctions ? ctx.state.psFunctions.keys() : [])];
+    const rhsHead = clean(words[idx + 2] || '');
     if (/^\$[A-Za-z_][A-Za-z0-9_:]*$/.test(word)
       && clean(words[idx + 1] || '') === '='
-      && launchHeads.includes(clean(words[idx + 2] || '').toLowerCase())) {
+      && (launchHeads.includes(rhsHead.toLowerCase())
+        || /[\\/][^\s]*\.(ps1|psm1)$/i.test(rhsHead)
+        || ['pwsh', 'powershell', 'import-module', 'ipmo',
+          'start-process', 'saps'].includes(rhsHead.toLowerCase()))) {
       idx += 2; continue;
     }
+    const returnHead = clean(words[idx + 1] || '');
     if (word === 'return'
-      && launchHeads.includes(clean(words[idx + 1] || '').toLowerCase())) {
+      && (launchHeads.includes(returnHead.toLowerCase())
+        || /[\\/][^\s]*\.(ps1|psm1)$/i.test(returnHead))) {
       idx++; continue;
     }
     if (baseOf(word) === 'env') { idx++; continue; }
@@ -1107,6 +1136,25 @@ function followShellScriptFile(words, ctx) {
   // its child scope but its own definitions do not
   // persist, and a child process sees neither.
   let shareFunctions = false;
+  // The arguments a PowerShell script invocation passes
+  // to the script's param declaration, and whether the
+  // script runs in a child process (pwsh -File), where
+  // every argument arrives as a string.
+  let scriptArgsText = null;
+  let scriptNative = false;
+  const argsAfterToken = (tok, wordIndex) => {
+    if (ctx.segment) {
+      const seg = String(ctx.segment);
+      let at = seg.indexOf(tok);
+      if (at === -1) at = seg.indexOf(tok.replace(/\//g, '\\'));
+      if (at !== -1) {
+        return seg.slice(at + tok.length)
+          .replace(/^['"]/, '').trim();
+      }
+    }
+    return wordIndex === undefined ? null
+      : words.slice(wordIndex + 1).join(' ');
+  };
   // An inline command (`pwsh -Command ...`, `cmd /c ...`) runs in
   // a child process: scan it in its own language so a script it
   // names follows and its `cd` resolves its own later commands,
@@ -1329,29 +1377,91 @@ function followShellScriptFile(words, ctx) {
       'validatenotnullorwhitespace', 'validateuserdrive',
       'argumentcompleter', 'experimental', 'obsolete']);
     return parts.map((raw) => {
-      const nameMatch = raw.match(
-        /\$((?:script|global|local|private):)?([A-Za-z_][A-Za-z0-9_]*)/);
+      // Attributes and the type precede the variable:
+      // [Parameter(Mandatory=$true)][string]$Name. The
+      // $true inside an attribute is not the name, so
+      // the bracket groups are read first and the name
+      // is what follows them.
+      let at = 0;
+      const groups = [];
+      for (;;) {
+        while (at < raw.length && /\s/.test(raw[at])) at++;
+        if (raw[at] !== '[') break;
+        let bracketDepth = 0;
+        let groupQuote = null;
+        let groupEnd = -1;
+        for (let j = at; j < raw.length; j++) {
+          const ch = raw[j];
+          if (groupQuote) {
+            if (ch === groupQuote) groupQuote = null;
+          } else if (ch === "'" || ch === '"') groupQuote = ch;
+          else if (ch === '[') bracketDepth++;
+          else if (ch === ']' && --bracketDepth === 0) {
+            groupEnd = j;
+            break;
+          }
+        }
+        if (groupEnd === -1) break;
+        groups.push(raw.slice(at + 1, groupEnd));
+        at = groupEnd + 1;
+      }
+      const nameMatch = raw.slice(at).match(
+        /^\s*\$((?:script|global|local|private):)?([A-Za-z_][A-Za-z0-9_]*)/);
       if (!nameMatch) return null;
-      const before = raw.slice(0, nameMatch.index);
+      const before = groups.join('\n');
       let type = null;
-      for (const group of before.matchAll(/\[([^\]]*)\]/g)) {
-        const content = group[1].trim();
+      for (const group of groups) {
+        const content = group.trim();
         if (/^[\w.]+(\[\])?$/.test(content)
           && !attributeNames.has(content.toLowerCase().replace(/\[\]$/, ''))) {
           type = content.toLowerCase().replace(/\[\]$/, '');
         }
       }
-      const pipelineMatch = before.match(
-        /valuefrompipeline(?:bypropertyname)?\s*(?:=\s*\$?(true|false))?/i);
+      const flagValue = (flag) => {
+        let value = false;
+        for (const m of before.matchAll(new RegExp(
+          `${flag}\\s*(?:=\\s*\\$?(true|false))?`, 'gi'))) {
+          if ((m[1] || 'true').toLowerCase() !== 'false') value = true;
+        }
+        return value;
+      };
+      const aliases = [];
+      for (const group of groups) {
+        const aliasMatch = group.trim().match(/^alias\s*\(([\s\S]*)\)$/i);
+        if (!aliasMatch) continue;
+        for (const m of aliasMatch[1].matchAll(
+          /'([^']*)'|"([^"]*)"/g)) {
+          aliases.push((m[1] || m[2]).toLowerCase());
+        }
+      }
+      const positionMatch = before.match(/position\s*=\s*(-?\d+)/i);
+      const tail = raw.slice(at + nameMatch[0].length);
+      const defaultMatch = tail.match(/^\s*=\s*([\s\S]*)$/);
       return {
         name: nameMatch[2].toLowerCase(),
+        type,
         typed: Boolean(type) && type !== 'object'
           && type !== 'psobject' && type !== 'scriptblock'
           && type !== 'system.management.automation.scriptblock',
-        pipeline: Boolean(pipelineMatch)
-          && (pipelineMatch[1] || 'true').toLowerCase() !== 'false',
+        pipeline: flagValue('valuefrompipeline(?:bypropertyname)?'),
         scriptblock: type === 'scriptblock'
           || type === 'system.management.automation.scriptblock',
+        // An untyped or [object] parameter can still
+        // hold a script block the body invokes; it
+        // just never delay-binds.
+        holdsBlock: !type || type === 'object'
+          || type === 'psobject' || type === 'scriptblock'
+          || type === 'system.management.automation.scriptblock',
+        aliases,
+        hasParameterAttr: groups.some(
+          (group) => /^parameter\b/i.test(group.trim())),
+        position: positionMatch ? Number(positionMatch[1]) : null,
+        mandatory: flagValue('mandatory'),
+        remaining: flagValue('valuefromremainingarguments'),
+        isSwitch: type === 'switch'
+          || type === 'switchparameter'
+          || type === 'system.management.automation.switchparameter',
+        defaultText: defaultMatch ? defaultMatch[1].trim() : null,
       };
     }).filter(Boolean);
   };
@@ -1680,90 +1790,32 @@ function followShellScriptFile(words, ctx) {
       return { endCwd: cwd, bindings, body, recursive: true };
     }
     const params = parsePsParams(body);
-    const delayBlocks = [];
-    if (params.length) {
-      const paramOf = (rawName) => {
-        const lower = rawName.toLowerCase();
-        const exact = params.find((param) => param.name === lower);
-        if (exact) return exact;
-        const hits = params.filter(
-          (param) => param.name.startsWith(lower));
-        return hits.length === 1 ? hits[0] : null;
-      };
-      const blocks = extractBlocks(segmentText);
-      let blockAt = 0;
-      let positionalAt = 0;
-      const skipBlockWords = (list, i) => {
-        let depth = 0;
-        let started = false;
-        while (i < list.length) {
-          const w = String(list[i]);
-          if (w.includes('{')) started = true;
-          depth += (w.match(/\{/g) || []).length
-            - (w.match(/\}/g) || []).length;
-          i++;
-          if (started && depth <= 0) break;
-          if (!started) break;
-        }
-        return i;
-      };
-      const bindValue = (param, text, named) => {
-        if (!param || text === null || text === undefined) return;
-        if (param.scriptblock) bindings.set(param.name, text);
-        else if (named && param.typed && param.pipeline
-          && ctx.pipelined) delayBlocks.push(text);
-      };
-      const heldText = (word) => {
-        const key = resolvePsPath(base,
-          psPathKey(clean(word).replace(/,$/, '')));
-        return key ? base.get(key) : null;
-      };
-      const list = String(segmentText || '')
-        .split(/[\s'"]+/).filter(Boolean);
-      let i = list.findIndex((word) => clean(word).toLowerCase()
-        .replace(/^(script|global|local|private):/, '') === name);
-      i = i === -1 ? 1 : i + 1;
-      while (i < list.length) {
-        const raw = String(list[i]);
-        const word = clean(raw).replace(/,$/, '');
-        if (raw.startsWith('{')) {
-          const text = blockAt < blocks.length
-            ? blocks[blockAt++] : null;
-          bindValue(params[positionalAt++], text, false);
-          i = skipBlockWords(list, i);
-          continue;
-        }
-        const namedParam = word.match(
-          /^-([A-Za-z][A-Za-z0-9]*)(?::(.*))?$/);
-        if (namedParam) {
-          const param = paramOf(namedParam[1]);
-          const nextRaw = String(list[i + 1] || '');
-          if (namedParam[2] !== undefined) {
-            bindValue(param, heldText(namedParam[2]), true);
-            i++;
-          } else if (nextRaw.startsWith('{')) {
-            const text = blockAt < blocks.length
-              ? blocks[blockAt++] : null;
-            bindValue(param, text, true);
-            i = skipBlockWords(list, i + 1);
-          } else if (nextRaw
-            && !/^-[A-Za-z]/.test(clean(nextRaw))) {
-            bindValue(param, heldText(nextRaw), true);
-            i += 2;
-          } else {
-            i++;
-          }
-          continue;
-        }
-        if (psPathKey(word)) {
-          bindValue(params[positionalAt++], heldText(word), false);
-        } else if (word) {
-          positionalAt++;
-        }
-        i++;
-      }
+    // The arguments follow the function name in the
+    // segment; bind them to the param declaration the
+    // way a script file's arguments bind (named,
+    // positional, splatted, defaults, delay-bind).
+    const nameAt = String(segmentText || '').search(
+      new RegExp(`(?:^|[\\s=(])${name.replace(/-/g, '\\-')}\\b`, 'i'));
+    const argsText = nameAt === -1 ? ''
+      : String(segmentText).slice(nameAt).replace(
+        new RegExp(`^[\\s=(]*(?:script|global|local|private:)?${name.replace(/-/g, '\\-')}\\b`, 'i'), '');
+    const bind = bindPsArguments(params, argsText, {
+      baseBlocks: base,
+      cwd,
+      pipelined: ctx.pipelined,
+      strict: false,
+      commonParams: /^\s*(?:\[[^\]]*\]\s*)*\[cmdletbinding/i.test(body)
+        || /\[cmdletbinding/i.test(body.slice(0, 200)),
+      supportsShouldProcess: /supportsshouldprocess/i
+        .test(body.slice(0, 200)),
+      positionalBindingFalse: /positionalbinding\s*=\s*\$?false/i
+        .test(body.slice(0, 200)),
+    });
+    for (const [key, value] of bind.bindings) {
+      bindings.set(key, value);
     }
-    let bodyCwd = cwd;
+    const delayBlocks = bind.delayBlocks;
+    let bodyCwd = bind.endCwd || cwd;
     for (const block of delayBlocks) {
       const next = scanPsBlockText(block, bodyCwd,
         new Map(base), new Map(state.psFunctions));
@@ -1780,6 +1832,404 @@ function followShellScriptFile(words, ctx) {
         psCallStack: callStack });
     callStack.delete(name);
     return { endCwd, bindings, body };
+  };
+
+  // The argument tokens of a PowerShell command, split
+  // on top-level whitespace: a script block, hashtable,
+  // array or parenthesized expression containing spaces
+  // is one token, and a quoted string is one token.
+  const psArgTokens = (text) => {
+    const tokens = [];
+    let token = '';
+    let depth = 0;
+    let quote = null;
+    for (const ch of String(text || '')) {
+      if (quote) {
+        token += ch;
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        token += ch;
+        continue;
+      }
+      if ('([{'.includes(ch)) depth++;
+      if (')]}'.includes(ch)) depth--;
+      if (depth === 0 && /\s/.test(ch)) {
+        if (token) tokens.push(token);
+        token = '';
+        continue;
+      }
+      token += ch;
+    }
+    if (token) tokens.push(token);
+    return tokens;
+  };
+  // What an argument value is, for binding: a script
+  // block this reader can remember (a literal block, a
+  // held variable / member / element path, a Create
+  // literal, a block a defined function returns), a
+  // plain string (which a [scriptblock] parameter
+  // converts by parsing it as code), or an expression
+  // that is evaluated where it is written (a
+  // parenthesized command, an Invoke call), whose code
+  // runs now and whose output is not a block here.
+  const psBlockValue = (value, baseBlocks, cwd) => {
+    let text = String(value || '').trim().replace(/[,;]$/, '').trim();
+    if (!text) return { endCwd: cwd };
+    const cast = text.match(/^\[(?:[^\[\]]|\[\])+\]\s*/);
+    if (cast && /^[{@$('"]/.test(text.slice(cast[0].length))
+      && !/scriptblock/i.test(cast[0])) {
+      text = text.slice(cast[0].length);
+    }
+    if (text.startsWith('{')) {
+      const span = blockSpans(text)[0];
+      if (span && span.start === 0) {
+        const tail = text.slice(span.end + 1).trim();
+        if (tail === '' || /^\.getnewclosure\s*\(\s*\)$/i.test(tail)) {
+          return { block: span.content, endCwd: cwd };
+        }
+        if (/^\.\s*(invoke|invokereturnasis|invokewithcontext)\s*\(/i
+          .test(tail)) {
+          const next = scanPsBlockText(span.content, cwd,
+            new Map(baseBlocks), new Map(state.psFunctions));
+          return { endCwd: next || cwd };
+        }
+      }
+      return { endCwd: cwd };
+    }
+    const heldInvoke = text.match(
+      /^(\$[^\s]+?)\s*\.\s*(invoke|invokereturnasis|invokewithcontext)\s*\(/i);
+    if (heldInvoke && psPathKey(heldInvoke[1])) {
+      const key = resolvePsPath(baseBlocks, psPathKey(heldInvoke[1]));
+      if (key) {
+        const next = scanPsBlockText(baseBlocks.get(key), cwd,
+          new Map(baseBlocks), new Map(state.psFunctions));
+        return { endCwd: next || cwd };
+      }
+      return { endCwd: cwd };
+    }
+    const held = psPathKey(text);
+    if (held) {
+      const key = resolvePsPath(baseBlocks, held);
+      return key
+        ? { block: baseBlocks.get(key), endCwd: cwd }
+        : { endCwd: cwd };
+    }
+    const created = createBlockCode(text)
+      || (text.startsWith('(')
+        ? createBlockCode(text.slice(1).trim()) : null);
+    if (created !== null && created !== undefined) {
+      return { block: created, endCwd: cwd };
+    }
+    const stringMatch = text.match(/^'([^']*)'$|^"([^"$`]*)"$/);
+    if (stringMatch) {
+      return {
+        string: stringMatch[1] !== undefined
+          ? stringMatch[1] : stringMatch[2],
+        endCwd: cwd,
+      };
+    }
+    if (text.startsWith('(')
+      && matchingClose(text, 0) === text.length - 1) {
+      const inner = text.slice(1, -1).trim();
+      if (psFunctionName(inner)) {
+        const call = callPsFunction(
+          psFunctionName(inner), inner, cwd, baseBlocks);
+        const temp = new Map();
+        const endCwd = captureReturns(temp, '\0return',
+          call.body, call.bindings, call.endCwd || cwd,
+          psFunctionName(inner));
+        return temp.has('\0return')
+          ? { block: temp.get('\0return'), endCwd }
+          : { endCwd };
+      }
+      if (/^(\.\/|\.\\|\.\.\/|\.\.\\|&|\.\s|[A-Za-z]+-[A-Za-z]+(\s|$)|node(\.exe)?(\s|$)|python3?(\s|$)|pwsh(\s|$)|powershell(\s|$))/i
+        .test(inner)) {
+        const next = scanPsBlockText(inner, cwd,
+          new Map(baseBlocks), new Map(state.psFunctions));
+        return { endCwd: next || cwd };
+      }
+      const innerValue = psBlockValue(inner, baseBlocks, cwd);
+      if (innerValue.block !== undefined
+        || innerValue.string !== undefined) return innerValue;
+      return { endCwd: innerValue.endCwd || cwd };
+    }
+    const invokeTail = text.match(
+      /^([\s\S]+?)\s*\.\s*(invoke|invokereturnasis|invokewithcontext)\s*\(/i);
+    if (invokeTail) {
+      const target = psBlockValue(invokeTail[1], baseBlocks, cwd);
+      if (target.block !== undefined) {
+        const next = scanPsBlockText(target.block,
+          target.endCwd || cwd, new Map(baseBlocks),
+          new Map(state.psFunctions));
+        return { endCwd: next || target.endCwd || cwd };
+      }
+      return { endCwd: target.endCwd || cwd };
+    }
+    if (/^[^\s$@({'"-]+$/.test(text)) {
+      return { string: text, endCwd: cwd };
+    }
+    return { endCwd: cwd };
+  };
+  // Bind a call's arguments to a param(...) declaration
+  // the way PowerShell does, for a function call and a
+  // script-file invocation alike: named (exact, alias,
+  // or an unambiguous abbreviation), positional (an
+  // explicit Position, else declaration order for a
+  // parameter with no [Parameter()] attribute), a
+  // splatted hashtable, a switch taking a value only
+  // after a colon, and a default for an unbound
+  // parameter. A block handed to a [scriptblock],
+  // untyped or [object] parameter is remembered under
+  // the parameter name for the body to invoke; a block
+  // handed by name to a typed pipeline-binding
+  // parameter delay-binds, evaluating per pipeline
+  // object, and only with pipeline input. In strict
+  // mode (a script file) an unknown or ambiguous
+  // parameter, an extra positional value, or a missing
+  // mandatory parameter is a binding error: the script
+  // does not run at all. With no param declaration the
+  // arguments are $args, in order.
+  const bindPsArguments = (params, argsText, opts) => {
+    const baseBlocks = opts.baseBlocks || state.psBlocks;
+    const bindings = new Map();
+    const delayBlocks = [];
+    const bound = new Set();
+    let endCwd = opts.cwd;
+    let error = false;
+    let splatUnknown = false;
+    const tokens = psArgTokens(argsText);
+    const bindValue = (param, valueText, named) => {
+      if (!param) return;
+      bound.add(param.name);
+      const value = psBlockValue(valueText, baseBlocks, endCwd);
+      if (value.endCwd) endCwd = value.endCwd;
+      if (/^(?:\[ordered\]\s*)?@[{\(]/i.test(String(valueText).trim())
+        || (value.block === undefined
+          && value.string === undefined
+          && isStorageRhs(valueText)
+          && (param.holdsBlock || param.type === 'hashtable'
+            || param.type === 'array'))) {
+        const next = storePsValue(bindings, param.name, valueText, {
+          lookupMap: baseBlocks, cwd: endCwd,
+          scanMap: baseBlocks, argumentMode: true,
+        });
+        if (next) endCwd = next;
+      } else if (value.block !== undefined) {
+        if (param.holdsBlock) bindings.set(param.name, value.block);
+        else if (named && param.typed && param.pipeline
+          && opts.pipelined && !opts.native) {
+          delayBlocks.push(value.block);
+        }
+      } else if (value.string !== undefined && param.scriptblock) {
+        // A string bound to a [scriptblock] parameter
+        // is parsed as code.
+        bindings.set(param.name, value.string);
+      }
+    };
+    if (!params.length) {
+      let index = 0;
+      for (const token of tokens) {
+        const value = psBlockValue(token, baseBlocks, endCwd);
+        if (value.endCwd) endCwd = value.endCwd;
+        if (value.block !== undefined) {
+          bindings.set(`args.${index}`, value.block);
+        }
+        index++;
+      }
+      return { bindings, delayBlocks, error, endCwd };
+    }
+    const commonValues = opts.commonParams
+      ? ['erroraction', 'warningaction', 'informationaction',
+        'errorvariable', 'warningvariable',
+        'informationvariable', 'outvariable', 'outbuffer',
+        'pipelinevariable', 'progressaction']
+      : [];
+    const commonSwitches = opts.commonParams
+      ? ['verbose', 'debug',
+        ...(opts.supportsShouldProcess ? ['whatif', 'confirm'] : [])]
+      : [];
+    const resolveParam = (rawName) => {
+      const lower = rawName.toLowerCase();
+      const exact = params.find((param) => param.name === lower
+        || param.aliases.includes(lower));
+      if (exact) return { param: exact };
+      if (commonValues.includes(lower)) return { common: 'value' };
+      if (commonSwitches.includes(lower)) return { common: 'switch' };
+      const hits = params.filter((param) => param.name.startsWith(lower)
+        || param.aliases.some((alias) => alias.startsWith(lower)));
+      const commonHits = [...commonValues, ...commonSwitches]
+        .filter((name) => name.startsWith(lower));
+      if (hits.length === 1 && !commonHits.length) {
+        return { param: hits[0] };
+      }
+      if (!hits.length && commonHits.length === 1) {
+        return {
+          common: commonSwitches.includes(commonHits[0])
+            ? 'switch' : 'value',
+        };
+      }
+      return null;
+    };
+    const positionalParams = params
+      .filter((param) => !param.remaining
+        && (param.position !== null
+          || (!opts.positionalBindingFalse
+            && !param.hasParameterAttr)))
+      .sort((a, b) => (a.position !== null
+        ? a.position : params.indexOf(a))
+        - (b.position !== null ? b.position : params.indexOf(b)));
+    const remainingParam = params.find((param) => param.remaining);
+    let remainingAt = 0;
+    let argsAt = 0;
+    let positionalOnly = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!positionalOnly && token === '--') {
+        positionalOnly = true;
+        continue;
+      }
+      const splat = !positionalOnly
+        && token.match(/^@([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (splat) {
+        const splatName = splat[1].toLowerCase();
+        let known = false;
+        for (const param of params) {
+          for (const keyName of [param.name, ...param.aliases]) {
+            const key = resolvePsPath(baseBlocks,
+              psPathKey(`$${splatName}.${keyName}`));
+            if (key) {
+              known = true;
+              bound.add(param.name);
+              if (param.holdsBlock) {
+                bindings.set(param.name, baseBlocks.get(key));
+              }
+            }
+          }
+        }
+        // An array splat binds positionally.
+        for (let at = 0; ; at++) {
+          const key = `${splatName}.${at}`;
+          if (!baseBlocks.has(key)) break;
+          known = true;
+          const param = positionalParams.find(
+            (candidate) => !bound.has(candidate.name));
+          if (param) {
+            bound.add(param.name);
+            if (param.holdsBlock) {
+              bindings.set(param.name, baseBlocks.get(key));
+            }
+          }
+        }
+        if (!known) splatUnknown = true;
+        continue;
+      }
+      if (!positionalOnly && /^@\{/.test(token)) {
+        const temp = new Map();
+        const next = storePsValue(temp, 'splat', token, {
+          lookupMap: baseBlocks, cwd: endCwd,
+          scanMap: baseBlocks, argumentMode: true,
+        });
+        if (next) endCwd = next;
+        for (const param of params) {
+          for (const keyName of [param.name, ...param.aliases]) {
+            if (temp.has(`splat.${keyName}`)) {
+              bound.add(param.name);
+              if (param.holdsBlock) {
+                bindings.set(param.name, temp.get(`splat.${keyName}`));
+              }
+            }
+          }
+        }
+        continue;
+      }
+      const namedParam = !positionalOnly
+        && token.match(/^-([A-Za-z][A-Za-z0-9]*)(?::([\s\S]*))?$/);
+      if (namedParam) {
+        const resolved = resolveParam(namedParam[1]);
+        if (!resolved) {
+          if (opts.strict) error = true;
+          if (namedParam[2] === undefined
+            && tokens[i + 1] !== undefined
+            && !/^-[A-Za-z]/.test(tokens[i + 1])) i++;
+          continue;
+        }
+        if (resolved.common) {
+          if (resolved.common === 'value'
+            && namedParam[2] === undefined
+            && tokens[i + 1] !== undefined) i++;
+          continue;
+        }
+        const param = resolved.param;
+        if (param.isSwitch) {
+          bound.add(param.name);
+          continue;
+        }
+        let valueText = namedParam[2];
+        if (valueText === undefined) {
+          if (tokens[i + 1] === undefined) {
+            if (opts.strict) error = true;
+            continue;
+          }
+          valueText = tokens[++i];
+        }
+        bindValue(param, valueText, true);
+        continue;
+      }
+      const param = positionalParams.find(
+        (candidate) => !bound.has(candidate.name));
+      if (param) {
+        bindValue(param, token, false);
+      } else if (remainingParam) {
+        bound.add(remainingParam.name);
+        const value = psBlockValue(token, baseBlocks, endCwd);
+        if (value.endCwd) endCwd = value.endCwd;
+        if (value.block !== undefined && remainingParam.holdsBlock) {
+          bindings.set(
+            `${remainingParam.name}.${remainingAt}`, value.block);
+        }
+        remainingAt++;
+      } else if (opts.strict && !splatUnknown) {
+        error = true;
+      } else {
+        const value = psBlockValue(token, baseBlocks, endCwd);
+        if (value.endCwd) endCwd = value.endCwd;
+        if (value.block !== undefined) {
+          bindings.set(`args.${argsAt}`, value.block);
+        }
+        argsAt++;
+      }
+    }
+    for (const param of params) {
+      if (bound.has(param.name) || param.defaultText === null) continue;
+      const value = psBlockValue(
+        param.defaultText, baseBlocks, endCwd);
+      if (value.endCwd) endCwd = value.endCwd;
+      if (value.block !== undefined && param.holdsBlock) {
+        bindings.set(param.name, value.block);
+      } else if (value.string !== undefined && param.scriptblock) {
+        bindings.set(param.name, value.string);
+      } else if (isStorageRhs(param.defaultText)) {
+        const next = storePsValue(bindings, param.name,
+          param.defaultText, {
+            lookupMap: baseBlocks, cwd: endCwd,
+            scanMap: baseBlocks,
+          });
+        if (next) endCwd = next;
+      }
+    }
+    if (opts.strict && !splatUnknown) {
+      for (const param of params) {
+        if (param.mandatory && !bound.has(param.name)
+          && param.defaultText === null
+          && !(opts.pipelined && param.pipeline)) {
+          error = true;
+        }
+      }
+    }
+    return { bindings, delayBlocks, error, endCwd };
   };
 
   // Walk a PowerShell launch cmdlet's arguments
@@ -2274,6 +2724,85 @@ function followShellScriptFile(words, ctx) {
       return null;
     }
   }
+  // The built-in cmdlets with a typed pipeline-binding
+  // parameter a delay-bind script block can fill, with
+  // the parameters Microsoft documents as accepting
+  // pipeline input for each. A parameter that accepts
+  // no pipeline input (-Filter, -Include, -Exclude,
+  // Out-File -FilePath) and an [object] parameter
+  // (-Value) never delay-bind, so they are absent from
+  // the delay lists even where the cmdlet is present.
+  const delayCmdlets = {
+    'copy-item': { aliases: ['cpi', 'cp', 'copy'], delay: ['path', 'literalpath', 'destination', 'credential'], params: ['path', 'literalpath', 'destination', 'credential', 'filter', 'include', 'exclude', 'fromsession', 'tosession'], switches: ['container', 'force', 'passthru', 'recurse', 'whatif', 'confirm'] },
+    'move-item': { aliases: ['mi', 'mv', 'move'], delay: ['path', 'literalpath', 'destination', 'credential'], params: ['path', 'literalpath', 'destination', 'credential', 'filter', 'include', 'exclude'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'rename-item': { aliases: ['ren', 'rni'], delay: ['path', 'literalpath', 'newname', 'credential'], params: ['path', 'literalpath', 'newname', 'credential'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'new-item': { aliases: ['ni'], delay: ['path', 'name', 'itemtype', 'credential'], params: ['path', 'name', 'itemtype', 'value', 'credential', 'applicationname', 'connectionuri', 'options', 'port', 'sessionoption', 'authentication', 'thumbprint'], switches: ['force', 'whatif', 'confirm'] },
+    'remove-item': { aliases: ['ri', 'rm', 'rmdir', 'del', 'erase', 'rd'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'filter', 'include', 'exclude', 'stream'], switches: ['recurse', 'force', 'whatif', 'confirm'] },
+    'get-item': { aliases: ['gi'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'filter', 'include', 'exclude', 'stream'], switches: ['force'] },
+    'get-childitem': { aliases: ['gci', 'dir', 'ls'], delay: ['path', 'literalpath'], params: ['path', 'literalpath', 'filter', 'include', 'exclude', 'depth', 'attributes'], switches: ['recurse', 'force', 'name', 'file', 'directory', 'hidden', 'readonly', 'system', 'followsymlink'] },
+    'get-content': { aliases: ['gc', 'cat', 'type'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'readcount', 'totalcount', 'tail', 'filter', 'include', 'exclude', 'delimiter', 'encoding', 'stream'], switches: ['force', 'wait', 'raw', 'asbytestream'] },
+    'set-content': { aliases: ['sc'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'value', 'filter', 'include', 'exclude', 'encoding', 'stream'], switches: ['passthru', 'force', 'nonewline', 'asbytestream', 'whatif', 'confirm'] },
+    'add-content': { aliases: ['ac'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'value', 'filter', 'include', 'exclude', 'encoding', 'stream'], switches: ['passthru', 'force', 'nonewline', 'asbytestream', 'whatif', 'confirm'] },
+    'clear-content': { aliases: ['clc'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'filter', 'include', 'exclude', 'stream'], switches: ['force', 'whatif', 'confirm'] },
+    'test-path': { aliases: [], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'filter', 'include', 'exclude', 'pathtype', 'olderthan', 'newerthan'], switches: ['isvalid'] },
+    'resolve-path': { aliases: ['rvpa'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'relativebasepath'], switches: ['relative'] },
+    'convert-path': { aliases: ['cvpa'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential'], switches: [] },
+    'split-path': { aliases: [], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential'], switches: ['qualifier', 'noqualifier', 'parent', 'leaf', 'leafbase', 'extension', 'resolve', 'isabsolute'] },
+    'join-path': { aliases: [], delay: ['path', 'childpath'], params: ['path', 'childpath', 'additionalchildpath'], switches: ['resolve'] },
+    'set-location': { aliases: ['sl', 'cd', 'chdir'], delay: ['path', 'literalpath', 'stackname'], params: ['path', 'literalpath', 'stackname'], switches: ['passthru'] },
+    'push-location': { aliases: ['pushd'], delay: ['path', 'literalpath', 'stackname'], params: ['path', 'literalpath', 'stackname'], switches: ['passthru'] },
+    'pop-location': { aliases: ['popd'], delay: ['stackname'], params: ['stackname'], switches: ['passthru'] },
+    'invoke-item': { aliases: ['ii'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'filter', 'include', 'exclude'], switches: [] },
+    'clear-item': { aliases: ['cli'], delay: ['path', 'literalpath', 'credential'], params: ['path', 'literalpath', 'credential', 'filter', 'include', 'exclude', 'stream'], switches: ['force', 'whatif', 'confirm'] },
+    'get-itemproperty': { aliases: ['gp'], delay: ['path', 'literalpath', 'name', 'credential'], params: ['path', 'literalpath', 'name', 'credential', 'filter', 'include', 'exclude'], switches: [] },
+    'set-itemproperty': { aliases: ['sp'], delay: ['path', 'literalpath', 'name', 'credential'], params: ['path', 'literalpath', 'name', 'credential', 'value', 'filter', 'include', 'exclude', 'type'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'new-itemproperty': { aliases: [], delay: ['path', 'literalpath', 'name', 'credential'], params: ['path', 'literalpath', 'name', 'credential', 'propertytype', 'value', 'filter', 'include', 'exclude'], switches: ['force', 'whatif', 'confirm'] },
+    'remove-itemproperty': { aliases: ['rp'], delay: ['path', 'literalpath', 'name', 'credential'], params: ['path', 'literalpath', 'name', 'credential', 'filter', 'include', 'exclude'], switches: ['force', 'whatif', 'confirm'] },
+    'copy-itemproperty': { aliases: ['cpp'], delay: ['path', 'literalpath', 'name', 'destination', 'credential'], params: ['path', 'literalpath', 'name', 'destination', 'credential', 'filter', 'include', 'exclude'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'move-itemproperty': { aliases: ['mp'], delay: ['path', 'literalpath', 'name', 'destination', 'credential'], params: ['path', 'literalpath', 'name', 'destination', 'credential', 'filter', 'include', 'exclude'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'rename-itemproperty': { aliases: ['rnp'], delay: ['path', 'literalpath', 'name', 'newname', 'credential'], params: ['path', 'literalpath', 'name', 'newname', 'credential', 'filter', 'include', 'exclude'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'get-process': { aliases: ['gps', 'ps'], delay: ['name', 'id'], params: ['name', 'id', 'inputobject', 'computername'], switches: ['module', 'fileversioninfo', 'includeusername'] },
+    'stop-process': { aliases: ['spps', 'kill'], delay: ['name', 'id'], params: ['name', 'id', 'inputobject'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'wait-process': { aliases: [], delay: ['name', 'id'], params: ['name', 'id', 'inputobject', 'timeout'], switches: ['any'] },
+    'get-service': { aliases: ['gsv'], delay: ['name', 'displayname'], params: ['name', 'displayname', 'inputobject', 'include', 'exclude'], switches: ['dependentservices', 'requiredservices'] },
+    'start-service': { aliases: ['sasv'], delay: ['name', 'displayname'], params: ['name', 'displayname', 'inputobject', 'include', 'exclude'], switches: ['passthru', 'whatif', 'confirm'] },
+    'stop-service': { aliases: ['spsv'], delay: ['name', 'displayname'], params: ['name', 'displayname', 'inputobject', 'include', 'exclude'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'restart-service': { aliases: [], delay: ['name', 'displayname'], params: ['name', 'displayname', 'inputobject', 'include', 'exclude'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'get-job': { aliases: ['gjb'], delay: ['id', 'name', 'state'], params: ['id', 'name', 'state', 'command', 'location', 'filter', 'childjobstate'], switches: ['hasmoredata', 'includechildjob'] },
+    'wait-job': { aliases: ['wjb'], delay: ['id', 'name'], params: ['id', 'name', 'timeout', 'state'], switches: ['any', 'force'] },
+    'receive-job': { aliases: ['rcjb'], delay: ['id', 'name'], params: ['id', 'name', 'location', 'state'], switches: ['keep', 'wait', 'autoremovejob', 'writeevents', 'writejobinresults'] },
+    'remove-job': { aliases: ['rjb'], delay: ['id', 'name'], params: ['id', 'name', 'state'], switches: ['force', 'whatif', 'confirm'] },
+    'stop-job': { aliases: ['spjb'], delay: ['id', 'name'], params: ['id', 'name', 'state'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'get-history': { aliases: ['h', 'history'], delay: ['id'], params: ['id', 'count'], switches: [] },
+    'invoke-history': { aliases: ['ihy', 'r'], delay: ['id'], params: ['id'], switches: [] },
+    'get-alias': { aliases: ['gal'], delay: ['name', 'definition'], params: ['name', 'definition', 'scope', 'exclude'], switches: [] },
+    'set-alias': { aliases: ['sal'], delay: ['name', 'value'], params: ['name', 'value', 'description', 'option', 'scope'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'new-alias': { aliases: ['nal'], delay: ['name', 'value'], params: ['name', 'value', 'description', 'option', 'scope'], switches: ['force', 'passthru', 'whatif', 'confirm'] },
+    'get-module': { aliases: ['gmo'], delay: ['name'], params: ['name', 'pssession', 'fullyqualifiedname', 'cimsession'], switches: ['listavailable', 'all', 'refresh'] },
+    'remove-module': { aliases: ['rmo'], delay: ['name'], params: ['name', 'moduleinfo', 'fullyqualifiedname'], switches: ['force', 'whatif', 'confirm'] },
+    'get-command': { aliases: ['gcm'], delay: ['name'], params: ['name', 'verb', 'noun', 'module', 'commandtype', 'parametername', 'parametertype', 'totalcount', 'skip', 'argumentlist', 'fullyqualifiedmodule', 'excludemodule'], switches: ['syntax', 'showcommandinfo', 'all', 'listimported', 'allowfuzzymatching'] },
+    'select-string': { aliases: ['sls'], delay: ['pattern', 'path', 'literalpath'], params: ['pattern', 'path', 'literalpath', 'inputobject', 'encoding', 'context', 'include', 'exclude'], switches: ['simplematch', 'casesensitive', 'quiet', 'list', 'notmatch', 'allmatches', 'raw', 'noemphasis'] },
+    'export-csv': { aliases: ['epcsv'], delay: ['path', 'literalpath'], params: ['path', 'literalpath', 'inputobject', 'encoding', 'delimiter', 'quotefields', 'usequotes'], switches: ['force', 'noclobber', 'append', 'useculture', 'includetypeinformation', 'notypeinformation', 'whatif', 'confirm'] },
+    'import-csv': { aliases: ['ipcsv'], delay: ['path', 'literalpath'], params: ['path', 'literalpath', 'delimiter', 'header', 'encoding'], switches: ['useculture'] },
+    'tee-object': { aliases: ['tee'], delay: ['filepath', 'literalpath', 'variable'], params: ['filepath', 'literalpath', 'variable', 'inputobject'], switches: ['append'] },
+    'get-date': { aliases: [], delay: ['date', 'format', 'uformat'], params: ['date', 'format', 'uformat', 'displayhint', 'unixtimeseconds'], switches: ['asutc'] },
+    'start-sleep': { aliases: ['sleep'], delay: ['seconds', 'milliseconds'], params: ['seconds', 'milliseconds', 'duration'], switches: [] },
+    'get-random': { aliases: [], delay: ['maximum', 'minimum', 'count', 'setseed'], params: ['maximum', 'minimum', 'count', 'setseed', 'inputobject'], switches: ['shuffle'] },
+    'convertto-json': { aliases: [], delay: ['depth'], params: ['depth', 'inputobject'], switches: ['compress', 'enumsasstrings'] },
+    'get-member': { aliases: ['gm'], delay: ['name'], params: ['name', 'inputobject', 'membertype', 'view'], switches: ['static', 'force'] },
+    'new-object': { aliases: [], delay: ['typename'], params: ['typename', 'argumentlist', 'property', 'comobject'], switches: ['strict'] },
+    'write-verbose': { aliases: [], delay: ['message'], params: ['message'], switches: [] },
+    'write-warning': { aliases: [], delay: ['message'], params: ['message'], switches: [] },
+    'write-debug': { aliases: [], delay: ['message'], params: ['message'], switches: [] },
+    'get-psdrive': { aliases: ['gdr'], delay: ['name', 'psprovider'], params: ['name', 'psprovider', 'scope'], switches: [] },
+    'new-psdrive': { aliases: ['mount', 'ndr'], delay: ['name', 'root', 'psprovider', 'description', 'scope', 'credential'], params: ['name', 'root', 'psprovider', 'description', 'scope', 'credential'], switches: ['persist', 'whatif', 'confirm'] },
+    'remove-psdrive': { aliases: ['rdr'], delay: ['name', 'psprovider', 'scope'], params: ['name', 'psprovider', 'scope'], switches: ['force', 'whatif', 'confirm'] },
+    'get-variable': { aliases: ['gv'], delay: ['name'], params: ['name', 'scope', 'include', 'exclude'], switches: ['valueonly'] },
+  };
+  const delayCmdlet = delayCmdlets[firstBase]
+    || Object.values(delayCmdlets).find(
+      (spec) => spec.aliases.includes(firstBase))
+    || null;
   if ((first === '&' || first === '&{' || first === '.{'
       || (first === '.' && (String(words[idx + 1] || '').startsWith('{')
         || /^\$[A-Za-z_]/.test(String(words[idx + 1] || ''))
@@ -2678,59 +3207,83 @@ function followShellScriptFile(words, ctx) {
       if (next) endCwd = next;
     }
     return endCwd;
-  } else if (['rename-item', 'ren', 'rni'].includes(firstBase)) {
-    // Rename-Item's -NewName is the canonical delay-bind
-    // parameter: a typed parameter that accepts pipeline
-    // input, so `Get-ChildItem | Rename-Item -NewName
-    // { ... }` evaluates the block per piped object in
-    // its own scope. The parameter must be named
-    // explicitly and pipeline input must be provided —
-    // without it the block is never evaluated. An
-    // unknown or ambiguous parameter is a binding error.
+  } else if (delayCmdlet) {
+    // A built-in cmdlet's typed pipeline-binding
+    // parameter delay-binds a script block named
+    // explicitly: `Get-ChildItem | Copy-Item
+    // -Destination { ... }` evaluates the block per
+    // piped object in its own scope, like Rename-Item
+    // -NewName. Only the parameters Microsoft documents
+    // as accepting pipeline input (by value or by
+    // property name) are listed as delay parameters —
+    // a -Filter / -Include / -Exclude block, an
+    // Out-File -FilePath block (no pipeline input), or
+    // an [object] -Value block is only a value and
+    // evaluates nothing. Without pipeline input the
+    // block is never evaluated, a positional block
+    // never delay-binds, and an unknown or ambiguous
+    // parameter name is a binding error. Measured first
+    // (script-param-measure-2026-12-29/): every shape
+    // graded like the unreferenced control, while a
+    // Write-Host inside the block and the same text in
+    // a bash step wrongly registered.
     if (state.kind && state.kind !== 'powershell') return null;
-    const paramNames = ['path', 'literalpath', 'newname',
-      'force', 'passthru', 'credential', 'whatif', 'confirm',
-      'erroraction', 'warningaction', 'informationaction',
-      'errorvariable', 'warningvariable', 'informationvariable',
-      'outvariable', 'outbuffer', 'pipelinevariable',
-      'progressaction', 'verbose', 'debug'];
     const segment = String(ctx.segment || words.join(' '));
-    let blanked = blankQuoted(segment);
-    for (const span of blockSpans(segment)) {
-      blanked = blanked.slice(0, span.start)
-        + ' '.repeat(span.end - span.start + 1)
-        + blanked.slice(span.end + 1);
-    }
-    const paramOf = (name) => {
-      const lower = name.toLowerCase();
+    const nameAt = segment.toLowerCase().indexOf(firstBase);
+    const argsText = nameAt === -1 ? segment
+      : segment.slice(nameAt + firstBase.length);
+    const commonValues = ['erroraction', 'warningaction',
+      'informationaction', 'errorvariable', 'warningvariable',
+      'informationvariable', 'outvariable', 'outbuffer',
+      'pipelinevariable', 'progressaction'];
+    const paramNames = [...delayCmdlet.params,
+      ...delayCmdlet.switches, ...commonValues,
+      'verbose', 'debug'];
+    const paramOf = (rawName) => {
+      const lower = rawName.toLowerCase();
       if (paramNames.includes(lower)) return lower;
       const hits = paramNames.filter((p) => p.startsWith(lower));
       return hits.length === 1 ? hits[0] : null;
     };
-    for (const m of blanked.matchAll(/(?:^|[\s,(])-([A-Za-z][A-Za-z0-9]*)/g)) {
-      if (!paramOf(m[1])) return null;
+    const tokens = psArgTokens(argsText);
+    const delayBlocks = [];
+    let endCwd = ctx.cwd;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (/^@[A-Za-z_]/.test(token)) continue;
+      const namedParam = token.match(
+        /^-([A-Za-z][A-Za-z0-9]*)(?::([\s\S]*))?$/);
+      if (!namedParam) {
+        // A positional parenthesized command is
+        // evaluated where it is written; a positional
+        // block only binds as a value.
+        const value = psBlockValue(token, state.psBlocks, endCwd);
+        if (value.endCwd) endCwd = value.endCwd;
+        continue;
+      }
+      const param = paramOf(namedParam[1]);
+      if (!param) return null;
+      if (delayCmdlet.switches.includes(param)
+        || param === 'verbose' || param === 'debug') continue;
+      let valueText = namedParam[2];
+      if (valueText === undefined) {
+        if (tokens[i + 1] === undefined) return null;
+        valueText = tokens[++i];
+      }
+      const value = psBlockValue(valueText, state.psBlocks, endCwd);
+      if (value.endCwd) endCwd = value.endCwd;
+      if (value.block !== undefined
+        && delayCmdlet.delay.includes(param)) {
+        delayBlocks.push(value.block);
+      }
     }
-    if (!ctx.pipelined) return null;
-    const named = segment.match(
-      /(?:^|[\s,(])-(newname|new|ne|n)\b\s*:?\s*/i);
-    if (!named) return null;
-    const valueAt = named.index + named[0].length;
-    if (segment[valueAt] === '{') {
-      const span = blockSpans(segment.slice(valueAt))[0];
-      if (!span || span.start !== 0) return null;
-      return scanPsBlockText(span.content, ctx.cwd,
+    if (!ctx.pipelined || !delayBlocks.length) return null;
+    for (const block of delayBlocks) {
+      const next = scanPsBlockText(block, endCwd,
         new Map(state.psBlocks), new Map(state.psFunctions));
+      if (next) endCwd = next;
     }
-    const varMatch = segment.slice(valueAt).match(
-      /^(\$(?:(?:script|global|local|private):)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\s*(?:-?\d+|'[^']*'|"[^"]*")\s*\])*)/i);
-    if (varMatch) {
-      const key = resolvePsPath(state.psBlocks,
-        psPathKey(varMatch[1]));
-      if (!key) return null;
-      return scanPsBlockText(state.psBlocks.get(key), ctx.cwd,
-        new Map(state.psBlocks), new Map(state.psFunctions));
-    }
-    return null;
+    return endCwd;
   } else if (['register-objectevent', 'register-engineevent',
       'register-wmievent', 'register-cimindicationevent']
       .includes(firstBase)) {
@@ -3303,6 +3856,33 @@ function followShellScriptFile(words, ctx) {
     // command is how those run. In a POSIX shell or batch
     // file the cmdlet does not exist.
     if (state.kind && state.kind !== 'powershell') return null;
+    // A delay-bind -FilePath / -ArgumentList /
+    // -WorkingDirectory block evaluates per pipeline
+    // object; the program it names is not known here.
+    if (ctx.pipelined && ctx.segment
+      && /-(filepath|argumentlist|workingdirectory|file|arg|work)\s*:?\s*(\{|\$)/i
+        .test(String(ctx.segment))) {
+      const segTokens = psArgTokens(String(ctx.segment));
+      let endCwd = ctx.cwd;
+      let scanned = false;
+      for (let at = 0; at < segTokens.length; at++) {
+        const named = segTokens[at].match(
+          /^-(filepath|argumentlist|workingdirectory|file|arg|work)(?::([\s\S]*))?$/i);
+        if (!named) continue;
+        const valueText = named[2] !== undefined
+          ? named[2] : segTokens[at + 1];
+        if (valueText === undefined) continue;
+        const value = psBlockValue(valueText, state.psBlocks, endCwd);
+        if (value.endCwd) endCwd = value.endCwd;
+        if (value.block !== undefined) {
+          scanned = true;
+          const next = scanPsBlockText(value.block, endCwd,
+            new Map(state.psBlocks), new Map(state.psFunctions));
+          if (next) endCwd = next;
+        }
+      }
+      if (scanned) return endCwd;
+    }
     const params = ['filepath', 'argumentlist', 'workingdirectory',
       'credential', 'loaduserprofile', 'nonewwindow', 'passthru',
       'redirectstandarderror', 'redirectstandardinput',
@@ -3498,6 +4078,8 @@ function followShellScriptFile(words, ctx) {
     if (token === '-') return null;
     if (scriptExtKind(token) && scriptExtKind(token) !== 'powershell') return null;
     kind = 'powershell';
+    scriptNative = true;
+    scriptArgsText = argsAfterToken(token, i);
     // -WorkingDirectory <dir> starts the script in that
     // directory: the script path and its relative commands
     // resolve there, not in the caller's directory.
@@ -3533,13 +4115,43 @@ function followShellScriptFile(words, ctx) {
     // Import-Module ./ci/mod.psm1 executes the module's top
     // level in this session.
     const valueFlags = new Set(['scope', 'minimumversion', 'requiredversion',
-      'maximumversion', 'argumentlist', 'prefix', 'name']);
+      'maximumversion', 'argumentlist', 'prefix', 'name',
+      'fullyqualifiedname', 'pssession', 'cimSession'.toLowerCase(),
+      'skipeditioncheck', 'passThru'.toLowerCase(), 'asCustomObject'.toLowerCase(),
+      'disableNameChecking'.toLowerCase(), 'noClobber'.toLowerCase(),
+      'global', 'force', 'verbose', 'debug']);
+    const switchFlags = new Set(['skipeditioncheck', 'passthru',
+      'ascustomobject', 'disablenamechecking', 'noclobber',
+      'global', 'force', 'verbose', 'debug']);
+    // A delay-bind -Name block evaluates per pipeline
+    // object and names no module this reader can follow.
+    if (ctx.pipelined && ctx.segment
+      && /-name\s*:?\s*(\{|\$)/i.test(String(ctx.segment))) {
+      const delay = psBlockValue(
+        psArgTokens(String(ctx.segment).replace(
+          /^.*?import-module\b/i, ''))
+          .find((tok, at, list) => at > 0
+            && /^-name$/i.test(list[at - 1])) || '',
+        state.psBlocks, ctx.cwd);
+      if (delay.block !== undefined) {
+        return scanPsBlockText(delay.block, ctx.cwd,
+          new Map(state.psBlocks), new Map(state.psFunctions));
+      }
+      return null;
+    }
     let i = idx + 1;
+    let argumentList = null;
     while (i < words.length) {
       const word = clean(words[i]);
       const flag = word.match(/^-([A-Za-z]+)(?::(.*))?$/);
       if (!flag) break;
-      if (valueFlags.has(flag[1].toLowerCase()) && flag[2] === undefined) i++;
+      const flagName = flag[1].toLowerCase();
+      if (!valueFlags.has(flagName)) break;
+      if (flagName === 'argumentlist') {
+        argumentList = flag[2] !== undefined
+          ? flag[2] : String(words[i + 1] || '');
+      }
+      if (!switchFlags.has(flagName) && flag[2] === undefined) i++;
       i++;
     }
     if (i >= words.length) return null;
@@ -3547,6 +4159,13 @@ function followShellScriptFile(words, ctx) {
     sourced = true;
     shareFunctions = true;
     kind = 'powershell';
+    if (argumentList === null && ctx.segment) {
+      const segTokens = psArgTokens(String(ctx.segment));
+      const at = segTokens.findIndex(
+        (tok) => /^-argumentlist$/i.test(tok));
+      if (at !== -1) argumentList = segTokens[at + 1] || '';
+    }
+    scriptArgsText = argumentList === null ? '' : argumentList;
   } else if (firstBase === 'invoke-expression' || firstBase === 'iex') {
     // PowerShell Invoke-Expression (alias iex) evaluates
     // a string as a command in the current session:
@@ -3898,6 +4517,7 @@ function followShellScriptFile(words, ctx) {
       token = clean(words[i]);
       if (token === 'null' && state.kind === 'nushell') return null;
       kind = scriptKindOf(token);
+      scriptArgsText = argsAfterToken(token, i);
       if (first === 'use' || first === 'overlay') {
         // `use ci/helper` names helper.nu / helper.elv
         // beside the containing file; a Nushell module
@@ -3962,6 +4582,7 @@ function followShellScriptFile(words, ctx) {
     token = first;
     direct = true;
     kind = scriptKindOf(token);
+    scriptArgsText = argsAfterToken(token, idx);
     if (!/[\\/]/.test(token)) {
       // A bare name is a PATH lookup, not this checkout — except
       // a batch file named inside a batch file, where cmd
@@ -4023,7 +4644,8 @@ function followShellScriptFile(words, ctx) {
     direct = false;
   }
   if (stat.size > 1024 * 1024) return null;
-  const key = `${file}\0${ctx.cwd}\0${sourced ? 'source' : 'exec'}`;
+  const key = `${file}\0${ctx.cwd}\0${sourced ? 'source' : 'exec'}`
+    + `\0${kind === 'powershell' ? scriptArgsText || '' : ''}`;
   if (state.seen.has(key)) return sourced ? ctx.cwd : null;
   let text;
   try {
@@ -4041,6 +4663,48 @@ function followShellScriptFile(words, ctx) {
     kind = { nu: 'nushell' }[shebang[1]] || scriptKindOf(`x.${shebang[1]}`);
     if (kind === 'shell' && !['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(shebang[1])) {
       kind = shebang[1];
+    }
+  }
+  // A PowerShell script's param declaration binds the
+  // invocation's arguments before the body runs: a
+  // [scriptblock] / untyped parameter's block is
+  // remembered for the body to invoke, a typed
+  // pipeline-binding parameter's block delay-binds,
+  // and an unknown parameter or a missing mandatory
+  // one is a binding error — the script does not run.
+  // Measured first (script-param-measure-2026-12-29/,
+  // 37 packages): every such shape graded exactly like
+  // the unreferenced control (4 findings, 2 false
+  // SAFE), while a Write-Host inside the block and the
+  // same text in a bash step wrongly registered.
+  let scriptBindings = null;
+  let scriptDelayBlocks = [];
+  let scriptBindCwd = ctx.cwd;
+  if (kind === 'powershell') {
+    const headText = text.replace(/^\uFEFF/, '')
+      .replace(/^\s*<#[\s\S]*?#>/, '')
+      .replace(/^(\s*#[^\n]*\n)+/, '')
+      .replace(/^(\s*using\s+[^\n]*\n)+/i, '');
+    const hasParam = /^\s*(?:\[[^\]]*\]\s*)*param\s*\(/i
+      .test(headText);
+    if (hasParam || scriptArgsText) {
+      const bind = bindPsArguments(
+        parsePsParams(headText), scriptArgsText || '', {
+          baseBlocks: state.psBlocks,
+          cwd: ctx.cwd,
+          pipelined: ctx.pipelined,
+          strict: hasParam && scriptArgsText !== null,
+          commonParams: /\[cmdletbinding/i.test(headText.slice(0, 300)),
+          supportsShouldProcess: /supportsshouldprocess/i
+            .test(headText.slice(0, 300)),
+          positionalBindingFalse: /positionalbinding\s*=\s*\$?false/i
+            .test(headText.slice(0, 300)),
+          native: scriptNative,
+        });
+      if (bind.error) return null;
+      scriptBindings = bind.bindings;
+      scriptDelayBlocks = bind.delayBlocks;
+      scriptBindCwd = bind.endCwd || ctx.cwd;
     }
   }
   state.seen.add(key);
@@ -4190,14 +4854,29 @@ function followShellScriptFile(words, ctx) {
       }
     }
   }
-  const endCwd = shellScriptEntries(ctx.root, ctx.cwd, text, ctx.out,
+  let scriptCwd = scriptBindCwd;
+  const bodyBlocks = shareFunctions ? state.psBlocks
+    : sourced ? new Map(state.psBlocks) : new Map();
+  if (scriptBindings) {
+    for (const [name, value] of scriptBindings) {
+      bodyBlocks.set(name,
+        String(value).replace(/\$PSScriptRoot\b/g, scriptDir));
+    }
+  }
+  for (const block of scriptDelayBlocks) {
+    const next = scanPsBlockText(
+      String(block).replace(/\$PSScriptRoot\b/g, scriptDir),
+      scriptCwd, new Map(state.psBlocks),
+      new Map(state.psFunctions));
+    if (next) scriptCwd = next;
+  }
+  const endCwd = shellScriptEntries(ctx.root, scriptCwd, text, ctx.out,
     ctx.actionDir, ctx.resolveOverride,
     { depth: state.depth + 1, seen: state.seen, scriptDir, kind,
       pyExportedPythonPath: state.pyExportedPythonPath,
       psFunctions: shareFunctions ? state.psFunctions
         : sourced ? new Map(state.psFunctions) : new Map(),
-      psBlocks: shareFunctions ? state.psBlocks
-        : sourced ? new Map(state.psBlocks) : new Map(),
+      psBlocks: bodyBlocks,
       psCallStack: state.psCallStack });
   return sourced ? endCwd : null;
 }
@@ -5022,6 +5701,13 @@ function splitCommandSegments(code, kind) {
         current += ch;
         continue;
       }
+      if (ch === '&' && kind === 'powershell'
+        && /[)}]\s*$/.test(current)
+        && /^\s*[\${('".\\a-zA-Z]/.test(code.slice(i + 1))) {
+        segments.push(current);
+        current = ch;
+        continue;
+      }
       segments.push(current);
       current = '';
       continue;
@@ -5143,7 +5829,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
               .test(merged[merged.length - 1])
             || /(^|[;|=(]\s*)(&|\.|%|\?)\s*\{/
               .test(merged[merged.length - 1])
-            || /\b(convertto-html|rename-item|validatescript|argumentcompleter|set-variable|new-variable|remove-variable|clear-variable|register-argumentcompleter)\b/i
+            || /\b(convertto-html|validatescript|argumentcompleter|set-variable|new-variable|remove-variable|clear-variable|register-argumentcompleter|copy-item|move-item|rename-item|new-item|remove-item|get-item|get-childitem|get-content|set-content|add-content|clear-content|test-path|resolve-path|convert-path|split-path|join-path|set-location|push-location|pop-location|invoke-item|clear-item|get-itemproperty|set-itemproperty|new-itemproperty|remove-itemproperty|copy-itemproperty|move-itemproperty|rename-itemproperty|get-process|stop-process|wait-process|get-service|start-service|stop-service|restart-service|get-job|wait-job|receive-job|remove-job|stop-job|get-history|invoke-history|get-alias|set-alias|new-alias|get-module|remove-module|get-command|select-string|export-csv|import-csv|tee-object|get-date|start-sleep|get-random|convertto-json|get-member|new-object|write-verbose|write-warning|write-debug|get-psdrive|new-psdrive|remove-psdrive|get-variable)\b/i
+            || /\.(ps1|psm1)\b[^\n]*\{/i
               .test(merged[merged.length - 1])
             || /^\s*(?:\[[^\]]*\]\s*)?\$[A-Za-z_][A-Za-z0-9_:]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]]*\])*\s*=\s*(?:\{|@\{|@\()/
               .test(merged[merged.length - 1]))) {
@@ -5268,7 +5955,10 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // Get-Content only read it; rm deletes the file. None of
         // them executes it, so none registers an entry.
         if (['echo', 'printf', 'print', 'put', 'rm', 'cat', 'type',
-          'write-host', 'write-output', 'get-content', 'gc'].includes(first)) continue;
+          'write-host', 'write-output', 'get-content', 'gc'].includes(first)
+          && !((!kind || kind === 'powershell') && segIdx > 0
+            && cleaned.includes('{')
+            && ['get-content', 'gc', 'cat', 'type'].includes(first))) continue;
         // A batch `set VAR=path` or a PowerShell `$var = "path"`
         // assignment names a value, it runs nothing.
         if (kind === 'batch' && first === 'set') continue;
@@ -5324,7 +6014,30 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
           'format-wide', 'format-custom', 'register-objectevent',
           'register-engineevent', 'register-wmievent',
           'register-cimindicationevent', 'convertto-html',
-          'rename-item', 'ren', 'rni', 'set-variable',
+          'copy-item', 'move-item', 'rename-item', 'new-item',
+          'remove-item', 'get-item', 'get-childitem', 'get-content',
+          'set-content', 'add-content', 'clear-content', 'test-path',
+          'resolve-path', 'convert-path', 'split-path', 'join-path',
+          'set-location', 'push-location', 'pop-location', 'invoke-item',
+          'clear-item', 'get-itemproperty', 'set-itemproperty',
+          'new-itemproperty', 'remove-itemproperty', 'copy-itemproperty',
+          'move-itemproperty', 'rename-itemproperty', 'get-process',
+          'stop-process', 'wait-process', 'get-service', 'start-service',
+          'stop-service', 'restart-service', 'get-job', 'wait-job',
+          'receive-job', 'remove-job', 'stop-job', 'get-history',
+          'invoke-history', 'get-alias', 'set-alias', 'new-alias',
+          'get-module', 'remove-module', 'get-command', 'select-string',
+          'export-csv', 'import-csv', 'tee-object', 'get-date',
+          'start-sleep', 'get-random', 'convertto-json', 'get-member',
+          'new-object', 'write-verbose', 'write-warning', 'write-debug',
+          'get-psdrive', 'new-psdrive', 'remove-psdrive', 'get-variable',
+          'cpi', 'mi', 'ren', 'rni', 'ni', 'ri', 'gi', 'gci', 'gc', 'sc',
+          'ac', 'clc', 'rvpa', 'cvpa', 'sl', 'pushd', 'popd', 'ii', 'cli',
+          'gp', 'sp', 'rp', 'cpp', 'mp', 'rnp', 'gps', 'spps', 'gsv',
+          'sasv', 'spsv', 'gjb', 'wjb', 'rcjb', 'rjb', 'spjb', 'ihy',
+          'gal', 'sal', 'nal', 'gmo', 'rmo', 'gcm', 'sls', 'epcsv',
+          'ipcsv', 'gm', 'gdr', 'ndr', 'rdr', 'gv', 'out-file',
+          'set-variable',
           'new-variable', 'remove-variable',
           'clear-variable', 'register-argumentcompleter',
           'elseif', 'catch',
@@ -5350,7 +6063,33 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
             'format-custom', 'fc', 'register-objectevent',
             'register-engineevent', 'register-wmievent',
             'register-cimindicationevent', 'convertto-html',
-            'rename-item', 'ren', 'rni', 'set-variable',
+            'copy-item', 'move-item', 'rename-item', 'new-item',
+            'remove-item', 'get-item', 'get-childitem', 'get-content',
+            'set-content', 'add-content', 'clear-content', 'test-path',
+            'resolve-path', 'convert-path', 'split-path', 'join-path',
+            'set-location', 'push-location', 'pop-location', 'invoke-item',
+            'clear-item', 'get-itemproperty', 'set-itemproperty',
+            'new-itemproperty', 'remove-itemproperty', 'copy-itemproperty',
+            'move-itemproperty', 'rename-itemproperty', 'get-process',
+            'stop-process', 'wait-process', 'get-service', 'start-service',
+            'stop-service', 'restart-service', 'get-job', 'wait-job',
+            'receive-job', 'remove-job', 'stop-job', 'get-history',
+            'invoke-history', 'get-alias', 'set-alias', 'new-alias',
+            'get-module', 'remove-module', 'get-command', 'select-string',
+            'export-csv', 'import-csv', 'tee-object', 'get-date',
+            'start-sleep', 'get-random', 'convertto-json', 'get-member',
+            'new-object', 'write-verbose', 'write-warning', 'write-debug',
+            'get-psdrive', 'new-psdrive', 'remove-psdrive', 'get-variable',
+            'cpi', 'cp', 'copy', 'mi', 'mv', 'move', 'ren', 'rni', 'ni',
+            'ri', 'rm', 'rmdir', 'del', 'erase', 'rd', 'gi', 'gci', 'dir',
+            'ls', 'gc', 'cat', 'type', 'sc', 'ac', 'clc', 'rvpa', 'cvpa',
+            'sl', 'cd', 'chdir', 'pushd', 'popd', 'ii', 'cli', 'gp', 'sp',
+            'rp', 'cpp', 'mp', 'rnp', 'gps', 'ps', 'spps', 'kill', 'gsv',
+            'sasv', 'spsv', 'gjb', 'wjb', 'rcjb', 'rjb', 'spjb', 'h',
+            'history', 'ihy', 'r', 'gal', 'sal', 'nal', 'gmo', 'rmo',
+            'gcm', 'sls', 'epcsv', 'ipcsv', 'tee', 'sleep', 'gm', 'gdr',
+            'mount', 'ndr', 'rdr', 'gv', 'out-file',
+            'set-variable',
             'new-variable', 'remove-variable',
             'clear-variable', 'register-argumentcompleter',
             'sv', 'nv', 'rv', 'clv', 'function',
@@ -5376,7 +6115,7 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
               || (first === '.'
                 && (words[firstIdx + 1] || '').startsWith('{')))
             && (!kind || ['powershell', 'shell'].includes(kind)))
-          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b|where-object\b|where\b|measure-command\b|sort-object\b|sort\b|group-object\b|group\b|select-object\b|select\b|compare-object\b|measure-object\b|format-(table|list|wide|custom)\b|register-(objectevent|engineevent|wmievent|cimindicationevent)\b|convertto-html\b|rename-item\b|if\b|while\b|for\b|switch\b|try\b|do\b)/i
+          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b|where-object\b|where\b|measure-command\b|sort-object\b|sort\b|group-object\b|group\b|select-object\b|select\b|compare-object\b|measure-object\b|format-(table|list|wide|custom)\b|register-(objectevent|engineevent|wmievent|cimindicationevent)\b|convertto-html\b|copy-item\b|move-item\b|rename-item\b|new-item\b|remove-item\b|get-item\b|get-childitem\b|get-content\b|set-content\b|add-content\b|clear-content\b|test-path\b|resolve-path\b|convert-path\b|split-path\b|join-path\b|set-location\b|push-location\b|pop-location\b|invoke-item\b|clear-item\b|get-itemproperty\b|set-itemproperty\b|new-itemproperty\b|remove-itemproperty\b|copy-itemproperty\b|move-itemproperty\b|rename-itemproperty\b|get-process\b|stop-process\b|wait-process\b|get-service\b|start-service\b|stop-service\b|restart-service\b|get-job\b|wait-job\b|receive-job\b|remove-job\b|stop-job\b|get-history\b|invoke-history\b|get-alias\b|set-alias\b|new-alias\b|get-module\b|remove-module\b|get-command\b|select-string\b|export-csv\b|import-csv\b|tee-object\b|get-date\b|start-sleep\b|get-random\b|convertto-json\b|get-member\b|new-object\b|write-verbose\b|write-warning\b|write-debug\b|get-psdrive\b|new-psdrive\b|remove-psdrive\b|get-variable\b|if\b|while\b|for\b|switch\b|try\b|do\b)/i
               .test(cleaned)
             && (!kind || kind === 'powershell'))
           // A stored, invoked or validated script block
@@ -5389,7 +6128,31 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
           // when completion is requested.
           || ['set-variable', 'new-variable',
               'remove-variable', 'clear-variable',
-              'register-argumentcompleter'].includes(first)
+              'register-argumentcompleter', 'out-file',
+              'copy-item', 'move-item', 'rename-item', 'new-item',
+              'remove-item', 'get-item', 'get-childitem', 'get-content',
+              'set-content', 'add-content', 'clear-content', 'test-path',
+              'resolve-path', 'convert-path', 'split-path', 'join-path',
+              'set-location', 'push-location', 'pop-location',
+              'invoke-item', 'clear-item', 'get-itemproperty',
+              'set-itemproperty', 'new-itemproperty',
+              'remove-itemproperty', 'copy-itemproperty',
+              'move-itemproperty', 'rename-itemproperty', 'get-process',
+              'stop-process', 'wait-process', 'get-service',
+              'start-service', 'stop-service', 'restart-service',
+              'get-job', 'wait-job', 'receive-job', 'remove-job',
+              'stop-job', 'get-history', 'invoke-history', 'get-alias',
+              'set-alias', 'new-alias', 'get-module', 'remove-module',
+              'get-command', 'select-string', 'export-csv', 'import-csv',
+              'tee-object', 'get-date', 'start-sleep', 'get-random',
+              'convertto-json', 'get-member', 'new-object',
+              'write-verbose', 'write-warning', 'write-debug',
+              'get-psdrive', 'new-psdrive', 'remove-psdrive',
+              'get-variable',].includes(first)
+          || (/\.(ps1|psm1)$/i.test(first) && cleaned.includes('{'))
+          || (['pwsh', 'powershell'].includes(first)
+            && /\.(ps1|psm1)\b/i.test(cleaned)
+            && cleaned.includes('{'))
           || /^\s*(?:\[(?:[^\[\]]|\[\])+\]\s*)?\$[A-Za-z_][A-Za-z0-9_:]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]]*\])*\s*=\s*(\{|@\{|@\(|\$[A-Za-z_][A-Za-z0-9_:]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]]*\])*\s*$|\[[\w.]*scriptblock\]::create\s*\(|\([A-Za-z][A-Za-z0-9_-]*\b)/i
             .test(cleaned)
           || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(?:(?:script|global|local|private):)?([A-Za-z][A-Za-z0-9_-]*)\b/i
@@ -5431,7 +6194,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
           || (['csh', 'tcsh'].includes(first)
             && words.slice(firstIdx + 1, firstIdx + 4)
               .some((w) => /^-[A-Za-z]*[cn][A-Za-z]*$/.test(w)));
-        if (['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location'].includes(first)) {
+        if (['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location'].includes(first)
+          && !((!kind || kind === 'powershell') && segIdx > 0
+            && cleaned.includes('{'))) {
           let target = words[firstIdx + 1];
           // cd /d <dir> also changes drive; Set-Location -Path
           // <dir> names the target after the parameter.
@@ -5446,7 +6211,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
           }
           continue;
         }
-        if (first === 'popd' || first === 'pop-location') {
+        if ((first === 'popd' || first === 'pop-location')
+          && !((!kind || kind === 'powershell') && segIdx > 0
+            && cleaned.includes('{'))) {
           if (locationStack.length) cwd = locationStack.pop();
           continue;
         }

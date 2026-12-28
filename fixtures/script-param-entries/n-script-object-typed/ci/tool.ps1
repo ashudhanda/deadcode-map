@@ -1,0 +1,2 @@
+param([object]$Block)
+& $Block

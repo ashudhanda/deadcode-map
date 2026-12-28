@@ -1,0 +1,2 @@
+param($Block)
+& $Block

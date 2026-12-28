@@ -1,0 +1,4 @@
+param(
+  [scriptblock]$Block
+)
+& $Block

@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          Get-ChildItem | ./ci/tool.ps1 -Name { node ci/runner.js }
