@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Rename-Item -Path a.log -NewName { ./ci/build.ps1; 'b.log' }

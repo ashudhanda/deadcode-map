@@ -27,7 +27,7 @@
  * Set-Location does not move the caller and a
  * caller-defined function is not visible there. A
  * block handed to -InputObject, an Expression that is
- * a string or a variable, a Measure-Object hashtable
+ * a string, a Measure-Object hashtable
  * (it takes a bare script block only), a block in the
  * source-identifier position, and an unknown or
  * ambiguous parameter name (a binding error) run
@@ -83,7 +83,7 @@ const PACKAGES = {
   'n-sort-name-control': { ...UNREG },
   'o-sort-unknown-param-control': { ...UNREG },
   'p-sort-ambiguous-param-control': { ...UNREG },
-  'q-sort-variable-control': { ...UNREG },
+  'q-sort-variable-control': { ...REG },
   'r-sort-splat-control': { ...UNREG },
   's-sort-inputobject-block-control': { ...UNREG },
   't-sort-inputobject-hash-control': { ...UNREG },
@@ -107,7 +107,7 @@ const PACKAGES = {
   'al-select-name-control': { ...UNREG },
   'am-select-expression-string-control': { ...UNREG },
   'an-select-name-block-control': { ...UNREG },
-  'ao-select-variable-control': { ...UNREG },
+  'ao-select-variable-control': { ...REG },
   'ap-select-unknown-param-control': { ...UNREG },
   'aq-select-ambiguous-param-control': { ...UNREG },
   'ar-select-cd-moves-caller': { ...APP },
@@ -135,7 +135,7 @@ const PACKAGES = {
   'bn-array-cd-moves-caller': { ...APP },
   'bo-array-chained-cd': { ...APP },
   'bp-array-string-control': { ...UNREG },
-  'bq-array-variable-control': { ...UNREG },
+  'bq-array-variable-control': { ...REG },
   'br-array-space-control': { ...UNREG },
   'bs-array-foreach-arguments': { ...REG },
   'bt-array-literal-foreach': { ...REG },
@@ -150,7 +150,7 @@ const PACKAGES = {
   'cc-register-echo-control': { ...MENTIONED },
   'cd-register-cd-stays': { ...ROOTCD },
   'ce-register-no-action-control': { ...UNREG },
-  'cf-register-variable-control': { ...UNREG },
+  'cf-register-variable-control': { ...REG },
   'cg-register-unknown-param-control': { ...UNREG },
   'ch-register-sourceid-block-control': { ...UNREG },
   'ci-register-wmi-event': { ...REG },

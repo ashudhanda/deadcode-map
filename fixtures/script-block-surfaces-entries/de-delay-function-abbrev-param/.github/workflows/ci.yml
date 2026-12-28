@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Rename-Thing { param([Parameter(ValueFromPipelineByPropertyName)][string]$NewName) process { } }
+          Get-ChildItem | Rename-Thing -New { ./ci/build.ps1; $_.Name }

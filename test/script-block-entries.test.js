@@ -22,8 +22,9 @@
  *
  * `& { ... }` runs in a child scope and `. { ... }`
  * in the current scope; the session location either
- * moves is the caller's. A bare block or a block
- * stored in a variable runs nothing. ForEach-Object
+ * moves is the caller's. A bare block runs nothing;
+ * a block stored in a variable runs where it is
+ * invoked or handed over (script-block-surfaces). ForEach-Object
  * -Process / -Begin / -End / -RemainingScripts and
  * positional blocks run in this session; -Parallel
  * blocks run in separate runspaces from the caller's
@@ -80,8 +81,8 @@ const PACKAGES = {
   'r-dot-cd-moves-caller': { total: 3, grades: { REVIEW: 3 }, entries: ['app/ci/runner.js'] },
   's-call-in-ps-script': { ...REG },
   't-dot-in-ps-script': { ...REG },
-  'u-call-variable-control': { ...UNREG },
-  'v-dot-variable-control': { ...UNREG },
+  'u-call-variable-control': { ...REG },
+  'v-dot-variable-control': { ...REG },
   'w-bare-block-control': { ...UNREG },
   'x-block-assignment-control': { ...UNREG },
   'y-call-script-path': { ...REG },
@@ -123,7 +124,7 @@ const PACKAGES = {
   'bi-foreach-ambiguous-param-control': { ...UNREG },
   'bj-foreach-in-bash-control': { ...MENTIONED },
   'bk-percent-in-bash-control': { ...MENTIONED },
-  'bl-foreach-variable-block-control': { ...UNREG },
+  'bl-foreach-variable-block-control': { ...REG },
   'bm-foreach-assignment': { ...REG },
   'bn-foreach-in-ps-script': { ...REG },
   'bo-parallel-python': { total: 4, grades: { SAFE: 2, REVIEW: 2 }, entries: ['ci/__init__.py', 'ci/runner.py'] },

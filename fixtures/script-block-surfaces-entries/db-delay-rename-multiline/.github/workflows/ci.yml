@@ -1,0 +1,12 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Get-ChildItem *.log | Rename-Item -NewName {
+            ./ci/build.ps1
+            $_.Name
+          }

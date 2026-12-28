@@ -1,0 +1,13 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-Build {
+            param([scriptblock]$Action)
+            & $Action
+          }
+          Invoke-Build -Action { ./ci/build.ps1 }

@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          1..3 | ConvertTo-Html -Meta @{ Expression = { ./ci/build.ps1 } } -Property Name

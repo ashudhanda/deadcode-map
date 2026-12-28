@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $b = { Write-Host node ci/runner.js }
+          $b = { ./ci/build.ps1 }
+          & $b

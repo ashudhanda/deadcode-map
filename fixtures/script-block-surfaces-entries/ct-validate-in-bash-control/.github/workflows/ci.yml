@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          function Invoke-Build { param([ValidateScript({ node ci/runner.js; $true })][string]$Name) }
+          Invoke-Build -Name x

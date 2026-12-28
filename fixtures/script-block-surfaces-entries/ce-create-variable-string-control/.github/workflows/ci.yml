@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $code = './ci/build.ps1'
+          $b = [scriptblock]::Create($code)
+          & $b

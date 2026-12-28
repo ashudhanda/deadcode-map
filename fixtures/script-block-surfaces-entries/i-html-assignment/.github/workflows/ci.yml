@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $x = 1..3 | ConvertTo-Html @{ Expression = { ./ci/build.ps1 } }

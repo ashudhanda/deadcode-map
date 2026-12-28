@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-Build { param([ValidateScript({ $true })][string]$Name, [ValidateScript({ ./ci/build.ps1; $true })][string]$Mode) }
+          Invoke-Build -Name x -Mode y
