@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          class Builder { [void] Run() { node ci/runner.js } }

@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-Build { Set-Location app }
+          Invoke-Build
+          node ci/runner.js

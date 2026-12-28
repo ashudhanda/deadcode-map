@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          if ($false) { Write-Host no } elseif ($true) { ./ci/build.ps1 } else { Write-Host no }

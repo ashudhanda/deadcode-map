@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-Build { begin { Write-Host hi } process { ./ci/build.ps1 } end { Write-Host done } }
+          Invoke-Build

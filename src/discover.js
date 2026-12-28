@@ -891,6 +891,31 @@ function parseWorkflowSteps(text) {
 // move the caller; csh eval reads its arguments as
 // csh input, and its command substitution is the
 // backquote spelling only (no `$(...)`).
+//
+//
+// The remaining statement and block spellings were
+// measured next (hidden_files/statement-block-measure-
+// 2026-12-28/, 52 packages): a PowerShell if / elseif /
+// else, while, for, do-while, switch, try / catch /
+// finally or trap block naming a .ps1, a Where-Object
+// -FilterScript block (the `?` / `where` aliases too)
+// and a Measure-Command block all graded exactly like
+// the unreferenced control, as did a function that is
+// defined and then called, while a Write-Host inside
+// any of them, the same text in a bash step, and a
+// multiline function that is never called wrongly
+// registered through the generic token scan, and a
+// Set-Location inside an if block did not move the
+// caller. Each is now read in its own language: a
+// statement block runs in this session (its
+// Set-Location moves the caller, and a command in the
+// condition runs too), Where-Object's simplified
+// syntax runs no block, Measure-Command runs its block
+// in the current scope, and a function or filter body
+// registers nothing until the function is called —
+// a dot-sourced or imported definition persists for
+// the caller, one inside a child scope or process
+// does not.
 function scriptKindOf(token) {
   if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
   if (/\.(bat|cmd)$/i.test(token)) return 'batch';
@@ -947,7 +972,14 @@ function followShellScriptFile(words, ctx) {
     const word = clean(words[idx]);
     const assign = word.match(/^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/);
     if (assign) { prefixEnv[assign[1]] = assign[2]; idx++; continue; }
-    if (prefixes.has(word)) { idx++; continue; }
+    // `do { ... } while (...)` and `else { ... }` are
+    // PowerShell statements, not the POSIX loop/branch
+    // prefixes `do <command>` / `else <command>`.
+    if (prefixes.has(word)
+      && !((word === 'do' || word === 'else')
+        && String(words[idx + 1] || '').startsWith('{'))) {
+      idx++; continue;
+    }
     // A PowerShell param(...) declaration at the head
     // of a block or script names its parameters; the
     // command after it is the launch.
@@ -963,7 +995,10 @@ function followShellScriptFile(words, ctx) {
     // { ... }`) only stores the block and runs nothing.
     const launchHeads = ['&', '&{', '.', '.{', 'foreach-object',
       '%', 'foreach', 'invoke-command', 'icm', 'start-job',
-      'sajb', 'start-threadjob', 'invoke-expression', 'iex'];
+      'sajb', 'start-threadjob', 'invoke-expression', 'iex',
+      'if', 'while', 'for', 'switch', 'try', 'do',
+      'where-object', 'where', '?', 'measure-command',
+      ...(ctx.state && ctx.state.psFunctions ? ctx.state.psFunctions.keys() : [])];
     if (/^\$[A-Za-z_][A-Za-z0-9_:]*$/.test(word)
       && clean(words[idx + 1] || '') === '='
       && launchHeads.includes(clean(words[idx + 2] || '').toLowerCase())) {
@@ -991,6 +1026,12 @@ function followShellScriptFile(words, ctx) {
   let sourced = false;
   let direct = false;
   let kind = null;
+  // A dot-sourced or imported script's function
+  // definitions persist in the caller's session; a
+  // script run by path sees the caller's functions in
+  // its child scope but its own definitions do not
+  // persist, and a child process sees neither.
+  let shareFunctions = false;
   // An inline command (`pwsh -Command ...`, `cmd /c ...`) runs in
   // a child process: scan it in its own language so a script it
   // names follows and its `cd` resolves its own later commands,
@@ -1000,7 +1041,8 @@ function followShellScriptFile(words, ctx) {
     shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, rest.join(' '), ctx.out,
       ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: inlineKind,
-        pyExportedPythonPath: state.pyExportedPythonPath });
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: new Map() });
     return null;
   };
   // Code evaluated in this session (Invoke-Expression, an
@@ -1011,7 +1053,8 @@ function followShellScriptFile(words, ctx) {
     return shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, rest.join(' '), ctx.out,
       ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: inlineKind,
-        pyExportedPythonPath: state.pyExportedPythonPath });
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: state.psFunctions });
   };
   // A file whose text is evaluated as code in a session
   // (iex (Get-Content ci/build.ps1 -Raw), a Start-Job
@@ -1021,7 +1064,7 @@ function followShellScriptFile(words, ctx) {
   // name the caller's script, not this file, so no
   // script-directory substitution applies. Returns the
   // end directory; the caller decides whether it moves.
-  const evalFileContent = (fileToken, contentKind, execCwd) => {
+  const evalFileContent = (fileToken, contentKind, execCwd, psFunctions) => {
     if (!fileToken || /^https?:\/\//.test(fileToken)
       || fileToken.includes('$')) return null;
     if (state.depth >= 16) return null;
@@ -1043,16 +1086,17 @@ function followShellScriptFile(words, ctx) {
       ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth + 1, seen: state.seen,
         scriptDir: state.scriptDir, kind: contentKind,
-        pyExportedPythonPath: state.pyExportedPythonPath });
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: psFunctions || state.psFunctions });
   };
   // A script block's text is only intact in the raw
   // segment — word splitting has flattened its quotes
   // and separators — so extract brace-balanced blocks
   // from there, in order.
-  const extractBlocks = () => {
+  const extractBlocks = (text) => {
     const blocks = [];
-    if (!ctx.segment) return blocks;
-    const seg = String(ctx.segment);
+    if (text === undefined && !ctx.segment) return blocks;
+    const seg = String(text === undefined ? ctx.segment : text);
     for (let at = 0; at < seg.length; at++) {
       if (seg[at] !== '{') continue;
       let depth = 0;
@@ -1089,6 +1133,7 @@ function followShellScriptFile(words, ctx) {
       const m = String(word || '').match(/^-([A-Za-z]+)(?::(.*))?$/);
       if (!m) return null;
       const name = m[1].toLowerCase();
+      if (paramNames.includes(name)) return { name, value: m[2] };
       const hits = paramNames.filter((p) => p.startsWith(name));
       return hits.length === 1 ? { name: hits[0], value: m[2] } : null;
     };
@@ -1258,7 +1303,9 @@ function followShellScriptFile(words, ctx) {
       ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth, seen: state.seen,
         scriptDir: state.scriptDir, kind: blockKind,
-        pyExportedPythonPath: state.pyExportedPythonPath });
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: dotBlock ? state.psFunctions
+          : new Map(state.psFunctions) });
     return blockKind === 'shell' ? null : endCwd;
   } else if (firstBase === 'foreach-object' || first === '%'
       || firstBase === 'foreach') {
@@ -1285,7 +1332,8 @@ function followShellScriptFile(words, ctx) {
         ctx.actionDir, ctx.resolveOverride,
         { depth: state.depth, seen: state.seen,
           scriptDir: state.scriptDir, kind: 'powershell',
-          pyExportedPythonPath: state.pyExportedPythonPath });
+          pyExportedPythonPath: state.pyExportedPythonPath,
+          psFunctions: state.psFunctions });
     }
     const params = ['process', 'begin', 'end',
       'remainingscripts', 'parallel', 'membername',
@@ -1314,7 +1362,8 @@ function followShellScriptFile(words, ctx) {
           ctx.actionDir, ctx.resolveOverride,
           { depth: state.depth, seen: state.seen,
             scriptDir: state.scriptDir, kind: 'powershell',
-            pyExportedPythonPath: state.pyExportedPythonPath });
+            pyExportedPythonPath: state.pyExportedPythonPath,
+            psFunctions: new Map() });
       }
       return null;
     }
@@ -1333,10 +1382,176 @@ function followShellScriptFile(words, ctx) {
         ctx.out, ctx.actionDir, ctx.resolveOverride,
         { depth: state.depth, seen: state.seen,
           scriptDir: state.scriptDir, kind: 'powershell',
-          pyExportedPythonPath: state.pyExportedPythonPath });
+          pyExportedPythonPath: state.pyExportedPythonPath,
+          psFunctions: state.psFunctions });
       if (next) endCwd = next;
     }
     return ordered.length ? endCwd : null;
+  } else if (['where-object', 'where', '?', 'measure-command'].includes(firstBase)) {
+    // PowerShell Where-Object runs its -FilterScript
+    // block (positional, or the `?` / `where` aliases)
+    // in this session for each input object, so a
+    // Set-Location inside moves the caller; the
+    // simplified syntax (`Where-Object Length -gt 0`,
+    // 31 comparison-operator switches beside -Property /
+    // -Value) runs no block, and mixing the two syntaxes
+    // or naming an unknown parameter is a binding error
+    // that runs nothing. Measure-Command runs its
+    // -Expression block in the current scope. In a shell
+    // with neither cmdlet the text runs nothing.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const measure = firstBase === 'measure-command';
+    const comparisonSwitches = ['eq', 'ceq', 'ne', 'cne', 'gt',
+      'cgt', 'lt', 'clt', 'ge', 'cge', 'le', 'cle', 'like',
+      'clike', 'notlike', 'cnotlike', 'match', 'cmatch',
+      'notmatch', 'cnotmatch', 'contains', 'ccontains',
+      'notcontains', 'cnotcontains', 'in', 'cin', 'notin',
+      'cnotin', 'is', 'isnot', 'not'];
+    const params = measure
+      ? ['expression', 'inputobject']
+      : ['filterscript', 'property', 'value', 'inputobject',
+        ...comparisonSwitches];
+    const launch = walkPsLaunch(params,
+      new Set(measure ? [] : comparisonSwitches),
+      [measure ? 'expression' : 'filterscript']);
+    if (launch.error) return null;
+    let block = launch.blocks[measure ? 'expression' : 'filterscript'];
+    let positionalWords = 0;
+    for (const pos of launch.positionals) {
+      if (pos.block !== undefined) {
+        if (block !== undefined) return null;
+        block = pos.block;
+      } else if (pos.word) positionalWords++;
+    }
+    if (block === undefined || block === null) return null;
+    if (measure && positionalWords) return null;
+    if (!measure && (positionalWords
+      || launch.values.property !== undefined
+      || launch.values.value !== undefined
+      || comparisonSwitches.some(
+        (name) => launch.values[name] !== undefined))) return null;
+    return shellScriptEntries(ctx.root, ctx.cwd, block, ctx.out,
+      ctx.actionDir, ctx.resolveOverride,
+      { depth: state.depth, seen: state.seen,
+        scriptDir: state.scriptDir, kind: 'powershell',
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: state.psFunctions,
+        psCallStack: state.psCallStack });
+  } else if (firstBase === 'function' || firstBase === 'filter') {
+    // A function or filter definition runs nothing: the
+    // body is remembered under its name (a scope prefix
+    // is not part of the call name) and scanned only
+    // when the function is called. In a shell with no
+    // such definition the text runs nothing here.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const nameMatch = clean(words[idx + 1] || '')
+      .match(/^(?:[A-Za-z]+:)?([A-Za-z][A-Za-z0-9_-]*)/);
+    const blocks = extractBlocks();
+    if (!nameMatch || !blocks.length) return null;
+    if (!state.psFunctions) state.psFunctions = new Map();
+    state.psFunctions.set(nameMatch[1].toLowerCase(), blocks[0]);
+    return null;
+  } else if (['class', 'enum'].includes(firstBase)) {
+    // A class or enum definition runs no method body;
+    // members run only when the type is used, which
+    // this reader does not follow.
+    return null;
+  } else if (['if', 'elseif', 'else', 'while', 'do', 'for',
+      'switch', 'try', 'catch', 'finally', 'trap', 'begin',
+      'process', 'end', 'clean', 'dynamicparam'].includes(firstBase)) {
+    // A PowerShell statement block runs in this
+    // session: if / elseif / else, while, do-while /
+    // do-until, for, switch clauses, try / catch /
+    // finally, a trap handler, and a function's
+    // begin / process / end / clean blocks. A
+    // Set-Location inside moves the caller, and a
+    // command in the condition runs too — but only a
+    // condition that is itself a command (a script
+    // path, a defined function, an interpreter) is
+    // scanned, never a comparison that merely names a
+    // file. In a shell with different statement syntax
+    // the text is that shell's, not this reader's.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const scanBlock = (text, scanCwd) => shellScriptEntries(
+      ctx.root, scanCwd, text, ctx.out, ctx.actionDir,
+      ctx.resolveOverride,
+      { depth: state.depth, seen: state.seen,
+        scriptDir: state.scriptDir, kind: 'powershell',
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: state.psFunctions,
+        psCallStack: state.psCallStack });
+    let endCwd = ctx.cwd;
+    const segment = String(ctx.segment || '');
+    const condition = segment.match(
+      /\b(?:if|elseif|while|until|for|switch)\s*(?:-[A-Za-z]+\s+)*\(/i);
+    if (condition) {
+      const openAt = segment.indexOf('(', condition.index);
+      let depth = 0;
+      let quote = null;
+      let closeAt = -1;
+      for (let at = openAt; at < segment.length; at++) {
+        const ch = segment[at];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === "'" || ch === '"') quote = ch;
+        else if (ch === '(') depth++;
+        else if (ch === ')' && --depth === 0) { closeAt = at; break; }
+      }
+      if (closeAt !== -1) {
+        const inner = segment.slice(openAt + 1, closeAt).trim();
+        const head = inner.split(/\s+/)[0].replace(/^[(]+/, '')
+          .toLowerCase();
+        const headName = head.replace(/^(script|global|local|private):/, '');
+        if (/[\\/]/.test(head) || head === '&' || head === '.'
+          || (state.psFunctions && state.psFunctions.has(headName))
+          || ['node', 'nodejs', 'deno', 'bun'].includes(
+            head.split(/[\\/]/).pop().replace(/\.exe$/, ''))
+          || pyIsInterpreter(head.split(/[\\/]/).pop())) {
+          const next = scanBlock(inner, endCwd);
+          if (next) endCwd = next;
+        }
+      }
+    }
+    const blocks = extractBlocks();
+    if (firstBase === 'switch') {
+      // The outer block holds the clauses; each clause
+      // body (and a script-block clause condition) is a
+      // block of its own.
+      if (!blocks.length) return endCwd;
+      for (const clause of extractBlocks(blocks[0])) {
+        const next = scanBlock(clause, endCwd);
+        if (next) endCwd = next;
+      }
+      return endCwd;
+    }
+    for (const block of blocks) {
+      const next = scanBlock(block, endCwd);
+      if (next) endCwd = next;
+    }
+    return endCwd;
+  } else if (state.psFunctions
+      && state.psFunctions.has(
+        firstBase.replace(/^(script|global|local|private):/, ''))
+      && (!state.kind || state.kind === 'powershell')) {
+    // A call to a function defined earlier in this
+    // session runs its body here, so a Set-Location
+    // inside moves the caller. A function that calls
+    // itself is scanned once, not forever.
+    const name = firstBase.replace(/^(script|global|local|private):/, '');
+    if (state.depth >= 16) return null;
+    const callStack = state.psCallStack || new Set();
+    if (callStack.has(name)) return null;
+    callStack.add(name);
+    const endCwd = shellScriptEntries(ctx.root, ctx.cwd,
+      state.psFunctions.get(name), ctx.out, ctx.actionDir,
+      ctx.resolveOverride,
+      { depth: state.depth + 1, seen: state.seen,
+        scriptDir: state.scriptDir, kind: 'powershell',
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: state.psFunctions,
+        psCallStack: callStack });
+    callStack.delete(name);
+    return endCwd;
   } else if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
     let i = idx + 1;
     while (i < words.length) {
@@ -1839,7 +2054,8 @@ function followShellScriptFile(words, ctx) {
         shellScriptEntries(ctx.root, inlineCwd || ctx.cwd, decoded, ctx.out,
           ctx.actionDir, ctx.resolveOverride,
           { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: 'powershell',
-            pyExportedPythonPath: state.pyExportedPythonPath });
+            pyExportedPythonPath: state.pyExportedPythonPath,
+            psFunctions: new Map() });
         return null;
       }
       if (name === 'workingdirectory') {
@@ -1900,6 +2116,7 @@ function followShellScriptFile(words, ctx) {
     if (i >= words.length) return null;
     token = clean(words[i]);
     sourced = true;
+    shareFunctions = true;
     kind = 'powershell';
   } else if (firstBase === 'invoke-expression' || firstBase === 'iex') {
     // PowerShell Invoke-Expression (alias iex) evaluates
@@ -2018,7 +2235,8 @@ function followShellScriptFile(words, ctx) {
         ctx.actionDir, ctx.resolveOverride,
         { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir,
           kind: 'powershell',
-          pyExportedPythonPath: state.pyExportedPythonPath });
+          pyExportedPythonPath: state.pyExportedPythonPath,
+          psFunctions: new Map() });
       if (endCwd) jobCwd = endCwd;
     }
     if (scriptBlock !== null) {
@@ -2026,13 +2244,14 @@ function followShellScriptFile(words, ctx) {
         ctx.actionDir, ctx.resolveOverride,
         { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir,
           kind: 'powershell',
-          pyExportedPythonPath: state.pyExportedPythonPath });
+          pyExportedPythonPath: state.pyExportedPythonPath,
+          psFunctions: new Map() });
       return null;
     }
     if (!fileToken || fileToken.startsWith('$')) return null;
     if (scriptExtKind(fileToken)
       && scriptExtKind(fileToken) !== 'powershell') return null;
-    evalFileContent(fileToken, 'powershell', jobCwd);
+    evalFileContent(fileToken, 'powershell', jobCwd, new Map());
     return null;
   } else if (firstBase === 'invoke-command' || firstBase === 'icm') {
     // PowerShell Invoke-Command (alias icm) with no
@@ -2095,7 +2314,9 @@ function followShellScriptFile(words, ctx) {
       ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth, seen: state.seen,
         scriptDir: state.scriptDir, kind: 'powershell',
-        pyExportedPythonPath: state.pyExportedPythonPath });
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: new Map(state.psFunctions),
+        psCallStack: state.psCallStack });
   } else if (first === 'eval' || first === 'builtin:eval'
     || (first === 'builtin'
       && clean(words[idx + 1] || '') === 'eval')) {
@@ -2267,6 +2488,7 @@ function followShellScriptFile(words, ctx) {
           && scriptExtKind(token) !== state.kind) return null;
         if (state.kind && !scriptExtKind(token)) kind = state.kind;
         sourced = true;
+        if (first === '.') shareFunctions = true;
       }
       if ((state.kind === 'nushell' || state.kind === 'elvish')
         && state.scriptDir && !path.isAbsolute(token)) {
@@ -2534,7 +2756,10 @@ function followShellScriptFile(words, ctx) {
   const endCwd = shellScriptEntries(ctx.root, ctx.cwd, text, ctx.out,
     ctx.actionDir, ctx.resolveOverride,
     { depth: state.depth + 1, seen: state.seen, scriptDir, kind,
-      pyExportedPythonPath: state.pyExportedPythonPath });
+      pyExportedPythonPath: state.pyExportedPythonPath,
+      psFunctions: shareFunctions ? state.psFunctions
+        : sourced ? new Map(state.psFunctions) : new Map(),
+      psCallStack: state.psCallStack });
   return sourced ? endCwd : null;
 }
 
@@ -3439,6 +3664,12 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
     else if (kind === 'batch') joined = joined.replace(/\^[ \t]*\r?\n/g, ' ');
     else joined = joined.replace(/\\[ \t]*\r?\n/g, ' ');
     const locationStack = [];
+    // Functions defined in this session, by call name;
+    // a child scope or process gets its own map (see
+    // followShellScriptFile), a dot-sourced script
+    // shares this one.
+    const psFunctions = (state && state.psFunctions) || new Map();
+    const psCallStack = (state && state.psCallStack) || new Set();
     const pyState = {
       exportedPythonPath: state ? state.pyExportedPythonPath : undefined,
       shellVars: {}, prefix: '', cwdUnknown: false, stack: [],
@@ -3457,9 +3688,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
       const merged = [];
       for (const line of scriptLines) {
         if (merged.length && braceDepth(merged[merged.length - 1]) > 0
-          && (/\b(start-job|sajb|start-threadjob|invoke-command|icm|foreach-object|foreach)\b/i
+          && (/\b(start-job|sajb|start-threadjob|invoke-command|icm|foreach-object|foreach|where-object|where|measure-command|function|filter|class|enum|if|elseif|else|while|do|for|switch|try|catch|finally|trap|begin|process|end|clean)\b/i
               .test(merged[merged.length - 1])
-            || /(^|[;|=(]\s*)(&|\.|%)\s*\{/
+            || /(^|[;|=(]\s*)(&|\.|%|\?)\s*\{/
               .test(merged[merged.length - 1]))) {
           merged[merged.length - 1] += `; ${line.trim()}`;
         } else {
@@ -3540,10 +3771,12 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         if (closeAt !== -1) {
           const innerState = state
             ? { ...state, depth: (state.depth || 0) + 1,
-              pyExportedPythonPath: pyState.exportedPythonPath }
+              pyExportedPythonPath: pyState.exportedPythonPath,
+              psFunctions, psCallStack }
             : { depth: 1, seen: new Set(), scriptDir: null,
               kind: 'shell',
-              pyExportedPythonPath: pyState.exportedPythonPath };
+              pyExportedPythonPath: pyState.exportedPythonPath,
+              psFunctions, psCallStack };
           const endCwd = shellScriptEntries(root, cwd,
             code.slice(openAt + 1, closeAt), out, actionDir,
             resolveOverride, innerState);
@@ -3595,8 +3828,12 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         if (kind === 'elvish' && ['var', 'set'].includes(first)) continue;
         if ((kind === 'xonsh' || kind === 'nushell' || kind === 'elvish')
           && /^\$?[A-Za-z_][A-Za-z0-9_.]*\s*=[^=]/.test(cleaned.trim())) continue;
+        // ...unless the value is a call to a defined
+        // function (`$x = Invoke-Build`), which runs.
         if (kind === 'powershell' && /^\$[A-Za-z_]/.test(words[firstIdx] || '')
-          && words[firstIdx + 1] === '=' && words.length - firstIdx <= 3) continue;
+          && words[firstIdx + 1] === '=' && words.length - firstIdx <= 3
+          && !psFunctions.has(String(words[firstIdx + 2] || '')
+            .toLowerCase().replace(/^(script|global|local|private):/, ''))) continue;
         // A C-shell `set x = path` / `setenv X path`
         // assignment and an `alias` definition name a
         // value, they run nothing.
@@ -3608,7 +3845,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // PowerShell / batch / Nushell / xonsh spelling.
         if (['invoke-expression', 'iex', 'start-job', 'sajb',
           'start-threadjob', 'invoke-command', 'icm',
-          'foreach-object', '%', 'foreach'].includes(first)
+          'foreach-object', '%', 'foreach', 'where-object',
+          'where', '?', 'measure-command', 'elseif', 'catch',
+          'finally', 'filter', 'class', 'enum'].includes(first)
           && kind && kind !== 'powershell') continue;
         if (first === 'eval'
           && ['powershell', 'batch', 'nushell', 'xonsh'].includes(kind)) continue;
@@ -3621,14 +3860,31 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         // wrong directory.
         const handledLaunch = (['invoke-expression', 'iex', 'start-job', 'sajb',
             'start-threadjob', 'invoke-command', 'icm',
-            'foreach-object', '%', 'foreach']
+            'foreach-object', '%', 'foreach', 'where-object',
+            'where', '?', 'measure-command', 'function',
+            'filter', 'class', 'enum', 'if', 'elseif', 'else',
+            'while', 'do', 'for', 'switch', 'try', 'catch',
+            'finally', 'trap', 'begin', 'process', 'end',
+            'clean', 'dynamicparam']
             .includes(first) && (!kind || kind === 'powershell'))
+          || (psFunctions.has(
+              first.replace(/^(script|global|local|private):/, ''))
+            && (!kind || kind === 'powershell'))
+          // A PowerShell-shaped statement block in a
+          // shell that has no such syntax runs nothing;
+          // the POSIX spelling (`if node ci/runner.js;
+          // then ...`) carries no brace block and keeps
+          // the generic reading.
+          || (['if', 'elseif', 'else', 'while', 'do', 'for',
+              'switch', 'try', 'catch', 'finally', 'trap']
+              .includes(first) && kind && kind !== 'powershell'
+            && cleaned.includes('{'))
           || first.startsWith('{')
           || ((first === '&' || first === '&{' || first === '.{'
               || (first === '.'
                 && (words[firstIdx + 1] || '').startsWith('{')))
             && (!kind || ['powershell', 'shell'].includes(kind)))
-          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b)/i
+          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b|where-object\b|where\b|measure-command\b|if\b|while\b|for\b|switch\b|try\b|do\b)/i
               .test(cleaned)
             && (!kind || kind === 'powershell'))
           || (first === 'eval'
@@ -3709,9 +3965,11 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         const sourcedCwd = followShellScriptFile(followWords, {
           root, cwd, out, actionDir, resolveOverride, resolveToken,
           state: state
-            ? { ...state, pyExportedPythonPath: pyState.exportedPythonPath }
+            ? { ...state, pyExportedPythonPath: pyState.exportedPythonPath,
+              psFunctions, psCallStack }
             : { depth: 0, seen: new Set(), scriptDir: null, kind,
-              pyExportedPythonPath: pyState.exportedPythonPath },
+              pyExportedPythonPath: pyState.exportedPythonPath,
+              psFunctions, psCallStack },
           segment: cleaned,
         });
         if (sourcedCwd) {
