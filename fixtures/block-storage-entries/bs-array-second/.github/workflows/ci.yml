@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $arr = @({ Write-Host node ci/runner.js }, { ./ci/build.ps1 })
+          & $arr[1]

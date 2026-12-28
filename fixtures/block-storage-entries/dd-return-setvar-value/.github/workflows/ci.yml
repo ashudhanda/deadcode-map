@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Runner { return { ./ci/build.ps1 } }
+          Set-Variable -Name b -Value (Get-Runner)
+          & $b

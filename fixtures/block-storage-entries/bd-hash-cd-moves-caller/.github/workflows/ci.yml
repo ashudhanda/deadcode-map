@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $h = @{ Run = { Set-Location app } }
+          & $h.Run
+          node ci/runner.js

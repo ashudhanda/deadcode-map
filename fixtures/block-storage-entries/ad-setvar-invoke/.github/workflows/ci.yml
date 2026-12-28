@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Set-Variable -Name b -Value { ./ci/build.ps1 }
+          $b.Invoke()

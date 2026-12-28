@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Runner { if ($true) { return { ./ci/build.ps1 } } else { return { Write-Host node ci/runner.js } } }
+          $b = Get-Runner
+          & $b

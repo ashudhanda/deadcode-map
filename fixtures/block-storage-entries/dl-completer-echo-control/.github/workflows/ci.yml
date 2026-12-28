@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-Build { param([ArgumentCompleter({ Write-Host node ci/runner.js })][string]$Name) }
+          Invoke-Build -Name x

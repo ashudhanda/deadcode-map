@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $arr = @({ Set-Location app })
+          & $arr[0]
+          node ci/runner.js

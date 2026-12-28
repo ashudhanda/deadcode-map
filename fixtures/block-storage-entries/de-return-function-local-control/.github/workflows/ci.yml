@@ -1,0 +1,12 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Runner { return { ./ci/build.ps1 } }
+          function Invoke-Build { $b = Get-Runner }
+          Invoke-Build
+          & $b
