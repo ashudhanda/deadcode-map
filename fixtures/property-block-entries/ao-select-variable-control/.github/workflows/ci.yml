@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $b = { ./ci/build.ps1 }
+          1..3 | Select-Object @{ Name = 'x'; Expression = $b }

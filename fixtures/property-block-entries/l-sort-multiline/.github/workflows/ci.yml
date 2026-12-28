@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          1..3 | Sort-Object -Property @{
+            Expression = { ./ci/build.ps1 }
+          }

@@ -916,6 +916,26 @@ function parseWorkflowSteps(text) {
 // a dot-sourced or imported definition persists for
 // the caller, one inside a child scope or process
 // does not.
+//
+// The remaining script-block surfaces were measured
+// next (hidden_files/property-block-measure-2026-12-28/,
+// 60 packages): a Sort-Object / Group-Object /
+// Select-Object calculated-property block (bare, or a
+// hashtable Expression value), a Compare-Object /
+// Measure-Object / Format-* property block, an array
+// .ForEach({ ... }) / .Where({ ... }) method block and
+// a Register-ObjectEvent / Register-EngineEvent -Action
+// block naming a .ps1 all graded exactly like the
+// unreferenced control, while a Write-Host inside any
+// of them and the same text in a bash step wrongly
+// registered through the generic token scan, and a
+// Set-Location inside a block did not move the caller.
+// Each is now read in its own language: a calculated
+// property or array method block runs in this session
+// (its Set-Location moves the caller), an event action
+// runs in an isolated event job (its Set-Location does
+// not, and a caller-defined function is not visible
+// there), and an unknown parameter is a binding error.
 function scriptKindOf(token) {
   if (/\.(ps1|psm1)$/i.test(token)) return 'powershell';
   if (/\.(bat|cmd)$/i.test(token)) return 'batch';
@@ -998,6 +1018,13 @@ function followShellScriptFile(words, ctx) {
       'sajb', 'start-threadjob', 'invoke-expression', 'iex',
       'if', 'while', 'for', 'switch', 'try', 'do',
       'where-object', 'where', '?', 'measure-command',
+      'sort-object', 'sort', 'group-object', 'group',
+      'select-object', 'select', 'compare-object', 'compare',
+      'diff', 'measure-object', 'measure', 'format-table',
+      'ft', 'format-list', 'fl', 'format-wide', 'fw',
+      'format-custom', 'fc', 'register-objectevent',
+      'register-engineevent', 'register-wmievent',
+      'register-cimindicationevent',
       ...(ctx.state && ctx.state.psFunctions ? ctx.state.psFunctions.keys() : [])];
     if (/^\$[A-Za-z_][A-Za-z0-9_:]*$/.test(word)
       && clean(words[idx + 1] || '') === '='
@@ -1116,6 +1143,36 @@ function followShellScriptFile(words, ctx) {
     }
     return blocks;
   };
+  // The top-level brace blocks of a segment, with their
+  // spans, so a reader can tell a hashtable (`@{...}`)
+  // from a script block and see what precedes each one.
+  // Quoted braces are not blocks.
+  const blockSpans = (text) => {
+    const spans = [];
+    const seg = String(text || '');
+    for (let at = 0; at < seg.length; at++) {
+      if (seg[at] !== '{') continue;
+      let depth = 0;
+      let quote = null;
+      for (let j = at; j < seg.length; j++) {
+        const ch = seg[j];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === "'" || ch === '"') quote = ch;
+        else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) {
+          spans.push({ start: at, end: j, content: seg.slice(at + 1, j) });
+          at = j;
+          break;
+        }
+      }
+    }
+    return spans;
+  };
+  // Blank quoted strings (same length) so a parameter or
+  // method name inside a string is not read as syntax.
+  const blankQuoted = (text) => String(text || '').replace(
+    /'[^']*'|"[^"]*"/g, (m) => ' '.repeat(m.length));
   // Walk a PowerShell launch cmdlet's arguments
   // (Start-Job, Start-ThreadJob, Invoke-Command):
   // parameter names may be abbreviated to an unambiguous
@@ -1437,6 +1494,205 @@ function followShellScriptFile(words, ctx) {
         pyExportedPythonPath: state.pyExportedPythonPath,
         psFunctions: state.psFunctions,
         psCallStack: state.psCallStack });
+  } else if (['sort-object', 'sort', 'group-object', 'group',
+      'select-object', 'select', 'compare-object', 'compare',
+      'diff', 'measure-object', 'measure', 'format-table',
+      'ft', 'format-list', 'fl', 'format-wide', 'fw',
+      'format-custom', 'fc'].includes(firstBase)) {
+    // The calculated-property cmdlets evaluate a script
+    // block for each input object in this session: a
+    // bare block as the -Property value (`Sort-Object
+    // { ... }`, `Select-Object -Property Name, { ... }`)
+    // or the Expression value of a calculated-property
+    // hashtable (`@{ Name = 'x'; Expression = { ... } }`,
+    // keys abbreviable to e / n / l, Sort-Object's
+    // Ascending / Descending keys to a / d). The Format-*
+    // cmdlets take the same shape for -Property and
+    // -GroupBy; Measure-Object takes a bare script block
+    // only, not a hashtable. A block handed to another
+    // parameter (-InputObject) is a value, not a run, an
+    // Expression that is a string or a variable runs
+    // nothing this reader can see, and an unknown or
+    // ambiguous parameter name is a binding error that
+    // runs nothing. In a shell with none of these
+    // cmdlets the text runs nothing.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const canonical = {
+      sort: 'sort-object', group: 'group-object',
+      select: 'select-object', compare: 'compare-object',
+      diff: 'compare-object', measure: 'measure-object',
+      ft: 'format-table', fl: 'format-list',
+      fw: 'format-wide', fc: 'format-custom',
+    }[firstBase] || firstBase;
+    const commonValues = ['erroraction', 'warningaction',
+      'informationaction', 'errorvariable', 'warningvariable',
+      'informationvariable', 'outvariable', 'outbuffer',
+      'pipelinevariable', 'progressaction'];
+    const specs = {
+      'sort-object': {
+        values: ['property', 'inputobject', 'culture', 'top', 'bottom'],
+        switches: ['descending', 'unique', 'casesensitive'],
+      },
+      'group-object': {
+        values: ['property', 'inputobject', 'culture'],
+        switches: ['noelement', 'ashashtable', 'asstring', 'casesensitive'],
+      },
+      'select-object': {
+        values: ['property', 'excludeproperty', 'expandproperty',
+          'first', 'last', 'skip', 'skiplast', 'index', 'inputobject'],
+        switches: ['unique', 'wait'],
+      },
+      'compare-object': {
+        values: ['referenceobject', 'differenceobject', 'syncwindow',
+          'property', 'culture'],
+        switches: ['includeequal', 'excludeequal', 'passthru',
+          'casesensitive'],
+      },
+      'measure-object': {
+        values: ['property', 'inputobject'],
+        switches: ['sum', 'average', 'maximum', 'minimum',
+          'standarddeviation', 'line', 'word', 'character',
+          'ignorewhitespace'],
+      },
+      'format-table': {
+        values: ['property', 'groupby', 'view', 'inputobject'],
+        switches: ['showerror', 'displayerror', 'force', 'expand',
+          'autosize', 'hidetableheaders', 'wrap', 'repeatheader'],
+      },
+      'format-list': {
+        values: ['property', 'groupby', 'view', 'inputobject'],
+        switches: ['showerror', 'displayerror', 'force', 'expand'],
+      },
+      'format-wide': {
+        values: ['property', 'groupby', 'view', 'inputobject', 'column'],
+        switches: ['showerror', 'displayerror', 'force', 'expand',
+          'autosize'],
+      },
+      'format-custom': {
+        values: ['property', 'groupby', 'view', 'inputobject', 'depth'],
+        switches: ['showerror', 'displayerror', 'force', 'expand'],
+      },
+    };
+    const spec = specs[canonical];
+    const paramNames = [...spec.values, ...spec.switches,
+      ...commonValues, 'verbose', 'debug'];
+    const segment = String(ctx.segment || words.join(' '));
+    // A splatted parameter set names values this reader
+    // cannot see; whether a block beside it even binds
+    // is unknowable here.
+    if (/(^|[\s,(])@[A-Za-z_]/.test(blankQuoted(segment))) return null;
+    // Validate parameter names outside any block: an
+    // unknown or ambiguous name is a binding error.
+    let blanked = blankQuoted(segment);
+    for (const span of blockSpans(segment)) {
+      blanked = blanked.slice(0, span.start)
+        + ' '.repeat(span.end - span.start + 1)
+        + blanked.slice(span.end + 1);
+    }
+    const paramOf = (name) => {
+      const lower = name.toLowerCase();
+      if (paramNames.includes(lower)) return lower;
+      const hits = paramNames.filter((p) => p.startsWith(lower));
+      return hits.length === 1 ? hits[0] : null;
+    };
+    for (const m of blanked.matchAll(/(?:^|[\s,(])-([A-Za-z][A-Za-z0-9]*)/g)) {
+      if (!paramOf(m[1])) return null;
+    }
+    const blocks = [];
+    for (const span of blockSpans(segment)) {
+      const before = segment.slice(0, span.start);
+      if (/@\s*$/.test(before)) {
+        // A hashtable: only its Expression value runs,
+        // and only as a property value — a hashtable
+        // handed to -InputObject is the object itself.
+        if (canonical === 'measure-object') continue;
+        if (/-inputobject\s*@?\s*$/i.test(before)) continue;
+        for (const inner of blockSpans(span.content)) {
+          const key = span.content.slice(0, inner.start)
+            .match(/([A-Za-z]+)['"]?\s*=\s*$/);
+          if (key && 'expression'.startsWith(key[1].toLowerCase())) {
+            blocks.push(inner.content);
+          }
+        }
+        continue;
+      }
+      // A bare block runs as the property value; a block
+      // handed to another parameter is only a value.
+      const paramTail = before.match(
+        /(?:^|[\s,(])-([A-Za-z][A-Za-z0-9]*)\s*:?\s*=?\s*$/);
+      if (paramTail) {
+        const param = paramOf(paramTail[1]);
+        if (param !== 'property' && param !== 'groupby') continue;
+      }
+      blocks.push(span.content);
+    }
+    if (!blocks.length) return null;
+    let endCwd = ctx.cwd;
+    for (const block of blocks) {
+      const next = shellScriptEntries(ctx.root, endCwd, block,
+        ctx.out, ctx.actionDir, ctx.resolveOverride,
+        { depth: state.depth, seen: state.seen,
+          scriptDir: state.scriptDir, kind: 'powershell',
+          pyExportedPythonPath: state.pyExportedPythonPath,
+          psFunctions: state.psFunctions,
+          psCallStack: state.psCallStack });
+      if (next) endCwd = next;
+    }
+    return endCwd;
+  } else if (['register-objectevent', 'register-engineevent',
+      'register-wmievent', 'register-cimindicationevent']
+      .includes(firstBase)) {
+    // An event registration's -Action block runs when
+    // the event is raised, in an isolated event job: a
+    // Set-Location inside does not move the caller and
+    // a caller-defined function is not visible there.
+    // The block may also bind positionally, after the
+    // source identifier; a block in the source
+    // identifier's own position binds as its string and
+    // runs nothing. No -Action, a variable action, or
+    // an unknown parameter runs nothing here.
+    if (state.kind && state.kind !== 'powershell') return null;
+    const positional = {
+      'register-objectevent': ['inputobject', 'eventname',
+        'sourceidentifier', 'action'],
+      'register-engineevent': ['sourceidentifier', 'action'],
+      'register-wmievent': ['class', 'namespace',
+        'sourceidentifier', 'action'],
+      'register-cimindicationevent': ['classname', 'namespace',
+        'sourceidentifier', 'action'],
+    }[firstBase];
+    const params = [...new Set([...positional,
+      'query', 'messagedata', 'supportevent', 'forward',
+      'maxtriggercount', 'computername', 'credential',
+      'erroraction', 'warningaction', 'informationaction',
+      'errorvariable', 'warningvariable', 'informationvariable',
+      'outvariable', 'outbuffer', 'pipelinevariable',
+      'progressaction', 'verbose', 'debug'])];
+    const launch = walkPsLaunch(params,
+      new Set(['supportevent', 'forward', 'verbose', 'debug']),
+      ['action']);
+    if (launch.error) return null;
+    let block = launch.blocks.action;
+    if (block === undefined) {
+      const bound = new Set([...Object.keys(launch.values),
+        ...Object.keys(launch.blocks)]);
+      const remaining = positional.filter((name) => !bound.has(name));
+      let at = 0;
+      for (const pos of launch.positionals) {
+        const name = remaining[at++];
+        if (name === 'action' && pos.block !== undefined) {
+          block = pos.block;
+        }
+      }
+    }
+    if (block === undefined || block === null) return null;
+    shellScriptEntries(ctx.root, ctx.cwd, block, ctx.out,
+      ctx.actionDir, ctx.resolveOverride,
+      { depth: state.depth, seen: state.seen,
+        scriptDir: state.scriptDir, kind: 'powershell',
+        pyExportedPythonPath: state.pyExportedPythonPath,
+        psFunctions: new Map() });
+    return null;
   } else if (firstBase === 'function' || firstBase === 'filter') {
     // A function or filter definition runs nothing: the
     // body is remembered under its name (a scope prefix
@@ -1551,6 +1807,65 @@ function followShellScriptFile(words, ctx) {
         psFunctions: state.psFunctions,
         psCallStack: callStack });
     callStack.delete(name);
+    return endCwd;
+  } else if ((!state.kind || state.kind === 'powershell')
+      && ctx.segment
+      && /\.(foreach|where|psforeach|pswhere)\s*\(?\s*\{/i
+        .test(blankQuoted(ctx.segment))) {
+    // The array intrinsic methods run their script
+    // block in this session for each element:
+    // `(1..3).ForEach({ ... })`, `$a.Where({ ... },
+    // 'First')`, parentheses optional when the block is
+    // the only argument, no space between the method
+    // and its parenthesis or brace. A string or type
+    // argument (`ForEach('ToUpper')`) runs no block,
+    // and a method call inside a brace block belongs to
+    // that block's own reading, not this segment's.
+    const segment = String(ctx.segment);
+    const blanked = blankQuoted(segment);
+    const blocks = [];
+    // A hashtable brace is an expression context, not a
+    // script block: a method call inside `@{ ... }`
+    // runs when the hashtable is built, one inside a
+    // bare `{ ... }` runs only when that block does.
+    const braceStack = [];
+    for (let at = 0; at < blanked.length; at++) {
+      const ch = blanked[at];
+      if (ch === '{') {
+        braceStack.push(/@\s*$/.test(blanked.slice(0, at))
+          ? 'hash' : 'block');
+        continue;
+      }
+      if (ch === '}') { braceStack.pop(); continue; }
+      if (braceStack.includes('block') || ch !== '.') continue;
+      const m = blanked.slice(at).match(
+        /^\.(?:foreach|where|psforeach|pswhere)(\(|\{)/i);
+      if (!m) continue;
+      let braceAt = at + m[0].length - 1;
+      if (m[1] === '(') {
+        const rest = blanked.slice(at + m[0].length);
+        const open = rest.match(/^\s*\{/);
+        if (!open) continue;
+        braceAt = at + m[0].length + open[0].length - 1;
+      }
+      const span = blockSpans(segment.slice(braceAt))[0];
+      if (span && span.start === 0) {
+        blocks.push(span.content);
+        at = braceAt + span.end;
+      }
+    }
+    if (!blocks.length) return null;
+    let endCwd = ctx.cwd;
+    for (const block of blocks) {
+      const next = shellScriptEntries(ctx.root, endCwd, block,
+        ctx.out, ctx.actionDir, ctx.resolveOverride,
+        { depth: state.depth, seen: state.seen,
+          scriptDir: state.scriptDir, kind: 'powershell',
+          pyExportedPythonPath: state.pyExportedPythonPath,
+          psFunctions: state.psFunctions,
+          psCallStack: state.psCallStack });
+      if (next) endCwd = next;
+    }
     return endCwd;
   } else if (['sh', 'bash', 'zsh', 'ksh', 'ash', 'dash'].includes(firstBase)) {
     let i = idx + 1;
@@ -3688,7 +4003,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
       const merged = [];
       for (const line of scriptLines) {
         if (merged.length && braceDepth(merged[merged.length - 1]) > 0
-          && (/\b(start-job|sajb|start-threadjob|invoke-command|icm|foreach-object|foreach|where-object|where|measure-command|function|filter|class|enum|if|elseif|else|while|do|for|switch|try|catch|finally|trap|begin|process|end|clean)\b/i
+          && (/\b(start-job|sajb|start-threadjob|invoke-command|icm|foreach-object|foreach|where-object|where|measure-command|sort-object|sort|group-object|group|select-object|select|compare-object|compare|measure-object|measure|format-table|format-list|format-wide|format-custom|register-objectevent|register-engineevent|register-wmievent|register-cimindicationevent|function|filter|class|enum|if|elseif|else|while|do|for|switch|try|catch|finally|trap|begin|process|end|clean)\b/i
+              .test(merged[merged.length - 1])
+            || /\.(foreach|where|psforeach|pswhere)\s*\(?\s*\{/i
               .test(merged[merged.length - 1])
             || /(^|[;|=(]\s*)(&|\.|%|\?)\s*\{/
               .test(merged[merged.length - 1]))) {
@@ -3846,7 +4163,12 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         if (['invoke-expression', 'iex', 'start-job', 'sajb',
           'start-threadjob', 'invoke-command', 'icm',
           'foreach-object', '%', 'foreach', 'where-object',
-          'where', '?', 'measure-command', 'elseif', 'catch',
+          'where', '?', 'measure-command', 'sort-object',
+          'group-object', 'select-object', 'compare-object',
+          'measure-object', 'format-table', 'format-list',
+          'format-wide', 'format-custom', 'register-objectevent',
+          'register-engineevent', 'register-wmievent',
+          'register-cimindicationevent', 'elseif', 'catch',
           'finally', 'filter', 'class', 'enum'].includes(first)
           && kind && kind !== 'powershell') continue;
         if (first === 'eval'
@@ -3861,7 +4183,14 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         const handledLaunch = (['invoke-expression', 'iex', 'start-job', 'sajb',
             'start-threadjob', 'invoke-command', 'icm',
             'foreach-object', '%', 'foreach', 'where-object',
-            'where', '?', 'measure-command', 'function',
+            'where', '?', 'measure-command', 'sort-object',
+            'sort', 'group-object', 'group', 'select-object',
+            'select', 'compare-object', 'compare', 'diff',
+            'measure-object', 'measure', 'format-table', 'ft',
+            'format-list', 'fl', 'format-wide', 'fw',
+            'format-custom', 'fc', 'register-objectevent',
+            'register-engineevent', 'register-wmievent',
+            'register-cimindicationevent', 'function',
             'filter', 'class', 'enum', 'if', 'elseif', 'else',
             'while', 'do', 'for', 'switch', 'try', 'catch',
             'finally', 'trap', 'begin', 'process', 'end',
@@ -3884,9 +4213,14 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
               || (first === '.'
                 && (words[firstIdx + 1] || '').startsWith('{')))
             && (!kind || ['powershell', 'shell'].includes(kind)))
-          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b|where-object\b|where\b|measure-command\b|if\b|while\b|for\b|switch\b|try\b|do\b)/i
+          || (/^\s*\$[A-Za-z_][A-Za-z0-9_:]*\s*=\s*(&|\.|foreach-object\b|%\s|foreach\b|where-object\b|where\b|measure-command\b|sort-object\b|sort\b|group-object\b|group\b|select-object\b|select\b|compare-object\b|measure-object\b|format-(table|list|wide|custom)\b|register-(objectevent|engineevent|wmievent|cimindicationevent)\b|if\b|while\b|for\b|switch\b|try\b|do\b)/i
               .test(cleaned)
             && (!kind || kind === 'powershell'))
+          // An array intrinsic method block is read in
+          // its own language above; in a shell with no
+          // such method the text runs nothing either way.
+          || /\.(foreach|where|psforeach|pswhere)\s*\(?\s*\{/i
+            .test(cleaned.replace(/'[^']*'|"[^"]*"/g, ''))
           || (first === 'eval'
             && (!kind || ['shell', 'fish', 'elvish', 'csh'].includes(kind)))
           || (first === 'builtin'

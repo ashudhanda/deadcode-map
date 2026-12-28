@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Register-ObjectEvent $timer Elapsed -SupportEvent -MaxTriggerCount 1 -Action { ./ci/build.ps1 }
