@@ -1,0 +1,5 @@
+-   id: check
+    name: check
+    entry: pre-commit hazmat cd ci node runner.js --
+    language: system
+    files: ^src/

@@ -1,0 +1,9 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: python
+        language: unsupported
+        files: ^src/
+        args: [-m, ci.runner]

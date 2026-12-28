@@ -2953,6 +2953,16 @@ function analyze(root, discovery, opts) {
     coverageSniffCache.set(f, result);
     return result;
   };
+  // A pre-commit config / hook manifest is parsed in its own
+  // language (see preCommitEntries in src/discover.js): a hook
+  // that really runs a file registers it as an entry point, and
+  // every other path-shaped string in the file — a pygrep regex,
+  // a fail message, an entry under a remote repo, a hook name,
+  // a files pattern, a comment — runs nothing. The generic
+  // mention scan must not also credit those, or a file named
+  // only there would grade REVIEW instead of SAFE.
+  const isPreCommitFile = (f) => /^\.pre-commit-(?:config|hooks)\.ya?ml$/
+    .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
   // XML, application.properties — a member name in one of these is a
@@ -3063,6 +3073,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
+      if (isPreCommitFile(f)) continue; // parsed in its own language
       if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
@@ -3094,6 +3105,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
+      if (isPreCommitFile(f)) continue; // parsed in its own language
       if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
@@ -3125,6 +3137,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
+      if (isPreCommitFile(f)) continue; // parsed in its own language
       if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {
@@ -3264,6 +3277,7 @@ function analyze(root, discovery, opts) {
       const ext = path.extname(f).toLowerCase();
       if (PROSE_EXTS.has(ext)) continue; // prose never executes
       if (isCoverageReport(f)) continue; // tool output, not a reference
+      if (isPreCommitFile(f)) continue; // parsed in its own language
       if (isParsedCodeExt(ext)) {
         const info = files.get(f);
         if (info && info.parsed) {

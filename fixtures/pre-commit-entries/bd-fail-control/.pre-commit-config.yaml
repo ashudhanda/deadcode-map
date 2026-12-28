@@ -1,0 +1,8 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: do not edit ci/runner.js by hand
+        language: fail
+        files: ^src/

@@ -1,0 +1,8 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: python -m ci.runner
+        language: system
+        files: ^src/

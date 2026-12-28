@@ -1,0 +1,6 @@
+-   id: check
+    name: check
+    entry: node
+    language: system
+    files: ^src/
+    args: [ci/runner.js]

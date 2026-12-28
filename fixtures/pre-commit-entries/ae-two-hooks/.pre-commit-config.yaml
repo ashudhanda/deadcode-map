@@ -1,0 +1,13 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: grep
+        name: grep
+        entry: 'ci/runner\\.js'
+        language: pygrep
+        files: ^src/
+    -   id: check
+        name: check
+        entry: node ci/runner.js
+        language: system
+        files: ^src/

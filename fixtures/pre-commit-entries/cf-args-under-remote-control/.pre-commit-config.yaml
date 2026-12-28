@@ -1,0 +1,9 @@
+repos:
+-   repo: https://github.com/example/hooks
+    hooks:
+    -   id: check
+        name: check
+        entry: node
+        language: system
+        files: ^src/
+        args: [ci/runner.js]

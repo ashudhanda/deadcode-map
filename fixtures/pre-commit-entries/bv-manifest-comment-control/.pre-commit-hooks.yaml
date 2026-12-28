@@ -1,0 +1,6 @@
+# entry: node ci/runner.js
+-   id: check
+    name: check
+    entry: echo hi
+    language: system
+    files: ^src/

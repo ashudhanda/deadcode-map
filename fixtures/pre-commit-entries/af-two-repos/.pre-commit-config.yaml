@@ -1,0 +1,12 @@
+repos:
+-   repo: https://github.com/example/hooks
+    rev: v1.0.0
+    hooks:
+    -   id: remote-check
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: node ci/runner.js
+        language: system
+        files: ^src/

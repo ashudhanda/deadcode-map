@@ -1,0 +1,8 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: pre-commit hazmat cd other node runner.js --
+        language: system
+        files: ^src/

@@ -1,0 +1,12 @@
+default_language_version:
+    python: python3
+ci:
+    autofix_commit_msg: '[pre-commit.ci] auto fixes'
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: node ci/runner.js
+        language: system
+        files: ^src/

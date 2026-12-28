@@ -5202,6 +5202,264 @@ function gitlabCiEntries(root, text) {
   return out;
 }
 
+// pre-commit entries: a file run only as a `repo: local` hook in
+// .pre-commit-config.yaml, or named by a hook repo's
+// .pre-commit-hooks.yaml manifest, is an entry point — pre-commit
+// invokes it by path and nothing imports it. Measured first
+// (hidden_files/pre-commit-measure-2026-12-28/, 23 packages): no
+// shape registered an entry; a literal path in the YAML only
+// reached REVIEW through the string-mention net, and
+// `entry: python -m ci.runner`, a `language: script` shell script,
+// a `pre-commit hazmat cd` prefix and an args-list path all graded
+// exactly like the unreferenced control (4 findings, 2 false SAFE),
+// so a --fix would delete the live runner and the util only it
+// imports.
+//
+// The reading follows pre-commit.com (v4.7.0 docs). Only `repo:
+// local` hooks in the config run code from this checkout; a hook
+// under a remote repo URL runs the other repo's manifest, so an
+// entry key there registers nothing here. For the command
+// languages (system / unsupported, and python / node whose entry
+// can still name a repo file) entry plus args form one command
+// line run from the repo root, read by the shared shell scan, so
+// `python -m ci.runner`, `node ci/runner.js --strict` and
+// `entry: node` with `args: [ci/runner.js]` all register the
+// runner. For script / unsupported_script the entry is a path
+// relative to the root of the hook repository, followed as a
+// script file. A `pre-commit hazmat cd <dir> <cmd> --` prefix
+// (4.5.0) cds before running, so the command resolves from that
+// directory. Every other language registers nothing: a pygrep
+// entry is a regex, a fail entry is the printed message, a docker
+// / docker_image entry names an image or entrypoint inside a
+// container, and the remaining languages run a console script
+// from an installed environment, which the package.json /
+// pyproject entry detection already covers. A path in a hook
+// name, id, description, files / exclude pattern or a YAML
+// comment is not a command and registers nothing; the generic
+// string-mention scan is suppressed for these files in
+// src/graph.js so those mentions do not also credit the file.
+//
+// Only the repo-root config counts — that is the only place
+// pre-commit reads it from by default. A manifest may sit in any
+// directory (that directory is a hook repository root, the
+// action.yml shape) and its entries resolve from there. The .yml
+// spelling of either file is read too: the docs name only .yaml,
+// so crediting a .yml can only keep a file the tool would not
+// run, never hide a false SAFE. The YAML reading is a
+// line/indentation scan like the workflow reader's; anchors,
+// aliases, merge keys and flow mappings are not read (recorded
+// limits), and a hook with no entry or no language is an invalid
+// config that runs nothing.
+function parsePreCommitHooks(text, manifest) {
+  const repos = [];
+  let currentRepo = manifest ? { repo: null, hooks: [] } : null;
+  if (manifest) repos.push(currentRepo);
+  let inRepos = manifest;
+  let repoDashIndent = -1;
+  let repoKeyIndent = -1;
+  let hooksKeyIndent = -1;
+  let hookDashIndent = -1;
+  let hookKeyIndent = -1;
+  let currentHook = null;
+  let collectingArgs = false;
+  const lines = String(text || '').split('\n');
+
+  const parseFlowList = (value) => {
+    const inner = value.slice(value.indexOf('[') + 1, value.lastIndexOf(']'));
+    const parts = [];
+    let part = '';
+    let quote = null;
+    for (const ch of inner) {
+      if (quote) {
+        part += ch;
+        if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        part += ch;
+      } else if (ch === ',') {
+        parts.push(part);
+        part = '';
+      } else {
+        part += ch;
+      }
+    }
+    if (part.trim()) parts.push(part);
+    return parts.map((p) => stripYamlScalar(p)).filter(Boolean);
+  };
+  const applyHookKey = (key, value, scalar) => {
+    if (key === 'entry') currentHook.entry = stripYamlScalar(scalar.replace(/\s+/g, ' '));
+    else if (key === 'language') currentHook.language = stripYamlScalar(scalar);
+    else if (key === 'args') {
+      // args is a list; a scalar args value is an invalid config
+      // pre-commit rejects, so it registers nothing.
+      if (value.startsWith('[')) currentHook.args.push(...parseFlowList(value));
+      else if (!value) collectingArgs = true;
+    }
+  };
+  const applyRepoKey = (key, value, scalar, keyIndent) => {
+    if (key === 'repo') currentRepo.repo = stripYamlScalar(scalar);
+    else if (key === 'hooks' && !value) {
+      hooksKeyIndent = keyIndent;
+      hookDashIndent = -1;
+      currentHook = null;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(/\r$/, '');
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+    let content = raw.trim();
+    let effectiveIndent = indent;
+    let isDash = false;
+    if (content === '-' || content.startsWith('- ')) {
+      isDash = true;
+      const afterDash = content.slice(1);
+      effectiveIndent = indent + 1 + (afterDash.length - afterDash.trimStart().length);
+      content = afterDash.trim();
+    }
+    // A block args list: its items sit at or below the args key's
+    // indentation, deeper than the hook dash, so the next hook or
+    // repo dash can never be mistaken for an argument.
+    if (collectingArgs && isDash && indent >= hookKeyIndent && indent !== hookDashIndent) {
+      if (content) currentHook.args.push(stripYamlScalar(content));
+      continue;
+    }
+    collectingArgs = false;
+    const keyMatch = content.match(/^([A-Za-z0-9_-]+|"[^\"]+"|'[^']+')\s*:(?:\s+(.*))?$/);
+    if (!keyMatch) continue;
+    const key = stripYamlScalar(keyMatch[1]);
+    let value = keyMatch[2] === undefined ? '' : keyMatch[2].trim();
+
+    // A flow list may span lines (`args: [` ... `]`).
+    if (value.startsWith('[') && !value.includes(']')) {
+      let j = i + 1;
+      while (j < lines.length && !value.includes(']')) {
+        value += ` ${lines[j].trim()}`;
+        j++;
+      }
+      i = j - 1;
+    }
+    // A block scalar value: consume the indented lines that
+    // follow. Only entry needs the text; other block scalars
+    // (description and friends) are skipped the same way so
+    // their lines are never read as YAML keys.
+    let scalar = value;
+    if (/^[|>][+-]?\d?\s*(#.*)?$/.test(value)) {
+      const block = [];
+      let blockIndent = -1;
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const blockRaw = lines[j].replace(/\r$/, '');
+        if (!blockRaw.trim()) { block.push(''); continue; }
+        const blockLineIndent = blockRaw.length - blockRaw.trimStart().length;
+        if (blockLineIndent <= effectiveIndent) break;
+        if (blockIndent === -1) blockIndent = blockLineIndent;
+        block.push(blockRaw.slice(Math.min(blockIndent, blockLineIndent)).trim());
+      }
+      while (block.length && block[block.length - 1] === '') block.pop();
+      scalar = block.join(' ');
+      i = j - 1;
+    }
+
+    if (manifest) {
+      if (isDash && (hookDashIndent === -1 || indent === hookDashIndent)) {
+        hookDashIndent = indent;
+        hookKeyIndent = effectiveIndent;
+        currentHook = { entry: '', language: '', args: [] };
+        currentRepo.hooks.push(currentHook);
+        applyHookKey(key, value, scalar);
+      } else if (currentHook && !isDash && indent === hookKeyIndent) {
+        applyHookKey(key, value, scalar);
+      }
+      continue;
+    }
+
+    if (!isDash && indent === 0) {
+      inRepos = key === 'repos';
+      currentRepo = null;
+      currentHook = null;
+      repoDashIndent = -1;
+      hooksKeyIndent = -1;
+      hookDashIndent = -1;
+      continue;
+    }
+    if (!inRepos) continue;
+    if (isDash && (repoDashIndent === -1 || indent === repoDashIndent)) {
+      repoDashIndent = indent;
+      repoKeyIndent = effectiveIndent;
+      hooksKeyIndent = -1;
+      hookDashIndent = -1;
+      currentHook = null;
+      currentRepo = { repo: '', hooks: [] };
+      repos.push(currentRepo);
+      applyRepoKey(key, value, scalar, effectiveIndent);
+      continue;
+    }
+    if (!currentRepo) continue;
+    if (isDash && hooksKeyIndent !== -1
+      && (hookDashIndent === -1 || indent === hookDashIndent)) {
+      hookDashIndent = indent;
+      hookKeyIndent = effectiveIndent;
+      currentHook = { entry: '', language: '', args: [] };
+      currentRepo.hooks.push(currentHook);
+      applyHookKey(key, value, scalar);
+      continue;
+    }
+    if (isDash) continue; // a nested list (types, stages, ...)
+    if (indent === repoKeyIndent) {
+      applyRepoKey(key, value, scalar, indent);
+    } else if (currentHook && indent === hookKeyIndent) {
+      applyHookKey(key, value, scalar);
+    }
+  }
+  return repos;
+}
+
+function preCommitEntries(root, text, manifest) {
+  const out = new Set();
+  const commandLanguages = new Set(['system', 'unsupported', 'python', 'node']);
+  const scriptLanguages = new Set(['script', 'unsupported_script']);
+  const quoteArg = (arg) => (/[\s'"]/.test(arg)
+    ? `'${arg.replace(/'/g, `'\\''`)}'` : arg);
+  for (const repo of parsePreCommitHooks(text, manifest)) {
+    if (!manifest && repo.repo !== 'local') continue;
+    for (const hook of repo.hooks) {
+      const language = String(hook.language || '').toLowerCase();
+      const entry = String(hook.entry || '').trim();
+      if (!entry) continue;
+      const args = hook.args.map(quoteArg);
+      let cwd = root;
+      let command = null;
+      if (commandLanguages.has(language)) {
+        // `pre-commit hazmat cd <dir> <cmd> --` cds into <dir>
+        // before running <cmd>; the trailing -- is where
+        // pre-commit appends the matched filenames.
+        const hazmat = entry.match(
+          /^pre-commit\s+hazmat\s+cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(.+)$/);
+        if (hazmat) {
+          const dir = hazmat[1] || hazmat[2] || hazmat[3];
+          if (path.isAbsolute(dir) || dir.includes('$')) continue;
+          cwd = path.resolve(root, dir);
+          command = hazmat[4].replace(/\s+--(?:\s+|$)/, ' ').trim();
+        } else {
+          command = entry;
+        }
+      } else if (scriptLanguages.has(language)) {
+        // The entry is a path relative to the hook repository
+        // root, executed directly whether or not it carries a
+        // ./ prefix; spell it the way the shell scan follows.
+        command = /^[A-Za-z0-9_.-]+\//.test(entry) ? `./${entry}` : entry;
+      } else {
+        continue;
+      }
+      if (args.length) command = `${command} ${args.join(' ')}`;
+      shellScriptEntries(root, cwd, command, out);
+    }
+  }
+  return out;
+}
+
 // Command-file entries (batch 100): vercel.json, Procfile and
 // justfile name shell commands the platform / runner executes by
 // path — the same loading model as a package.json script, a
@@ -20662,6 +20920,20 @@ function discover(root, opts) {
       for (const p of gitlabCiEntries(absRoot, readText(f))) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'GitLab CI script');
       }
+    } else if (/^\.pre-commit-config\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))
+      || /^\.pre-commit-hooks\.ya?ml$/.test(base)) {
+      // pre-commit entries: files a `repo: local` hook in the
+      // repo-root config, or a hook in a .pre-commit-hooks.yaml
+      // manifest, executes are entry points. Only the root config
+      // counts (the only place pre-commit reads it from by
+      // default); a manifest may sit anywhere, resolving from its
+      // own directory. See preCommitEntries.
+      const manifest = base.startsWith('.pre-commit-hooks');
+      for (const p of preCommitEntries(manifest ? dir : absRoot, readText(f), manifest)) {
+        if (!pkgEntries.has(p)) {
+          pkgEntries.set(p, manifest ? 'pre-commit hook manifest' : 'pre-commit local hook');
+        }
+      }
     } else if (/^\.circleci\/config\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
       // CircleCI entries (batch 106): files a job run step (or an
       // invoked reusable command) executes are entry points. Only
@@ -23281,4 +23553,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

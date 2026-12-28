@@ -1,0 +1,5 @@
+-   id: check
+    name: runs ci/runner.js
+    entry: echo hi
+    language: system
+    files: ^src/

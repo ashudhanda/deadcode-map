@@ -1,0 +1,9 @@
+repos:
+-   repo: local
+    hooks:
+    -   language: system
+        args: [ci/runner.js]
+        entry: node
+        name: check
+        id: check
+        files: ^src/

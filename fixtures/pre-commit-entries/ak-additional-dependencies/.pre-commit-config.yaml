@@ -1,0 +1,9 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: python ci/runner.py
+        language: python
+        files: ^src/
+        additional_dependencies: [requests]

@@ -1,0 +1,8 @@
+repos:
+-   repo: local
+    hooks:
+    -   id: check
+        name: check
+        entry: pre-commit hazmat cd ci python runner.py --
+        language: system
+        files: ^src/
