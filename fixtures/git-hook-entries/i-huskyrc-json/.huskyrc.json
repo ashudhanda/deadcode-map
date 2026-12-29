@@ -1,0 +1,1 @@
+{"hooks": {"pre-commit": "node ci/runner.js"}}

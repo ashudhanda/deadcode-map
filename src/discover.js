@@ -404,7 +404,7 @@ function walk(dir, out, includeFixtures, respectGitignore, inheritedRules) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn')) continue;
+      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn' && e.name !== '.husky' && e.name !== '.lefthook' && e.name !== '.config')) continue;
       if (!includeFixtures && FIXTURE_DIRS.has(e.name)) continue;
       if (respectGitignore && isIgnoredByGitignore(full, true, rules)) continue;
       walk(full, out, includeFixtures, respectGitignore, rules);
@@ -8963,6 +8963,497 @@ function preCommitEntries(root, text, manifest) {
   return out;
 }
 
+// Git-hook runner entries: husky, lefthook and lint-staged name
+// shell commands a git hook executes by path, and nothing imports
+// the files those commands run. Measured first
+// (hidden_files/git-hook-measure-2026-12-29/, 13 packages): a
+// runner named only by .husky/pre-commit, a lefthook scripts job
+// or a lint-staged JS config graded exactly like the unreferenced
+// control (4 findings, 2 false SAFE — the .husky and .lefthook
+// directories were not even walked), and a runner named by
+// lefthook.yml, a .lintstagedrc or package.json only reached
+// REVIEW through the string-mention net, so a --fix would delete
+// the live hook runner and the util only it imports.
+//
+// Each reader runs only the command values through the shared
+// shell scan, so an echo segment, a glob, a hook/command name, an
+// env value or a comment registers nothing; src/graph.js
+// suppresses the generic string-mention scan for these config
+// files so those mentions do not also credit the file.
+//
+// Husky (v5+): a hook is a shell script at .husky/<hook-name>,
+// run by git from the repository root — a nested .husky (the
+// monorepo shape) still resolves its commands from the scan
+// root, and a hook that wants its package directory cds there,
+// which the shell scan follows. Only real git hook names count;
+// .husky/_ is husky's own generated directory and a
+// pre-commit.sh is not a hook git would run. Legacy husky (v4)
+// read hook commands from package.json `husky.hooks`, a
+// .huskyrc / .huskyrc.json / .huskyrc.yaml / .huskyrc.yml file,
+// or a .huskyrc.js / husky.config.js module; those commands run
+// from the directory holding the config.
+//
+// Lefthook: lefthook.yml / .lefthook.yml / .config/lefthook.yml
+// (and the .yaml, .toml, .json and .jsonc spellings, plus the
+// lefthook-local.* override siblings) at the repository root
+// only — that is the only place lefthook reads its config from.
+// A hook's commands and jobs carry a `run:` shell command (file
+// templates like {staged_files} expand to staged paths, never
+// to a file in this checkout, so they are dropped before the
+// scan), a `files:` command whose output lists files, and
+// skip/only conditions whose `run:` probe executes too. A
+// scripts entry or a job `script:` names a file under
+// <source_dir>/<hook>/ (source_dir defaults to .lefthook),
+// executed through its `runner:` when one is named. A job
+// `root:` moves the working directory. `extends:` files are
+// followed; remotes run another repository's config and
+// register nothing here.
+//
+// lint-staged: the `lint-staged` object in package.json, a
+// .lintstagedrc file (JSON or YAML), .lintstagedrc.json /
+// .yaml / .yml, or a JS config (.lintstagedrc.js / .cjs / .mjs,
+// lint-staged.config.js / .cjs / .mjs), in any package
+// directory. Keys are staged-file globs and register nothing;
+// values are command strings (or lists of them) run from the
+// config directory. A JS config may also export a function
+// returning command strings, so command-shaped string literals
+// in value position are read without executing the module; a
+// literal built by concatenation with a variable keeps only its
+// literal parts. The old advanced shape ({ linters: { ... } })
+// is read the same way.
+
+const GIT_HOOK_NAMES = new Set([
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch',
+  'pre-commit', 'pre-merge-commit', 'prepare-commit-msg',
+  'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout',
+  'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite',
+  'push-to-checkout', 'proc-receive', 'post-index-change',
+  'fsmonitor-watchman', 'p4-pre-submit', 'post-index-change',
+]);
+
+// A small YAML reader for hook configs: nested maps and lists by
+// indentation, quoted and plain scalars, block scalars, flow
+// lists and flow maps. Anchors are stripped, aliases and merge
+// keys resolve to nothing (recorded limits, the same stance as
+// the workflow reader). Values stay strings; callers check the
+// shape they need.
+function parseSimpleYaml(text) {
+  const rawLines = String(text || '').split('\n');
+  const lines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i].replace(/\r$/, '');
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    if (/^(---|\.\.\.)\s*$/.test(raw.trim())) continue;
+    lines.push({
+      indent: raw.length - raw.trimStart().length,
+      content: raw.trim(),
+      raw,
+      index: i,
+    });
+  }
+  let pos = 0;
+
+  const scalar = (value) => {
+    let v = String(value || '').trim();
+    // An anchor (`run: &check node ...`) names the value, it is
+    // not part of it; an alias stands for a value defined
+    // elsewhere, which this reader does not resolve.
+    v = v.replace(/^&[^\s]+\s+/, '');
+    if (/^\*[^\s]+$/.test(v)) return null;
+    if (v.startsWith('[') && v.endsWith(']')) {
+      const inner = v.slice(1, -1).trim();
+      if (!inner) return [];
+      return splitTopLevelExpr(inner, [',']).map((part) => scalar(part));
+    }
+    if (v.startsWith('{') && v.endsWith('}')) {
+      const out = {};
+      const inner = v.slice(1, -1).trim();
+      if (inner) {
+        for (const part of splitTopLevelExpr(inner, [','])) {
+          const kv = part.match(/^([^:]+):\s*(.*)$/);
+          if (kv) out[stripYamlScalar(kv[1])] = scalar(kv[2]);
+        }
+      }
+      return out;
+    }
+    return stripYamlScalar(v);
+  };
+
+  const blockScalar = (header, keyIndent) => {
+    const folded = header.startsWith('>');
+    const block = [];
+    let blockIndent = -1;
+    while (pos < lines.length) {
+      const line = lines[pos];
+      if (line.indent <= keyIndent) break;
+      if (blockIndent === -1) blockIndent = line.indent;
+      block.push(line.raw.slice(Math.min(blockIndent, line.indent)));
+      pos++;
+    }
+    return folded ? block.join(' ') : block.join('\n');
+  };
+
+  const keyValue = (content) => {
+    const m = content.match(
+      /^("(?:[^"\\]|\\.)*"|'[^']*'|[^:\s][^:]*?):(?:\s+(.*))?$/);
+    if (!m) return null;
+    return { key: stripYamlScalar(m[1]), value: m[2] === undefined ? '' : m[2].trim() };
+  };
+
+  function parseBlock(indent) {
+    if (pos >= lines.length || lines[pos].indent < indent) return null;
+    const first = lines[pos];
+    const isList = first.content === '-' || first.content.startsWith('- ');
+    if (isList) {
+      const out = [];
+      while (pos < lines.length && lines[pos].indent === indent
+        && (lines[pos].content === '-' || lines[pos].content.startsWith('- '))) {
+        const line = lines[pos];
+        const afterDash = line.content.slice(1);
+        const itemIndent = indent + 1 + (afterDash.length - afterDash.trimStart().length);
+        const item = afterDash.trim();
+        pos++;
+        if (!item) {
+          out.push(parseBlock(indent + 1));
+        } else if (keyValue(item) && !item.startsWith('[') && !item.startsWith('{')) {
+          // A map whose first key sits on the dash line: rewrite
+          // the line at its effective indent and parse the map.
+          lines.splice(pos, 0, {
+            indent: itemIndent, content: item, raw: item, index: line.index,
+          });
+          out.push(parseBlock(itemIndent));
+        } else if (/^[|>][+-]?\d?\s*(#.*)?$/.test(item)) {
+          out.push(blockScalar(item, indent));
+        } else {
+          out.push(scalar(item));
+        }
+      }
+      return out;
+    }
+    const out = {};
+    while (pos < lines.length && lines[pos].indent === indent
+      && !(lines[pos].content === '-' || lines[pos].content.startsWith('- '))) {
+      const line = lines[pos];
+      const kv = keyValue(line.content);
+      pos++;
+      if (!kv) continue;
+      if (/^[|>][+-]?\d?\s*(#.*)?$/.test(kv.value)) {
+        out[kv.key] = blockScalar(kv.value, indent);
+      } else if (kv.value) {
+        // A flow value may span lines until its brackets balance.
+        let value = kv.value;
+        const unbalanced = (s) => {
+          let depth = 0;
+          let quote = '';
+          for (let j = 0; j < s.length; j++) {
+            const c = s[j];
+            if (quote) {
+              if (c === quote && s[j - 1] !== '\\') quote = '';
+            } else if (c === '"' || c === "'") quote = c;
+            else if ('[{'.includes(c)) depth++;
+            else if (']}'.includes(c)) depth--;
+          }
+          return depth > 0;
+        };
+        while (unbalanced(value) && pos < lines.length) {
+          value += ` ${lines[pos].content}`;
+          pos++;
+        }
+        out[kv.key] = scalar(value);
+      } else if (pos < lines.length && lines[pos].indent > indent) {
+        out[kv.key] = parseBlock(lines[pos].indent);
+      } else if (pos < lines.length && lines[pos].indent === indent
+        && (lines[pos].content === '-' || lines[pos].content.startsWith('- '))) {
+        // A block list may sit at the key's own indentation.
+        out[kv.key] = parseBlock(indent);
+      } else {
+        out[kv.key] = null;
+      }
+    }
+    return out;
+  }
+
+  if (!lines.length) return null;
+  return parseBlock(lines[0].indent);
+}
+
+// JSON with comments and trailing commas (lefthook.jsonc).
+function parseJsoncText(text) {
+  let out = '';
+  let quote = '';
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      out += c;
+      if (c === '\\' && i + 1 < s.length) out += s[++i];
+      else if (c === quote) quote = '';
+    } else if (c === '"') {
+      quote = c;
+      out += c;
+    } else if (c === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      out += '\n';
+    } else if (c === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++;
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  try {
+    return JSON.parse(out.replace(/,\s*([}\]])/g, '$1'));
+  } catch (_) {
+    return null;
+  }
+}
+
+// Command strings a JS hook config declares, without executing
+// it: string and template literals in value position (after a
+// colon, an arrow, a return, a list bracket or comma). A
+// template interpolation stands for the staged filenames, so it
+// is dropped; literals joined with + keep their literal parts.
+function jsConfigCommandStrings(text) {
+  const s = String(text || '');
+  const out = [];
+  let i = 0;
+  const readLiteral = (start) => {
+    const quote = s[start];
+    let value = '';
+    let j = start + 1;
+    while (j < s.length) {
+      const c = s[j];
+      if (c === '\\' && j + 1 < s.length) {
+        const next = s[j + 1];
+        value += next === 'n' ? '\n' : next === 't' ? '\t' : next;
+        j += 2;
+      } else if (quote === '`' && c === '$' && s[j + 1] === '{') {
+        let depth = 1;
+        j += 2;
+        while (j < s.length && depth > 0) {
+          if (s[j] === '{') depth++;
+          else if (s[j] === '}') depth--;
+          j++;
+        }
+        value += ' ';
+      } else if (c === quote) {
+        return { value, end: j + 1 };
+      } else {
+        value += c;
+        j++;
+      }
+    }
+    return { value, end: j };
+  };
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (c !== "'" && c !== '"' && c !== '`') {
+      i++;
+      continue;
+    }
+    const before = s.slice(Math.max(0, i - 16), i).trimEnd();
+    let literal = readLiteral(i);
+    let value = literal.value;
+    let end = literal.end;
+    // Join a concatenation chain: 'node ' + 'ci/runner.js', or
+    // 'node ci/runner.js ' + files.join(' ') — the literal parts
+    // still name the command, a non-literal operand becomes a
+    // space.
+    for (;;) {
+      let j = end;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] !== '+') break;
+      j++;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === "'" || s[j] === '"' || s[j] === '`') {
+        literal = readLiteral(j);
+        value += literal.value;
+        end = literal.end;
+        continue;
+      }
+      let depth = 0;
+      while (j < s.length) {
+        if ('([{'.includes(s[j])) depth++;
+        else if (')]}'.includes(s[j])) {
+          if (depth === 0) break;
+          depth--;
+        } else if (s[j] === '+' && depth === 0) break;
+        else if ((s[j] === "'" || s[j] === '"' || s[j] === '`') && depth > 0) {
+          j = readLiteral(j).end;
+          continue;
+        }
+        j++;
+      }
+      value += ' ';
+      end = j;
+    }
+    i = Math.max(end, i + 1);
+    if (/(?::|=>|\[|,|\?)$/.test(before) || /\breturn$/.test(before)) {
+      out.push(value);
+    }
+  }
+  return out;
+}
+
+function hookCommandEntries(root, cwd, commands, out) {
+  for (const command of commands) {
+    if (typeof command !== 'string' || !command.trim()) continue;
+    shellScriptEntries(root, cwd, command, out);
+  }
+}
+
+// Legacy husky: { hooks: { 'pre-commit': 'node ci/runner.js' } }.
+function huskyHookEntries(root, cwd, config) {
+  const out = new Set();
+  const hooks = config && typeof config === 'object' ? config.hooks : null;
+  if (!hooks || typeof hooks !== 'object') return out;
+  for (const [name, command] of Object.entries(hooks)) {
+    if (!GIT_HOOK_NAMES.has(name)) continue;
+    hookCommandEntries(root, cwd, [command], out);
+  }
+  return out;
+}
+
+const LEFTHOOK_GLOBAL_KEYS = new Set([
+  'source_dir', 'extends', 'remotes', 'skip_output', 'colors',
+  'no_tty', 'assert_lefthook_installed', 'min_version', 'output',
+  'exclude_tags', 'fail_on_changes', 'rc', 'lefthook', 'glob_matcher',
+]);
+
+function lefthookEntries(root, config, seen) {
+  const out = new Set();
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return out;
+  const visited = seen || new Set();
+  const sourceDir = typeof config.source_dir === 'string' && config.source_dir
+    ? config.source_dir : '.lefthook';
+
+  const extendsList = Array.isArray(config.extends)
+    ? config.extends : (typeof config.extends === 'string' ? [config.extends] : []);
+  for (const rel of extendsList) {
+    if (typeof rel !== 'string' || !rel || rel.includes('://') || rel.includes('$')) continue;
+    const file = path.resolve(root, rel);
+    if (visited.has(file) || !fs.existsSync(file)) continue;
+    visited.add(file);
+    let text = '';
+    try { text = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+    const extended = parseHookConfigText(file, text);
+    for (const p of lefthookEntries(root, extended, visited)) out.add(p);
+  }
+
+  const stripTemplates = (command) => String(command).replace(
+    /\{(?:staged_files|push_files|all_files|files|cmd|lefthook_job_name|\d+)\}/g, ' ');
+
+  const conditionCommands = (value, commands) => {
+    if (Array.isArray(value)) {
+      for (const item of value) conditionCommands(item, commands);
+    } else if (value && typeof value === 'object' && typeof value.run === 'string') {
+      commands.push(stripTemplates(value.run));
+    }
+  };
+
+  const jobEntries = (hook, job, scriptName) => {
+    if (!job || typeof job !== 'object') job = {};
+    // `skip: true` disables the job outright — its command and
+    // script never run, so they register nothing.
+    if (job.skip === true || job.skip === 'true') return;
+    let cwd = root;
+    if (typeof job.root === 'string' && job.root && !job.root.includes('$')
+      && !job.root.includes('{')) {
+      cwd = path.resolve(root, job.root);
+    }
+    const commands = [];
+    if (typeof job.run === 'string') commands.push(stripTemplates(job.run));
+    if (typeof job.files === 'string') commands.push(stripTemplates(job.files));
+    conditionCommands(job.skip, commands);
+    conditionCommands(job.only, commands);
+    hookCommandEntries(root, cwd, commands, out);
+
+    const script = scriptName || (typeof job.script === 'string' ? job.script : '');
+    if (script && !script.includes('$') && !script.includes('{')) {
+      const scriptFile = path.resolve(root, sourceDir, hook, script);
+      const rel = toPosix(path.relative(root, scriptFile));
+      if (!rel.startsWith('../')) {
+        const runner = typeof job.runner === 'string' && job.runner.trim()
+          ? job.runner.trim() : '';
+        const args = typeof job.args === 'string' ? ` ${stripTemplates(job.args)}` : '';
+        const command = runner
+          ? `${runner} ${rel}${args}` : `./${rel}${args}`;
+        shellScriptEntries(root, cwd, command, out);
+        if (fs.existsSync(scriptFile)
+          && CODE_EXTS.has(path.extname(scriptFile).toLowerCase())) {
+          out.add(scriptFile);
+        }
+      }
+    }
+    const group = job.group && typeof job.group === 'object' ? job.group : null;
+    if (group && Array.isArray(group.jobs)) {
+      for (const sub of group.jobs) jobEntries(hook, sub, '');
+    }
+  };
+
+  for (const [hook, hookConfig] of Object.entries(config)) {
+    if (LEFTHOOK_GLOBAL_KEYS.has(hook)) continue;
+    if (!hookConfig || typeof hookConfig !== 'object') continue;
+    if (hookConfig.skip === true || hookConfig.skip === 'true') continue;
+    const conditions = [];
+    conditionCommands(hookConfig.skip, conditions);
+    conditionCommands(hookConfig.only, conditions);
+    hookCommandEntries(root, root, conditions, out);
+    if (hookConfig.commands && typeof hookConfig.commands === 'object') {
+      for (const job of Object.values(hookConfig.commands)) jobEntries(hook, job, '');
+    }
+    if (hookConfig.scripts && typeof hookConfig.scripts === 'object') {
+      for (const [scriptName, job] of Object.entries(hookConfig.scripts)) {
+        jobEntries(hook, job, scriptName);
+      }
+    }
+    if (Array.isArray(hookConfig.jobs)) {
+      for (const job of hookConfig.jobs) jobEntries(hook, job, '');
+    }
+  }
+  return out;
+}
+
+// lint-staged: glob keys register nothing; string values and
+// lists of them are commands. The old advanced shape wraps the
+// same map in a `linters` key.
+function lintStagedEntries(root, cwd, config) {
+  const out = new Set();
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return out;
+  const map = config.linters && typeof config.linters === 'object'
+    ? config.linters : config;
+  for (const value of Object.values(map)) {
+    if (typeof value === 'string') hookCommandEntries(root, cwd, [value], out);
+    else if (Array.isArray(value)) hookCommandEntries(root, cwd, value, out);
+  }
+  return out;
+}
+
+// Parse a hook config file by its extension: YAML, TOML, JSON
+// and JSONC share the object readers above; an extensionless
+// .lintstagedrc / .huskyrc is JSON or YAML, tried in that order.
+function parseHookConfigText(file, text) {
+  const base = path.basename(file).toLowerCase();
+  if (/\.(ya?ml)$/.test(base)) return parseSimpleYaml(text);
+  if (/\.toml$/.test(base)) return parseTomlConfig(text);
+  if (/\.jsonc$/.test(base)) return parseJsoncText(text);
+  if (/\.json$/.test(base)) {
+    try { return JSON.parse(text); } catch (_) { return null; }
+  }
+  try { return JSON.parse(text); } catch (_) { return parseSimpleYaml(text); }
+}
+
 // Command-file entries (batch 100): vercel.json, Procfile and
 // justfile name shell commands the platform / runner executes by
 // path — the same loading model as a package.json script, a
@@ -13942,6 +14433,11 @@ const ENTRY_PATTERNS = [
   // config file (CONFIG_FILE in confidence.js carries the same
   // pattern for its symbols).
   /(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$/,
+  // Git-hook runner JS configs are loaded by name the same way:
+  // .lintstagedrc.js / .cjs / .mjs and .huskyrc.js carry no
+  // .config. segment, so without this the config file itself
+  // graded file SAFE while its commands registered.
+  /(^|\/)\.(?:lintstagedrc|huskyrc)\.(?:js|cjs|mjs)$/,
 ];
 
 function isManualScriptPath(rel) {
@@ -24032,6 +24528,19 @@ function discover(root, opts) {
       for (const p of scriptEntries(dir, manifest)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, 'package.json entry point');
       }
+      // Legacy husky hooks and lint-staged commands declared in
+      // package.json run files by path the same way; see
+      // huskyHookEntries / lintStagedEntries.
+      if (manifest.husky && typeof manifest.husky === 'object') {
+        for (const p of huskyHookEntries(dir, dir, manifest.husky)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'husky hook command');
+        }
+      }
+      if (manifest['lint-staged'] && typeof manifest['lint-staged'] === 'object') {
+        for (const p of lintStagedEntries(dir, dir, manifest['lint-staged'])) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'lint-staged command');
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -24435,6 +24944,56 @@ function discover(root, opts) {
       for (const p of preCommitEntries(manifest ? dir : absRoot, readText(f), manifest)) {
         if (!pkgEntries.has(p)) {
           pkgEntries.set(p, manifest ? 'pre-commit hook manifest' : 'pre-commit local hook');
+        }
+      }
+    } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
+      && GIT_HOOK_NAMES.has(base)) {
+      // Husky hook entries: .husky/<hook-name> is a shell script
+      // git runs from the repository root, so its commands
+      // resolve from the scan root even for a nested .husky (a
+      // hook that wants its package directory cds there). Only
+      // real hook names count — .husky/_ is husky's generated
+      // directory and pre-commit.sh is not a hook. See the
+      // git-hook runner readers above preCommitEntries' sibling
+      // block (huskyHookEntries and friends).
+      const out = new Set();
+      shellScriptEntries(absRoot, absRoot, readText(f), out);
+      for (const p of out) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'husky hook command');
+      }
+    } else if (/^(?:\.config\/)?\.?lefthook(?:-local)?\.(?:ya?ml|toml|jsonc?)$/
+      .test(toPosix(path.relative(absRoot, f)))) {
+      // Lefthook entries: only the repository-root config (or
+      // its .config/ spelling) and the lefthook-local override
+      // sibling count — that is the only place lefthook reads
+      // them from. See lefthookEntries.
+      const config = parseHookConfigText(f, readText(f));
+      for (const p of lefthookEntries(absRoot, config)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, 'lefthook hook command');
+      }
+    } else if (/^\.lintstagedrc(?:\.(?:json|ya?ml))?$/.test(base)
+      || /^(?:lint-staged\.config|\.lintstagedrc)\.(?:js|cjs|mjs)$/.test(base)
+      || /^\.huskyrc(?:\.(?:json|ya?ml))?$/.test(base)
+      || /^(?:husky\.config|\.huskyrc)\.js$/.test(base)) {
+      // lint-staged and legacy husky config files, in any
+      // package directory: commands resolve from the config
+      // directory. A JS config is read for its command string
+      // literals, never executed. See lintStagedEntries /
+      // huskyHookEntries.
+      const isHusky = base.includes('husky');
+      const out = new Set();
+      if (/\.(?:js|cjs|mjs)$/.test(base)) {
+        hookCommandEntries(dir, dir, jsConfigCommandStrings(readText(f)), out);
+      } else {
+        const config = parseHookConfigText(f, readText(f));
+        const found = isHusky
+          ? huskyHookEntries(dir, dir, config)
+          : lintStagedEntries(dir, dir, config);
+        for (const p of found) out.add(p);
+      }
+      for (const p of out) {
+        if (!pkgEntries.has(p)) {
+          pkgEntries.set(p, isHusky ? 'husky hook command' : 'lint-staged command');
         }
       }
     } else if (/^\.circleci\/config\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
@@ -27056,4 +27615,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

@@ -1,0 +1,1 @@
+{"linters": {"*.js": "node ci/runner.js"}}

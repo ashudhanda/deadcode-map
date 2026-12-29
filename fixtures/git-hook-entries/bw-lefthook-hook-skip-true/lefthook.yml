@@ -1,0 +1,5 @@
+pre-commit:
+  skip: true
+  commands:
+    check:
+      run: node ci/runner.js

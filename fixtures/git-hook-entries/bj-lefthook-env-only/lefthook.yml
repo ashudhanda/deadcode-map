@@ -1,0 +1,6 @@
+pre-commit:
+  commands:
+    check:
+      env:
+        CHECK: node ci/runner.js
+      run: eslint {staged_files}

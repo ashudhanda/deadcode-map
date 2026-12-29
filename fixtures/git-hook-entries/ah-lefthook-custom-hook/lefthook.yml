@@ -1,0 +1,4 @@
+my-check:
+  commands:
+    check:
+      run: node ci/runner.js

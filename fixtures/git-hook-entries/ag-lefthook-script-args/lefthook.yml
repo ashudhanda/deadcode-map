@@ -1,0 +1,5 @@
+pre-commit:
+  scripts:
+    "check.sh":
+      runner: bash
+      args: --strict {staged_files}

@@ -1,0 +1,1 @@
+{"lint-staged": {"*.js": "node ci/runner.js"}}

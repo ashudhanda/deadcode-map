@@ -1,0 +1,2 @@
+[pre-commit.commands.check]
+run = "node ci/runner.js {staged_files}"

@@ -1,0 +1,8 @@
+remotes:
+  - git_url: https://example.com/hooks
+    configs:
+      - ci/runner.js
+pre-commit:
+  commands:
+    check:
+      run: eslint {staged_files}

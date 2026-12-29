@@ -1,0 +1,6 @@
+extends:
+  - missing.yml
+pre-commit:
+  commands:
+    check:
+      run: eslint {staged_files}

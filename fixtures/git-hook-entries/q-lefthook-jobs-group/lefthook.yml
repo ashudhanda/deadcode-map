@@ -1,0 +1,7 @@
+pre-commit:
+  jobs:
+    - group:
+        parallel: true
+        jobs:
+          - name: check
+            run: node ci/runner.js

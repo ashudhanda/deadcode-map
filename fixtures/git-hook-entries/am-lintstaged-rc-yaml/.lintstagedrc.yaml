@@ -1,0 +1,2 @@
+"*.js":
+  - node ci/runner.js

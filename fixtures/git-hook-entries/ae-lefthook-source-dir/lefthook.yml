@@ -1,0 +1,5 @@
+source_dir: hooks
+pre-commit:
+  scripts:
+    "check.sh":
+      runner: bash

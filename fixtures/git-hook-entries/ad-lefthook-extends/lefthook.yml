@@ -1,0 +1,6 @@
+extends:
+  - .config/shared.yml
+pre-commit:
+  commands:
+    lint:
+      run: eslint {staged_files}
