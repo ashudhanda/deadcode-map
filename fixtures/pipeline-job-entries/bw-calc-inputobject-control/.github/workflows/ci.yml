@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Select-Object -InputObject @{ Name = 'Run'; Expression = { (./ci/make.ps1) } } | ForEach-Object { & $_.Run }

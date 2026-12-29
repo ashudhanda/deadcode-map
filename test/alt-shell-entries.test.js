@@ -118,9 +118,12 @@ const PACKAGES = {
   'bb-start-alias-bat': { ...REGISTERED },
   'bc-saps-alias-pwsh': { ...REGISTERED },
   'bd-start-process-working-directory': { ...APP_CI },
+  // The launched program runs in app/, so only the
+  // app runner registers; the root runner the argument
+  // string also names is mentioned, not run.
   'be-start-process-node-wd': {
-    total: 2, grades: { REVIEW: 2 },
-    entries: ['app/runner.js', 'runner.js'],
+    total: 3, grades: { REVIEW: 3 },
+    entries: ['app/runner.js'],
   },
   'bf-start-process-ps1-control': { ...UNREGISTERED },
   'bg-start-process-nu-control': { ...UNREGISTERED },

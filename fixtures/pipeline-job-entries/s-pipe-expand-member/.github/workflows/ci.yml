@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $h = @{ Run = { ./ci/build.ps1 } }
+          $h | Select-Object -ExpandProperty Run | ForEach-Object { & $_ }

@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          ./ci/make.ps1 | Where-Object Length -gt 0 | ForEach-Object { & $_ }

@@ -1,0 +1,12 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $j = Start-Job { { ./ci/build.ps1 } }
+          $b = Receive-Job $j
+          $c = Receive-Job $j
+          & $c

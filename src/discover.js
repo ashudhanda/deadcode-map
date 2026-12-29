@@ -1126,6 +1126,78 @@ function followShellScriptFile(words, ctx) {
   const state = ctx.state || { depth: 0, seen: new Set(), scriptDir: null, kind: null };
   if (!state.psFunctions) state.psFunctions = new Map();
   if (!state.psBlocks) state.psBlocks = new Map();
+  if (!state.psJobs) state.psJobs = new Map();
+  // The value this segment hands to the next pipeline
+  // stage: a returned script block, an object whose
+  // members hold blocks, a job, or a plain string.
+  const emitPipe = (value) => {
+    if (ctx.pipelineOut) ctx.pipelineOut.value = value;
+  };
+  // The blocks a pipeline input binds as $_ / $PSItem
+  // (and $_.Member) inside a consumer block.
+  const pipeBlocks = (base) => {
+    const map = new Map(base || state.psBlocks);
+    const input = ctx.pipelineIn;
+    if (input) {
+      if (input.block !== undefined && input.block !== null) {
+        map.set('_', input.block);
+        map.set('psitem', input.block);
+      }
+      if (input.members) {
+        for (const [name, block] of input.members) {
+          map.set(`_.${name}`, block);
+          map.set(`psitem.${name}`, block);
+        }
+      }
+    }
+    return map;
+  };
+  // The pipeline value an -InputObject argument names
+  // (a held block, a member path, a parenthesized
+  // invocation's return), when there is no pipeline.
+  const inputObjectValue = () => {
+    if (!ctx.segment) return null;
+    const tokens = psArgTokens(String(ctx.segment));
+    const at = tokens.findIndex(
+      (tok) => /^-inputobject(?::|$)/i.test(tok));
+    if (at === -1) return null;
+    const colon = tokens[at].match(/^-inputobject:([\s\S]*)$/i);
+    const text = colon ? colon[1] : tokens[at + 1];
+    if (!text) return null;
+    const held = psPathKey(text);
+    if (held) {
+      const key = resolvePsPath(state.psBlocks, held);
+      if (key) {
+        const members = new Map();
+        for (const [existing, value] of state.psBlocks) {
+          if (existing.startsWith(`${key}.`)) {
+            members.set(existing.slice(key.length + 1), value);
+          }
+        }
+        return { block: state.psBlocks.get(key), members };
+      }
+      if (state.psJobs.has(held.key)) return { job: held.key };
+      return null;
+    }
+    const value = psBlockValue(text, state.psBlocks, ctx.cwd);
+    return value.block !== undefined
+      ? { block: value.block } : null;
+  };
+  // The block a consumer block outputs, captured the
+  // way a function's return is: a bare or returned
+  // block, $_, a member path, a nested invocation.
+  const captureBlockOutput = (block, scanMap, cwd) => {
+    const temp = new Map();
+    captureReturns(temp, '\0return', block, scanMap, cwd, null);
+    if (!temp.size) return null;
+    const members = new Map();
+    for (const [existing, value] of temp) {
+      if (existing.startsWith('\0return.')) {
+        members.set(existing.slice(8), value);
+      }
+    }
+    return { block: temp.get('\0return'), members };
+  };
   let token = null;
   let sourced = false;
   let direct = false;
@@ -1177,7 +1249,8 @@ function followShellScriptFile(words, ctx) {
       ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth, seen: state.seen, scriptDir: state.scriptDir, kind: inlineKind,
         pyExportedPythonPath: state.pyExportedPythonPath,
-        psFunctions: state.psFunctions, psBlocks: state.psBlocks });
+        psFunctions: state.psFunctions, psBlocks: state.psBlocks,
+          psJobs: state.psJobs });
   };
   // A file whose text is evaluated as code in a session
   // (iex (Get-Content ci/build.ps1 -Raw), a Start-Job
@@ -1237,7 +1310,9 @@ function followShellScriptFile(words, ctx) {
         pyExportedPythonPath: state.pyExportedPythonPath,
         psFunctions: opts.psFunctions || psFunctions
           || state.psFunctions,
-        psBlocks: bodyBlocks });
+        psBlocks: bodyBlocks,
+        psJobs: opts.psJobs
+          || (psFunctions ? new Map() : state.psJobs) });
     if (opts.captureReturn && contentKind === 'powershell') {
       return captureReturns(opts.captureReturn.map,
         opts.captureReturn.key, text, bodyBlocks,
@@ -1323,7 +1398,7 @@ function followShellScriptFile(words, ctx) {
         scriptDir: state.scriptDir, kind: 'powershell',
         pyExportedPythonPath: state.pyExportedPythonPath,
         psFunctions: functionsMap || state.psFunctions,
-        psBlocks: blocksMap || state.psBlocks,
+        psBlocks: blocksMap || state.psBlocks, psJobs: state.psJobs,
         psCallStack: state.psCallStack });
   };
   // [scriptblock]::Create('code') builds a block from a
@@ -1946,7 +2021,7 @@ function followShellScriptFile(words, ctx) {
         scriptDir: state.scriptDir, kind: 'powershell',
         pyExportedPythonPath: state.pyExportedPythonPath,
         psFunctions: state.psFunctions, psBlocks: bindings,
-        psCallStack: callStack });
+        psJobs: state.psJobs, psCallStack: callStack });
     callStack.delete(name);
     return { endCwd, bindings, body };
   };
@@ -3010,7 +3085,7 @@ function followShellScriptFile(words, ctx) {
         if (delay.block !== undefined) {
           return scanPsBlockText(delay.block,
             delay.endCwd || ctx.cwd,
-            new Map(state.psBlocks),
+            pipeBlocks(state.psBlocks),
             new Map(state.psFunctions));
         }
       }
@@ -3100,7 +3175,7 @@ function followShellScriptFile(words, ctx) {
       // Invoke-Command -ScriptBlock { ... }`, `$c =
       // & $b`, `$b = (./ci/make.ps1).Invoke()`) captures
       // a block the launch outputs into the variable.
-      if (/^(invoke-expression|iex|invoke-command|icm)\b/i
+      if (/^(invoke-expression|iex|invoke-command|icm|receive-job|rcjb)\b/i
           .test(rhs)
         || /^[&.]\s*(\{|\(|\$)/.test(rhs)
         || (/^\(/.test(rhs)
@@ -3124,7 +3199,7 @@ function followShellScriptFile(words, ctx) {
             { cwd: ctx.cwd });
         }
         clearPsPath(state.psBlocks, held.key);
-        if (/^(invoke-expression|iex|invoke-command|icm)\b/i
+        if (/^(invoke-expression|iex|invoke-command|icm|receive-job|rcjb)\b/i
             .test(rhs)
           || /^[&.]\s*(\{|\(|\$)/.test(rhs)
           || (/^\(/.test(rhs)
@@ -3495,7 +3570,8 @@ function followShellScriptFile(words, ctx) {
         { depth: state.depth, seen: state.seen,
           scriptDir: state.scriptDir, kind: 'powershell',
           pyExportedPythonPath: state.pyExportedPythonPath,
-          psFunctions: state.psFunctions, psBlocks: state.psBlocks });
+          psFunctions: state.psFunctions, psBlocks: state.psBlocks,
+          psJobs: state.psJobs });
     }
     const params = ['process', 'begin', 'end',
       'remainingscripts', 'parallel', 'membername',
@@ -3539,6 +3615,23 @@ function followShellScriptFile(words, ctx) {
     }
     if (memberName && (sequential.length
       || positionalBlocks.length)) return null;
+    const input = ctx.pipelineIn || inputObjectValue();
+    if (memberName) {
+      // ForEach-Object -MemberName Run (or the bare
+      // property spelling) outputs that member of each
+      // input object; a member holding a block is the
+      // next stage's input.
+      const nameText = launch.values.membername !== undefined
+        ? String(launch.values.membername)
+        : String((launch.positionals.find((pos) => pos.word)
+          || {}).word || '');
+      const member = nameText.replace(/^['"]|['"]$/g, '')
+        .toLowerCase();
+      emitPipe(input && input.members
+        && input.members.has(member)
+        ? { block: input.members.get(member) } : null);
+      return ctx.cwd;
+    }
     let endCwd = ctx.cwd;
     const ordered = [
       ...['begin', 'process', 'end', 'remainingscripts']
@@ -3546,6 +3639,20 @@ function followShellScriptFile(words, ctx) {
         .filter((block) => block !== undefined),
       ...positionalBlocks,
     ];
+    const scanMap = pipeBlocks(state.psBlocks);
+    if (input && !ctx.pipelineIn) {
+      if (input.block !== undefined && input.block !== null) {
+        scanMap.set('_', input.block);
+        scanMap.set('psitem', input.block);
+      }
+      if (input.members) {
+        for (const [name, block] of input.members) {
+          scanMap.set(`_.${name}`, block);
+          scanMap.set(`psitem.${name}`, block);
+        }
+      }
+    }
+    let output = null;
     for (const block of ordered) {
       if (block === null) continue;
       const next = shellScriptEntries(ctx.root, endCwd, block,
@@ -3553,8 +3660,17 @@ function followShellScriptFile(words, ctx) {
         { depth: state.depth, seen: state.seen,
           scriptDir: state.scriptDir, kind: 'powershell',
           pyExportedPythonPath: state.pyExportedPythonPath,
-          psFunctions: state.psFunctions, psBlocks: state.psBlocks });
+          psFunctions: state.psFunctions, psBlocks: scanMap,
+          psJobs: state.psJobs });
       if (next) endCwd = next;
+      const captured = captureBlockOutput(block, scanMap, endCwd);
+      if (captured) output = captured;
+    }
+    emitPipe(output);
+    if (ctx.captureReturn && output
+      && output.block !== undefined && output.block !== null) {
+      ctx.captureReturn.map.set(
+        ctx.captureReturn.key, output.block);
     }
     return ordered.length ? endCwd : null;
   } else if (['where-object', 'where', '?', 'measure-command'].includes(firstBase)) {
@@ -3600,20 +3716,48 @@ function followShellScriptFile(words, ctx) {
         } else positionalWords++;
       } else if (pos.word) positionalWords++;
     }
-    if (block === undefined || block === null) return null;
+    if (block === undefined || block === null) {
+      // The simplified syntax runs no block, but the
+      // objects that match still pass through.
+      if (!measure && (positionalWords
+        || launch.values.property !== undefined
+        || comparisonSwitches.some(
+          (name) => launch.values[name] !== undefined))) {
+        emitPipe(ctx.pipelineIn || inputObjectValue());
+        return ctx.cwd;
+      }
+      return null;
+    }
     if (measure && positionalWords) return null;
     if (!measure && (positionalWords
       || launch.values.property !== undefined
       || launch.values.value !== undefined
       || comparisonSwitches.some(
-        (name) => launch.values[name] !== undefined))) return null;
-    return shellScriptEntries(ctx.root, ctx.cwd, block, ctx.out,
-      ctx.actionDir, ctx.resolveOverride,
+        (name) => launch.values[name] !== undefined))) {
+      // The simplified syntax still filters the input
+      // objects through to the next stage.
+      if (!measure && (launch.values.property !== undefined
+        || positionalWords
+        || comparisonSwitches.some(
+          (name) => launch.values[name] !== undefined))) {
+        emitPipe(ctx.pipelineIn || inputObjectValue());
+        return ctx.cwd;
+      }
+      return null;
+    }
+    const scanMap = pipeBlocks(state.psBlocks);
+    const endCwd = shellScriptEntries(ctx.root, ctx.cwd, block,
+      ctx.out, ctx.actionDir, ctx.resolveOverride,
       { depth: state.depth, seen: state.seen,
         scriptDir: state.scriptDir, kind: 'powershell',
         pyExportedPythonPath: state.pyExportedPythonPath,
-        psFunctions: state.psFunctions, psBlocks: state.psBlocks,
-        psCallStack: state.psCallStack });
+        psFunctions: state.psFunctions, psBlocks: scanMap,
+        psJobs: state.psJobs, psCallStack: state.psCallStack });
+    // Where-Object passes the objects that match
+    // through; Measure-Command outputs a time span.
+    emitPipe(measure ? null
+      : ctx.pipelineIn || inputObjectValue());
+    return endCwd;
   } else if (['sort-object', 'sort', 'group-object', 'group',
       'select-object', 'select', 'compare-object', 'compare',
       'diff', 'measure-object', 'measure', 'format-table',
@@ -3725,6 +3869,16 @@ function followShellScriptFile(words, ctx) {
       if (!paramOf(m[1])) return null;
     }
     const blocks = [];
+    // A calculated property's Name/Label and the block
+    // its Expression outputs: the output object carries
+    // that block as a member, and it runs only where a
+    // later stage (or an assignment) invokes the member.
+    const calcMembers = new Map();
+    const calcNameOf = (content) => {
+      const m = content.match(
+        /(?:^|[;\n])\s*(?:name|label|n|l)\s*=\s*(?:'([^']*)'|"([^"]*)"|([A-Za-z_][A-Za-z0-9_-]*))/i);
+      return m ? (m[1] || m[2] || m[3]).toLowerCase() : null;
+    };
     for (const span of blockSpans(segment)) {
       const before = segment.slice(0, span.start);
       if (/@\s*$/.test(before)) {
@@ -3733,11 +3887,52 @@ function followShellScriptFile(words, ctx) {
         // handed to -InputObject is the object itself.
         if (canonical === 'measure-object') continue;
         if (/-(inputobject|meta)\s*@?\s*$/i.test(before)) continue;
+        const member = calcNameOf(span.content);
+        let sawBlock = false;
         for (const inner of blockSpans(span.content)) {
           const key = span.content.slice(0, inner.start)
             .match(/([A-Za-z]+)['"]?\s*=\s*$/);
           if (key && 'expression'.startsWith(key[1].toLowerCase())) {
-            blocks.push(inner.content);
+            blocks.push({ block: inner.content, member });
+            sawBlock = true;
+          }
+        }
+        if (!sawBlock && member) {
+          // Expression = (./ci/make.ps1): a parenthesized
+          // invocation (or a function call, or a held
+          // path) evaluated when the hashtable is built;
+          // the block it returns is the member value and
+          // runs nothing until invoked.
+          const expr = span.content.match(
+            /(?:^|[;\n])\s*(?:expression|e)\s*=\s*([\s\S]*?)(?:;|\n|$)/i);
+          if (expr) {
+            const valueText = expr[1].trim();
+            const held = psPathKey(valueText);
+            const heldKey = held
+              ? resolvePsPath(state.psBlocks, held) : null;
+            if (heldKey) {
+              blocks.push({
+                block: state.psBlocks.get(heldKey), member });
+            } else if (psFunctionName(valueText)) {
+              const call = callPsFunction(
+                psFunctionName(valueText), valueText,
+                ctx.cwd, state.psBlocks);
+              if (!call.recursive) {
+                const captured = captureBlockOutput(
+                  call.body, call.bindings,
+                  call.endCwd || ctx.cwd);
+                if (captured && captured.block !== undefined
+                  && captured.block !== null) {
+                  calcMembers.set(member, captured.block);
+                }
+              }
+            } else if (valueText.startsWith('(')) {
+              const value = psBlockValue(
+                valueText, state.psBlocks, ctx.cwd);
+              if (value.block !== undefined) {
+                calcMembers.set(member, value.block);
+              }
+            }
           }
         }
         continue;
@@ -3750,7 +3945,7 @@ function followShellScriptFile(words, ctx) {
         const param = paramOf(paramTail[1]);
         if (param !== 'property' && param !== 'groupby') continue;
       }
-      blocks.push(span.content);
+      blocks.push({ block: span.content, member: null });
     }
     // A variable holding a block evaluates the same
     // way as a property value: `Sort-Object $b`,
@@ -3769,7 +3964,8 @@ function followShellScriptFile(words, ctx) {
         const holderBefore = holder
           ? segment.slice(0, holder.start) : '';
         if (!/-(inputobject|meta)\s*@?\s*$/i.test(holderBefore)) {
-          blocks.push(state.psBlocks.get(key));
+          blocks.push({ block: state.psBlocks.get(key),
+            member: holder ? calcNameOf(holder.content) : null });
         }
         continue;
       }
@@ -3780,27 +3976,263 @@ function followShellScriptFile(words, ctx) {
       if (paramTail) {
         const param = paramOf(paramTail[1]);
         if (param === 'property' || param === 'groupby') {
-          blocks.push(state.psBlocks.get(key));
+          blocks.push({ block: state.psBlocks.get(key), member: null });
         }
         continue;
       }
       if (canonical !== 'compare-object'
         && /(?:^|[\s,])$/.test(before)) {
-        blocks.push(state.psBlocks.get(key));
+        blocks.push({ block: state.psBlocks.get(key), member: null });
       }
     }
-    if (!blocks.length) return null;
+    const input = ctx.pipelineIn || inputObjectValue();
+    const scanMap = pipeBlocks(state.psBlocks);
     let endCwd = ctx.cwd;
-    for (const block of blocks) {
-      const next = shellScriptEntries(ctx.root, endCwd, block,
+    for (const entry of blocks) {
+      const next = shellScriptEntries(ctx.root, endCwd, entry.block,
         ctx.out, ctx.actionDir, ctx.resolveOverride,
         { depth: state.depth, seen: state.seen,
           scriptDir: state.scriptDir, kind: 'powershell',
           pyExportedPythonPath: state.pyExportedPythonPath,
-          psFunctions: state.psFunctions, psBlocks: state.psBlocks,
-          psCallStack: state.psCallStack });
+          psFunctions: state.psFunctions, psBlocks: scanMap,
+          psJobs: state.psJobs, psCallStack: state.psCallStack });
       if (next) endCwd = next;
+      if (entry.member && canonical === 'select-object') {
+        const captured = captureBlockOutput(
+          entry.block, scanMap, endCwd);
+        if (captured && captured.block !== undefined
+          && captured.block !== null) {
+          calcMembers.set(entry.member, captured.block);
+        }
+      }
     }
+    // What the next pipeline stage receives: Sort-Object
+    // passes its input through, Select-Object builds an
+    // object from the named and calculated properties
+    // (or expands one member as the output itself), and
+    // the Format/Measure/Group/Compare/ConvertTo-Html
+    // outputs carry no live block.
+    if (canonical === 'sort-object') {
+      emitPipe(input);
+    } else if (canonical === 'select-object') {
+      const expand = segment.match(
+        /-expandproperty\s*:?\s*(?:'([^']*)'|"([^"]*)"|([A-Za-z_][A-Za-z0-9_-]*))/i);
+      if (expand) {
+        const member = (expand[1] || expand[2] || expand[3])
+          .toLowerCase();
+        emitPipe(calcMembers.has(member)
+          ? { block: calcMembers.get(member) }
+          : input && input.members && input.members.has(member)
+            ? { block: input.members.get(member) } : null);
+      } else {
+        const members = new Map(calcMembers);
+        if (input && input.members) {
+          // A named property selects that member of the
+          // input object; with no property list at all
+          // (-First / -Index alone) the object itself
+          // passes through.
+          const blank = blankQuoted(segment);
+          const excluded = new Set();
+          const excludeMatch = blank.match(
+            /-excludeproperty\s*:?\s*([^\s]+(?:\s*,\s*[^\s]+)*)/i);
+          if (excludeMatch) {
+            for (const name of excludeMatch[1].split(',')) {
+              excluded.add(name.trim()
+                .replace(/^['"]|['"]$/g, '').toLowerCase());
+            }
+          }
+          const hasProperty = /(?:^|[\s,(])-property\b/i.test(blank)
+            || calcMembers.size > 0
+            || blocks.length > 0
+            || excluded.size > 0;
+          if (!hasProperty) {
+            emitPipe(input);
+            return endCwd;
+          }
+          for (const [name, block] of input.members) {
+            if (excluded.has(name)) continue;
+            if (excluded.size
+              || new RegExp(`(^|[\\s,(])['"]?${name}['"]?(?=[\\s,)]|$)`, 'i')
+                .test(blank)) {
+              members.set(name, block);
+            }
+          }
+          for (const name of excluded) members.delete(name);
+        }
+        emitPipe(members.size ? { members } : null);
+      }
+    } else {
+      emitPipe(null);
+    }
+    if (ctx.captureReturn && canonical === 'select-object'
+      && calcMembers.size) {
+      for (const [name, block] of calcMembers) {
+        ctx.captureReturn.map.set(
+          `${ctx.captureReturn.key}.${name}`, block);
+      }
+    }
+    return blocks.length || canonical === 'select-object'
+      || canonical === 'sort-object' ? endCwd : null;
+  } else if (['receive-job', 'rcjb', 'wait-job', 'wjb',
+      'get-job', 'gjb', 'remove-job', 'rjb', 'stop-job',
+      'spjb'].includes(firstBase)) {
+    // Receive-Job hands a job's output back to the
+    // caller: a block the job output is the value an
+    // assignment stores or the next pipeline stage
+    // receives, and it runs only where invoked. Without
+    // -Keep the output is consumed, so a second
+    // Receive-Job gets nothing. Wait-Job and Get-Job
+    // pass the job itself through; Remove-Job and
+    // Stop-Job end it. The job is named by the pipeline,
+    // a variable, -Name or -Id (a delay-bind block for
+    // -Name / -Id evaluates per pipeline object and its
+    // returned value names the job).
+    if (state.kind && state.kind !== 'powershell') return null;
+    const canonical = {
+      rcjb: 'receive-job', wjb: 'wait-job', gjb: 'get-job',
+      rjb: 'remove-job', spjb: 'stop-job',
+    }[firstBase] || firstBase;
+    const jobParams = {
+      'receive-job': ['id', 'name', 'location', 'state'],
+      'wait-job': ['id', 'name', 'timeout', 'state'],
+      'get-job': ['id', 'name', 'state', 'command',
+        'location', 'filter', 'childjobstate'],
+      'remove-job': ['id', 'name', 'state'],
+      'stop-job': ['id', 'name', 'state'],
+    }[canonical];
+    const jobSwitches = ['keep', 'wait', 'autoremovejob',
+      'writeevents', 'writejobinresults', 'force',
+      'whatif', 'confirm', 'any', 'hasmoredata',
+      'includechildjob', 'passthru'];
+    const commonValues = ['erroraction', 'warningaction',
+      'informationaction', 'errorvariable', 'warningvariable',
+      'informationvariable', 'outvariable', 'outbuffer',
+      'pipelinevariable', 'progressaction'];
+    const paramNames = [...jobParams, ...jobSwitches,
+      ...commonValues, 'verbose', 'debug'];
+    const paramOf = (rawName) => {
+      const lower = rawName.toLowerCase();
+      if (paramNames.includes(lower)) return lower;
+      const hits = paramNames.filter((name) => name.startsWith(lower));
+      return hits.length === 1 ? hits[0] : null;
+    };
+    const segment = String(ctx.segment || words.join(' '));
+    const tokens = psArgTokens(segment);
+    const headAt = tokens.findIndex((tok) => tok.toLowerCase()
+      .replace(/^\$[A-Za-z_][A-Za-z0-9_:]*$/, '') === firstBase
+      || tok.toLowerCase() === firstBase);
+    const args = headAt === -1 ? tokens.slice(1)
+      : tokens.slice(headAt + 1);
+    const values = {};
+    const switches = new Set();
+    const positionals = [];
+    let endCwd = ctx.cwd;
+    for (let i = 0; i < args.length; i++) {
+      const named = args[i].match(
+        /^-([A-Za-z][A-Za-z0-9]*)(?::([\s\S]*))?$/);
+      if (!named) { positionals.push(args[i]); continue; }
+      const param = paramOf(named[1]);
+      if (!param) return null;
+      if (jobSwitches.includes(param)
+        || param === 'verbose' || param === 'debug') {
+        switches.add(param);
+        continue;
+      }
+      let valueText = named[2];
+      if (valueText === undefined) {
+        if (args[i + 1] === undefined) return null;
+        valueText = args[++i];
+      }
+      const value = psBlockValue(valueText, state.psBlocks, endCwd);
+      if (value.endCwd) endCwd = value.endCwd;
+      if (value.block !== undefined) {
+        // A delay-bind block: only -Name / -Id accept
+        // pipeline input, and only with pipeline input
+        // does the block evaluate at all.
+        if (!ctx.pipelined
+          || !['name', 'id'].includes(param)) {
+          values[param] = undefined;
+          continue;
+        }
+        const scanMap = pipeBlocks(state.psBlocks);
+        const next = scanPsBlockText(value.block, endCwd,
+          scanMap, new Map(state.psFunctions));
+        if (next) endCwd = next;
+        const returned = [...splitCommandSegments(
+          value.block.replace(/\r?\n/g, ';'), 'powershell')]
+          .map((part) => part.trim().replace(/^return\s+/i, ''))
+          .filter(Boolean).pop() || '';
+        const literal = returned.match(
+          /^'([^']*)'$|^"([^"$`]*)"$|^(-?\d+)$/);
+        values[param] = literal
+          ? (literal[1] ?? literal[2] ?? literal[3])
+          : /^\$(?:_|psitem)$/i.test(returned)
+            && ctx.pipelineIn
+            ? ctx.pipelineIn.string : undefined;
+        continue;
+      }
+      values[param] = value.string !== undefined
+        ? value.string : valueText.replace(/^['"]|['"]$/g, '');
+    }
+    let jobKey = ctx.pipelineIn && ctx.pipelineIn.job
+      ? ctx.pipelineIn.job : null;
+    if (!jobKey && values.name !== undefined && values.name !== null) {
+      jobKey = `name:${String(values.name).toLowerCase()}`;
+    }
+    if (!jobKey && values.id !== undefined && values.id !== null) {
+      jobKey = `id:${values.id}`;
+    }
+    if (!jobKey && positionals.length) {
+      const pos = positionals[0].replace(/,$/, '');
+      const held = psPathKey(pos);
+      if (held) jobKey = held.key;
+      else if (/^-?\d+$/.test(pos)) jobKey = `id:${pos}`;
+      else jobKey = `name:${pos.replace(/^['"]|['"]$/g, '')
+        .toLowerCase()}`;
+    }
+    if (!jobKey && canonical === 'get-job') {
+      const distinct = [...new Set(
+        [...state.psJobs.entries()]
+          .filter(([key]) => key !== '\0seq')
+          .map(([, job]) => job))];
+      if (distinct.length === 1) {
+        jobKey = [...state.psJobs.entries()]
+          .find(([, job]) => job === distinct[0])[0];
+      }
+    }
+    const job = jobKey ? state.psJobs.get(jobKey) : undefined;
+    if (canonical === 'receive-job') {
+      if (!job) { emitPipe(null); return endCwd; }
+      const output = { block: job.block, members: job.members };
+      emitPipe(output);
+      if (ctx.captureReturn && (job.block !== undefined
+        || (job.members && job.members.size))) {
+        ctx.captureReturn.map.set(ctx.captureReturn.key, job.block);
+        if (job.members) {
+          for (const [name, block] of job.members) {
+            ctx.captureReturn.map.set(
+              `${ctx.captureReturn.key}.${name}`, block);
+          }
+        }
+      }
+      if (!switches.has('keep')) {
+        for (const [key, existing] of [...state.psJobs]) {
+          if (existing === job) state.psJobs.delete(key);
+        }
+      }
+      return endCwd;
+    }
+    if (canonical === 'remove-job' || canonical === 'stop-job') {
+      if (job) {
+        for (const [key, existing] of [...state.psJobs]) {
+          if (existing === job) state.psJobs.delete(key);
+        }
+      }
+      emitPipe(null);
+      return endCwd;
+    }
+    // Wait-Job / Get-Job pass the job through.
+    emitPipe(job ? { job: jobKey } : null);
     return endCwd;
   } else if (delayCmdlet) {
     // A built-in cmdlet's typed pipeline-binding
@@ -3872,10 +4304,37 @@ function followShellScriptFile(words, ctx) {
         delayBlocks.push(value.block);
       }
     }
-    if (!ctx.pipelined || !delayBlocks.length) return null;
+    // Tee-Object passes its input through and stores
+    // it in -Variable; a delay-bind -FilePath block
+    // still evaluates per pipeline object.
+    if (firstBase === 'tee-object' || firstBase === 'tee') {
+      const variable = segment.match(
+        /-variable\s*:?\s*(?:'([^']*)'|"([^"]*)"|([A-Za-z_][A-Za-z0-9_]*))/i);
+      if (variable && ctx.pipelineIn) {
+        const key = (variable[1] || variable[2] || variable[3])
+          .toLowerCase();
+        if (ctx.pipelineIn.block !== undefined
+          && ctx.pipelineIn.block !== null) {
+          state.psBlocks.set(key, ctx.pipelineIn.block);
+        }
+        if (ctx.pipelineIn.members) {
+          for (const [name, block] of ctx.pipelineIn.members) {
+            state.psBlocks.set(`${key}.${name}`, block);
+          }
+        }
+        if (ctx.pipelineIn.job) {
+          state.psJobs.set(key, state.psJobs.get(ctx.pipelineIn.job));
+        }
+      }
+      emitPipe(ctx.pipelineIn || inputObjectValue());
+    }
+    if (!ctx.pipelined || !delayBlocks.length) {
+      return firstBase === 'tee-object' || firstBase === 'tee'
+        ? endCwd : null;
+    }
     for (const block of delayBlocks) {
       const next = scanPsBlockText(block, endCwd,
-        new Map(state.psBlocks), new Map(state.psFunctions));
+        pipeBlocks(state.psBlocks), new Map(state.psFunctions));
       if (next) endCwd = next;
     }
     return endCwd;
@@ -3983,7 +4442,7 @@ function followShellScriptFile(words, ctx) {
         scriptDir: state.scriptDir, kind: 'powershell',
         pyExportedPythonPath: state.pyExportedPythonPath,
         psFunctions: state.psFunctions, psBlocks: state.psBlocks,
-        psCallStack: state.psCallStack });
+        psJobs: state.psJobs, psCallStack: state.psCallStack });
     let endCwd = ctx.cwd;
     const segment = String(ctx.segment || '');
     const condition = segment.match(
@@ -4057,8 +4516,27 @@ function followShellScriptFile(words, ctx) {
       ctx.segment || words.join(' '), ctx.cwd, state.psBlocks);
     if (call.recursive) return null;
     const temp = new Map();
-    return captureReturns(temp, '\0return', call.body,
+    const endCwd = captureReturns(temp, '\0return', call.body,
       call.bindings, call.endCwd || ctx.cwd, name);
+    if (temp.size) {
+      const members = new Map();
+      for (const [existing, value] of temp) {
+        if (existing.startsWith('\0return.')) {
+          members.set(existing.slice(8), value);
+        }
+      }
+      emitPipe({ block: temp.get('\0return'), members });
+      if (ctx.captureReturn
+        && temp.get('\0return') !== undefined) {
+        ctx.captureReturn.map.set(
+          ctx.captureReturn.key, temp.get('\0return'));
+        for (const [member, value] of members) {
+          ctx.captureReturn.map.set(
+            `${ctx.captureReturn.key}.${member}`, value);
+        }
+      }
+    }
+    return endCwd;
   } else if ((!state.kind || state.kind === 'powershell')
       && ctx.segment
       && /\.(foreach|where|psforeach|pswhere)(\(|\{)/i
@@ -4451,40 +4929,13 @@ function followShellScriptFile(words, ctx) {
     // command is how those run. In a POSIX shell or batch
     // file the cmdlet does not exist.
     if (state.kind && state.kind !== 'powershell') return null;
-    // A delay-bind -FilePath / -ArgumentList /
-    // -WorkingDirectory block evaluates per pipeline
-    // object; the program it names is not known here.
-    if (ctx.pipelined && ctx.segment
-      && /-(filepath|argumentlist|workingdirectory|file|arg|work)\s*:?\s*(\{|\$)/i
-        .test(String(ctx.segment))) {
-      const segTokens = psArgTokens(String(ctx.segment));
-      let endCwd = ctx.cwd;
-      let scanned = false;
-      for (let at = 0; at < segTokens.length; at++) {
-        const named = segTokens[at].match(
-          /^-(filepath|argumentlist|workingdirectory|file|arg|work)(?::([\s\S]*))?$/i);
-        if (!named) continue;
-        const valueText = named[2] !== undefined
-          ? named[2] : segTokens[at + 1];
-        if (valueText === undefined) continue;
-        const value = psBlockValue(valueText, state.psBlocks, endCwd);
-        if (value.endCwd) endCwd = value.endCwd;
-        if (value.block !== undefined) {
-          scanned = true;
-          const next = scanPsBlockText(value.block, endCwd,
-            new Map(state.psBlocks), new Map(state.psFunctions));
-          if (next) endCwd = next;
-        }
-      }
-      if (scanned) return endCwd;
-    }
     const params = ['filepath', 'argumentlist', 'workingdirectory',
       'credential', 'loaduserprofile', 'nonewwindow', 'passthru',
       'redirectstandarderror', 'redirectstandardinput',
       'redirectstandardoutput', 'usenewenvironment', 'verb',
       'wait', 'windowstyle', 'useshellexecute'];
     const paramOf = (word) => {
-      const m = String(word || '').match(/^-([A-Za-z]+)(?::(.*))?$/);
+      const m = String(word || '').match(/^-([A-Za-z]+)(?::([\s\S]*))?$/);
       if (!m) return null;
       const name = m[1].toLowerCase();
       const alias = { path: 'filepath', pspath: 'filepath', args: 'argumentlist' }[name];
@@ -4494,6 +4945,150 @@ function followShellScriptFile(words, ctx) {
     };
     const switches = new Set(['loaduserprofile', 'nonewwindow',
       'passthru', 'usenewenvironment', 'wait', 'useshellexecute']);
+    // A delay-bind -FilePath / -ArgumentList /
+    // -WorkingDirectory block evaluates per pipeline
+    // object, and the string (or string array) it
+    // returns is the parameter value: the launched
+    // program is followed from those values, exactly
+    // like a literal spelling. Without pipeline input
+    // the block never evaluates and names no program;
+    // a returned value this reader cannot see (a
+    // property of the pipeline object, a variable)
+    // launches nothing it can follow, although the
+    // block itself still runs and is scanned.
+    let preProgram = null;
+    let preArgs = null;
+    let preWorkingDir = null;
+    let preVerb = null;
+    let preParsed = false;
+    if (ctx.segment) {
+      let delayCwd = ctx.cwd;
+      const returnedStrings = (block) => {
+        const parts = splitCommandSegments(
+          block.replace(/\r?\n/g, ';'), 'powershell')
+          .map((part) => part.trim()).filter(Boolean);
+        const last = (parts[parts.length - 1] || '')
+          .replace(/^return\s+/i, '').trim();
+        return extractStrings(last, false);
+      };
+      const extractStrings = (text, delayAllowed) => {
+        let value = String(text || '').trim().replace(/;$/, '').trim();
+        if (!value) return null;
+        if (/^@\(/.test(value)
+          && matchingClose(value, 1) === value.length - 1) {
+          value = value.slice(2, -1).trim();
+          if (!value) return [];
+        }
+        const parts = splitTopLevel(value, [','])
+          .filter((part) => part.trim());
+        if (parts.length > 1) {
+          const out = [];
+          for (const part of parts) {
+            const strings = extractStrings(part, delayAllowed);
+            if (!strings) return null;
+            out.push(...strings);
+          }
+          return out;
+        }
+        const literal = value.match(/^'([^']*)'$|^"([^"$`]*)"$/);
+        if (literal) {
+          return [literal[1] !== undefined
+            ? literal[1] : literal[2]];
+        }
+        if (/^\$(?:_|psitem)$/i.test(value)) {
+          return ctx.pipelineIn
+            && ctx.pipelineIn.string !== undefined
+            && ctx.pipelineIn.string !== null
+            ? [ctx.pipelineIn.string] : null;
+        }
+        if (value.startsWith('(')
+          && matchingClose(value, 0) === value.length - 1) {
+          return extractStrings(value.slice(1, -1), delayAllowed);
+        }
+        const held = psBlockValue(value, state.psBlocks, delayCwd);
+        if (held.endCwd) delayCwd = held.endCwd;
+        if (held.block !== undefined) {
+          if (!delayAllowed || !ctx.pipelined) return 'invalid';
+          const scanMap = pipeBlocks(state.psBlocks);
+          const next = scanPsBlockText(held.block, delayCwd,
+            scanMap, new Map(state.psFunctions));
+          if (next) delayCwd = next;
+          return returnedStrings(held.block);
+        }
+        if (held.string !== undefined) return [held.string];
+        if (/^[^\s$@({'"-]+$/.test(value)) return [value];
+        return null;
+      };
+      const segTokens = psArgTokens(String(ctx.segment));
+      const headAt = segTokens.findIndex((tok) => ['start-process',
+        'saps', 'start'].includes(tok.toLowerCase()));
+      if (headAt !== -1) {
+        preParsed = true;
+        preArgs = [];
+        let invalid = false;
+        let unknown = false;
+        const takeValue = (param, valueText) => {
+          const strings = extractStrings(
+            valueText, param !== 'verb');
+          if (strings === 'invalid') { invalid = true; return; }
+          if (!strings || !strings.length) {
+            unknown = true;
+            return;
+          }
+          if (param === 'filepath') preProgram = strings[0];
+          else if (param === 'argumentlist') preArgs.push(...strings);
+          else if (param === 'workingdirectory') {
+            preWorkingDir = strings[0];
+          } else if (param === 'verb') preVerb = strings[0];
+        };
+        const endsTokenArgs = (tok) => {
+          const param = paramOf(tok);
+          if (!param) return false;
+          const name = String(tok).match(/^-([A-Za-z]+)/)[1]
+            .toLowerCase();
+          return switches.has(param.name)
+            || params.includes(name)
+            || ['path', 'pspath', 'args'].includes(name);
+        };
+        const args = segTokens.slice(headAt + 1);
+        for (let at = 0; at < args.length; at++) {
+          const param = paramOf(args[at]);
+          if (param && (preProgram === null
+            || param.name !== 'filepath'
+            || /^-(filepath|path|pspath)(?::|$)/i.test(args[at]))) {
+            if (switches.has(param.name)) continue;
+            let valueText = param.value;
+            if (valueText === undefined) {
+              if (args[at + 1] === undefined) { invalid = true; break; }
+              valueText = args[++at];
+            }
+            if (param.name === 'argumentlist') {
+              takeValue(param.name, valueText);
+              while (at + 1 < args.length
+                && !endsTokenArgs(args[at + 1])) {
+                takeValue(param.name, args[++at]);
+              }
+            } else if (['filepath', 'workingdirectory', 'verb']
+              .includes(param.name)) {
+              takeValue(param.name, valueText);
+            }
+            continue;
+          }
+          if (preProgram === null) {
+            takeValue('filepath', args[at]);
+          } else {
+            takeValue('argumentlist', args[at]);
+          }
+        }
+        if (invalid) return null;
+        if (unknown || !preProgram) return delayCwd;
+        if (['pwsh', 'powershell', 'cmd'].includes(
+          baseOf(preProgram))) {
+          preArgs = preArgs.flatMap(
+            (arg) => arg.split(/\s+/).filter(Boolean));
+        }
+      }
+    }
     // Inside an ArgumentList array, a word like -File is the
     // launched program's argument, not an abbreviated
     // -FilePath: only an exact parameter name (or a switch)
@@ -4505,12 +5100,12 @@ function followShellScriptFile(words, ctx) {
       return switches.has(param.name) || params.includes(name)
         || ['path', 'pspath', 'args'].includes(name);
     };
-    let program = null;
-    let argWords = [];
-    let workingDir = null;
-    let verb = null;
+    let program = preParsed ? preProgram : null;
+    let argWords = preParsed ? preArgs : [];
+    let workingDir = preParsed ? preWorkingDir : null;
+    let verb = preParsed ? preVerb : null;
     let i = idx + 1;
-    while (i < words.length) {
+    while (!preParsed && i < words.length) {
       const word = clean(words[i]).replace(/,$/, '');
       const param = paramOf(word);
       if (param) {
@@ -4956,6 +5551,30 @@ function followShellScriptFile(words, ctx) {
           psFunctions: jobFunctions, psBlocks: jobBlocks });
       if (endCwd) jobCwd = endCwd;
     }
+    // The job's output is what Receive-Job hands back:
+    // a block the job body or file outputs is captured
+    // and registered under the variable, name and id
+    // the job is known by. It runs nothing until the
+    // caller receives and invokes it.
+    const registerJob = (output) => {
+      const id = (state.psJobs.get('\0seq') || 0) + 1;
+      state.psJobs.set('\0seq', id);
+      const job = output || { block: undefined, members: new Map() };
+      state.psJobs.set(`id:${id}`, job);
+      const assignMatch = String(ctx.segment || '').match(
+        /^\s*\$((?:script|global|local|private):)?([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/i);
+      let key = `id:${id}`;
+      if (assignMatch) {
+        key = ((assignMatch[1] || '') + assignMatch[2]).toLowerCase();
+        state.psJobs.set(key, job);
+      }
+      if (launch.values.name !== undefined) {
+        const name = String(launch.values.name)
+          .replace(/^['"]|['"]$/g, '').toLowerCase();
+        if (name) state.psJobs.set(`name:${name}`, job);
+      }
+      emitPipe({ job: key });
+    };
     if (scriptBlock !== null) {
       const bodyBlocks = new Map(jobBlocks);
       const bound = bindDeclaredParams(scriptBlock, bodyBlocks,
@@ -4968,19 +5587,36 @@ function followShellScriptFile(words, ctx) {
           kind: 'powershell',
           pyExportedPythonPath: state.pyExportedPythonPath,
           psFunctions: jobFunctions, psBlocks: bodyBlocks });
+      const callerFunctions = state.psFunctions;
+      state.psFunctions = jobFunctions;
+      const jobOutput = captureBlockOutput(
+        scriptBlock, bodyBlocks, bound.endCwd || jobCwd);
+      state.psFunctions = callerFunctions;
+      registerJob(jobOutput);
       return null;
     }
     if (!fileToken || fileToken.startsWith('$')) return null;
     if (scriptExtKind(fileToken)
       && scriptExtKind(fileToken) !== 'powershell') return null;
+    const jobTemp = new Map();
+    const callerFunctions = state.psFunctions;
+    state.psFunctions = jobFunctions;
     evalFileContent(fileToken, 'powershell', jobCwd, jobFunctions, {
       psBlocks: new Map(jobBlocks),
       argumentValues,
       argBaseBlocks: state.psBlocks,
       scriptRoot: true,
+      captureReturn: { map: jobTemp, key: '\0return' },
       keySuffix: argumentValues === null ? 'unknown-args'
         : JSON.stringify(argumentValues),
     });
+    state.psFunctions = callerFunctions;
+    registerJob(jobTemp.size ? {
+      block: jobTemp.get('\0return'),
+      members: new Map([...jobTemp]
+        .filter(([k]) => k.startsWith('\0return.'))
+        .map(([k, v]) => [k.slice(8), v])),
+    } : null);
     return null;
   } else if (firstBase === 'invoke-command' || firstBase === 'icm') {
     // PowerShell Invoke-Command (alias icm) with no
@@ -5576,6 +6212,7 @@ function followShellScriptFile(words, ctx) {
       psFunctions: shareFunctions ? state.psFunctions
         : sourced ? new Map(state.psFunctions) : new Map(),
       psBlocks: bodyBlocks,
+      psJobs: scriptNative ? new Map() : state.psJobs,
       psCallStack: state.psCallStack });
   // A block the script outputs is handed back to the
   // caller, like a defined function's return; it runs
@@ -6373,13 +7010,32 @@ function pythonCommandLineEntries(line, ctx, heredocBody) {
 // node ci/runner.js } is one command here, and its
 // block is scanned as its own script by the caller.
 function splitCommandSegments(code, kind) {
+  return splitCommandSegmentsWithSeparators(code, kind)
+    .map((part) => part.text);
+}
+
+// The same split, keeping the separator that precedes
+// each segment: a PowerShell pipeline stage receives
+// the previous stage's output only across a `|`, never
+// across a `;` or `&&`.
+function splitCommandSegmentsWithSeparators(code, kind) {
   if (kind !== 'powershell' && kind !== 'fish') {
-    return code.split(/&&|\|\||[;|&]/);
+    const parts = [];
+    let last = 0;
+    let separator = null;
+    for (const m of code.matchAll(/&&|\|\||[;|&]/g)) {
+      parts.push({ text: code.slice(last, m.index), separator });
+      separator = m[0];
+      last = m.index + m[0].length;
+    }
+    parts.push({ text: code.slice(last), separator });
+    return parts;
   }
   // Fish parentheses are command substitution, never a
   // subshell: source (cat ci/build.fish | psub) is one
   // command, and its pipe belongs to the substitution.
   const segments = [];
+  let separator = null;
   let current = '';
   let depth = 0;
   let quote = null;
@@ -6394,7 +7050,8 @@ function splitCommandSegments(code, kind) {
     if (ch === '{' || ch === '(') depth++;
     else if (ch === '}' || ch === ')') depth = Math.max(0, depth - 1);
     if (depth === 0 && (code.startsWith('&&', i) || code.startsWith('||', i))) {
-      segments.push(current);
+      segments.push({ text: current, separator });
+      separator = code.slice(i, i + 2);
       current = '';
       i++;
       continue;
@@ -6414,17 +7071,19 @@ function splitCommandSegments(code, kind) {
       if (ch === '&' && kind === 'powershell'
         && /[)}]\s*$/.test(current)
         && /^\s*[\${('".\\a-zA-Z]/.test(code.slice(i + 1))) {
-        segments.push(current);
+        segments.push({ text: current, separator });
+        separator = ';';
         current = ch;
         continue;
       }
-      segments.push(current);
+      segments.push({ text: current, separator });
+      separator = ch;
       current = '';
       continue;
     }
     current += ch;
   }
-  segments.push(current);
+  segments.push({ text: current, separator });
   return segments;
 }
 
@@ -6505,6 +7164,9 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
     // shares this one.
     const psFunctions = (state && state.psFunctions) || new Map();
     const psBlocks = (state && state.psBlocks) || new Map();
+    // Jobs started in this session, by variable, name
+    // and id: Receive-Job hands their output back.
+    const psJobs = (state && state.psJobs) || new Map();
     const psCallStack = (state && state.psCallStack) || new Set();
     const pyState = {
       exportedPythonPath: state ? state.pyExportedPythonPath : undefined,
@@ -6528,7 +7190,10 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
       };
       const merged = [];
       for (const line of scriptLines) {
-        if (merged.length && parenDepth(merged[merged.length - 1]) > 0
+        if (merged.length
+          && /\|\s*$/.test(merged[merged.length - 1])) {
+          merged[merged.length - 1] += ` ${line.trim()}`;
+        } else if (merged.length && parenDepth(merged[merged.length - 1]) > 0
           && /\b(param|validatescript|argumentcompleter|set-variable|new-variable)\b|@\(/i
             .test(merged[merged.length - 1])) {
           merged[merged.length - 1] += `; ${line.trim()}`;
@@ -6642,14 +7307,101 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
           continue;
         }
       }
-      const segInfos = splitCommandSegments(code, kind).map((segment) => {
-        // Output redirections name files the command writes, not
-        // files it runs.
-        const cleaned = segment.replace(/(^|\s)\d*>>?\s*\S+/g, ' ');
-        return { cleaned, words: cleaned.split(/[\s'"]+/).filter(Boolean) };
-      });
+      const segInfos = splitCommandSegmentsWithSeparators(code, kind)
+        .map((part) => {
+          // Output redirections name files the command writes, not
+          // files it runs.
+          const cleaned = part.text.replace(/(^|\s)\d*>>?\s*\S+/g, ' ');
+          return { cleaned, separator: part.separator,
+            words: cleaned.split(/[\s'"]+/).filter(Boolean) };
+        });
+      // A PowerShell pipeline threads each stage's output
+      // into the next: a block a script or function
+      // returns, an object a calculated property builds,
+      // a job Start-Job starts, or a plain string. An
+      // assignment at the head of a pipeline receives
+      // the last stage's output, not the first stage's.
+      let pipelineValue = null;
+      let pipelineAssign = null;
+      let pipelineChain = 0;
       for (let segIdx = 0; segIdx < segInfos.length; segIdx++) {
         const { cleaned, words } = segInfos[segIdx];
+        const pipedFromPrev = segInfos[segIdx].separator === '|';
+        const nextPiped = segIdx + 1 < segInfos.length
+          && segInfos[segIdx + 1].separator === '|';
+        const pipelineIn = pipedFromPrev ? pipelineValue : null;
+        if (!pipedFromPrev) {
+          pipelineValue = null;
+          pipelineAssign = null;
+          pipelineChain = 0;
+        } else {
+          pipelineChain++;
+        }
+        const segAssign = (!kind || kind === 'powershell')
+          ? cleaned.trim().match(
+            /^(?:\[(?:[^\[\]]|\[\])+\]\s*)?\$((?:script|global|local|private):)?([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]]*\])*)\s*=(?!=)/i)
+          : null;
+        const segAssignKey = segAssign
+          ? ((segAssign[1] || '') + segAssign[2]).toLowerCase()
+            + segAssign[3].toLowerCase()
+              .replace(/\[\s*'([^']*)'\s*\]/g, '.$1')
+              .replace(/\[\s*"([^"]*)"\s*\]/g, '.$1')
+              .replace(/\[\s*(-?\d+)\s*\]/g, '.$1')
+          : null;
+        if (segAssignKey && nextPiped) pipelineAssign = segAssignKey;
+        // A simple producer stage: a string or number
+        // literal, a held block, a bare block value, or
+        // Write-Output / echo of a literal.
+        let pendingSimple = null;
+        if (!kind || kind === 'powershell') {
+          const segText = cleaned.trim();
+          const literal = segText.match(
+            /^(?:(?:write-output|echo)\s+)?(?:'([^']*)'|"([^"$`]*)"|-?\d+(?:\.\d+)?)$/i);
+          if (literal) {
+            pendingSimple = { string: literal[1] !== undefined
+              ? literal[1] : literal[2] !== undefined
+                ? literal[2] : segText.replace(/^(?:write-output|echo)\s+/i, '') };
+          } else if (/^\{[\s\S]*\}$/.test(segText)) {
+            pendingSimple = { block: segText.slice(1, -1) };
+          } else {
+            const heldKey = segText.match(
+              /^\$((?:script|global|local|private):)?([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]]*\])*)$/i);
+            if (heldKey) {
+              const key = ((heldKey[1] || '') + heldKey[2]).toLowerCase()
+                + heldKey[3].toLowerCase()
+                  .replace(/\[\s*'([^']*)'\s*\]/g, '.$1')
+                  .replace(/\[\s*"([^"]*)"\s*\]/g, '.$1')
+                  .replace(/\[\s*(-?\d+)\s*\]/g, '.$1');
+              const members = new Map();
+              for (const [existing, value] of psBlocks) {
+                if (existing.startsWith(`${key}.`)) {
+                  members.set(existing.slice(key.length + 1), value);
+                }
+              }
+              if (psBlocks.has(key) || members.size) {
+                pendingSimple = { block: psBlocks.get(key), members };
+              } else if (psJobs.has(key)) {
+                pendingSimple = { job: key };
+              }
+            }
+          }
+        }
+        if (!pendingSimple && segAssignKey
+          && (!kind || kind === 'powershell')) {
+          const rhsHeld = cleaned.trim().match(
+            /=\s*(\$[A-Za-z_][A-Za-z0-9_:]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[^\]]*\])*)\s*$/i);
+          if (rhsHeld) {
+            const key = rhsHeld[1].slice(1).toLowerCase()
+              .replace(/\[\s*'([^']*)'\s*\]/g, '.$1')
+              .replace(/\[\s*"([^"]*)"\s*\]/g, '.$1')
+              .replace(/\[\s*(-?\d+)\s*\]/g, '.$1');
+            if (psJobs.has(key)) pendingSimple = { job: key };
+            else if (psBlocks.has(key)) {
+              pendingSimple = { block: psBlocks.get(key) };
+            }
+          }
+        }
+        pipelineValue = pendingSimple;
         if (!words.length) continue;
         let firstIdx = 0;
         while (firstIdx < words.length
@@ -6661,6 +7413,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
         const first = firstIdx < words.length
           ? words[firstIdx].replace(/^\(+/, '').replace(/^@/, '').split(/[\\/]/).pop().toLowerCase()
           : '';
+        if (kind === 'powershell'
+          && /^('[^']*'|"[^"$`]*")$/.test(cleaned.trim())) continue;
         // echo/printf/Write-Host only print the name; cat/type/
         // Get-Content only read it; rm deletes the file. None of
         // them executes it, so none registers an entry.
@@ -6826,6 +7580,8 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
               'switch', 'try', 'catch', 'finally', 'trap']
               .includes(first) && kind && kind !== 'powershell'
             && cleaned.includes('{'))
+          || ['start-process', 'saps'].includes(first)
+          || (first === 'start' && kind === 'powershell')
           || first.startsWith('{')
           || ((first === '&' || first === '&{' || first === '.{'
               || (first === '.'
@@ -6977,17 +7733,82 @@ function shellScriptEntries(root, cwd, script, out, actionDir, resolveOverride, 
             followWords = [first, '(Get-Content', ...prev.slice(1)];
           }
         }
+        const pipelineOut = {};
+        const pipeTemp = new Map();
         const sourcedCwd = followShellScriptFile(followWords, {
           root, cwd, out, actionDir, resolveOverride, resolveToken,
           state: state
             ? { ...state, pyExportedPythonPath: pyState.exportedPythonPath,
-              psFunctions, psBlocks, psCallStack }
+              psFunctions, psBlocks, psJobs, psCallStack }
             : { depth: 0, seen: new Set(), scriptDir: null, kind,
               pyExportedPythonPath: pyState.exportedPythonPath,
-              psFunctions, psBlocks, psCallStack },
+              psFunctions, psBlocks, psJobs, psCallStack },
           segment: cleaned,
           pipelined: segIdx > 0,
+          pipelineIn,
+          pipelineOut,
+          // Capture the stage's output only when a
+          // pipeline actually consumes it: capturing
+          // every segment re-evaluates nested script
+          // returns exponentially.
+          captureReturn: (!kind || kind === 'powershell')
+            && !segAssignKey && nextPiped
+            ? { map: pipeTemp, key: '\0pipe' } : undefined,
         });
+        if (pipelineOut.value !== undefined) {
+          pipelineValue = pipelineOut.value;
+        } else if (pipeTemp.size) {
+          const members = new Map();
+          for (const [existing, value] of pipeTemp) {
+            if (existing.startsWith('\0pipe.')) {
+              members.set(existing.slice(6), value);
+            }
+          }
+          pipelineValue = { block: pipeTemp.get('\0pipe'), members };
+        } else if (segAssignKey
+          && (psBlocks.has(segAssignKey)
+            || [...psBlocks.keys()].some(
+              (existing) => existing.startsWith(`${segAssignKey}.`))
+            || psJobs.has(segAssignKey))) {
+          const members = new Map();
+          for (const [existing, value] of psBlocks) {
+            if (existing.startsWith(`${segAssignKey}.`)) {
+              members.set(existing.slice(segAssignKey.length + 1), value);
+            }
+          }
+          pipelineValue = psJobs.has(segAssignKey)
+            && !psBlocks.has(segAssignKey) && !members.size
+            ? { job: segAssignKey }
+            : { block: psBlocks.get(segAssignKey), members };
+        } else if (!pendingSimple) {
+          pipelineValue = null;
+        }
+        // The assignment at a pipeline's head receives
+        // the last stage's output.
+        if (pipelineAssign && !nextPiped && pipelineChain > 0) {
+          for (const existing of [...psBlocks.keys()]) {
+            if (existing === pipelineAssign
+              || existing.startsWith(`${pipelineAssign}.`)) {
+              psBlocks.delete(existing);
+            }
+          }
+          if (pipelineValue) {
+            if (pipelineValue.block !== undefined
+              && pipelineValue.block !== null) {
+              psBlocks.set(pipelineAssign, pipelineValue.block);
+            }
+            if (pipelineValue.members) {
+              for (const [name, block] of pipelineValue.members) {
+                psBlocks.set(`${pipelineAssign}.${name}`, block);
+              }
+            }
+            if (pipelineValue.job) {
+              psJobs.set(pipelineAssign,
+                psJobs.get(pipelineValue.job));
+            }
+          }
+          pipelineAssign = null;
+        }
         if (sourcedCwd) {
           cwd = sourcedCwd;
           // A sourced script's cd moves this shell too; keep

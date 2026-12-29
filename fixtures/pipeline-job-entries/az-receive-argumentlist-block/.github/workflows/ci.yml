@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $j = Start-Job { param($b) $b } -ArgumentList { ./ci/build.ps1 }
+          $c = Receive-Job $j
+          & $c

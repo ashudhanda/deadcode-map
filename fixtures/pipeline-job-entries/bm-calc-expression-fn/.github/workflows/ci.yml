@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Runner { { ./ci/build.ps1 } }
+          1 | Select-Object @{ Name = 'Run'; Expression = Get-Runner } | ForEach-Object { & $_.Run }
