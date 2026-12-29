@@ -1,0 +1,1 @@
+{"config": {"ghooks": {"update": "node ci/runner.js"}}}

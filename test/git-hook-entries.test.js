@@ -185,6 +185,18 @@ const PACKAGES = {
   'de-sgh-json-unknown': { ...UNREG },
   'df-nano-rc-glob': { ...UNREG },
   'dg-nano-js-function': regWith('.nano-staged.js'),
+  'dh-ghooks-pkg': { ...REG },
+  'di-ghooks-shell': { ...REG },
+  'dj-ghooks-nested-cd': { ...APP },
+  'dk-ghooks-nested-root': { ...MENTION },
+  'dl-ghooks-unknown': { ...MENTION },
+  'dm-ghooks-echo': { ...MENTION },
+  'dn-precommit-array': { ...REG },
+  'do-precommit-object-py': { ...REGPY },
+  'dp-precommit-json-template': { ...UNREG },
+  'dq-ghooks-opt': { ...REG },
+  'dr-ghooks-update': { ...REG },
+  'ds-precommit-named-path': { ...MENTION },
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {

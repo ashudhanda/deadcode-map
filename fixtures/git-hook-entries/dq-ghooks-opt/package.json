@@ -1,0 +1,1 @@
+{"config": {"ghooks": {"pre-commit": "opt --in pre-commit --exec \"node ci/runner.js\""}}}

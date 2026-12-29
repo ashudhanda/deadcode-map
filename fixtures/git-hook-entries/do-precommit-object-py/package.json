@@ -1,0 +1,1 @@
+{"scripts": {"check": "python -m ci.runner"}, "pre-commit": {"run": ["check"], "silent": true}}

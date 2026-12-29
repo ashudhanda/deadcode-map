@@ -9624,7 +9624,17 @@ function preCommitEntries(root, text, manifest) {
 // hook names (pre-receive, update, post-receive, post-update,
 // reference-transaction, sendemail-validate) were missing
 // from GIT_HOOK_NAMES, so a .husky/pre-receive graded false
-// SAFE too; they are in the set now.
+// SAFE too; they are in the set now. ghooks reads the same
+// hook-name map from package.json `config.ghooks`, but its
+// commands run from the git root, so a nested package.json
+// resolves from the scan root and must cd into its own
+// directory first. The npm pre-commit package declares no
+// commands at all: its `pre-commit` / `precommit` value
+// (array, string, or { run } object, or a standalone
+// .pre-commit.json in the @fastify fork) names package.json
+// scripts, which scriptEntries already registers; a
+// `template` path there is commit-message text, so
+// .pre-commit.json joins the mention-suppressed configs.
 //
 // lint-staged: the `lint-staged` object in package.json, a
 // .lintstagedrc file (JSON or YAML), .lintstagedrc.json /
@@ -25207,6 +25217,21 @@ function discover(root, opts) {
       if (manifest.gitHooks && typeof manifest.gitHooks === 'object') {
         for (const p of hookMapEntries(dir, dir, manifest.gitHooks)) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, 'yorkie hook command');
+        }
+      }
+      // ghooks declares its hook commands under config.ghooks,
+      // and they run from the git root, not the package
+      // directory — a nested package.json must cd into its own
+      // directory first, exactly as its README warns. The npm
+      // pre-commit package needs no reader: its pre-commit /
+      // precommit value names package.json scripts, which
+      // scriptEntries already registers, and its template path
+      // is commit-message text, not code that runs.
+      const ghooks = manifest.config && typeof manifest.config === 'object'
+        ? manifest.config.ghooks : null;
+      if (ghooks && typeof ghooks === 'object') {
+        for (const p of hookMapEntries(absRoot, absRoot, ghooks)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'ghooks hook command');
         }
       }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
