@@ -2963,14 +2963,15 @@ function analyze(root, discovery, opts) {
   // only there would grade REVIEW instead of SAFE.
   const isPreCommitFile = (f) => /^\.pre-commit-(?:config|hooks)\.ya?ml$/
     .test(path.basename(f))
-    // Git-hook runner configs (husky, lefthook, lint-staged) are
+    // Git-hook runner configs (husky, lefthook, lint-staged,
+    // simple-git-hooks, nano-staged) are
     // parsed in their own language too: a command that really
     // runs a file registers it as an entry point, and every
     // other path-shaped string — a staged-file glob, a hook or
     // command name, an env value, a comment — runs nothing.
     // package.json is not suppressed: it carries far more than
     // hook config, and its other mentions stay live.
-    || /^(?:\.?lefthook(?:-local)?\.(?:ya?ml|toml|jsonc?)|\.lintstagedrc(?:\.(?:json|ya?ml|js|cjs|mjs))?|lint-staged\.config\.(?:js|cjs|mjs)|\.huskyrc(?:\.(?:json|ya?ml|js))?|husky\.config\.js)$/
+    || /^(?:\.?lefthook(?:-local)?\.(?:ya?ml|toml|jsonc?)|\.lintstagedrc(?:\.(?:json|ya?ml|js|cjs|mjs))?|lint-staged\.config\.(?:js|cjs|mjs)|\.huskyrc(?:\.(?:json|ya?ml|js))?|husky\.config\.js|\.?simple-git-hooks\.(?:js|cjs|mjs|json)|\.?nano-staged\.(?:js|cjs|mjs|json)|\.nanostagedrc)$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper

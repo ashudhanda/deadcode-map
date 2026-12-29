@@ -1,0 +1,1 @@
+{"gitHooks": {"pre-commit": "echo ci/runner.js"}}

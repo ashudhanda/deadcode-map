@@ -1,7 +1,8 @@
 'use strict';
 
 /**
- * Git-hook runner entries: husky, lefthook and lint-staged name
+ * Git-hook runner entries: husky, lefthook, lint-staged,
+simple-git-hooks, nano-staged and yorkie name
  * shell commands a git hook executes by path, and nothing
  * imports the files those commands run. Measured first
  * (hidden_files/git-hook-measure-2026-12-29/, 13 packages): a
@@ -149,6 +150,41 @@ const PACKAGES = {
   'bv-husky-config-js-echo': unregWith('husky.config.js'),
   'bw-lefthook-hook-skip-true': { ...UNREG },
   'bx-lefthook-job-skip-true': { ...UNREG },
+  'by-sgh-pkg': { ...REG },
+  'bz-sgh-pkg-py': { ...REGPY },
+  'ca-sgh-dot-js': regWith('.simple-git-hooks.js'),
+  'cb-sgh-mjs': regWith('simple-git-hooks.mjs'),
+  'cc-sgh-cjs': regWith('.simple-git-hooks.cjs'),
+  'cd-sgh-json': { ...REG },
+  'ce-sgh-json-nodot': { ...REG },
+  'cf-sgh-pre-receive': { ...REG },
+  'cg-sgh-subdir': { ...APP },
+  'ch-nano-pkg': { ...REG },
+  'ci-nano-pkg-array': { ...REG },
+  'cj-nano-pkg-py': { ...REGPY },
+  'ck-nano-dot-js': regWith('.nano-staged.js'),
+  'cl-nano-cjs': regWith('nano-staged.cjs'),
+  'cm-nano-mjs': regWith('.nano-staged.mjs'),
+  'cn-nano-json': { ...REG },
+  'co-nano-rc': { ...REG },
+  'cp-nano-subdir': { ...APP },
+  'cq-yorkie-pkg': { ...REG },
+  'cr-yorkie-py': { ...REGPY },
+  'cs-yorkie-pre-receive': { ...REG },
+  'ct-husky-pre-receive': { ...REG },
+  'cu-sgh-unknown': { ...MENTION },
+  'cv-sgh-echo': { ...MENTION },
+  'cw-sgh-preserve-unused': { ...MENTION },
+  'cx-sgh-echo-js': unregWith('.simple-git-hooks.js'),
+  'cy-sgh-comment-js': unregWith('.simple-git-hooks.js'),
+  'cz-nano-glob-only': { ...UNREG },
+  'da-nano-echo-js': unregWith('.nano-staged.js'),
+  'db-nano-pkg-glob': { ...MENTION },
+  'dc-yorkie-unknown': { ...MENTION },
+  'dd-yorkie-echo': { ...MENTION },
+  'de-sgh-json-unknown': { ...UNREG },
+  'df-nano-rc-glob': { ...UNREG },
+  'dg-nano-js-function': regWith('.nano-staged.js'),
 };
 
 for (const [pkg, spec] of Object.entries(PACKAGES)) {

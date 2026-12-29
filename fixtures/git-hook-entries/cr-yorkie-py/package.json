@@ -1,0 +1,1 @@
+{"gitHooks": {"pre-commit": "python -m ci.runner"}}

@@ -9009,6 +9009,31 @@ function preCommitEntries(root, text, manifest) {
 // followed; remotes run another repository's config and
 // register nothing here.
 //
+// simple-git-hooks: the `simple-git-hooks` object in
+// package.json, or a .simple-git-hooks / simple-git-hooks
+// config file (.js / .cjs / .mjs / .json) beside it. Keys are
+// git hook names and values are the one shell command that
+// hook runs; `preserveUnused` names hooks to keep, not a
+// command, and an unknown hook name runs nothing. An external
+// config file overrides the package.json object in the real
+// tool; every spelling is read here, so a stale package.json
+// command can only over-credit (keep a file REVIEW), never
+// false-SAFE one. nano-staged is lint-staged's smaller sibling:
+// the `nano-staged` object in package.json, a .nano-staged /
+// nano-staged config (.js / .cjs / .mjs / .json) or a
+// .nanostagedrc JSON file, glob keys to command strings or
+// lists of them. yorkie (the Vue-era husky fork) reads only
+// the `gitHooks` object in package.json, hook name to shell
+// command. Measured first (hidden_files/
+// hook-runners2-measure-2026-12-29/, 23 packages): no shape
+// registered an entry, the `python -m` shapes and a
+// .nanostagedrc graded false SAFE like the control, and the
+// JS config files themselves graded SAFE. The server-side
+// hook names (pre-receive, update, post-receive, post-update,
+// reference-transaction, sendemail-validate) were missing
+// from GIT_HOOK_NAMES, so a .husky/pre-receive graded false
+// SAFE too; they are in the set now.
+//
 // lint-staged: the `lint-staged` object in package.json, a
 // .lintstagedrc file (JSON or YAML), .lintstagedrc.json /
 // .yaml / .yml, or a JS config (.lintstagedrc.js / .cjs / .mjs,
@@ -9028,7 +9053,10 @@ const GIT_HOOK_NAMES = new Set([
   'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout',
   'post-merge', 'pre-push', 'pre-auto-gc', 'post-rewrite',
   'push-to-checkout', 'proc-receive', 'post-index-change',
-  'fsmonitor-watchman', 'p4-pre-submit', 'post-index-change',
+  'fsmonitor-watchman', 'p4-pre-submit',
+  'pre-receive', 'update', 'post-receive', 'post-update',
+  'reference-transaction', 'sendemail-validate',
+  'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist',
 ]);
 
 // A small YAML reader for hook configs: nested maps and lists by
@@ -9434,6 +9462,33 @@ function lintStagedEntries(root, cwd, config) {
   const map = config.linters && typeof config.linters === 'object'
     ? config.linters : config;
   for (const value of Object.values(map)) {
+    if (typeof value === 'string') hookCommandEntries(root, cwd, [value], out);
+    else if (Array.isArray(value)) hookCommandEntries(root, cwd, value, out);
+  }
+  return out;
+}
+
+// simple-git-hooks and yorkie share one shape: a map from git
+// hook name to the shell command that hook runs. Only real
+// hook names count — `preserveUnused` (simple-git-hooks) names
+// hooks to keep installed, and any other key is not a hook git
+// would run.
+function hookMapEntries(root, cwd, config) {
+  const out = new Set();
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return out;
+  for (const [name, command] of Object.entries(config)) {
+    if (!GIT_HOOK_NAMES.has(name)) continue;
+    hookCommandEntries(root, cwd, [command], out);
+  }
+  return out;
+}
+
+// nano-staged: the same glob-to-command map as lint-staged,
+// without the old `linters` wrapper.
+function nanoStagedEntries(root, cwd, config) {
+  const out = new Set();
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return out;
+  for (const value of Object.values(config)) {
     if (typeof value === 'string') hookCommandEntries(root, cwd, [value], out);
     else if (Array.isArray(value)) hookCommandEntries(root, cwd, value, out);
   }
@@ -14438,6 +14493,9 @@ const ENTRY_PATTERNS = [
   // .config. segment, so without this the config file itself
   // graded file SAFE while its commands registered.
   /(^|\/)\.(?:lintstagedrc|huskyrc)\.(?:js|cjs|mjs)$/,
+  // simple-git-hooks / nano-staged JS configs are loaded by
+  // name the same way, dotfile spelling or not.
+  /(^|\/)\.?(?:simple-git-hooks|nano-staged)\.(?:js|cjs|mjs)$/,
 ];
 
 function isManualScriptPath(rel) {
@@ -24541,6 +24599,24 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, 'lint-staged command');
         }
       }
+      // simple-git-hooks, nano-staged and yorkie (gitHooks)
+      // declare hook commands in package.json the same way;
+      // see hookMapEntries / nanoStagedEntries.
+      if (manifest['simple-git-hooks'] && typeof manifest['simple-git-hooks'] === 'object') {
+        for (const p of hookMapEntries(dir, dir, manifest['simple-git-hooks'])) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'simple-git-hooks command');
+        }
+      }
+      if (manifest['nano-staged'] && typeof manifest['nano-staged'] === 'object') {
+        for (const p of nanoStagedEntries(dir, dir, manifest['nano-staged'])) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'nano-staged command');
+        }
+      }
+      if (manifest.gitHooks && typeof manifest.gitHooks === 'object') {
+        for (const p of hookMapEntries(dir, dir, manifest.gitHooks)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'yorkie hook command');
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -24974,27 +25050,38 @@ function discover(root, opts) {
     } else if (/^\.lintstagedrc(?:\.(?:json|ya?ml))?$/.test(base)
       || /^(?:lint-staged\.config|\.lintstagedrc)\.(?:js|cjs|mjs)$/.test(base)
       || /^\.huskyrc(?:\.(?:json|ya?ml))?$/.test(base)
-      || /^(?:husky\.config|\.huskyrc)\.js$/.test(base)) {
-      // lint-staged and legacy husky config files, in any
-      // package directory: commands resolve from the config
-      // directory. A JS config is read for its command string
-      // literals, never executed. See lintStagedEntries /
-      // huskyHookEntries.
-      const isHusky = base.includes('husky');
+      || /^(?:husky\.config|\.huskyrc)\.js$/.test(base)
+      || /^\.?simple-git-hooks\.(?:js|cjs|mjs|json)$/.test(base)
+      || /^\.?nano-staged\.(?:js|cjs|mjs|json)$/.test(base)
+      || base === '.nanostagedrc') {
+      // lint-staged, legacy husky, simple-git-hooks and
+      // nano-staged config files, in any package directory:
+      // commands resolve from the config directory. A JS
+      // config is read for its command string literals, never
+      // executed. See lintStagedEntries / huskyHookEntries /
+      // hookMapEntries / nanoStagedEntries.
+      const label = base.includes('simple-git-hooks')
+        ? 'simple-git-hooks command'
+        : (base.includes('nano-staged') || base === '.nanostagedrc')
+          ? 'nano-staged command'
+          : base.includes('husky')
+            ? 'husky hook command' : 'lint-staged command';
       const out = new Set();
       if (/\.(?:js|cjs|mjs)$/.test(base)) {
         hookCommandEntries(dir, dir, jsConfigCommandStrings(readText(f)), out);
       } else {
         const config = parseHookConfigText(f, readText(f));
-        const found = isHusky
-          ? huskyHookEntries(dir, dir, config)
-          : lintStagedEntries(dir, dir, config);
+        const found = label === 'simple-git-hooks command'
+          ? hookMapEntries(dir, dir, config)
+          : label === 'nano-staged command'
+            ? nanoStagedEntries(dir, dir, config)
+            : label === 'husky hook command'
+              ? huskyHookEntries(dir, dir, config)
+              : lintStagedEntries(dir, dir, config);
         for (const p of found) out.add(p);
       }
       for (const p of out) {
-        if (!pkgEntries.has(p)) {
-          pkgEntries.set(p, isHusky ? 'husky hook command' : 'lint-staged command');
-        }
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (/^\.circleci\/config\.ya?ml$/.test(toPosix(path.relative(absRoot, f)))) {
       // CircleCI entries (batch 106): files a job run step (or an
@@ -27615,4 +27702,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
