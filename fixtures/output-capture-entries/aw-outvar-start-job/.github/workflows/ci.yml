@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Start-Job { { ./ci/build.ps1 } } -OutVariable b
+          $c = Receive-Job $b[0] -Wait
+          & $c

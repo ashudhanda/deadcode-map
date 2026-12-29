@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Thing { [pscustomobject]@{ Run = { ./ci/build.ps1 } } }
+          Get-Thing | Group-Object { 'x' } | ForEach-Object { & $_.Group[0].Run }

@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Block { [CmdletBinding()] param() { ./ci/build.ps1 } }
+          Get-Block -OutVariable b
+          & $b[0]

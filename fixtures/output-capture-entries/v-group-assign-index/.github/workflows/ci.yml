@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $g = ./ci/make.ps1 | Group-Object { 'x' }
+          & $g.Group[0]

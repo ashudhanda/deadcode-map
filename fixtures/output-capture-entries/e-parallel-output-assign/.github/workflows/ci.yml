@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $b = 1 | ForEach-Object -Parallel { { ./ci/build.ps1 } }
+          & $b

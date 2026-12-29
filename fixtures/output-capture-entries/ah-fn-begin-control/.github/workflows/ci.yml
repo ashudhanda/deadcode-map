@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-Block { begin { & $_ } process { Write-Host hi } }
+          ./ci/make.ps1 | Invoke-Block

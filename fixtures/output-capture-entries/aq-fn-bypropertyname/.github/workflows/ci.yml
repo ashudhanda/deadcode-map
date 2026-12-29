@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Get-Thing { [pscustomobject]@{ Run = { ./ci/build.ps1 } } }
+          function Invoke-Block { param([Parameter(ValueFromPipelineByPropertyName)] $Run) process { & $Run } }
+          Get-Thing | Invoke-Block

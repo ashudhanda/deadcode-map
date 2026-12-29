@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          ./ci/make.ps1 | Select-Object @{ Name = 'Run'; Expression = { $_ } } -OutVariable b
+          & $b[0].Run

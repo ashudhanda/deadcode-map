@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $j = Invoke-Command -ScriptBlock { { ./ci/build.ps1 } } -AsJob
+          $b = Receive-Job $j -Wait
+          & $b

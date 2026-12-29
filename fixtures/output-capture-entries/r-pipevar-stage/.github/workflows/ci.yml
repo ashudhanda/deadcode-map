@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Invoke-Command -ScriptBlock { { ./ci/build.ps1 } } -PipelineVariable b | ForEach-Object { & $b }
