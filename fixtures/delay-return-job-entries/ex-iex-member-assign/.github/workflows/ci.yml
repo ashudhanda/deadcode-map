@@ -1,0 +1,11 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $h = @{}
+          $h.Run = iex (Get-Content ./ci/make.ps1 -Raw)
+          & $h.Run

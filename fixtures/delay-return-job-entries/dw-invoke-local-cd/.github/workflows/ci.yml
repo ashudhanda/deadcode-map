@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Invoke-Command -ScriptBlock { param([scriptblock]$Block) & $Block } -ArgumentList { Set-Location app }
+          node ci/runner.js

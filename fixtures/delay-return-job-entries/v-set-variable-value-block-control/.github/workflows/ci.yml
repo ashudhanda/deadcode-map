@@ -1,0 +1,9 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Get-ChildItem | Set-Variable -Name x -Value { ./ci/build.ps1 }

@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          function Invoke-WithBlock { param([scriptblock]$Inner) & $Inner }
+          Invoke-WithBlock -Inner (./ci/make.ps1)

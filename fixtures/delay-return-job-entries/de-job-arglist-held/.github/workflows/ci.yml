@@ -1,0 +1,10 @@
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $b = { ./ci/build.ps1 }
+          Start-Job -FilePath ./ci/tool.ps1 -ArgumentList $b

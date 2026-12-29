@@ -108,7 +108,7 @@ const PACKAGES = {
   'an-script-dot-source': { ...REG },
   'ao-script-call-operator': { ...REG },
   'ap-script-assignment': { ...REG },
-  'aq-script-return-not-captured-control': { ...UNREG },
+  'aq-script-return-captured': { ...REG },
   'ar-script-args-block': { ...REG },
   'as-script-args-second': { ...REG },
   'at-script-remaining-args': { ...REG },
