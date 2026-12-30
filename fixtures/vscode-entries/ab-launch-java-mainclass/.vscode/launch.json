@@ -1,0 +1,11 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "run",
+      "mainClass": "com.example.Main"
+    }
+  ]
+}

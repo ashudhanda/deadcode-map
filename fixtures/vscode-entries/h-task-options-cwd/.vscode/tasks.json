@@ -1,0 +1,6 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+{"label": "check", "type": "shell", "command": "node", "args": ["runner.js"], "options": {"cwd": "${workspaceFolder}/ci"}}
+  ]
+}

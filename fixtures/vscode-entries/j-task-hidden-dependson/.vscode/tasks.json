@@ -1,0 +1,7 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+{"label": "inner", "type": "shell", "command": "node ci/runner.js", "hide": true},
+{"label": "all", "dependsOn": ["inner"]}
+  ]
+}

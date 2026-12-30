@@ -1,0 +1,6 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+{"type": "debugpy", "request": "launch", "name": "run", "program": "${workspaceFolder}/ci/runner.py"}
+  ]
+}

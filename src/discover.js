@@ -404,7 +404,7 @@ function walk(dir, out, includeFixtures, respectGitignore, inheritedRules) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn' && e.name !== '.husky' && e.name !== '.lefthook' && e.name !== '.config')) continue;
+      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn' && e.name !== '.husky' && e.name !== '.lefthook' && e.name !== '.config' && e.name !== '.vscode')) continue;
       if (!includeFixtures && FIXTURE_DIRS.has(e.name)) continue;
       if (respectGitignore && isIgnoredByGitignore(full, true, rules)) continue;
       walk(full, out, includeFixtures, respectGitignore, rules);
@@ -10093,6 +10093,215 @@ function nanoStagedEntries(root, cwd, config) {
   for (const value of Object.values(config)) {
     if (typeof value === 'string') hookCommandEntries(root, cwd, [value], out);
     else if (Array.isArray(value)) hookCommandEntries(root, cwd, value, out);
+  }
+  return out;
+}
+
+// VS Code workspace entries: .vscode/tasks.json task commands
+// and .vscode/launch.json debug configurations run files by
+// path, and nothing imports them. Measured first
+// (hidden_files/vscode-tasks-measure-2026-12-30/, 25
+// packages): nothing registered — every genuine shape graded
+// exactly like the unreferenced control (4 findings, 2 false
+// SAFE), because the .vscode directory was not even walked,
+// so a literal path there did not string-mention either and
+// a --fix would delete the live runner and the util only it
+// imports. The walk descends into .vscode now, and
+// src/graph.js suppresses the generic string-mention scan
+// for its JSON files so a label, detail, comment, env value
+// or launch name naming a file does not also credit it.
+//
+// Both files are JSONC — comments and trailing commas are
+// legal, and VS Code writes a comment header into generated
+// tasks.json itself — so they parse through parseJsoncText.
+// A custom task (type shell or process; a contributed type
+// like npm runs no command of its own) executes command plus
+// args, an arg possibly a { value, quoting } object, from
+// the workspace folder holding the .vscode directory or from
+// options.cwd when one is set, globally or per task.
+// windows/linux/osx properties override the base command,
+// args and cwd on that OS, globally or per task, so each
+// platform variant is read as its own command line — a file
+// live on one OS is live. Every task in the file is
+// runnable, hidden and dependsOn-only ones included, so no
+// label graph is needed. Variable substitution applies
+// inside command, args and options: ${workspaceFolder} is
+// the workspace folder, ${input:id} resolves to its declared
+// default when it has one, and editor-state variables
+// (${file}, ${env:...}, ${config:...}) name no repo file and
+// resolve to nothing.
+//
+// A launch configuration with request "launch" starts its
+// program file (debugpy also accepts module, the Java
+// debugger mainClass); request "attach" joins a running
+// process and launches nothing, and a compound only names
+// configurations that are read themselves. A nested
+// app/.vscode resolves from app/, the workspace folder VS
+// Code would open there.
+function vscodeEntries(root, workspaceDir, text, kind) {
+  const out = new Set();
+  const config = parseJsoncText(text);
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return out;
+
+  const inputDefaults = new Map();
+  if (Array.isArray(config.inputs)) {
+    for (const input of config.inputs) {
+      if (input && typeof input.id === 'string'
+        && typeof input.default === 'string') {
+        inputDefaults.set(input.id, input.default);
+      }
+    }
+  }
+  const substitute = (value) => String(value).replace(
+    /\$\{([^}]+)\}/g, (whole, name) => {
+      const key = name.trim();
+      if (key === 'workspaceFolder' || key.startsWith('workspaceFolder:')
+        || key === 'workspaceRoot') return '.';
+      if (key === 'pathSeparator' || key === '/') return '/';
+      if (key.startsWith('input:')) {
+        return inputDefaults.get(key.slice('input:'.length)) || '';
+      }
+      return '';
+    });
+  const hasUnknownVariable = (value) => {
+    let unknown = false;
+    String(value).replace(/\$\{([^}]+)\}/g, (whole, name) => {
+      const key = name.trim();
+      if (key !== 'workspaceFolder' && !key.startsWith('workspaceFolder:')
+        && key !== 'workspaceRoot'
+        && key !== 'pathSeparator' && key !== '/'
+        && !(key.startsWith('input:')
+          && inputDefaults.has(key.slice('input:'.length)))) {
+        unknown = true;
+      }
+      return whole;
+    });
+    return unknown;
+  };
+  const resolveCwd = (value) => {
+    if (typeof value !== 'string' || !value.trim()
+      || hasUnknownVariable(value)) return null;
+    const substituted = substitute(value).trim();
+    if (!substituted) return null;
+    return path.resolve(workspaceDir, substituted);
+  };
+  const quoteArg = (arg) => (/[\s'"]/.test(arg)
+    ? `'${arg.replace(/'/g, `'\\''`)}'` : arg);
+
+  if (kind === 'tasks') {
+    const tasks = Array.isArray(config.tasks) ? config.tasks : [];
+    const globalLayer = { options: config.options };
+    for (const task of tasks) {
+      if (!task || typeof task !== 'object') continue;
+      const variants = [null, 'windows', 'linux', 'osx'];
+      const seen = new Set();
+      for (const platform of variants) {
+        // Precedence, lowest first: global options, the task,
+        // the global platform override, the task's platform
+        // override. A platform property replaces the base one
+        // on that OS; reading every variant can only
+        // over-credit, never false-SAFE.
+        const layers = [globalLayer, task];
+        if (platform) {
+          if (config[platform] && typeof config[platform] === 'object') {
+            layers.push(config[platform]);
+          }
+          if (task[platform] && typeof task[platform] === 'object') {
+            layers.push(task[platform]);
+          } else if (!config[platform]) {
+            continue;
+          }
+        }
+        let type;
+        let command;
+        let args;
+        let cwdValue;
+        for (const layer of layers) {
+          if (typeof layer.type === 'string') type = layer.type;
+          if (typeof layer.command === 'string') command = layer.command;
+          if (Array.isArray(layer.args)) args = layer.args;
+          if (layer.options && typeof layer.options === 'object'
+            && typeof layer.options.cwd === 'string') {
+            cwdValue = layer.options.cwd;
+          }
+        }
+        if (type !== undefined && type !== 'shell' && type !== 'process') continue;
+        if (typeof command !== 'string' || !command.trim()) continue;
+        const parts = [substitute(command).trim()];
+        for (const arg of args || []) {
+          const value = typeof arg === 'string' ? arg
+            : (arg && typeof arg === 'object' && typeof arg.value === 'string'
+              ? arg.value : null);
+          if (value === null) continue;
+          const substituted = substitute(value);
+          if (substituted) parts.push(quoteArg(substituted));
+        }
+        const line = parts.filter(Boolean).join(' ');
+        if (!line) continue;
+        const cwd = resolveCwd(cwdValue) || workspaceDir;
+        const key = `${cwd}\n${line}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        shellScriptEntries(root, cwd, line, out);
+      }
+    }
+    return out;
+  }
+
+  const configurations = Array.isArray(config.configurations)
+    ? config.configurations : [];
+  for (const launch of configurations) {
+    if (!launch || typeof launch !== 'object') continue;
+    if (launch.request !== 'launch') continue;
+    const cwd = resolveCwd(launch.cwd) || workspaceDir;
+    if (typeof launch.program === 'string' && launch.program.trim()
+      && !hasUnknownVariable(launch.program)) {
+      const program = substitute(launch.program).trim();
+      if (program) {
+        const file = path.resolve(workspaceDir, program);
+        const candidates = [file];
+        if (!path.extname(file)) {
+          for (const ext of ['.js', '.ts', '.mjs', '.cjs', '.py']) {
+            candidates.push(file + ext);
+          }
+        }
+        for (const candidate of candidates) {
+          if (CODE_EXTS.has(path.extname(candidate).toLowerCase())
+            && fs.existsSync(candidate)) {
+            out.add(candidate);
+            break;
+          }
+        }
+      }
+    }
+    if (typeof launch.module === 'string'
+      && /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
+        .test(launch.module.trim())) {
+      const rel = launch.module.trim().split('.').join('/');
+      for (const base of [cwd, workspaceDir, path.join(workspaceDir, 'src')]) {
+        for (const candidate of [
+          path.join(base, `${rel}.py`),
+          path.join(base, rel, '__init__.py'),
+        ]) {
+          if (fs.existsSync(candidate)) out.add(candidate);
+        }
+      }
+    }
+    if (typeof launch.mainClass === 'string'
+      && /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/
+        .test(launch.mainClass.trim())) {
+      const rel = launch.mainClass.trim().split('$')[0].split('.').join('/');
+      const bases = [workspaceDir,
+        path.join(workspaceDir, 'src', 'main', 'java'),
+        path.join(workspaceDir, 'src', 'main', 'kotlin'),
+        path.join(workspaceDir, 'src')];
+      for (const base of bases) {
+        for (const ext of ['.java', '.kt']) {
+          const candidate = path.join(base, rel + ext);
+          if (fs.existsSync(candidate)) out.add(candidate);
+        }
+      }
+    }
   }
   return out;
 }
@@ -25639,6 +25848,19 @@ function discover(root, opts) {
           pkgEntries.set(p, manifest ? 'pre-commit hook manifest' : 'pre-commit local hook');
         }
       }
+    } else if (/(^|\/)\.vscode\/(?:tasks|launch)\.json$/
+      .test(toPosix(path.relative(absRoot, f)))) {
+      // VS Code workspace entries: a task command in
+      // .vscode/tasks.json or a launch configuration's
+      // program in .vscode/launch.json runs a file by path.
+      // The workspace folder is the directory holding .vscode,
+      // nested workspaces included. See vscodeEntries.
+      const label = base === 'tasks.json'
+        ? 'VS Code task command' : 'VS Code launch configuration';
+      const kind = base === 'tasks.json' ? 'tasks' : 'launch';
+      for (const p of vscodeEntries(absRoot, path.dirname(dir), readText(f), kind)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
       && GIT_HOOK_NAMES.has(base)) {
       // Husky hook entries: .husky/<hook-name> is a shell script
@@ -28319,4 +28541,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

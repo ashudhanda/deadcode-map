@@ -3063,7 +3063,16 @@ function analyze(root, discovery, opts) {
     // package.json is not suppressed: it carries far more than
     // hook config, and its other mentions stay live.
     || /^(?:\.?lefthook(?:-local)?\.(?:ya?ml|toml|jsonc?)|\.lintstagedrc(?:\.(?:json|ya?ml|js|cjs|mjs))?|lint-staged\.config\.(?:js|cjs|mjs)|\.huskyrc(?:\.(?:json|ya?ml|js))?|husky\.config\.js|\.?simple-git-hooks\.(?:js|cjs|mjs|json)|\.?nano-staged\.(?:js|cjs|mjs|json)|\.nanostagedrc|\.pre-commit\.json)$/
-      .test(path.basename(f));
+      .test(path.basename(f))
+    // VS Code workspace JSON (.vscode/tasks.json, launch.json,
+    // settings.json) is parsed in its own language too: a task
+    // command or launch program that really runs a file
+    // registers it as an entry point (see vscodeEntries in
+    // src/discover.js), and every other path-shaped string —
+    // a label, detail, comment, env value, problemMatcher,
+    // setting or launch name — runs nothing.
+    || (f.split(path.sep).includes('.vscode')
+      && /\.json$/.test(path.basename(f)));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
   // XML, application.properties — a member name in one of these is a

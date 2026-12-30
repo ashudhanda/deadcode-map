@@ -1,0 +1,16 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "check",
+      "type": "shell",
+      "command": "echo hi",
+      "problemMatcher": {
+        "fileLocation": [
+          "relative",
+          "ci/runner.js"
+        ]
+      }
+    }
+  ]
+}

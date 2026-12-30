@@ -1,0 +1,7 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+{"label": "check", "type": "shell", "command": "node", "args": ["${input:target}"]}
+  ],
+  "inputs": [{"id": "target", "type": "promptString", "description": "file", "default": "ci/runner.js"}]
+}

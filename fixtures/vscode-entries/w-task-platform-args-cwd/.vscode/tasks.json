@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "check",
+      "type": "shell",
+      "command": "node",
+      "args": [
+        "echo.js"
+      ],
+      "windows": {
+        "args": [
+          "runner.js"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}/ci"
+        }
+      }
+    }
+  ]
+}
