@@ -836,7 +836,21 @@ function parseJsTs(filePath, src, ext) {
           // use (a plain method needs a bare read or a bare call).
           const first = node.child(0);
           const accessor = first && (first.type === 'get' || first.type === 'set') ? first.type : null;
-          addDef(text(nameNode, src), 'method', node, accessor === 'get' ? { isGetter: true } : accessor === 'set' ? { isSetter: true } : undefined);
+          // A method_signature has no body: an interface or
+          // object-type method is type contract, a class overload
+          // signature is a declaration of the implementation below
+          // it, and a declare-class method is ambient API. None is
+          // code that can be dead, so the grader gives it no
+          // finding of its own (the interface/type or the overload
+          // implementation still reports) — the same rule a Java
+          // abstract/interface method and a TypeScript abstract
+          // method already follow. The definition stays, so the
+          // types its signature names keep their credit.
+          const extra = {};
+          if (accessor === 'get') extra.isGetter = true;
+          if (accessor === 'set') extra.isSetter = true;
+          if (node.type === 'method_signature') extra.signatureOnly = true;
+          addDef(text(nameNode, src), 'method', node, Object.keys(extra).length ? extra : undefined);
         }
         break;
       }

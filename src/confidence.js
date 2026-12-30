@@ -3307,6 +3307,12 @@ function gradeFindings(ctx) {
     }
     for (const def of parsed.definitions) {
       if (importBindingDefs.has(def)) continue;
+      // A signature-only TypeScript method (interface/object-type
+      // contract, class overload signature, declare-class method)
+      // has no body to delete: no finding of its own, like a Java
+      // abstract/interface method. The enclosing type or the
+      // overload implementation carries the finding instead.
+      if (def.signatureOnly) continue;
       // Methods belong to a class; a method with no callers is a candidate
       // only when it is not an override / protocol method. Dunder methods
       // are recorded as KEEP (considered, never flagged) for transparency.
