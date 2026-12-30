@@ -102,6 +102,14 @@ function depMentionRegExp(dep, flags) {
   return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`, flags);
 }
 
+// Platform-variant modules (Metro / Expo): an import of './Button'
+// loads Button.ios.js on iOS, Button.android.js on Android,
+// Button.native.js on either native platform and Button.web.js on
+// web, falling back to Button.js. The variant is never named by an
+// import, so without variant edges it grades file SAFE while the
+// base name is imported (measured 2026-12-30, guava bench run).
+const PLATFORM_SEGMENTS = ['native', 'ios', 'android', 'web', 'windows', 'macos'];
+
 function resolveFromBase(base, existingFiles) {
   const candidates = [];
   if (path.extname(base)) candidates.push(base);
@@ -117,7 +125,15 @@ function resolveFromBase(base, existingFiles) {
   if (base.endsWith('.mjs')) candidates.push(base.slice(0, -4) + '.mts');
   if (base.endsWith('.cjs')) candidates.push(base.slice(0, -4) + '.cts');
   for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', '.mdx', ...PY_EXTS]) candidates.push(base + ext);
+  // A platform variant with no base file still resolves the import:
+  // './Button' with only Button.android.tsx on disk is that file.
+  for (const seg of PLATFORM_SEGMENTS) {
+    for (const ext of JS_EXTS) candidates.push(`${base}.${seg}${ext}`);
+  }
   for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', '.mdx', ...PY_EXTS]) candidates.push(path.join(base, 'index' + ext));
+  for (const seg of PLATFORM_SEGMENTS) {
+    for (const ext of JS_EXTS) candidates.push(path.join(base, `index.${seg}${ext}`));
+  }
   candidates.push(path.join(base, '__init__.py'));
   candidates.push(path.join(base, '__init__.pyi'));
   for (const c of candidates) if (existingFiles.has(c)) return c;
@@ -2383,6 +2399,81 @@ function analyze(root, discovery, opts) {
       }
     }
     importsByFile.set(f, edges);
+  }
+
+  // --- Platform-variant and native-implementation edges ---
+  // An import edge to Button.js also loads its platform variants
+  // (Button.ios.js and friends, see PLATFORM_SEGMENTS), and an
+  // entry file's variants load the same way (index.native.js is
+  // the native entry beside index.js). A variant with no import
+  // of its base name and no JVM sibling stays uncredited: an
+  // orphan Widget.ios.js is still dead. Separately, a
+  // Platform.native.js beside Platform.java / Platform.kt is the
+  // J2CL/GWT native implementation of that class, loaded by
+  // naming convention (guava's guava-gwt super-source graded
+  // file SAFE on the 2026-12-30 bench) — an edge from the JVM
+  // file, so the native file lives and dies with its class.
+  {
+    const variantFilesOf = (target) => {
+      const dir = path.dirname(target);
+      const base = path.basename(target);
+      const ext = JS_EXTS.find((e) => base.endsWith(e));
+      if (!ext) return [];
+      let stem = base.slice(0, -ext.length);
+      const seg = PLATFORM_SEGMENTS.find((s) => stem.endsWith(`.${s}`));
+      if (seg) stem = stem.slice(0, -(seg.length + 1));
+      const out = [];
+      for (const s of PLATFORM_SEGMENTS) {
+        for (const e of JS_EXTS) out.push(path.join(dir, `${stem}.${s}${e}`));
+      }
+      // The plain counterparts too: resolution may land on a
+      // variant first (Button.ios.js before Button/index.js),
+      // and the generic file is what other platforms load.
+      for (const e of JS_EXTS) out.push(path.join(dir, `${stem}${e}`));
+      for (const e of JS_EXTS) out.push(path.join(dir, stem, `index${e}`));
+      // The directory form of the same module: Button.js beside
+      // Button/index.ios.js, and Button/index.js beside
+      // Button.ios.js.
+      if (stem === 'index') {
+        const parent = path.dirname(dir);
+        const name = path.basename(dir);
+        for (const s of PLATFORM_SEGMENTS) {
+          for (const e of JS_EXTS) out.push(path.join(parent, `${name}.${s}${e}`));
+        }
+      } else {
+        for (const s of PLATFORM_SEGMENTS) {
+          for (const e of JS_EXTS) out.push(path.join(dir, stem, `index.${s}${e}`));
+        }
+      }
+      return out.filter((c) => c !== target && existingFiles.has(c) && files.has(c));
+    };
+    const addVariantEdge = (referrer, target, names, source) => {
+      if (!importsByFile.has(referrer)) importsByFile.set(referrer, []);
+      const edges = importsByFile.get(referrer);
+      if (edges.some((e) => e.target === target)) return;
+      edges.push({ target, source, names: names || [], range: null, platformVariant: true });
+      if (!importers.has(target)) importers.set(target, new Set());
+      importers.get(target).add(referrer);
+    };
+    for (const [referrer, edges] of [...importsByFile]) {
+      for (const e of [...edges]) {
+        for (const v of variantFilesOf(e.target)) addVariantEdge(referrer, v, e.names, e.source);
+      }
+    }
+    for (const entry of discovery.entries.keys()) {
+      for (const v of variantFilesOf(entry)) addVariantEdge(entry, v, [], 'platform-variant-entry');
+    }
+    for (const f of files.keys()) {
+      const m = /^(.*)\.native(\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs))$/.exec(f);
+      if (!m) continue;
+      for (const jvmExt of ['.java', '.kt', '.kts']) {
+        const sibling = m[1] + jvmExt;
+        if (existingFiles.has(sibling) && files.has(sibling)) {
+          addVariantEdge(sibling, f, [], 'native-implementation');
+          break;
+        }
+      }
+    }
   }
 
   // --- Nuxt auto-import name credit (batches 115/116) ---
