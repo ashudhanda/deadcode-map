@@ -83,6 +83,36 @@ function loadFrameworks(dir, configEntryDirs, root, configEntryFiles) {
           graphqlTagKinds: new Set(pack.graphqlTagKinds || []),
           keepDecorators: pack.keepDecorators || [],
           keepClassAnnotations: new Set(pack.keepClassAnnotations || []),
+          // Class-context method keeps: interface name -> method
+          // names the framework calls on an implementing class
+          // (NestJS PipeTransform.transform, NestInterceptor
+          // .intercept), class-decorator name -> method names it
+          // calls on a decorated class (gateway hooks under
+          // @WebSocketGateway, lifecycle hooks under @Injectable),
+          // and the class decorators whose constructor the
+          // framework's DI container calls. The parser records the
+          // enclosing class's decorators and implements list on
+          // each method definition; a same-named helper in an
+          // ordinary class matches none of these.
+          interfaceMethods: new Map(
+            Object.entries(pack.interfaceMethods || {})
+              .filter(([, v]) => Array.isArray(v))
+              .map(([k, v]) => [k, new Set(v.filter((n) => typeof n === 'string'))])),
+          classDecoratorMethods: new Map(
+            Object.entries(pack.classDecoratorMethods || {})
+              .filter(([, v]) => Array.isArray(v))
+              .map(([k, v]) => [k, new Set(v.filter((n) => typeof n === 'string'))])),
+          stereotypeConstructors: pack.stereotypeConstructors || [],
+          // Languages the pack's symbol keeps apply to. A JVM
+          // stereotype (@Component, @Module) or a Python protocol
+          // name (save, clean) must not keep a same-named
+          // TypeScript decorator or method — Angular's @Component
+          // and Nest's @Module are different frameworks, and an
+          // unreferenced Angular component is genuinely dead.
+          // Absent means every language (the entry-pattern packs).
+          languages: Array.isArray(pack.languages) && pack.languages.length
+            ? new Set(pack.languages.filter((l) => typeof l === 'string'))
+            : null,
           // Constructor -> role for decorator-receiver resolution
           // (batch 47): e.g. fastapi.json maps APIRouter -> router, so
           // `@api.post` with `api = APIRouter()` in the same file
@@ -449,13 +479,17 @@ function decoratorMatches(decorator, kd) {
   return false;
 }
 
-function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) {
+function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments, context) {
   const reasons = [];
   // Same-file framework receivers (batch 47): variable name -> the
   // constructor it was assigned from, e.g. { api: 'APIRouter' }.
   const receivers = receiverAssignments || {};
   for (const pack of packs || []) {
     const c = pack._compiled;
+    // Language-scoped pack: its symbol keeps fire only in its own
+    // languages (see the compiled `languages` note). A caller
+    // without a language in context keeps the old behaviour.
+    if (c && c.languages && context && context.language && !c.languages.has(context.language)) continue;
     if (name && (c ? c.keepExports.has(name) : (pack.keepExports || []).includes(name))) {
       reasons.push(`framework pack ${pack._file}: export "${name}" is framework-resolved`);
     }
@@ -489,6 +523,45 @@ function frameworkKeepSymbol(rel, name, decorators, packs, receiverAssignments) 
           const resolved = `@${role}.${m[2]}`;
           for (const kd of keepDecs) {
             if (decoratorMatches(resolved, kd)) reasons.push(`framework pack ${pack._file}: decorator "${kd}" (via ${m[1]} = ${ctor}(...))`);
+          }
+        }
+      }
+    }
+    // Class-context keeps (methods only): the framework invokes
+    // the method because of the enclosing class, not the method's
+    // own decorators — an implemented interface names the role
+    // (PipeTransform -> transform), a class stereotype decorator
+    // names the registration (@WebSocketGateway -> afterInit,
+    // @Injectable -> lifecycle hooks, and the constructor the DI
+    // container calls). Context comes from the definition record
+    // (classDecorators / classImplements); without it — an
+    // object-literal method, a stale cache entry — nothing here
+    // fires and the method grades as before.
+    if (context && context.kind === 'method' && name) {
+      const ifaceMethods = c ? c.interfaceMethods : null;
+      if (ifaceMethods) {
+        for (const iface of context.classImplements || []) {
+          const methods = ifaceMethods.get(iface);
+          if (methods && methods.has(name)) {
+            reasons.push(`framework pack ${pack._file}: ${name} is the ${iface} method the framework calls on an implementing class`);
+          }
+        }
+      }
+      const classDecMethods = c ? c.classDecoratorMethods : null;
+      const stereotypeCtors = c ? c.stereotypeConstructors : (pack.stereotypeConstructors || []);
+      for (const d of context.classDecorators || []) {
+        if (classDecMethods) {
+          for (const [decName, methods] of classDecMethods) {
+            if (methods.has(name) && decoratorMatches(d, decName)) {
+              reasons.push(`framework pack ${pack._file}: ${name} is called by the framework on a @${decName} class`);
+            }
+          }
+        }
+        if (name === 'constructor') {
+          for (const decName of stereotypeCtors) {
+            if (decoratorMatches(d, decName)) {
+              reasons.push(`framework pack ${pack._file}: constructor of a @${decName} class — the framework instantiates it, so the constructor is framework-called`);
+            }
           }
         }
       }

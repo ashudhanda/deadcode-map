@@ -450,7 +450,7 @@ function gradeFindings(ctx) {
     && ctx.discovery.sourceRoots.notCompiled) || new Map();
 
   // Framework-keep memo (batch 34): frameworkKeepSymbol depends only on
-  // (name, decorators, receivers) — the rel argument is unused — but it
+  // (name, decorators, receivers, class context) — rel is unused — but it
   // was called once per definition per fixpoint round, re-looping every
   // pack's keepDecorators each time (100k calls on django). One entry
   // per distinct (pack set, name, decorators, receivers) tuple per scan;
@@ -458,11 +458,12 @@ function gradeFindings(ctx) {
   // two packages can see different packs). Callers only read the
   // returned array (length / [0]), never mutate it.
   const fwSymMemo = new Map();
-  const fwSymCached = (file, rel, name, decorators, receivers) => {
-    const key = JSON.stringify([packSetIdFor(packsForFile(file)), name || '', decorators || [], receivers || {}]);
+  const fwSymCached = (file, rel, name, decorators, receivers, def, language) => {
+    const context = def ? { kind: def.kind, language, classDecorators: def.classDecorators, classImplements: def.classImplements } : null;
+    const key = JSON.stringify([packSetIdFor(packsForFile(file)), name || '', decorators || [], receivers || {}, context]);
     let reasons = fwSymMemo.get(key);
     if (!reasons) {
-      reasons = frameworkKeepSymbol(rel, name, decorators, packsForFile(file), receivers);
+      reasons = frameworkKeepSymbol(rel, name, decorators, packsForFile(file), receivers, context);
       fwSymMemo.set(key, reasons);
     }
     return reasons;
@@ -1553,7 +1554,7 @@ function gradeFindings(ctx) {
       for (const d of info.parsed.definitions || []) {
         if (keepSyms && !d.local) roots.add(d);
         if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) roots.add(d);
-        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments).length > 0) conduits.add(d);
+        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments, d, info.parsed.language).length > 0) conduits.add(d);
         if (frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null) conduits.add(d);
         if (d.frameworkField || d.ambient) conduits.add(d);
         if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
@@ -2193,7 +2194,7 @@ function gradeFindings(ctx) {
         if (!d.local && d.className && extensionClasses.has(d.className)) staticSeeds.add(d);
         if (d.kind === 'method' && benchClasses.has(d.className)) staticSeeds.add(d);
         if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) staticSeeds.add(d);
-        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments).length > 0) staticSeeds.add(d);
+        if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments, d, info.parsed.language).length > 0) staticSeeds.add(d);
         if (d.expectActual) staticSeeds.add(d);
         if (d.kind === 'method' && (d.implicitMethodSource || d.observesParameter)) staticSeeds.add(d);
         // Java serialization callbacks are invoked by the
@@ -3021,7 +3022,7 @@ function gradeFindings(ctx) {
       // class (Runnable.run, ActionListener.actionPerformed) runs by
       // interface dispatch, never by name — all three are conduits.
       const baseKeepDef = (d) => keepSymbols
-        || fwSymCached(file, rel, d.name, d.decorators, parsed.receiverAssignments).length > 0
+        || fwSymCached(file, rel, d.name, d.decorators, parsed.receiverAssignments, d, parsed.language).length > 0
         || frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
@@ -3579,7 +3580,7 @@ function gradeFindings(ctx) {
       // KEEP: framework / decorator / dunder / entry-file symbols.
       // Framework checks here are per-symbol: only THIS definition's own
       // decorators count, never another symbol's decorator in the same file.
-      const fwSym = fwSymCached(file, rel, def.name, def.decorators, parsed.receiverAssignments);
+      const fwSym = fwSymCached(file, rel, def.name, def.decorators, parsed.receiverAssignments, def, parsed.language);
       // A class proven registered by name (batch 138 main
       // class, provider/plugin/DS annotation registration)
       // is never a finding; a name-based framework KEEP

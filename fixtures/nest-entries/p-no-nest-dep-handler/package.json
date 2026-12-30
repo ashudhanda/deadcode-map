@@ -1,0 +1,4 @@
+{
+  "name": "p-no-nest-dep-handler",
+  "main": "src/index.ts"
+}

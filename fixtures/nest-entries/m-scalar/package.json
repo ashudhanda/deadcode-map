@@ -1,0 +1,8 @@
+{
+  "name": "m-scalar",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@nestjs/common": "^10.0.0",
+    "@nestjs/graphql": "^12.0.0"
+  }
+}

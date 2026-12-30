@@ -1,0 +1,8 @@
+{
+  "name": "i-gateway",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@nestjs/common": "^10.0.0",
+    "@nestjs/websockets": "^10.0.0"
+  }
+}

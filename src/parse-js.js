@@ -562,14 +562,45 @@ function parseJsTs(filePath, src, ext) {
   }
 
   const definedNames = new Set();
-  const addDef = (name, kind, node, extra) => {
-    if (!name) return;
-    definedNames.add(name);
+  // Decorators attached to a declaration. The JavaScript grammar
+  // puts them inside the declaration node (a JS method's @Get is a
+  // child of method_definition, a plain TS class's @Injectable a
+  // child of class_declaration), but the TypeScript grammar puts
+  // them beside it: an exported class's decorators are preceding
+  // siblings in the export_statement, and a TS method's are
+  // preceding siblings in the class_body. Reading only children
+  // left every exported TS class and every TS method with no
+  // decorators at all, so no keepDecorators pack could ever keep
+  // a NestJS @Get handler or a Micronaut-style @Get method written
+  // in TypeScript. Walk the preceding siblings too, stopping at
+  // the first named non-decorator (the previous declaration);
+  // anonymous keywords between the decorators and the declaration
+  // (`export`, `default`, `declare`) are skipped.
+  const decoratorsOf = (node) => {
     const decs = [];
+    const parent = node.parent;
+    if (parent) {
+      const siblings = parent.children || [];
+      const at = siblings.indexOf(node);
+      const before = [];
+      for (let i = at - 1; i >= 0; i--) {
+        const c = siblings[i];
+        if (c.type === 'decorator') before.unshift(text(c, src));
+        else if (c.isNamed) break;
+      }
+      decs.push(...before);
+    }
     for (let i = 0; i < node.namedChildCount; i++) {
       const c = node.namedChild(i);
       if (c.type === 'decorator') decs.push(text(c, src));
     }
+    return decs;
+  };
+
+  const addDef = (name, kind, node, extra) => {
+    if (!name) return;
+    definedNames.add(name);
+    const decs = decoratorsOf(node);
     // `declare module '../x' { interface StoreMutators ... }` is
     // declaration merging: the interface augments another module's type,
     // so the declaration IS the use — it is KEEP, never SAFE.
@@ -915,6 +946,36 @@ function parseJsTs(filePath, src, ext) {
           if (accessor === 'get') extra.isGetter = true;
           if (accessor === 'set') extra.isSetter = true;
           if (node.type === 'method_signature') extra.signatureOnly = true;
+          // Enclosing-class context for framework packs: a method's
+          // own decorators say it is a handler (@Get), but a pipe's
+          // transform, an interceptor's intercept and a DI class's
+          // constructor are invoked because of the CLASS — its
+          // stereotype decorator (@Injectable, @Controller) or the
+          // interface it implements (PipeTransform, NestInterceptor).
+          // Record both so the grader can tell a framework-invoked
+          // method from a same-named helper in an ordinary class.
+          // Only the nearest class counts; an object-literal method
+          // has no class context and records nothing.
+          let cls = node.parent;
+          while (cls && !['class_declaration', 'abstract_class_declaration', 'class'].includes(cls.type)) cls = cls.parent;
+          if (cls) {
+            const classDecs = decoratorsOf(cls);
+            if (classDecs.length) extra.classDecorators = classDecs;
+            const heritage = firstNamed(cls, 'class_heritage');
+            const implClause = heritage ? firstNamed(heritage, 'implements_clause') : null;
+            if (implClause) {
+              const impls = [];
+              for (let i = 0; i < implClause.namedChildCount; i++) {
+                const c = implClause.namedChild(i);
+                if (c.type === 'type_identifier') impls.push(text(c, src));
+                else if (c.type === 'generic_type') {
+                  const id = firstNamed(c, 'type_identifier') || firstNamed(c, 'nested_type_identifier');
+                  if (id) impls.push(text(id, src).split('.').pop());
+                } else if (c.type === 'nested_type_identifier') impls.push(text(c, src).split('.').pop());
+              }
+              if (impls.length) extra.classImplements = impls;
+            }
+          }
           addDef(text(nameNode, src), 'method', node, Object.keys(extra).length ? extra : undefined);
         }
         break;

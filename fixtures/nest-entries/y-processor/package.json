@@ -1,0 +1,8 @@
+{
+  "name": "y-processor",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@nestjs/common": "^10.0.0",
+    "@nestjs/bull": "^10.0.0"
+  }
+}

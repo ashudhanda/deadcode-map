@@ -1,0 +1,7 @@
+{
+  "name": "r-js-controller",
+  "main": "src/index.js",
+  "dependencies": {
+    "@nestjs/common": "^10.0.0"
+  }
+}
