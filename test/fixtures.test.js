@@ -197,13 +197,12 @@ test('js-dead-cycle: a dead import cycle is seeded and reported (batch 27)', () 
   // A string-mentioned self-loop is not seeded: the file is named by
   // path from the entry point ('./quoted.js'), so it stays REVIEW —
   // and it stays visible (the self-import no longer hides it from the
-  // file branch either). Its function is still SAFE on its own
-  // evidence: the string names the file, not the function, and nothing
-  // calls it.
+  // file branch either). Its exported function is REVIEW too: it is
+  // the surface a path reference loads.
   const quoted = byCategory(f, 'quoted.js', 'file');
   assert.equal(quoted.grade, 'REVIEW');
   assert.deepEqual(quoted.evidence.stringRefs, ['main.js']);
-  assert.equal(bySymbol(f, 'quoted.js', 'qFn').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'quoted.js', 'qFn').grade, 'REVIEW');
   // Controls: a cycle reached from the entry point stays live.
   for (const [file, fn] of [['live-cyc-a.js', 'laFn'], ['live-cyc-b.js', 'lbFn']]) {
     assert.equal(byCategory(f, file, 'file'), undefined, `${file} must stay live`);
@@ -1077,7 +1076,7 @@ test('js-cascade-evidence: a string referrer that died in a later pass stops bei
   const echo = byCategory(f, 'echo.js', 'file');
   assert.equal(echo.grade, 'REVIEW');
   assert.deepEqual(echo.evidence.stringRefs, ['k.js'], 'only the live referrer is cited');
-  assert.equal(bySymbol(f, 'echo.js', 'echoFn').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'echo.js', 'echoFn').grade, 'REVIEW');
   assert.equal(byCategory(f, 'm.js', 'file').grade, 'SAFE');
   const l = byCategory(f, 'l.js', 'file');
   assert.equal(l.grade, 'SAFE');

@@ -4484,6 +4484,33 @@ function gradeFindings(ctx) {
         add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string in this file (a string forward reference) — review before deleting' });
         continue;
       }
+      // An exported symbol in a file live code names by path as a
+      // string (`${location.origin}/src/runner`): the file grades
+      // REVIEW through the path-mention net, and its exports are
+      // the surface that reference loads, so they are REVIEW too —
+      // deleting one would empty a file something names. An
+      // unexported symbol is not that surface and can still go
+      // SAFE on its own evidence. A config naming the file (a
+      // Procfile, a workflow echo) runs it as a script, not a
+      // module, so only a parsed code referrer demotes; an entry
+      // file's dead export likewise stays SAFE.
+      if (def.exported && !discovery.entries.has(file)) {
+        // An importer's path mention is its import specifier, which
+        // the import graph already owns: a dead export in an
+        // imported file (the umami react.ts chain) stays SAFE.
+        const pathRefs = [...filesMentioningFile(file)]
+          .filter((g) => g !== file && !deadFiles.has(g) && files.has(g)
+            && !(importsByFile.get(g) || []).some((e) => e.target === file))
+          .map((g) => relOf(g));
+        if (pathRefs.length) {
+          add({
+            ...common, grade: 'REVIEW',
+            evidence: { ...common.evidence, stringRefs: pathRefs },
+            reason: '0 callers, but this file is referenced by path as a string elsewhere — its exports are that reference\'s surface, review before deleting',
+          });
+          continue;
+        }
+      }
       // Unexported, 0 references, 0 string refs, no dynamic use — or an
       // exported symbol in an app repo, where there is no published
       // public surface to protect: SAFE — unless coverage says

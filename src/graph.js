@@ -3247,18 +3247,65 @@ function analyze(root, discovery, opts) {
       if (!index.has(target)) index.set(target, new Set());
       index.get(target).add(referrer);
     };
+    // A variable segment is not part of the path it prefixes:
+    // `${location.origin}/src/runner` (a JS template literal, the
+    // vue-core sfc-playground shape), `{origin}/src/runner.py` (a
+    // Python f-string), `$ORIGIN/src/runner`, `${ORIGIN}/src/runner`
+    // and `%ORIGIN%/src/runner` (shell / Windows env vars in a
+    // config) all name the file by the path after the variable.
+    // Only a whole leading (or trailing) segment is stripped — a
+    // real directory segment in front (`/vendor/src/runner`) or a
+    // variable in the middle (`src/${name}/runner`) still names a
+    // different path and matches nothing. Braces balance, so an
+    // interpolation holding an object literal still strips whole.
+    const stripVariableSegments = (value) => {
+      let s = value;
+      for (;;) {
+        const lead = s.match(/^(?:\$\{|\{|\$\()/);
+        if (lead) {
+          const open = lead[0].endsWith('(') ? '(' : '{';
+          const close = open === '(' ? ')' : '}';
+          let depth = 0;
+          let i = lead[0].length - 1;
+          for (; i < s.length; i++) {
+            if (s[i] === open) depth++;
+            else if (s[i] === close && --depth === 0) break;
+          }
+          if (i >= s.length) return s; // unbalanced — not a variable segment
+          s = s.slice(i + 1).replace(/^\//, '');
+          continue;
+        }
+        const named = s.match(/^(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)\//);
+        if (named) { s = s.slice(named[0].length); continue; }
+        break;
+      }
+      // A trailing variable segment (`/src/runner/${name}`) is a
+      // dynamic suffix after the named file, not part of its path.
+      s = s.replace(/\/(?:\$\{[^{}]*\}|\{[^{}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/, '');
+      return s;
+    };
     // One string literal (parsed strings carry their quotes; raw-text
     // extractions do not). Records a mention only when the string
     // names a scanned file by path.
     const recordPathString = (referrer, raw) => {
       let s = String(raw).trim();
-      if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'") || (s[0] === '`' && s[s.length - 1] === '`'))) s = s.slice(1, -1);
+      // A Python string prefix (f'...', rf"...") sits before the quote.
+      const prefixed = s.match(/^[A-Za-z]{1,2}(['"])/);
+      if (prefixed && s.endsWith(prefixed[1])) s = s.slice(prefixed[0].length, -1);
+      else if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'") || (s[0] === '`' && s[s.length - 1] === '`'))) s = s.slice(1, -1);
       if (!s) return;
       // A URL is not a repo path.
       if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) return;
       // Strip query/hash (import specifiers with ?query, template urls).
       s = s.split(/[?#]/)[0];
       if (!s) return;
+      s = stripVariableSegments(s);
+      if (!s) return;
+      // `${base}/../src/runner`: the variable's value is unknown, so
+      // the dot segments after it cannot resolve exactly — read the
+      // remainder as a relative path from the referrer, and let the
+      // suffix match below see through the dot segments too.
+      if (/^\/(?:\.\.?\/)/.test(s)) s = s.slice(1);
       // Relative path: resolve from the referring file's directory
       // (extension search + index files + .js->.ts, like imports).
       if (s.startsWith('./') || s.startsWith('../')) {
@@ -3275,7 +3322,7 @@ function analyze(root, discovery, opts) {
       if (!s.includes('/')) return; // a bare stem is not a file reference.
       // Alias / root prefix, then suffix-match. Also try with a code
       // extension stripped (TS ESM style: './x.js' for x.ts).
-      const norm = s.replace(/^[@~]\//, '').replace(/^\//, '');
+      const norm = s.replace(/^[@~]\//, '').replace(/^(?:\/|\.\/|\.\.\/)+/, '');
       let targets = suffixMap.get(norm);
       if (!targets) {
         const m = norm.match(/^(.*)(\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs|py|java|kt|kts))$/);
@@ -3314,7 +3361,10 @@ function analyze(root, discovery, opts) {
         // deliberately NOT a prefix: inside `a/b/c.js` the shorter
         // `b/c.js` must not match as a second, wrongly-attributed
         // mention.
-        for (const m of content.matchAll(/(?:^|[\s=:\"'`])(\/?(?:[A-Za-z0-9_@~.-]+\/)+[A-Za-z0-9_@~.-]+)/g)) {
+        // The segment class also carries `$%{}` so an unquoted
+        // variable-prefixed path (`url: ${ORIGIN}/src/runner` in
+        // YAML) is extracted whole for the record step to strip.
+        for (const m of content.matchAll(/(?:^|[\s=:\"'`])(\/?(?:[A-Za-z0-9_@~.$%{}-]+\/)+[A-Za-z0-9_@~.$%{}-]+)/g)) {
           recordPathString(f, m[1]);
         }
         // Bare filenames as tokens (same nested-quote shape: a bare
