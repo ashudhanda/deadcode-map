@@ -411,6 +411,32 @@ function rewriteImportTypeArgs(src) {
   return out;
 }
 
+// --- `export type * from './x'` rewrite (tree-sitter-typescript gap) ---
+//
+// The bundled grammar parses `export type {Foo} from './x'` but not
+// the star spellings `export type * from './x'` /
+// `export type * as ns from './x'`: the `type` becomes an ERROR node,
+// so pass 0 dropped the whole barrel file — every other import and
+// export in it vanished too (nestjs ships 132 such lines in its
+// interface barrels). Blanking the `type` keyword (same length, so
+// offsets hold) leaves a plain star re-export, which is how the
+// grader treats it anyway. Like the import-type rewrite above this
+// runs only on a failed parse and is kept only when the re-parse is
+// error-free, so a match inside a string or comment can never change
+// a file that already parsed, and a genuinely broken file stays
+// hasErrors.
+function rewriteExportTypeStar(src) {
+  let changed = false;
+  const out = src.replace(
+    /(^|[;\n}])(\s*export\s+)(type)(\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?\s+from\s*['"])/g,
+    (m, pre, head, kw, tail) => {
+      changed = true;
+      return pre + head + ' '.repeat(kw.length) + tail;
+    },
+  );
+  return changed ? out : null;
+}
+
 function parseJsTs(filePath, src, ext) {
   const parser = parserFor(ext);
   let tree = parseSource(parser, src);
@@ -424,8 +450,10 @@ function parseJsTs(filePath, src, ext) {
   // node marshalling, which dominated parse time (batch 137).
   let root = snapshotTree(tree.rootNode, src);
   if ((ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') && hasErrorNodes(root)) {
-    const rewritten = rewriteImportTypeArgs(src);
-    if (rewritten) {
+    // Either grammar-gap rewrite may be the fix; a file can need both.
+    let rewritten = rewriteImportTypeArgs(src) || src;
+    rewritten = rewriteExportTypeStar(rewritten) || rewritten;
+    if (rewritten !== src) {
       const retry = parseSource(parser, rewritten);
       const retryRoot = snapshotTree(retry.rootNode, rewritten);
       if (!hasErrorNodes(retryRoot)) {
@@ -581,10 +609,29 @@ function parseJsTs(filePath, src, ext) {
     switch (node.type) {
       case 'import_statement': {
         result.hasModuleSyntax = true;
-        const sourceNode = firstNamed(node, 'string');
+        // The specifier is a direct child, except in the import-equals
+        // form where it nests inside the import_require_clause.
+        let sourceNode = firstNamed(node, 'string');
+        if (!sourceNode) {
+          const clause = firstNamed(node, 'import_require_clause');
+          if (clause) sourceNode = firstNamed(clause, 'string');
+        }
         const source = sourceNode ? text(sourceNode, src).replace(/^['"`]|['"`]$/g, '') : '';
         const names = [];
         let sideEffect = true;
+        // `import x = require('./x')` binds the whole module (the
+        // TypeScript import-equals form, paired with `export =`):
+        // x.foo reads x's exports like a namespace import. Without
+        // this the clause bound no names and the target graded as
+        // unreferenced even while x.foo was called.
+        const requireClause = firstNamed(node, 'import_require_clause');
+        if (requireClause) {
+          const id = firstNamed(requireClause, 'identifier');
+          if (id) {
+            names.push({ imported: '*', local: text(id, src), kind: 'namespace' });
+            sideEffect = false;
+          }
+        }
         walk(node, (n) => {
           if (n.type === 'import_clause') {
             sideEffect = false;
@@ -626,8 +673,12 @@ function parseJsTs(filePath, src, ext) {
         // `export * from './x'` / `export * as ns from './x'` — a barrel
         // re-export: the target's exports are live through this file, so
         // record it as a (namespace) import edge. Without this the whole
-        // barrel subtree looked dead.
-        const starMatch = text(node, src).match(/^\s*export\s+\*\s*(?:as\s+([A-Za-z_$][\w$]*)\s*)?from\s*['"]([^'"]+)['"]/);
+        // barrel subtree looked dead. The type-only spellings
+        // (`export type * from './x'`, `export type * as ns from './x'`,
+        // 132 of them in nestjs's interface barrels) re-export the
+        // target's types the same way; a value export beside them is
+        // pinned REVIEW like any re-exported name, never SAFE.
+        const starMatch = text(node, src).match(/^\s*export\s+(?:type\s+)?\*\s*(?:as\s+([A-Za-z_$][\w$]*)\s*)?from\s*['"]([^'"]+)['"]/);
         if (starMatch) {
           const alias = starMatch[1];
           result.imports.push({
@@ -635,6 +686,20 @@ function parseJsTs(filePath, src, ext) {
             source: starMatch[2], range: rangeOf(node), sideEffect: false, reExport: true,
           });
           if (alias) result.exports.push({ name: alias, local: alias, kind: 'namespace', range: rangeOf(node), isDefault: false, reExport: true });
+          break;
+        }
+        // `export = foo` — the TypeScript export assignment: the whole
+        // module is foo, imported as the default (or via import-equals).
+        // Record it as the default export of that binding, like
+        // `export default foo;` below; any other value exports no local.
+        if (/^\s*export\s*=/.test(text(node, src))) {
+          const valueNode = node.namedChild(0);
+          const local = valueNode && valueNode.type === 'identifier'
+            ? text(valueNode, src) : 'default';
+          result.exports.push({
+            name: 'default', local, kind: 'default',
+            range: rangeOf(node), isDefault: true,
+          });
           break;
         }
         if (clause) {
@@ -1512,4 +1577,4 @@ function parseJsTs(filePath, src, ext) {
   return result;
 }
 
-module.exports = { parseJsTs, hasSyntaxErrors, parserFor, parseSource, rewriteImportTypeArgs };
+module.exports = { parseJsTs, hasSyntaxErrors, parserFor, parseSource, rewriteImportTypeArgs, rewriteExportTypeStar };

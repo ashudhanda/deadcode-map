@@ -124,6 +124,9 @@ function resolveFromBase(base, existingFiles) {
   // `./x.mjs` is x.mts on disk, `./x.cjs` is x.cts.
   if (base.endsWith('.mjs')) candidates.push(base.slice(0, -4) + '.mts');
   if (base.endsWith('.cjs')) candidates.push(base.slice(0, -4) + '.cts');
+  // Same rewrite for JSX: `./Button.jsx` is Button.tsx on disk. The
+  // literal .jsx candidate above still wins when both files exist.
+  if (base.endsWith('.jsx')) candidates.push(base.slice(0, -4) + '.tsx');
   for (const ext of [...JS_EXTS, ...GJS_EXTS, '.vue', '.mdx', ...PY_EXTS]) candidates.push(base + ext);
   // A platform variant with no base file still resolves the import:
   // './Button' with only Button.android.tsx on disk is that file.
