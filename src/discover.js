@@ -17427,6 +17427,125 @@ function bundlerPackageEntries(configDir, manifest, codeFiles) {
   return out;
 }
 
+// esbuild build-script entries: esbuild has no config file, so
+// its entries live in an arbitrary script that imports the
+// package and calls build/buildSync/context with an
+// `entryPoints` option. Measured first on a 16-package probe:
+// with the build script wired through a package.json script
+// every entry shape (array, record, {in, out} objects, require,
+// context, a same-file variable, dynamic import, nested package,
+// esbuild-wasm, an options object variable) graded REVIEW only
+// through the generic string mention, indistinguishable from an
+// outfile control or an entryPoints key in a file that never
+// imports esbuild; with the build script itself unreferenced the
+// entry graded false SAFE. The esbuild CLI in a package.json
+// script already registers through the shell scan.
+//
+// The gate is the file importing or requiring `esbuild` (or
+// `esbuild-wasm`, which exposes the same build API) — an
+// entryPoints key anywhere else is some other tool's option.
+// The script is read, never executed: comments are blanked and
+// only literal entryPoints values count (a string array, a
+// record of paths, {in, out} objects whose `in` is the entry
+// and whose `out` names the output, a same-file constant, a
+// path wrapper). Paths resolve from the script directory, and
+// from a literal `absWorkingDir` when one is declared. Unlike
+// the bundler configs, the script's other strings keep counting
+// as mentions: it is ordinary code, and a file it names for
+// copying or reading is still referenced.
+function esbuildValueStrings(expr, clean, constants, depth) {
+  const e = String(expr || '').trim().replace(/;$/, '').trim();
+  if (!e || (depth || 0) > 4) return [];
+  if (e.startsWith('[')) {
+    const close = matchingBracket(e, 0);
+    const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+    const out = [];
+    for (const part of splitTopLevelExpr(inner, [','])) {
+      const p = part.trim();
+      if (!p) continue;
+      out.push(...esbuildValueStrings(
+        p.startsWith('...') ? p.slice(3) : p,
+        clean, constants, (depth || 0) + 1));
+    }
+    return out;
+  }
+  if (e.startsWith('{')) {
+    const end = matchingBrace(e, 0);
+    if (end < 0) return [];
+    const body = e.slice(0, end + 1);
+    const ins = configKeyExpressions(body, 'in', 1);
+    if (ins.length) {
+      return ins.flatMap((value) => esbuildValueStrings(
+        value, clean, constants, (depth || 0) + 1));
+    }
+    const out = [];
+    for (const part of splitTopLevelExpr(e.slice(1, end), [','])) {
+      const colon = splitTopLevelExpr(part, [':']);
+      if (colon.length < 2) continue;
+      out.push(...esbuildValueStrings(
+        colon.slice(1).join(':'), clean, constants, (depth || 0) + 1));
+    }
+    return out;
+  }
+  if (/^[A-Za-z_$][\w$]*$/.test(e) && !constants.has(e)) {
+    const decl = clean.match(new RegExp(
+      `\\b(?:const|let|var)\\s+${e}\\s*(?::[^=]+)?=\\s*([[{])`));
+    if (decl) {
+      const start = decl.index + decl[0].length - 1;
+      const end = decl[1] === '['
+        ? matchingBracket(clean, start) : matchingBrace(clean, start);
+      if (end >= 0) {
+        return esbuildValueStrings(
+          clean.slice(start, end + 1), clean, constants, (depth || 0) + 1);
+      }
+    }
+  }
+  return testRunnerValueStrings(e, clean, constants, 0);
+}
+
+function esbuildEntries(scriptDir, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  if (!/\bentryPoints\b/.test(clean)) return out;
+  const importsEsbuild = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"]esbuild(?:-wasm)?['"]/
+    .test(clean);
+  if (!importsEsbuild) return out;
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const bases = [scriptDir];
+  for (const expr of testRunnerKeyValues(clean, 'absWorkingDir')) {
+    for (const value of testRunnerValueStrings(expr, clean, constants, 0)) {
+      const dir = path.resolve(scriptDir, value.replace(/\\/g, '/'));
+      if (!bases.includes(dir)) bases.push(dir);
+    }
+  }
+  const addPath = (raw) => {
+    const value = String(raw || '').trim().replace(/\\/g, '/');
+    if (!value || value.startsWith('/') || /^[A-Za-z]:\//.test(value)
+      || value.includes('*')) return;
+    for (const base of bases) {
+      const resolved = path.resolve(base, value);
+      const candidates = [resolved];
+      for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+        candidates.push(resolved + ext);
+        candidates.push(path.join(resolved, `index${ext}`));
+      }
+      for (const candidate of candidates) {
+        if (codeSet.has(candidate)) {
+          if (!out.has(candidate)) out.set(candidate, 'esbuild entry file');
+          return;
+        }
+      }
+    }
+  };
+  for (const expr of testRunnerKeyValues(clean, 'entryPoints')) {
+    for (const value of esbuildValueStrings(expr, clean, constants, 0)) {
+      addPath(value);
+    }
+  }
+  return out;
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of a drizzle config — one path or a
 // list of paths. Returns the raw values; the caller keeps the ones
@@ -26222,6 +26341,20 @@ function discover(root, opts) {
   for (const f of allFiles) {
     const base = path.basename(f);
     const dir = path.dirname(f);
+    // esbuild build-script entries: any JS/TS file that imports
+    // esbuild and names entryPoints loads those files by path,
+    // nested packages included. See esbuildEntries. The text
+    // check keeps the reader off files that cannot name an
+    // entry; the reader itself gates on the esbuild import.
+    if (/\.(?:js|mjs|cjs|ts|mts|cts)$/.test(base)
+      && !base.endsWith('.d.ts')) {
+      const text = readText(f);
+      if (text && text.includes('entryPoints')) {
+        for (const [p, label] of esbuildEntries(dir, text, codeFiles)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+    }
     if (/^next\.config\./.test(base)) nextDirs.add(dir);
     if (/^nuxt\.config\./.test(base)) nuxtDirs.add(dir);
     if (GATSBY_CONFIG_FILE.test(base)) {
@@ -29432,4 +29565,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "scripts": {}, "devDependencies": {"esbuild": "^0.24"}}

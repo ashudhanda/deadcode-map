@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "scripts": {"build": "esbuild src/admin.js --bundle --outfile=dist/out.js"}, "devDependencies": {"esbuild": "^0.24"}}
