@@ -404,7 +404,7 @@ function walk(dir, out, includeFixtures, respectGitignore, inheritedRules) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn' && e.name !== '.husky' && e.name !== '.lefthook' && e.name !== '.config' && e.name !== '.vscode')) continue;
+      if (SKIP_DIRS.has(e.name) || (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.circleci' && e.name !== '.buildkite' && e.name !== '.woodpecker' && e.name !== '.mvn' && e.name !== '.husky' && e.name !== '.lefthook' && e.name !== '.config' && e.name !== '.vscode' && e.name !== '.storybook')) continue;
       if (!includeFixtures && FIXTURE_DIRS.has(e.name)) continue;
       if (respectGitignore && isIgnoredByGitignore(full, true, rules)) continue;
       walk(full, out, includeFixtures, respectGitignore, rules);
@@ -15270,7 +15270,11 @@ const ENTRY_PATTERNS = [
   /(^|\/)(scripts|tools)\//,
   /\.test\.(?:[jt]sx?|mts|cts)$/, /\.spec\.(?:[jt]sx?|mts|cts)$/, /\.test-d\.(?:[jt]sx?|mts|cts)$/, /\.e2e-spec\.(?:[jt]sx?|mts|cts)$/, /_test\.py$/, /test_[^/]+\.py$/,
   /Test\.java$/,
-  /\.stories\.(?:[jt]sx?|mts|cts)$/,
+  /\.stories\.(?:[jt]sx?|mts|cts|mjs|cjs|mdx)$/,
+  // Storybook config files are loaded by name from .storybook/
+  // (main declares the story globs, preview wraps every story,
+  // manager controls the manager UI); nothing imports them.
+  /(^|\/)\.storybook\/(?:main|preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs)$/,
   /\.config\.[jt]s$/, /\.config\.mjs$/, /\.config\.cjs$/, /\.config\.mts$/, /\.config\.cts$/,
   // Variant-after config names (batch 92): `vitest.config.coverage.ts`,
   // `playwright.config.ci.ts`, `mytool.config.prod.ts` — the variant
@@ -16604,6 +16608,299 @@ function isNetlifyNestedEntry(abs, dir) {
   const base = path.basename(abs).replace(/\.[^.]+$/, '');
   const sub = path.basename(parent);
   return base === 'index' || base === sub;
+}
+
+// Storybook story files: `.storybook/main.*` declares where the
+// stories live — `stories` is an array of picomatch globs relative
+// to the main configuration file, each entry a glob string or a
+// `{ directory, titlePrefix, files }` object (storybook.js.org
+// configure docs; the object form is documented for React Native
+// Storybook). Storybook loads every matched file by glob and
+// renders its named exports by name, so nothing imports a story
+// file. Measured first on a 10-package probe: a story file matched
+// only by a custom glob (string form, object form, nested
+// `app/.storybook/`, and with no storybook dependency declared)
+// graded exactly like an unreferenced file — file SAFE for the
+// story and for the helper only it imports — because the
+// `.storybook` directory was not even walked; a default
+// `.stories.js` was an entry by filename pattern, but its story
+// export still graded REVIEW and the helper cascaded REVIEW
+// naming it. The walk descends into `.storybook` now, the config
+// files register as entries (see the dispatch in discover()), and
+// every matched file joins discovery.storyFiles, whose exports
+// the grader keeps as framework-invoked roots. The gate is the
+// config file existing, not a storybook dependency: the config
+// alone is the signal Storybook itself reads, and a hoisted or
+// undeclared dependency must not un-register live stories.
+//
+// The config is read, never executed: only a `stories` key's array
+// value counts, wherever the key sits (a plain default export, a
+// `const config = { ... }` re-exported by name, a CommonJS
+// `module.exports`, an async factory returning the object — the
+// key scan sees them all). Comments are blanked first, so a glob
+// in a comment registers nothing, and an `addons` / `framework`
+// string naming a file is not a stories glob. A specifier may be
+// a string literal, a `{ directory, files }` object literal
+// (titlePrefix only prefixes titles; an object without `files`
+// names no pattern and registers nothing), an identifier bound to
+// a same-file literal, or a spread of a same-file array literal.
+// Anything computed — a function call, an import, a template
+// interpolation of a non-constant — is left unread, never guessed.
+// `stories` as a single string is not a documented shape (the docs
+// define an array), so it registers nothing either.
+function storybookStoriesGlobs(text) {
+  const clean = blankComments(String(text || ''));
+  const constants = new Map();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
+    const value = jsStringLiteralValue(m[2], constants);
+    if (value != null) constants.set(m[1], value);
+  }
+  // The literal a same-file `const NAME = ...` binds, when it is
+  // an array or object literal: the source text of the literal.
+  const literalOf = (name, open, close, match) => {
+    const decl = clean.match(new RegExp(
+      `\\b(?:const|let|var)\\s+${name}\\s*(?::[^=]+)?=\\s*\\${open}`));
+    if (!decl) return null;
+    const start = decl.index + decl[0].length - 1;
+    const end = match(clean, start);
+    return end >= 0 ? clean.slice(start, end + 1) : null;
+  };
+  const arrayOf = (name) => literalOf(name, '[', ']', matchingBracket);
+  const objectOf = (name) => literalOf(name, '{', '}', matchingBrace);
+
+  const globs = [];
+  const addGlob = (raw) => {
+    if (typeof raw !== 'string') return;
+    const glob = raw.trim().replace(/\\/g, '/');
+    // A negation pattern excludes files from a wider glob; it is
+    // not itself a registration, and applying exclusions across
+    // entries is left unread rather than guessed. An absolute
+    // glob names a path on the author's machine, not a repo file.
+    if (!glob || glob.startsWith('!') || glob.startsWith('/')
+      || /^[A-Za-z]:\//.test(glob)) return;
+    if (!globs.includes(glob)) globs.push(glob);
+  };
+  const specifier = (expr, depth) => {
+    const e = String(expr || '').trim();
+    if (!e || (depth || 0) > 4) return;
+    if (e.startsWith('...')) {
+      const name = e.slice(3).trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) {
+        const arr = arrayOf(name);
+        if (arr) {
+          for (const part of splitTopLevelExpr(arr.slice(1, -1), [','])) {
+            specifier(part, (depth || 0) + 1);
+          }
+        }
+      }
+      return;
+    }
+    const literal = jsStringLiteralValue(e, constants);
+    if (literal != null) { addGlob(literal); return; }
+    if (e.startsWith('{') && e.endsWith('}')) {
+      const valueOf = (key) => {
+        for (const valueExpr of configKeyExpressions(e, key, 1)) {
+          const v = valueExpr.trim();
+          const lit = jsStringLiteralValue(v, constants);
+          if (lit != null) return lit;
+          if (/^[A-Za-z_$][\w$]*$/.test(v) && constants.has(v)) {
+            return constants.get(v);
+          }
+        }
+        return null;
+      };
+      const files = valueOf('files');
+      if (!files) return; // no pattern, no registration
+      const directory = valueOf('directory');
+      if (!directory) { addGlob(files); return; }
+      const dir = directory.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+      const pat = files.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!dir || dir.startsWith('/') || /^[A-Za-z]:\//.test(dir)) return;
+      addGlob(`${dir}/${pat}`);
+      return;
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(e)) {
+      if (constants.has(e)) { addGlob(constants.get(e)); return; }
+      const obj = objectOf(e);
+      if (obj) specifier(obj, (depth || 0) + 1);
+    }
+  };
+  const storiesArray = (expr, depth) => {
+    const e = String(expr || '').trim();
+    if (!e || (depth || 0) > 4) return;
+    if (e.startsWith('[')) {
+      const close = matchingBracket(e, 0);
+      const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+      for (const part of splitTopLevelExpr(inner, [','])) {
+        specifier(part, (depth || 0) + 1);
+      }
+      return;
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(e)) {
+      const arr = arrayOf(e);
+      if (arr) storiesArray(arr, (depth || 0) + 1);
+    }
+  };
+
+  // Scan for a `stories` key outside string literals (a quoted
+  // key counts; a glob string that merely contains the word does
+  // not). The value expression runs to the next top-level comma
+  // or the closing brace of the object the key sits in.
+  const valueAfter = (colon) => {
+    let depth = 0;
+    for (let i = colon + 1; i < clean.length; i++) {
+      const c = clean[i];
+      if (c === "'" || c === '"' || c === '`') {
+        i++;
+        while (i < clean.length && clean[i] !== c) {
+          if (clean[i] === '\\') i++;
+          i++;
+        }
+        continue;
+      }
+      if ('([{'.includes(c)) depth++;
+      else if (')]}'.includes(c)) {
+        if (depth === 0) return clean.slice(colon + 1, i);
+        depth--;
+      } else if (c === ',' && depth === 0) {
+        return clean.slice(colon + 1, i);
+      } else if (c === ';' && depth === 0) {
+        return clean.slice(colon + 1, i);
+      }
+    }
+    return clean.slice(colon + 1);
+  };
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const start = i;
+      i++;
+      while (i < clean.length && clean[i] !== c) {
+        if (clean[i] === '\\') i++;
+        i++;
+      }
+      if (jsStringLiteralValue(clean.slice(start, i + 1), constants) === 'stories') {
+        let j = i + 1;
+        while (j < clean.length && /\s/.test(clean[j])) j++;
+        if (clean[j] === ':') storiesArray(valueAfter(j), 0);
+      }
+      continue;
+    }
+    if (!/[A-Za-z_$]/.test(c)) continue;
+    let j = i;
+    while (j < clean.length && /[\w$]/.test(clean[j])) j++;
+    const word = clean.slice(i, j);
+    if (word === 'stories') {
+      let prev = i - 1;
+      while (prev >= 0 && /\s/.test(clean[prev])) prev--;
+      let next = j;
+      while (next < clean.length && /\s/.test(clean[next])) next++;
+      // `config.stories = ...` assigns a property, and a type
+      // annotation names no value; only an object key counts,
+      // plus the shorthand `{ stories }` bound to a same-file
+      // array literal of that name.
+      if (clean[prev] !== '.' && clean[next] === ':') {
+        storiesArray(valueAfter(next), 0);
+      } else if ((clean[prev] === '{' || clean[prev] === ',')
+        && (clean[next] === ',' || clean[next] === '}')) {
+        storiesArray('stories', 0);
+      }
+    }
+    i = j - 1;
+  }
+  return globs;
+}
+
+// Expand picomatch alternation — `{a,b}` and `@(a|b)` — into the
+// plain patterns netlifyGlobMatch already reads, so an alternative
+// may itself carry wildcards (`**/*.{story.js,stories.js}`,
+// `../src/**/*.stories.@(js|tsx)`). Bounded: a pattern expanding
+// past the cap keeps its first expansions rather than exploding.
+function expandGlobAlternates(pattern, cap) {
+  const limit = cap || 64;
+  const expand = (pat, out) => {
+    if (out.length >= limit) return;
+    for (let i = 0; i < pat.length; i++) {
+      const isBrace = pat[i] === '{';
+      const isExtglob = pat[i] === '@' && pat[i + 1] === '(';
+      if (!isBrace && !isExtglob) continue;
+      const open = isBrace ? i : i + 1;
+      const closeChar = isBrace ? '}' : ')';
+      const sep = isBrace ? ',' : '|';
+      let depth = 0;
+      let close = -1;
+      const alts = [];
+      let altStart = open + 1;
+      for (let k = open; k < pat.length; k++) {
+        if (pat[k] === pat[open]) depth++;
+        else if (pat[k] === closeChar) {
+          depth--;
+          if (depth === 0) { close = k; break; }
+        } else if (pat[k] === sep && depth === 1) {
+          alts.push(pat.slice(altStart, k));
+          altStart = k + 1;
+        }
+      }
+      if (close < 0) return; // unbalanced — literal, matches nothing useful
+      alts.push(pat.slice(altStart, close));
+      if (alts.length < 2) {
+        // `{js}` / `@(js)` is a single alternative: picomatch reads
+        // it as that literal text.
+        expand(pat.slice(0, i) + alts[0] + pat.slice(close + 1), out);
+        return;
+      }
+      for (const alt of alts) {
+        expand(pat.slice(0, i) + alt + pat.slice(close + 1), out);
+        if (out.length >= limit) return;
+      }
+      return;
+    }
+    out.push(pat);
+  };
+  const out = [];
+  expand(pattern, out);
+  return out;
+}
+
+// Lexically fold `.` and `..` segments of a glob so it can match
+// the normalized relative path of a candidate file (`../src/../x`
+// from an object specifier's directory join, `./src/**`).
+function normalizeGlobPath(pattern) {
+  const out = [];
+  for (const seg of pattern.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..' && out.length
+      && out[out.length - 1] !== '..'
+      && !/[*?{(@]/.test(out[out.length - 1])) {
+      out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  return out.join('/');
+}
+
+function storybookGlobMatch(pattern, relPosix) {
+  const normalized = normalizeGlobPath(pattern);
+  if (!normalized) return false;
+  return expandGlobAlternates(normalized)
+    .some((pat) => netlifyGlobMatch(pat, relPosix));
+}
+
+// The code files a `.storybook/main.*` config's `stories` globs
+// match, resolved relative to the config directory. Only files
+// the walk already found can match, so a glob escaping the scan
+// root registers nothing outside it.
+function storybookEntries(configDir, text, codeFiles) {
+  const out = new Set();
+  const globs = storybookStoriesGlobs(text);
+  if (!globs.length) return out;
+  for (const file of codeFiles || []) {
+    const rel = toPosix(path.relative(configDir, file));
+    if (!rel) continue;
+    if (globs.some((glob) => storybookGlobMatch(glob, rel))) out.add(file);
+  }
+  return out;
 }
 
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
@@ -24564,6 +24861,23 @@ function discover(root, opts) {
   // The reason is carried so a workflow entry does not read as a
   // package.json entry in the finding evidence.
   const pkgEntries = new Map();
+  // Storybook story files: the default `.stories.*` naming
+  // convention, plus every file a `.storybook/main.*` stories
+  // glob matches (registered in the dispatch below). Storybook
+  // loads them by glob and renders their named exports by name,
+  // so the grader keeps those exports as framework-invoked
+  // roots; see storybookEntries. A default story file registers
+  // with or without a config — the filename is the convention
+  // Storybook's own default glob reads.
+  const storyFiles = new Set();
+  for (const f of codeFiles) {
+    if (/\.stories\.(?:[jt]sx?|mts|cts|mjs|cjs|mdx)$/.test(path.basename(f))) {
+      storyFiles.add(f);
+      if (!pkgEntries.has(f)) {
+        pkgEntries.set(f, 'Storybook story file (.stories.*)');
+      }
+    }
+  }
   // Main classes a build file registers (batch 138): file -> the
   // launcher class names the build names (outer and inner simple
   // names for an Outer$Inner main class). graph.js marks those
@@ -25860,6 +26174,26 @@ function discover(root, opts) {
       const kind = base === 'tasks.json' ? 'tasks' : 'launch';
       for (const p of vscodeEntries(absRoot, path.dirname(dir), readText(f), kind)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (/(^|\/)\.storybook\/(?:main\.(?:js|mjs|cjs|ts|mts|cts)|(?:preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs))$/
+      .test(toPosix(path.relative(absRoot, f)))) {
+      // Storybook config entries: main.* declares the story
+      // globs, preview.* wraps every story and manager.* controls
+      // the manager UI — Storybook loads all three by name from
+      // the .storybook directory, nested packages included, so
+      // their imports credit the helpers they use. The gate is
+      // the config file existing, not a storybook dependency.
+      // See storybookEntries.
+      if (!pkgEntries.has(f)) {
+        pkgEntries.set(f, `Storybook config file (.storybook/${base})`);
+      }
+      if (base.startsWith('main.')) {
+        for (const p of storybookEntries(dir, readText(f), codeFiles)) {
+          storyFiles.add(p);
+          if (!pkgEntries.has(p)) {
+            pkgEntries.set(p, `Storybook story file (.storybook/${base}: stories)`);
+          }
+        }
       }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
       && GIT_HOOK_NAMES.has(base)) {
@@ -28511,7 +28845,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -28541,4 +28875,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

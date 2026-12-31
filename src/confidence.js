@@ -207,7 +207,7 @@ const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
 // must stay in step with ENTRY_PATTERNS in discover.js — the entry
 // pattern keeps the file, this keeps its symbols; either alone splits
 // file vs symbol grading (the batch-56 lesson).
-const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|(^|\/)(?:\.(?:lintstagedrc|huskyrc)|\.?(?:simple-git-hooks|nano-staged))\.(?:js|cjs|mjs)$|\.d\.ts$)/;
+const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|(^|\/)(?:\.(?:lintstagedrc|huskyrc)|\.?(?:simple-git-hooks|nano-staged))\.(?:js|cjs|mjs)$|(^|\/)\.storybook\/(?:main|preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs)$|\.d\.ts$)/;
 
 // A function's own local that the file-level keep does NOT cover
 // (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,
@@ -1084,6 +1084,18 @@ function gradeFindings(ctx) {
   // stays live: fail-open, never a new SAFE. JS/TS + Python
   // only; JVM caller-def anchoring is computeJvmCascade below
   // (batch 133).
+  // A Storybook story export: Storybook loads the story file by
+  // glob (the default `.stories.*` convention or a
+  // `.storybook/main.*` stories glob — discovery.storyFiles) and
+  // renders its named exports by name, so an exported top-level
+  // definition is a framework-invoked root even though nothing
+  // imports it. Only exports count: an unexported definition or
+  // a local inside a story file grades normally, exactly like a
+  // dead helper inside any other entry file.
+  const storyFiles = discovery.storyFiles || new Set();
+  const isStoryExport = (file, def) => storyFiles.has(file)
+    && !def.local && !def.className
+    && (def.exported || def.isDefault);
   const defCascadeEligible = (info, def) => {
     if (!info || !info.parsed || info.parseError) return false;
     const lang = info.parsed.language;
@@ -1606,6 +1618,7 @@ function gradeFindings(ctx) {
         if (coverage && coverageDemotionReason(coverage, f, d, info.parsed)) roots.add(d);
         if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments, d, info.parsed.language).length > 0) conduits.add(d);
         if (frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null) conduits.add(d);
+        if (isStoryExport(f, d)) conduits.add(d);
         if (d.frameworkField || d.ambient) conduits.add(d);
         if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
         if (d.kind === 'method' && d.name.startsWith('__')) conduits.add(d);
@@ -3100,6 +3113,7 @@ function gradeFindings(ctx) {
       const baseKeepDef = (d) => keepSymbols
         || fwSymCached(file, rel, d.name, d.decorators, parsed.receiverAssignments, d, parsed.language).length > 0
         || frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null
+        || isStoryExport(file, d)
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -3764,6 +3778,14 @@ function gradeFindings(ctx) {
       const kindKeep = frameworkEntryKindKeep(gatsbyKind, def, allPacks, gatsbyShadow);
       if (kindKeep) {
         add({ ...common, grade: 'KEEP', reason: kindKeep });
+        continue;
+      }
+      // A Storybook story export is rendered by name: the story
+      // file is loaded by glob, so the export is never imported
+      // and must not grade as exported-but-unused. Its callees
+      // stay live through the conduit seeding above.
+      if (isStoryExport(file, def)) {
+        add({ ...common, grade: 'KEEP', reason: 'Storybook story export — Storybook loads the story file by glob and renders its named exports by name' });
         continue;
       }
       // Django template-tag render functions: `@register.tag(name="x")`

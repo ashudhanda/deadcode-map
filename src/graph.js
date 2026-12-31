@@ -3075,7 +3075,16 @@ function analyze(root, discovery, opts) {
     // a label, detail, comment, env value, problemMatcher,
     // setting or launch name — runs nothing.
     || (f.split(path.sep).includes('.vscode')
-      && /\.json$/.test(path.basename(f)));
+      && /\.json$/.test(path.basename(f)))
+    // A Storybook main config is parsed in its own language too
+    // (see storybookEntries in src/discover.js): a stories glob
+    // that really matches a file registers it as an entry point,
+    // and every other path-shaped string — an addons or framework
+    // name, a glob in a comment — loads nothing. preview/manager
+    // are ordinary code Storybook runs, so their strings keep
+    // counting like any other module's.
+    || (f.split(path.sep).slice(-2, -1)[0] === '.storybook'
+      && /^main\.(?:js|mjs|cjs|ts|mts|cts)$/.test(path.basename(f)));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
   // XML, application.properties — a member name in one of these is a
