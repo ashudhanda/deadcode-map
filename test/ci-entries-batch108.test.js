@@ -64,7 +64,7 @@ function byFile(findings, file, grade) {
 // dead controls' utils already graded REVIEW before.
 const PACKAGES = {
   jenkins: {
-    total: 33, grades: { SAFE: 10, REVIEW: 23 },
+    total: 34, grades: { SAFE: 11, REVIEW: 23 },
     live: ['plain-tool.js', 'named-tool.js', 'block-tool.js', 'bat-tool.js',
       'ps-tool.js', 'sub/sub-tool.js'],
     controls: ['comment-tool.js', 'echo-tool.js', 'env-tool.js', 'plain-dead.js',
@@ -114,10 +114,15 @@ test('ci-entries batch 108: CI-executed scripts are entries, controls stay SAFE'
       `${pkg}/plain_toolUtil.js: no file finding (imported by a live entry)`);
   }
   // The same-named root file a dir('sub') step never touches is
-  // not kept as an entry (REVIEW only via the string-mention net).
+  // not kept as an entry. It grades SAFE: the only string naming
+  // anything in it names its module-private import binding, which
+  // no string can reference. Its util then surfaces as a REVIEW
+  // file through the exported name in the same string.
   const { findings } = scan(path.join(FIXTURE, 'jenkins'));
-  assert.ok(byFile(findings, 'sub-tool.js', 'REVIEW'),
+  assert.ok(byFile(findings, 'sub-tool.js', 'SAFE'),
     'jenkins/sub-tool.js: root copy not an entry');
+  assert.ok(byFile(findings, 'sub_toolUtil.js', 'REVIEW'),
+    'jenkins/sub_toolUtil.js: util file surfaces once its importer is dead');
 });
 
 test('jenkinsEntries: pwsh, nested dir, interpolated dir, variable command', () => {

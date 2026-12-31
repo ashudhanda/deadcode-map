@@ -370,12 +370,18 @@ test('CLI: a user file sharing the --json output name is still scanned', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-jsonself-name-'));
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 't', main: 'src/index.js' }));
+  // private: true makes this an app package, so an exported
+  // function with no importers grades SAFE unless a string
+  // mention holds it at REVIEW — the mention below is the only
+  // thing keeping deadTwo at REVIEW, which is what proves the
+  // user report.json was scanned. (A module-private function
+  // would grade SAFE either way: no string can reference it.)
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 't', main: 'src/index.js', private: true }));
   fs.writeFileSync(path.join(dir, 'src', 'index.js'), "require('./a');\nconsole.log('hi');\n");
   fs.writeFileSync(path.join(dir, 'src', 'a.js'),
     'function deadOne() { return 1; }\n'
     + 'function deadTwo() { return 2; }\n'
-    + 'module.exports = {};\n');
+    + 'module.exports = { deadTwo };\n');
   // Same basename as the tool output below, different directory: a
   // real user file that must keep being scanned.
   fs.writeFileSync(path.join(dir, 'sub', 'report.json'), JSON.stringify({ note: 'deadTwo' }));

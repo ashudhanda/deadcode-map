@@ -1870,7 +1870,7 @@ test('batch106+108 gap (web): other-CI entries are CLI-only', () => {
   const web = webFindings('ci-entries');
   const cli = cliFindings('ci-entries');
   assert.equal(web.length, 221, 'web: exactly 221 findings');
-  assert.equal(cli.length, 296, 'CLI: 296 findings'); // batch 132: +1 cascade finding in the whole-fixture scan
+  assert.equal(cli.length, 297, 'CLI: 297 findings'); // the dead root sub-tool.js no longer holds its util file back
   for (const file of [
     'circle/plain-tool.js', 'azure/plain-tool.js',
     'bitbucket/plain-tool.js', 'travis/plain-tool.js',

@@ -1,0 +1,4 @@
+{
+  "name": "l-ts-top-unexported",
+  "main": "src/index.ts"
+}

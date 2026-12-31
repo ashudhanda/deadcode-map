@@ -257,6 +257,7 @@ const EXPECTED_SAFE = new Set([
   'SAFE|function|plain/src/pages/index.js|PlainIndex',
   'SAFE|function|plain/src/plain-dead.js|plainDeadB',
   'SAFE|function|plain/src/templates/tpl.js|PlainTpl',
+  'SAFE|variable|site/gatsby-config.js|decoy',
   'SAFE|function|site/gatsby-browser.js|deadBrowserExport',
   'SAFE|function|site/gatsby-ssr.js|deadSsrExport',
   'SAFE|function|site/lib/browser-helper.js|deadBrowserHelper',
@@ -340,10 +341,12 @@ test('batch119: the Gatsby gate fixture grades exactly', () => {
     'the SAFE set is exactly the planted dead code, the dead exports inside live entry files, and the gated controls');
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('KEEP|'))), EXPECTED_KEEP,
     'every framework-resolved export grades KEEP and no other symbol does');
+  // The decoy object in gatsby-config.js is module-private, so
+  // the 'decoy' strings elsewhere cannot reference it: it grades
+  // SAFE with the planted dead code above, not REVIEW.
   assert.deepEqual(new Set([...keys].filter((k) => k.startsWith('REVIEW|'))), new Set([
     'REVIEW|function|site/plugins/gatsby-plugin-local/src/api/other/outside.js|outsideFn',
-    'REVIEW|variable|site/gatsby-config.js|decoy',
-  ]), 'only the string-net REVIEWs remain');
+  ]), 'only the string-net REVIEW remains');
   // Live files with no finding at all: the registered entry
   // files, the cascades they rescue, and the MDX-imported
   // components.

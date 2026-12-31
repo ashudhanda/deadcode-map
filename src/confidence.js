@@ -12,7 +12,10 @@
  *  - Dynamic imports / reflection nearby: never SAFE.
  *  - Public API of a published library: REVIEW at best, never SAFE.
  *  - Same-file use: alive — a symbol called in its own file is never flagged.
- *  - String reference anywhere else: REVIEW, never SAFE.
+ *  - String reference anywhere else: REVIEW, never SAFE — unless
+ *    the definition is one no string can reach (a nested local, or
+ *    an unexported top-level definition in a JS/TS module): a
+ *    string in another file cannot reference a local binding.
  *  - Everything else with 0 importers / 0 callers / 0 string refs: SAFE.
  */
 
@@ -304,6 +307,35 @@ function sameFileStringUse(lines, def) {
     if (re.test(lines[i])) return true;
   }
   return false;
+}
+
+// True when a string in another file cannot reference this
+// definition at all, so a cross-file string mention of its name
+// must not demote it to REVIEW. A nested local (JS/TS or Python)
+// is scoped to its enclosing function: no other file can name it,
+// and a common local name (`unit`, `shareId`) matching a string
+// elsewhere is a coincidence, not a reference. An unexported,
+// undecorated top-level definition in a JS/TS module file is
+// module-private the same way: another file can only reach the
+// module's exports, so a config or sibling naming the helper in a
+// string resolves to nothing. Everything a string CAN reach keeps
+// the demotion: exported symbols (a dynamic-import namespace can
+// be indexed by name), methods and class members (dynamic
+// dispatch by name), classic-script top-level declarations (page
+// globals, reachable as window[name] — a file with no module
+// syntax), Python module-level names (getattr on the module,
+// underscore-private included), JVM members (reflection reaches
+// even private members by name; that branch never consults this),
+// and decorated definitions (a decorator may register the
+// definition under a string token). A same-file string mention
+// of a local keeps its own demotion above: it can be an eval or
+// a forward reference in the scope that owns the binding.
+function stringCannotReach(parsed, def) {
+  if (!parsed || !def || def.exported || def.isDefault) return false;
+  if (def.kind === 'method' || def.className) return false;
+  if (def.decorators && def.decorators.length) return false;
+  if (def.local) return parsed.language === 'js' || parsed.language === 'py';
+  return parsed.language === 'js' && Boolean(parsed.hasModuleSyntax);
 }
 
 function gradeFindings(ctx) {
@@ -919,6 +951,9 @@ function gradeFindings(ctx) {
     if (livePathMention) return false;
     for (const d of info.parsed.definitions) {
       if (d.local || d.kind === 'method' || d.className) continue;
+      // A module-private definition's name in a string elsewhere
+      // cannot load this file either (stringCannotReach).
+      if (stringCannotReach(info.parsed, d)) continue;
       if (liveMention(d.name)) return false;
     }
     return true;
@@ -1568,7 +1603,11 @@ function gradeFindings(ctx) {
             if (!deadFiles.has(r) && (discovery.entries.has(r) || kindOfFile(r) === 'library')) conduits.add(d);
           }
         }
-        if (!d.local && d.kind !== 'method') {
+        // A string mention makes a definition a conduit only when
+        // a string can reach it: a module-private definition named
+        // in a string elsewhere is still dead, so its callees do
+        // not become live through it (stringCannotReach).
+        if (!d.local && d.kind !== 'method' && !stringCannotReach(info.parsed, d)) {
           const mentioned = [...filesMentioning(d.name)].some((g) => !deadFiles.has(g));
           if (mentioned) conduits.add(d);
         }
@@ -2635,6 +2674,11 @@ function gradeFindings(ctx) {
         for (const d of parsed.definitions) {
           if (d.local) continue;
           if (d.kind === 'method' || d.className) continue;
+          // A module-private definition is not the file's public
+          // name either: a string naming it cannot load the file
+          // (stringCannotReach). An exported symbol's mention
+          // still keeps the file at REVIEW.
+          if (stringCannotReach(parsed, d)) continue;
           const hits = [...filesMentioning(d.name)];
           for (const h of hits) {
             if (h === file) continue;
@@ -3504,10 +3548,24 @@ function gradeFindings(ctx) {
       // the same order and values as the old filter + map.
       const stringElsewhere = [];
       const deadStringRefs = [];
+      // A definition no cross-file string can reach (a nested
+      // local, a module-private top-level definition) is not
+      // demoted by a string mention of its name elsewhere, and
+      // the mention is not recorded as a string ref: it is a
+      // coincidence, not a reference (stringCannotReach). The
+      // count is kept only so the SAFE reason can say so instead
+      // of claiming no string mentions exist.
+      const unreachableByString = stringCannotReach(parsed, def);
+      let ignoredStringMentions = 0;
       for (const f of filesMentioning(def.name)) {
-        if (deadFiles.has(f)) deadStringRefs.push(f);
+        if (unreachableByString) {
+          if (f !== file && !deadFiles.has(f)) ignoredStringMentions += 1;
+        } else if (deadFiles.has(f)) deadStringRefs.push(f);
         else if (f !== file) stringElsewhere.push(relOf(f));
       }
+      const ignoredStringNote = ignoredStringMentions > 0
+        ? ` — named only as a string elsewhere, which cannot reference ${def.local ? 'a local binding' : 'a module-private binding'}`
+        : '';
       const cov = coverage
         ? coverageForSymbol(coverage, file, def.startLine, def.endLine)
         : null;
@@ -4358,8 +4416,8 @@ function gradeFindings(ctx) {
           ? covReason2
           : grade2 === 'SAFE'
             ? (cascadeInfo.deadCallerDefs.length > 0
-              ? `${who} — every caller is proven dead, so no live caller reaches it`
-              : `${who} — no live caller reaches it`)
+              ? `${who} — every caller is proven dead, so no live caller reaches it${ignoredStringNote}`
+              : `${who} — no live caller reaches it${ignoredStringNote}`)
             : capReview && cascadeInfo.deadCallerDefs.length > 0
               ? `${who} — a caller is itself only REVIEW, so this caps at REVIEW`
               : `${who} — no live caller reaches it`;
@@ -4543,7 +4601,7 @@ function gradeFindings(ctx) {
         // finding (demote SAFE to REVIEW). A SAFE finding whose body
         // never ran in the covered runs now carries that second
         // observation as evidence — the grade stays SAFE.
-        const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : 'unexported, 0 callers, 0 references, 0 string mentions' };
+        const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : ignoredStringNote ? `unexported, 0 callers, 0 references${ignoredStringNote}` : 'unexported, 0 callers, 0 references, 0 string mentions' };
         add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed)), CORROBORATED_SYMBOL_SUFFIX)));
       }
     }

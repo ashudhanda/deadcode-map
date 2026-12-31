@@ -349,6 +349,10 @@ test('web js-string: prose mentions are not string references', () => {
   // Mentioned only inside a URL-encoded token: `%70age` is not a
   // reference to `age` (a digit before the name breaks the boundary).
   assert.equal(bySymbol(f, 'src/index.js', 'age').grade, 'SAFE');
+  // The web analyzer still demotes module-private helpers named as
+  // a string elsewhere; the CLI grades them SAFE (a string cannot
+  // reference a module-private binding). Web work is deprioritized,
+  // so the divergence is pinned, not ported.
   assert.equal(bySymbol(f, 'src/index.js', 'handler').grade, 'REVIEW');
   assert.equal(bySymbol(f, 'src/index.js', 'wired').grade, 'REVIEW');
   const safe = f.filter((x) => x.grade === 'SAFE');
@@ -590,7 +594,9 @@ test('web py-django-tags: template-tag render functions are never flagged SAFE',
     assert.equal(bySymbol(f, 'templatetags.py', symbol), undefined, `${symbol} must have no finding in the web`);
   }
   // Same-file only: the same name in another file stays REVIEW, and a
-  // local sharing a tag name is never KEEP.
+  // local sharing a tag name is never KEEP. The web still demotes
+  // the nested local by the cross-file string mention; the CLI
+  // grades it SAFE (a string cannot reference a local binding).
   assert.equal(bySymbol(f, 'other.py', 'search_form').grade, 'REVIEW');
   assert.equal(bySymbol(f, 'other.py', 'admin_actions').grade, 'REVIEW');
   // Planted dead items are still found, SAFE FP rate 0%.

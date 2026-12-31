@@ -497,11 +497,15 @@ test('js-string: prose mentions are not string references', () => {
   // reference to `age` (a digit before the name breaks the boundary).
   assert.equal(bySymbol(f, 'src/index.js', 'age').grade, 'SAFE');
   // Mentioned as code: dotted string and whole string in config.json.
-  assert.equal(bySymbol(f, 'src/index.js', 'handler').grade, 'REVIEW');
-  assert.equal(bySymbol(f, 'src/index.js', 'wired').grade, 'REVIEW');
+  // Both helpers are module-private (never exported), so no string
+  // elsewhere can reference them: SAFE, like the prose mentions.
+  // (An exported helper named the same way stays REVIEW — see
+  // local-string-entries.)
+  assert.equal(bySymbol(f, 'src/index.js', 'handler').grade, 'SAFE');
+  assert.equal(bySymbol(f, 'src/index.js', 'wired').grade, 'SAFE');
   // No other SAFE findings: nothing live is flagged, no file is dead.
   const safe = f.filter((x) => x.grade === 'SAFE');
-  const expectedSafe = new Set(['function:src/index.js:render', 'function:src/index.js:named', 'function:src/index.js:age']);
+  const expectedSafe = new Set(['function:src/index.js:render', 'function:src/index.js:named', 'function:src/index.js:age', 'function:src/index.js:handler', 'function:src/index.js:wired']);
   for (const s of safe) {
     const key = `${s.category}:${s.file}${s.symbol ? ':' + s.symbol : ''}`;
     assert.ok(expectedSafe.has(key), `unexpected SAFE finding (false positive): ${key}`);
@@ -1878,8 +1882,9 @@ test('py-django-tags: template-tag render functions are KEEP, not REVIEW (batch 
   // exported function, REVIEW, never KEEP.
   assert.equal(bySymbol(f, 'other.py', 'search_form').grade, 'REVIEW');
   // A local sharing a tag name is a coincidence, never KEEP — it
-  // grades on its own evidence (a cross-file string mention here).
-  assert.equal(bySymbol(f, 'other.py', 'admin_actions').grade, 'REVIEW');
+  // grades on its own evidence. The cross-file string mention of
+  // its name cannot reference a nested local, so it is SAFE.
+  assert.equal(bySymbol(f, 'other.py', 'admin_actions').grade, 'SAFE');
   // Planted dead items are still found, SAFE FP rate 0%.
   assert.equal(bySymbol(f, 'templatetags.py', '_dead_private').grade, 'SAFE');
   assert.equal(bySymbol(f, 'other.py', '_dead_outer').grade, 'SAFE');
@@ -1887,6 +1892,7 @@ test('py-django-tags: template-tag render functions are KEEP, not REVIEW (batch 
   assert.deepEqual(new Set(safe.map((s) => `${s.category}:${s.file}:${s.symbol}`)), new Set([
     'function:templatetags.py:_dead_private',
     'function:other.py:_dead_outer',
+    'function:other.py:admin_actions',
   ]));
 });
 
