@@ -561,6 +561,21 @@ function gradeFindings(ctx) {
       if (prev.evidence && f.evidence && Array.isArray(f.evidence.stringRefs)) {
         prev.evidence.stringRefs = f.evidence.stringRefs;
       }
+      // The cascade REVIEW cap can lift in a later pass while the
+      // grade stays REVIEW on another ceiling (an exported symbol
+      // whose only caller proves SAFE, but which is public API):
+      // the first reason then claims a caller is itself only
+      // REVIEW when that caller now grades SAFE. Proven-dead only
+      // grows, so the cap only ever lifts — refresh the reason
+      // (and its cascade trail) when it does.
+      if (prev.reason && prev.reason.includes('a caller is itself only REVIEW')
+        && f.reason && f.reason.startsWith('only used by')
+        && !f.reason.includes('a caller is itself only REVIEW')) {
+        prev.reason = f.reason;
+        if (prev.evidence && f.evidence && f.evidence.cascade) {
+          prev.evidence.cascade = f.evidence.cascade;
+        }
+      }
       return prev;
     }
     findingsById.set(id, f);
@@ -2836,6 +2851,15 @@ function gradeFindings(ctx) {
       ? 'in a proven-complete module'
       : 'inside a private class, so effectively private');
     let sameFileLiveDefs = null;
+    // Definitions live code (or a kept conduit: framework dispatch,
+    // exported public API, a test/config file) actually reaches in
+    // this file, plus each method's enclosing class and the users
+    // of each name — used below to name the unreached users behind
+    // a cascade finding instead of claiming 0 callers. Null on a
+    // stale parse without scopes: no naming, fail-open.
+    let sameFileReachedDefs = null;
+    let enclosingClassByMethod = null;
+    let usersByName = null;
     // Java bare-use channel (parse-java.js pass 4): definition ->
     // Set<names it reads by bare identifier>. Null when the parse
     // predates the channel (stale cache) — the field rule below then
@@ -3056,6 +3080,14 @@ function gradeFindings(ctx) {
       for (const d of parsed.definitions) {
         if (d.kind === 'method') enclosingClassByDef.set(d, enclosingClassName(d));
       }
+      enclosingClassByMethod = enclosingClassByDef;
+      usersByName = new Map(); // used name -> definitions using it
+      for (const d of parsed.definitions) {
+        for (const u of defUses.get(d) || []) {
+          if (!usersByName.has(u)) usersByName.set(u, []);
+          usersByName.get(u).push(d);
+        }
+      }
       // Kept for a reason other than "is a method": framework dispatch,
       // a model field, declaration merging, an overload group, a dunder,
       // or exported public API. Methods are added by keepDef below,
@@ -3139,8 +3171,22 @@ function gradeFindings(ctx) {
         }
         if (!grew) break;
       }
+      sameFileReachedDefs = new Set([...liveDefs, ...baseKeepDefs]);
       sameFileLiveDefs = new Set([...liveDefs, ...viaKeptDefs]);
-      for (const d of keepDefs) if (!liveDefs.has(d)) sameFileLiveDefs.delete(d);
+      // A kept definition keeps its own finding (a framework
+      // handler is KEEP, an exported library function is REVIEW),
+      // so it is not live merely by being kept. But a method a
+      // kept definition calls is live through it, exactly like a
+      // function callee: deleting every kept method here flagged
+      // a Nest handler's same-class helper REVIEW ("0 in-repo
+      // callers") even though the handler calls it. Only a kept
+      // definition itself, or one reached solely through method
+      // conduits (a dead public method's helper), is deleted.
+      for (const d of keepDefs) {
+        if (!liveDefs.has(d) && (baseKeepDefs.has(d) || !viaBaseKeptDefs.has(d))) {
+          sameFileLiveDefs.delete(d);
+        }
+      }
       // Java assumed-live roots (a non-private method, a class
       // definition) are live by assumption, not by use — but a root
       // that live code actually uses is used, not merely assumed:
@@ -3566,6 +3612,54 @@ function gradeFindings(ctx) {
       const ignoredStringNote = ignoredStringMentions > 0
         ? ` — named only as a string elsewhere, which cannot reference ${def.local ? 'a local binding' : 'a module-private binding'}`
         : '';
+      // Unreached users: definitions in this file that use this
+      // name but that no live code (and no kept conduit) reaches,
+      // plus dead files that call it. A finding whose only users
+      // are unreached must say so — "0 callers" is false when a
+      // dead caller exists, and the trail is what a reviewer
+      // needs to delete the chain in order. Naming is
+      // conservative where name matching could lie: a method
+      // user in another class may call a same-named method of
+      // its own class, so only same-class method users (and
+      // non-method users, which resolve the name directly) are
+      // named for a method; a local is named only by a user
+      // whose range contains it (its enclosing definition); a
+      // constructor shares its name with every constructor in
+      // the file, so it is never named this way; JVM members
+      // keep their arity-precise reasons and are not named by
+      // name alone.
+      const unreachedUserLabels = [];
+      if (sameFileReachedDefs && usersByName && !isJvmDef && def.name !== 'constructor') {
+        for (const user of usersByName.get(def.name) || []) {
+          if (user === def || user.kind === 'class') continue;
+          if (sameFileReachedDefs.has(user)) continue;
+          if (def.local && !(user.range && def.range
+            && user.range.startIndex <= def.range.startIndex
+            && def.range.endIndex <= user.range.endIndex)) continue;
+          if (def.kind === 'method' && user.kind === 'method'
+            && enclosingClassByMethod
+            && enclosingClassByMethod.get(user) !== enclosingClassByMethod.get(def)) continue;
+          const label = `${rel}:${user.name}`;
+          if (!unreachedUserLabels.includes(label)) unreachedUserLabels.push(label);
+        }
+      }
+      // A dead file calling this name counts as a user; for a
+      // method it must also import this file, or the call may
+      // name a same-named method of another class entirely. A
+      // member call from another file credits importedBy, not
+      // calledIn (graph.js member-use credit), so a method's
+      // dead-file users arrive through deadImporters.
+      const deadCallerFileLabels = [...new Set([
+        ...deadCallers,
+        ...(def.kind === 'method' ? deadImporters : []),
+      ]
+        .filter((g) => def.kind !== 'method'
+          || (importsByFile.get(g) || []).some((e) => e.target === file))
+        .map((f) => relOf(f)))];
+      const onlyUsedByLabels = [...unreachedUserLabels, ...deadCallerFileLabels];
+      const onlyUsedBy = onlyUsedByLabels.length > 0
+        ? `only used by ${deadCallerFileLabels.length > 0 ? 'code' : 'definitions'} no live code reaches (${onlyUsedByLabels.slice(0, 3).join(', ')}${onlyUsedByLabels.length > 3 ? ', ...' : ''})`
+        : null;
       const cov = coverage
         ? coverageForSymbol(coverage, file, def.startLine, def.endLine)
         : null;
@@ -3585,6 +3679,9 @@ function gradeFindings(ctx) {
           importers: crossFileImportersLive.length, callers: crossFileCallers.length,
           stringRefs: stringElsewhere,
           exported: def.exported, coveragePct: cov ? cov.pct : null,
+          ...(onlyUsedByLabels.length > 0
+            ? { cascade: { via: onlyUsedByLabels } }
+            : {}),
         },
         deleteDiff: snippet,
       };
@@ -3595,7 +3692,12 @@ function gradeFindings(ctx) {
       ])].map((f) => relOf(f));
       const withCascade = (finding) => {
         if (iteration > 1 && finding.grade === 'SAFE' && cascadeVia.length > 0) {
-          finding.evidence = { ...finding.evidence, cascade: { iteration, via: cascadeVia } };
+          const via = [...new Set([
+            ...((finding.evidence && finding.evidence.cascade
+              && finding.evidence.cascade.via) || []),
+            ...cascadeVia,
+          ])];
+          finding.evidence = { ...finding.evidence, cascade: { iteration, via } };
         }
         return finding;
       };
@@ -3851,7 +3953,7 @@ function gradeFindings(ctx) {
         continue;
       }
       if (parsed.dynamic) {
-        add({ ...common, grade: 'REVIEW', reason: `0 callers, but file uses dynamic imports/reflection (${parsed.dynamicReasons[0] || 'dynamic'}) — cannot prove safe` });
+        add({ ...common, grade: 'REVIEW', reason: `${onlyUsedBy ? `${onlyUsedBy}, but` : '0 callers, but'} file uses dynamic imports/reflection (${parsed.dynamicReasons[0] || 'dynamic'}) — cannot prove safe` });
         continue;
       }
       // ---- JVM (Java + Kotlin): private-only SAFE scope ----
@@ -4175,7 +4277,7 @@ function gradeFindings(ctx) {
           continue;
         }
         if (stringElsewhere.length > 0 && (def.kind !== 'method' || (javaArityIsLive && !javaArityIsLive(def)))) {
-          add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string elsewhere' });
+          add({ ...common, grade: 'REVIEW', reason: `${onlyUsedBy ? `${onlyUsedBy}, but` : 'no live callers, but'} referenced by name as a string elsewhere` });
           continue;
         }
         if (def.kind === 'variable') {
@@ -4379,7 +4481,7 @@ function gradeFindings(ctx) {
         continue;
       }
       if (stringElsewhere.length > 0) {
-        add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string elsewhere' });
+        add({ ...common, grade: 'REVIEW', reason: `${onlyUsedBy ? `${onlyUsedBy}, but` : 'no live callers, but'} referenced by name as a string elsewhere` });
         continue;
       }
       // Def-level cross-file cascade (batch 132): this
@@ -4452,8 +4554,18 @@ function gradeFindings(ctx) {
       }
       if (def.kind === 'method') {
         // Methods are often called from outside the repo (objects, tests,
-        // framework dispatch). Never SAFE on static evidence alone.
-        add({ ...common, grade: 'REVIEW', reason: 'method with 0 in-repo callers — could be called via an object or framework' });
+        // framework dispatch). Never SAFE on static evidence alone. A
+        // #private method is the exception to the dispatch claim: only
+        // code inside its class can call it, so the review unit is the
+        // caller chain inside the class, not an external object.
+        const methodReason = def.name.startsWith('#')
+          ? (onlyUsedBy
+            ? `${onlyUsedBy} — a #private method can only be called inside its class, so review the caller chain`
+            : 'method with 0 in-repo callers — a #private method can only be called inside its class')
+          : (onlyUsedBy
+            ? `${onlyUsedBy} — could still be called via an object or framework`
+            : 'method with 0 in-repo callers — could be called via an object or framework');
+        add({ ...common, grade: 'REVIEW', reason: methodReason });
         continue;
       }
       // A name bound by unpacking / walrus / for / with / except / a
@@ -4514,7 +4626,7 @@ function gradeFindings(ctx) {
       // type-check even though it never runs, so deleting it would
       // silently drop the assertion. REVIEW, never SAFE.
       if (def.typeParams) {
-        add({ ...common, grade: 'REVIEW', reason: 'generic function with 0 callers — likely a type test (its body must type-check even though it never runs); review before deleting' });
+        add({ ...common, grade: 'REVIEW', reason: `generic function ${onlyUsedBy || 'with 0 callers'} — likely a type test (its body must type-check even though it never runs); review before deleting` });
         continue;
       }
       // An unused variable whose initializer may run user code (batch
@@ -4546,7 +4658,7 @@ function gradeFindings(ctx) {
       // resolves the name at runtime), which the bare-name reference
       // set cannot see. REVIEW, never SAFE.
       if (def.local && sameFileStringUse(srcLinesFor(file), def)) {
-        add({ ...common, grade: 'REVIEW', reason: '0 callers, but referenced by name as a string in this file (a string forward reference) — review before deleting' });
+        add({ ...common, grade: 'REVIEW', reason: `${onlyUsedBy ? `${onlyUsedBy}, but` : '0 callers, but'} referenced by name as a string in this file (a string forward reference) — review before deleting` });
         continue;
       }
       // An exported symbol in a file live code names by path as a
@@ -4571,7 +4683,7 @@ function gradeFindings(ctx) {
           add({
             ...common, grade: 'REVIEW',
             evidence: { ...common.evidence, stringRefs: pathRefs },
-            reason: '0 callers, but this file is referenced by path as a string elsewhere — its exports are that reference\'s surface, review before deleting',
+            reason: `${onlyUsedBy ? `${onlyUsedBy}, but` : '0 callers, but'} this file is referenced by path as a string elsewhere — its exports are that reference's surface, review before deleting`,
           });
           continue;
         }
@@ -4601,7 +4713,7 @@ function gradeFindings(ctx) {
         // finding (demote SAFE to REVIEW). A SAFE finding whose body
         // never ran in the covered runs now carries that second
         // observation as evidence — the grade stays SAFE.
-        const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? 'exported in an app repo, 0 callers, 0 references, 0 string mentions' : ignoredStringNote ? `unexported, 0 callers, 0 references${ignoredStringNote}` : 'unexported, 0 callers, 0 references, 0 string mentions' };
+        const safeFinding = { ...common, grade: 'SAFE', reason: def.exported ? `exported in an app repo, ${onlyUsedBy || '0 callers, 0 references'}, 0 string mentions` : ignoredStringNote ? `unexported, ${onlyUsedBy || '0 callers, 0 references'}${ignoredStringNote}` : `unexported, ${onlyUsedBy || '0 callers, 0 references'}, 0 string mentions` };
         add(withCascade(withCorroboration(safeFinding, coverageCorroboratesDead(coverage, file, def.name, def.startLine, def.endLine, def.arity, jvmCoverageHints(def, parsed)), CORROBORATED_SYMBOL_SUFFIX)));
       }
     }
