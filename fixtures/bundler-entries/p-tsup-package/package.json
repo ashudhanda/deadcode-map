@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "devDependencies": {"tsup": "^8"}, "tsup": {"entry": ["src/admin.js"]}}

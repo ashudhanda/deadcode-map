@@ -16994,8 +16994,10 @@ function testRunnerValueStrings(expr, clean, constants, depth) {
   }
   // require.resolve('./global-setup') is Playwright's documented
   // spelling; path.resolve(__dirname, 'x') / path.join(__dirname,
-  // 'x', 'y') is Jest's. The wrapped literal is the path.
-  const wrapped = e.match(/^(?:require\.resolve|path\.(?:resolve|join))\s*\(([\s\S]*)\)$/);
+  // 'x', 'y') is Jest's, and the bare resolve(__dirname, 'x')
+  // imported from 'path' is Vite's documented spelling. The
+  // wrapped literal is the path.
+  const wrapped = e.match(/^(?:require\.resolve|path\.(?:resolve|join)|resolve|join)\s*\(([\s\S]*)\)$/);
   if (wrapped) {
     const parts = splitTopLevelExpr(wrapped[1], [','])
       .map((p) => p.trim())
@@ -17004,6 +17006,23 @@ function testRunnerValueStrings(expr, clean, constants, depth) {
       p, clean, constants, (depth || 0) + 1));
     if (values.length && values.length === parts.length) {
       return [values.join('/')];
+    }
+  }
+  // fileURLToPath(new URL('./x', import.meta.url)) is the ESM
+  // spelling of the same path, common in Vite/Rollup configs.
+  const url = e.match(/^(?:fileURLToPath\s*\(\s*)?new URL\s*\(\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*,\s*import\.meta\.url\s*\)\s*\)?$/);
+  if (url) {
+    const value = jsStringLiteralValue(url[1], constants);
+    if (value != null) return value ? [value] : [];
+  }
+  // __dirname + '/src/x' concatenation, the pre-path.resolve
+  // webpack spelling.
+  const joined = splitTopLevelExpr(e, ['+']).map((p) => p.trim());
+  if (joined.length > 1 && joined[0] === '__dirname') {
+    const values = joined.slice(1).flatMap((p) => testRunnerValueStrings(
+      p, clean, constants, (depth || 0) + 1));
+    if (values.length && values.length === joined.length - 1) {
+      return [values.join('').replace(/^\//, '')];
     }
   }
   return [];
@@ -17214,6 +17233,196 @@ function jestPackageEntries(configDir, jestConfig, codeFiles) {
         out.set(file, 'Jest test file (testMatch)');
       }
     }
+  }
+  return out;
+}
+
+// Bundler config entries: webpack/Rspack, Vite, Rollup and tsup
+// load their entry files by path from the config file, so nothing
+// imports them. Measured first on an 18-package probe: every
+// entry shape (webpack string/object/descriptor, Vite
+// rollupOptions.input and lib.entry, Rollup input, tsup entry,
+// Parcel source/targets) graded REVIEW only through the generic
+// string mention — indistinguishable from a control naming the
+// file in output.filename or server.open. The config file itself
+// already registers through the `*.config.*` entry pattern.
+//
+// The config is read, never executed, the same way the
+// test-runner configs are: comments are blanked and only the
+// named keys' literal values count (a string, an array, an
+// object of strings/arrays, a webpack descriptor's `import`, a
+// same-file constant, a path.resolve/resolve/new URL wrapper).
+// webpack/Rspack read `entry` at any depth (multi-compiler
+// arrays and function configs included) and resolve it against
+// `context` when one is declared; Vite reads rollupOptions
+// `input` at any depth (environments included) plus the `lib`
+// block's `entry`, resolved against `root` when declared;
+// Rollup reads `input`; tsup reads `entry`, glob values
+// included. A dependOn/filename/outDir/open string naming a
+// file registers nothing — graph.js suppresses these config
+// files in the generic string-mention index so such mentions
+// do not credit either. The gate is the config file existing,
+// not a bundler dependency. Parcel and tsup also declare
+// entries in package.json (`source`, `targets.*.source`,
+// `tsup.entry`); see bundlerPackageEntries.
+const BUNDLER_CONFIG = /^(webpack|rspack|vite|rollup|tsup)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:js|mjs|cjs|ts|mts|cts)$/;
+
+// Every literal path an entry value expression names: a string,
+// an array, an object whose values are strings/arrays (named
+// entries), or a webpack descriptor object, whose `import`
+// value is the entry and whose dependOn/filename name a chunk
+// and an output file, never a source file.
+function bundlerValueStrings(expr, clean, constants, depth) {
+  const e = String(expr || '').trim().replace(/;$/, '').trim();
+  if (!e || (depth || 0) > 4) return [];
+  const direct = testRunnerValueStrings(e, clean, constants, 0);
+  if (direct.length) return direct;
+  if (e.startsWith('{')) {
+    const end = matchingBrace(e, 0);
+    if (end < 0) return [];
+    const body = e.slice(0, end + 1);
+    const imports = configKeyExpressions(body, 'import', 1);
+    if (imports.length) {
+      return imports.flatMap((value) => bundlerValueStrings(
+        value, clean, constants, (depth || 0) + 1));
+    }
+    const out = [];
+    for (const part of splitTopLevelExpr(e.slice(1, end), [','])) {
+      const colon = splitTopLevelExpr(part, [':']);
+      if (colon.length < 2) continue;
+      out.push(...bundlerValueStrings(
+        colon.slice(1).join(':'), clean, constants, (depth || 0) + 1));
+    }
+    return out;
+  }
+  return [];
+}
+
+function bundlerEntries(configDir, kind, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const labels = {
+    webpack: 'Webpack entry file', rspack: 'Rspack entry file',
+    vite: 'Vite entry file', rollup: 'Rollup entry file',
+    tsup: 'tsup entry file',
+  };
+  const label = labels[kind] || 'Bundler entry file';
+  // Entry paths resolve from the config directory, and from a
+  // declared context/root directory when there is one; trying
+  // both can only over-credit a file the config names.
+  const bases = [configDir];
+  const baseKey = kind === 'vite' ? 'root' : 'context';
+  for (const expr of testRunnerKeyValues(clean, baseKey)) {
+    for (const value of testRunnerValueStrings(expr, clean, constants, 0)) {
+      const dir = path.resolve(configDir, value.replace(/\\/g, '/'));
+      if (!bases.includes(dir)) bases.push(dir);
+    }
+  }
+  const addPath = (raw) => {
+    const value = String(raw || '').trim().replace(/\\/g, '/');
+    if (!value || value.startsWith('/') || /^[A-Za-z]:\//.test(value)) return;
+    if (value.includes('*')) {
+      for (const file of codeSet) {
+        const rel = toPosix(path.relative(configDir, file));
+        if (rel && !rel.startsWith('../')
+          && storybookGlobMatch(value.replace(/^\.\//, ''), rel)
+          && !out.has(file)) {
+          out.set(file, label);
+        }
+      }
+      return;
+    }
+    for (const base of bases) {
+      const resolved = path.resolve(base, value);
+      const candidates = [resolved];
+      for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+        candidates.push(resolved + ext);
+        candidates.push(path.join(resolved, `index${ext}`));
+      }
+      for (const candidate of candidates) {
+        if (codeSet.has(candidate)) {
+          if (!out.has(candidate)) out.set(candidate, label);
+          return;
+        }
+      }
+    }
+  };
+  const addKey = (body, key) => {
+    for (const expr of testRunnerKeyValues(body, key)) {
+      for (const value of bundlerValueStrings(expr, clean, constants, 0)) {
+        addPath(value);
+      }
+    }
+  };
+  if (kind === 'webpack' || kind === 'rspack' || kind === 'tsup') {
+    addKey(clean, 'entry');
+  } else if (kind === 'rollup') {
+    addKey(clean, 'input');
+  } else if (kind === 'vite') {
+    addKey(clean, 'input');
+    const lib = testRunnerObjectBody(clean, 'lib');
+    if (lib) addKey(lib, 'entry');
+  }
+  return out;
+}
+
+// The bundler entries a package.json declares: Parcel's `source`
+// and `targets.*.source`, and tsup's `tsup.entry`. Values are
+// already parsed JSON: a string, an array of strings, or (tsup)
+// an object of them; glob values match like a config glob.
+function bundlerPackageEntries(configDir, manifest, codeFiles) {
+  const out = new Map();
+  if (!manifest || typeof manifest !== 'object') return out;
+  const codeSet = new Set(codeFiles || []);
+  const strings = (value) => {
+    if (typeof value === 'string') return [value];
+    if (Array.isArray(value)) return value.filter((v) => typeof v === 'string');
+    if (value && typeof value === 'object') {
+      return Object.values(value).flatMap(strings);
+    }
+    return [];
+  };
+  const add = (raw, label) => {
+    const value = String(raw || '').trim().replace(/\\/g, '/');
+    if (!value || value.startsWith('/') || /^[A-Za-z]:\//.test(value)) return;
+    if (value.includes('*')) {
+      for (const file of codeSet) {
+        const rel = toPosix(path.relative(configDir, file));
+        if (rel && !rel.startsWith('../')
+          && storybookGlobMatch(value.replace(/^\.\//, ''), rel)
+          && !out.has(file)) {
+          out.set(file, label);
+        }
+      }
+      return;
+    }
+    const base = path.resolve(configDir, value);
+    const candidates = [base];
+    for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+      candidates.push(base + ext);
+      candidates.push(path.join(base, `index${ext}`));
+    }
+    for (const candidate of candidates) {
+      if (codeSet.has(candidate)) {
+        if (!out.has(candidate)) out.set(candidate, label);
+        return;
+      }
+    }
+  };
+  for (const value of strings(manifest.source)) add(value, 'Parcel entry file (source)');
+  if (manifest.targets && typeof manifest.targets === 'object') {
+    for (const target of Object.values(manifest.targets)) {
+      if (target && typeof target === 'object') {
+        for (const value of strings(target.source)) {
+          add(value, 'Parcel entry file (targets)');
+        }
+      }
+    }
+  }
+  if (manifest.tsup && typeof manifest.tsup === 'object') {
+    for (const value of strings(manifest.tsup.entry)) add(value, 'tsup entry file');
   }
   return out;
 }
@@ -26079,6 +26288,12 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, label);
         }
       }
+      // Parcel and tsup declare bundler entries in package.json
+      // (`source`, `targets.*.source`, `tsup.entry`); see
+      // bundlerPackageEntries.
+      for (const [p, label] of bundlerPackageEntries(dir, manifest, codeFiles)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -26525,6 +26740,16 @@ function discover(root, opts) {
       // the helpers they use. See testRunnerEntries.
       const kind = base.match(TEST_RUNNER_CONFIG)[1];
       for (const [p, label] of testRunnerEntries(dir, kind, readText(f), codeFiles)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (BUNDLER_CONFIG.test(base)) {
+      // Bundler config entries: webpack/Rspack, Vite, Rollup
+      // and tsup load their entry files by path from the config
+      // file, nested packages included, so those files register
+      // as entries and their imports credit the helpers they
+      // use. See bundlerEntries.
+      const kind = base.match(BUNDLER_CONFIG)[1];
+      for (const [p, label] of bundlerEntries(dir, kind, readText(f), codeFiles)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
@@ -29207,4 +29432,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

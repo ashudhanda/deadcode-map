@@ -3092,6 +3092,14 @@ function analyze(root, discovery, opts) {
     // and every other path-shaped string — a baseUrl, a reporter
     // name, a comment — loads nothing.
     || /^(?:cypress|playwright|jest|vitest)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:js|mjs|cjs|ts|mts|cts)$/
+      .test(path.basename(f))
+    // Bundler configs (webpack/Rspack, Vite, Rollup, tsup) are
+    // parsed in their own language too (see bundlerEntries in
+    // src/discover.js): an entry/input file the config really
+    // loads registers as an entry point, and every other
+    // path-shaped string — an output filename, a dependOn chunk
+    // name, a dev-server open path, a comment — loads nothing.
+    || /^(?:webpack|rspack|vite|rollup|tsup)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:js|mjs|cjs|ts|mts|cts)$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
