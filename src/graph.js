@@ -3084,7 +3084,15 @@ function analyze(root, discovery, opts) {
     // are ordinary code Storybook runs, so their strings keep
     // counting like any other module's.
     || (f.split(path.sep).slice(-2, -1)[0] === '.storybook'
-      && /^main\.(?:js|mjs|cjs|ts|mts|cts)$/.test(path.basename(f)));
+      && /^main\.(?:js|mjs|cjs|ts|mts|cts)$/.test(path.basename(f)))
+    // Test-runner configs (Cypress, Playwright, Jest, Vitest)
+    // are parsed in their own language too (see
+    // testRunnerEntries in src/discover.js): a setup/support/spec
+    // file the config really loads registers as an entry point,
+    // and every other path-shaped string — a baseUrl, a reporter
+    // name, a comment — loads nothing.
+    || /^(?:cypress|playwright|jest|vitest)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:js|mjs|cjs|ts|mts|cts)$/
+      .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
   // XML, application.properties — a member name in one of these is a

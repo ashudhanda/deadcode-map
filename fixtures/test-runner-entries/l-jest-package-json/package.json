@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "devDependencies": {"jest": "^29"}, "jest": {"setupFiles": ["./jest.setup.js"], "globalSetup": "<rootDir>/jest.global.js"}}

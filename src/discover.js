@@ -16903,6 +16903,321 @@ function storybookEntries(configDir, text, codeFiles) {
   return out;
 }
 
+// Test-runner config entries: Cypress, Playwright, Jest and
+// Vitest load setup, support and spec files by path or glob from
+// their config file, so nothing imports them. Measured first on a
+// 14-package probe: a Cypress spec matched by the default
+// the default e2e spec glob pattern and the default support file
+// graded file SAFE (the helper only they import cascading), a
+// component spec and support file the same, a Playwright
+// globalSetup/globalTeardown and a Jest setup file outside a
+// test directory graded REVIEW only through the generic string
+// mention, and a Playwright setup project matched by testMatch
+// graded SAFE. The config file itself already registers through
+// the `*.config.*` entry pattern, so its own imports credit.
+//
+// The config is read, never executed, the same way the Storybook
+// main config is: comments are blanked, only the named keys'
+// literal values count (a string, an array of strings, a
+// same-file string constant, a `require.resolve('./x')` or
+// `path.resolve(__dirname, 'x')` wrapper), and anything computed
+// is left unread. The gate is the config file existing, not a
+// runner dependency. Cypress reads `e2e` and `component` blocks
+// separately: each block's supportFile (default
+// `cypress/support/e2e.*` / `cypress/support/component.*`,
+// `false` disables it) and specPattern (default
+// the documented e2e and component spec globs)
+// minus excludeSpecPattern register; a config naming neither
+// block gets the e2e defaults, which is the testing type Cypress
+// itself defaults to. Playwright registers globalSetup and
+// globalTeardown plus every file a testMatch (string glob, regex
+// or array, top-level or per project) matches under testDir
+// (default: the config directory). Jest registers setupFiles,
+// setupFilesAfterEnv, globalSetup and globalTeardown plus
+// testMatch globs (`<rootDir>` is the config directory); the
+// same keys in a package.json `jest` block register through
+// jestPackageEntries. Vitest registers test.setupFiles,
+// test.globalSetup and test.include globs. A baseUrl, reporter
+// or comment string naming a file registers nothing — graph.js
+// suppresses these config files in the generic string-mention
+// index so such mentions do not credit either.
+const TEST_RUNNER_CONFIG = /^(cypress|playwright|jest|vitest)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:js|mjs|cjs|ts|mts|cts)$/;
+
+function testRunnerStringConstants(clean) {
+  const constants = new Map();
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)\s*;/g)) {
+    const value = jsStringLiteralValue(m[2], constants);
+    if (value != null) constants.set(m[1], value);
+  }
+  return constants;
+}
+
+// Every literal string a config value expression names: a string,
+// an array of strings (spreads of same-file arrays included), a
+// same-file constant, or a path wrapper around one of those.
+// `false` and anything computed name nothing.
+function testRunnerValueStrings(expr, clean, constants, depth) {
+  const e = String(expr || '').trim().replace(/;$/, '').trim();
+  if (!e || (depth || 0) > 4 || e === 'false' || e === 'null'
+    || e === 'undefined') return [];
+  const literal = jsStringLiteralValue(e, constants);
+  if (literal != null) return literal ? [literal] : [];
+  if (/^[A-Za-z_$][\w$]*$/.test(e)) {
+    if (constants.has(e)) return [constants.get(e)];
+    const decl = clean.match(new RegExp(
+      `\\b(?:const|let|var)\\s+${e}\\s*(?::[^=]+)?=\\s*\\[`));
+    if (decl) {
+      const start = decl.index + decl[0].length - 1;
+      const end = matchingBracket(clean, start);
+      if (end >= 0) {
+        return testRunnerValueStrings(
+          clean.slice(start, end + 1), clean, constants, (depth || 0) + 1);
+      }
+    }
+    return [];
+  }
+  if (e.startsWith('[')) {
+    const close = matchingBracket(e, 0);
+    const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+    const out = [];
+    for (const part of splitTopLevelExpr(inner, [','])) {
+      const p = part.trim();
+      if (p.startsWith('...')) {
+        out.push(...testRunnerValueStrings(
+          p.slice(3), clean, constants, (depth || 0) + 1));
+      } else {
+        out.push(...testRunnerValueStrings(
+          p, clean, constants, (depth || 0) + 1));
+      }
+    }
+    return out;
+  }
+  // require.resolve('./global-setup') is Playwright's documented
+  // spelling; path.resolve(__dirname, 'x') / path.join(__dirname,
+  // 'x', 'y') is Jest's. The wrapped literal is the path.
+  const wrapped = e.match(/^(?:require\.resolve|path\.(?:resolve|join))\s*\(([\s\S]*)\)$/);
+  if (wrapped) {
+    const parts = splitTopLevelExpr(wrapped[1], [','])
+      .map((p) => p.trim())
+      .filter((p) => p && p !== '__dirname');
+    const values = parts.flatMap((p) => testRunnerValueStrings(
+      p, clean, constants, (depth || 0) + 1));
+    if (values.length && values.length === parts.length) {
+      return [values.join('/')];
+    }
+  }
+  return [];
+}
+
+// The value expressions of `key:` at any nesting depth inside a
+// config text or object body. A key inside a reporter or plugin
+// options object with the same name would also count; that can
+// only over-credit a file the config names, never hide a SAFE
+// that should flag.
+function testRunnerKeyValues(body, key, depths) {
+  const out = [];
+  for (const depth of depths || [0, 1, 2, 3, 4, 5, 6]) {
+    out.push(...configKeyExpressions(body, key, depth));
+  }
+  return out;
+}
+
+// The object-literal body a `key: { ... }` value names, or null.
+function testRunnerObjectBody(body, key) {
+  for (const expr of testRunnerKeyValues(body, key)) {
+    const e = expr.trim();
+    if (!e.startsWith('{')) continue;
+    const end = matchingBrace(e, 0);
+    if (end >= 0) return e.slice(0, end + 1);
+  }
+  return null;
+}
+
+function testRunnerEntries(configDir, kind, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const add = (file, label) => {
+    if (file && codeSet.has(file) && !out.has(file)) out.set(file, label);
+  };
+  // A config-named file path, resolved from the config directory;
+  // extensionless values try the code extensions and index files,
+  // the way the runners' own module resolution does.
+  const addPath = (raw, label) => {
+    let value = String(raw || '').trim().replace(/\\/g, '/');
+    value = value.replace(/^<rootDir>\//, '');
+    if (!value || value.startsWith('/') || /^[A-Za-z]:\//.test(value)
+      || value.includes('*')) return;
+    const base = path.resolve(configDir, value);
+    const candidates = [base];
+    for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+      candidates.push(base + ext);
+      candidates.push(path.join(base, `index${ext}`));
+    }
+    for (const candidate of candidates) {
+      if (codeSet.has(candidate)) { add(candidate, label); return; }
+    }
+  };
+  const addPaths = (body, key, label) => {
+    for (const expr of testRunnerKeyValues(body, key)) {
+      for (const value of testRunnerValueStrings(expr, clean, constants, 0)) {
+        addPath(value, label);
+      }
+    }
+  };
+  // Files a glob list matches under `baseDir`, minus an exclude
+  // glob list. Patterns resolve relative to the config directory
+  // unless they already name a path from it.
+  const addGlobs = (patterns, excludes, label, baseDir) => {
+    const base = baseDir || configDir;
+    const cleanPattern = (p) => String(p || '').trim().replace(/\\/g, '/')
+      .replace(/^<rootDir>\//, '').replace(/^\.\//, '');
+    const pats = patterns.map(cleanPattern).filter(Boolean);
+    const excls = (excludes || []).map(cleanPattern).filter(Boolean);
+    if (!pats.length) return;
+    for (const file of codeSet) {
+      const rel = toPosix(path.relative(base, file));
+      if (!rel || rel.startsWith('../')) continue;
+      if (!pats.some((p) => storybookGlobMatch(p, rel))) continue;
+      if (excls.some((p) => storybookGlobMatch(p, rel)
+        || storybookGlobMatch(p, path.basename(file)))) continue;
+      add(file, label);
+    }
+  };
+  const globValues = (body, key, depths) => testRunnerKeyValues(body, key, depths)
+    .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0));
+
+  if (kind === 'cypress') {
+    const blocks = [];
+    const e2e = testRunnerObjectBody(clean, 'e2e');
+    const component = testRunnerObjectBody(clean, 'component');
+    if (e2e) blocks.push(['e2e', e2e]);
+    if (component) blocks.push(['component', component]);
+    if (!blocks.length) blocks.push(['e2e', '{}']);
+    for (const [type, body] of blocks) {
+      const supportExprs = testRunnerKeyValues(body, 'supportFile', [1]);
+      if (supportExprs.length) {
+        for (const expr of supportExprs) {
+          for (const value of testRunnerValueStrings(expr, clean, constants, 0)) {
+            addPath(value, `Cypress ${type} support file`);
+          }
+        }
+      } else {
+        addGlobs(
+          [`cypress/support/${type}.{js,jsx,ts,tsx}`], [],
+          `Cypress ${type} support file`);
+      }
+      const specPatterns = globValues(body, 'specPattern', [1]);
+      const excludes = globValues(body, 'excludeSpecPattern', [1]);
+      addGlobs(
+        specPatterns.length ? specPatterns
+          : [type === 'e2e'
+            ? 'cypress/e2e/**/*.cy.{js,jsx,ts,tsx}'
+            : '**/*.cy.{js,jsx,ts,tsx}'],
+        excludes, `Cypress ${type} spec file`);
+    }
+  } else if (kind === 'playwright') {
+    addPaths(clean, 'globalSetup', 'Playwright global setup');
+    addPaths(clean, 'globalTeardown', 'Playwright global teardown');
+    const testDirs = globValues(clean, 'testDir');
+    const bases = testDirs.length
+      ? testDirs.map((d) => path.resolve(configDir, d.replace(/^<rootDir>\//, '')))
+      : [configDir];
+    // testMatch is a glob string, a regex, or an array mixing
+    // both, at the top level or inside a project. A regex is
+    // matched against the path relative to testDir and the
+    // basename, the way Playwright matches it.
+    const regexes = [];
+    for (const expr of testRunnerKeyValues(clean, 'testMatch')) {
+      for (const m of expr.matchAll(/\/((?:\\.|\[(?:\\.|[^\]])*\]|[^/\\\n])+)\/[a-z]*/g)) {
+        try { regexes.push(new RegExp(m[1])); } catch { /* unreadable */ }
+      }
+    }
+    const globs = globValues(clean, 'testMatch');
+    for (const base of bases) {
+      addGlobs(globs, [], 'Playwright test file (testMatch)', base);
+      if (!regexes.length) continue;
+      for (const file of codeSet) {
+        const rel = toPosix(path.relative(base, file));
+        if (!rel || rel.startsWith('../')) continue;
+        if (regexes.some((re) => re.test(rel) || re.test(path.basename(file)))) {
+          add(file, 'Playwright test file (testMatch)');
+        }
+      }
+    }
+  } else if (kind === 'jest') {
+    addPaths(clean, 'setupFiles', 'Jest setup file');
+    addPaths(clean, 'setupFilesAfterEnv', 'Jest setup file');
+    addPaths(clean, 'globalSetup', 'Jest global setup');
+    addPaths(clean, 'globalTeardown', 'Jest global teardown');
+    addGlobs(globValues(clean, 'testMatch'), [], 'Jest test file (testMatch)');
+  } else if (kind === 'vitest') {
+    // Scope to the `test` block when there is one, and read
+    // `include` only as that block's own key: a nested
+    // `coverage.include` names files to instrument, not tests
+    // to run, and registering those would hide dead code.
+    const testBody = testRunnerObjectBody(clean, 'test');
+    const body = testBody || clean;
+    addPaths(body, 'setupFiles', 'Vitest setup file');
+    addPaths(body, 'globalSetup', 'Vitest global setup');
+    addGlobs(globValues(body, 'include', testBody ? [1] : [1, 2]),
+      [], 'Vitest test file (include)');
+  }
+  return out;
+}
+
+// The same Jest keys declared in a package.json `jest` block,
+// where the values are already parsed JSON.
+function jestPackageEntries(configDir, jestConfig, codeFiles) {
+  const out = new Map();
+  if (!jestConfig || typeof jestConfig !== 'object') return out;
+  const codeSet = new Set(codeFiles || []);
+  const values = (key) => {
+    const v = jestConfig[key];
+    if (typeof v === 'string') return [v];
+    if (Array.isArray(v)) return v.filter((x) => typeof x === 'string');
+    return [];
+  };
+  for (const [key, label] of [
+    ['setupFiles', 'Jest setup file'],
+    ['setupFilesAfterEnv', 'Jest setup file'],
+    ['globalSetup', 'Jest global setup'],
+    ['globalTeardown', 'Jest global teardown'],
+  ]) {
+    for (const raw of values(key)) {
+      const value = raw.trim().replace(/\\/g, '/').replace(/^<rootDir>\//, '');
+      if (!value || value.startsWith('/') || value.includes('*')) continue;
+      const base = path.resolve(configDir, value);
+      const candidates = [base];
+      for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+        candidates.push(base + ext);
+        candidates.push(path.join(base, `index${ext}`));
+      }
+      for (const candidate of candidates) {
+        if (codeSet.has(candidate)) {
+          if (!out.has(candidate)) out.set(candidate, label);
+          break;
+        }
+      }
+    }
+  }
+  const patterns = values('testMatch')
+    .map((p) => p.trim().replace(/\\/g, '/').replace(/^<rootDir>\//, ''))
+    .filter(Boolean);
+  if (patterns.length) {
+    for (const file of codeSet) {
+      const rel = toPosix(path.relative(configDir, file));
+      if (!rel || rel.startsWith('../')) continue;
+      if (patterns.some((p) => storybookGlobMatch(p, rel))
+        && !out.has(file)) {
+        out.set(file, 'Jest test file (testMatch)');
+      }
+    }
+  }
+  return out;
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of a drizzle config — one path or a
 // list of paths. Returns the raw values; the caller keeps the ones
@@ -25757,6 +26072,13 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, 'ghooks hook command');
         }
       }
+      // A package.json `jest` block declares the same setup
+      // files a jest.config file does; see jestPackageEntries.
+      if (manifest.jest && typeof manifest.jest === 'object') {
+        for (const [p, label] of jestPackageEntries(dir, manifest.jest, codeFiles)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -26194,6 +26516,16 @@ function discover(root, opts) {
             pkgEntries.set(p, `Storybook story file (.storybook/${base}: stories)`);
           }
         }
+      }
+    } else if (TEST_RUNNER_CONFIG.test(base)) {
+      // Test-runner config entries: Cypress, Playwright, Jest
+      // and Vitest load setup/support/spec files by path or glob
+      // from their config file, nested packages included, so
+      // those files register as entries and their imports credit
+      // the helpers they use. See testRunnerEntries.
+      const kind = base.match(TEST_RUNNER_CONFIG)[1];
+      for (const [p, label] of testRunnerEntries(dir, kind, readText(f), codeFiles)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
       && GIT_HOOK_NAMES.has(base)) {
@@ -28875,4 +29207,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
