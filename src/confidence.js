@@ -1392,7 +1392,11 @@ function gradeFindings(ctx) {
           const aliasNames = [t.name];
           const tinfo = infoOf(target);
           for (const ex of (tinfo && tinfo.parsed.exports) || []) {
-            if (!ex.reExport && ex.local === t.name && ex.name) aliasNames.push(ex.name);
+            if (ex.reExport || ex.local !== t.name) continue;
+            if (ex.name) aliasNames.push(ex.name);
+            // A member read spells the default export `default`
+            // (`ns.default()`), whatever the definition is named.
+            if (ex.isDefault || ex.kind === 'default') aliasNames.push('default');
           }
           if (!aliasNames.some((a) => names.has(a))) continue;
           if (isTop) noteTop(f, t); else addEdge(caller, t);
@@ -1466,7 +1470,9 @@ function gradeFindings(ctx) {
         for (const t of exportedDefsOf(e.target)) {
           const aliasNames = [t.name];
           for (const ex of tinfo.parsed.exports || []) {
-            if (!ex.reExport && ex.local === t.name && ex.name && ex.name !== t.name) aliasNames.push(ex.name);
+            if (ex.reExport || ex.local !== t.name) continue;
+            if (ex.name && ex.name !== t.name) aliasNames.push(ex.name);
+            if (ex.isDefault || ex.kind === 'default') aliasNames.push('default');
           }
           if (!aliasNames.some((a) => members.has(a))) continue;
           let attributed = false;

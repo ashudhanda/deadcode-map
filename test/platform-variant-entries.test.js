@@ -41,7 +41,9 @@ const PACKAGES = {
   'n-windows-macos': { total: 0, grades: {} },
   'o-named-import': { total: 2, grades: { SAFE: 2 } },
   'p-dead-importer': { total: 5, grades: { SAFE: 5 } },
-  'q-dynamic-import': { total: 2, grades: { SAFE: 2 } },
+  // The namespace escapes into console.log, so the dynamic
+  // import credits the default export of the base and variant.
+  'q-dynamic-import': { total: 0, grades: {} },
   'r-variant-only-index': { total: 0, grades: {} },
 };
 

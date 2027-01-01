@@ -1013,7 +1013,7 @@ function parseJsTs(filePath, src, ext) {
     }
   });
 
-  // --- CommonJS: require() imports + module.exports ---
+  // --- CommonJS require() + dynamic import() value flow ---
   // What a require() credits depends on where its value goes, the
   // same question an ESM import binding answers by name:
   // `const plugin = require('./plugin')` binds the default export
@@ -1041,6 +1041,28 @@ function parseJsTs(filePath, src, ext) {
   // consumes the result, so `const p = cond ? require('./x') :
   // null` binds `p` and an unused `p` still leaves the plugin
   // REVIEW.
+  //
+  // A dynamic import() is the same question with two more states:
+  // its value is a promise of the module namespace, so the walker
+  // below tracks a phase — promise, namespace (after `await` or
+  // inside a `.then` callback), or one member's value. A member
+  // read on the namespace credits that member
+  // (`(await import('./x')).default`, `import('./x').then((m) =>
+  // m.default())`, `const ns = await import('./x'); ns.default()`),
+  // where before only the export itself was credited by the graph's
+  // member channel and its callees cascaded REVIEW. The namespace
+  // or the promise escaping as a value (returned, passed to a
+  // loader like React's `lazy(() => import('./x'))`, spread)
+  // credits every export, because the consumer may read any of
+  // them. A discarded promise/namespace, a `.catch`-only chain, a
+  // `.then` callback that never reads its parameter and a member
+  // read on the promise itself (`import('./x').default`, which is
+  // undefined) credit nothing beyond the file edge. A static
+  // namespace import (`import * as ns`) gets the same member-read
+  // scan as an awaited one, so `ns.default()` reaches the default
+  // export's callees. The namespace/promise maps are name-based: a
+  // same-named unrelated object in the same file can only hide a
+  // finding, never create a false SAFE.
   const syntheticUses = [];
   let syntheticSeq = 0;
   const syntheticLocal = (node) => {
@@ -1079,27 +1101,544 @@ function parseJsTs(filePath, src, ext) {
     }
     return names;
   };
-  const requireNames = (node) => {
+  // Namespace locals (`const ns = await import('./x')`, a static
+  // `import * as ns`, a `.then` callback parameter) and promise
+  // locals (`const p = import('./x')`), by name -> source. The
+  // value-flow walker registers bindings; the scans below read
+  // what each binding is used for.
+  const dynNamespaces = new Map();
+  const dynPromises = new Map();
+  // Promise.all bindings: name -> { source, index } — the import
+  // sits at a known index of the awaited namespace array, so a
+  // destructure of that index credits only the names it reads.
+  const dynPromiseAlls = new Map();
+  const dynNamespaceArrays = new Map();
+  const starName = (node) => ({
+    imported: '*', local: syntheticLocal(node), kind: 'namespace',
+  });
+  const memberName = (key, node) => ({
+    imported: key,
+    local: syntheticLocal(node),
+    kind: key === 'default' ? 'default' : 'named',
+  });
+  // What a namespace binding is used for inside `scope`: a member
+  // read credits that member, a destructure binds its names, and
+  // the namespace escaping as a value (returned, passed, spread,
+  // computed read) credits every export. A discarded namespace
+  // (bare statement, `void`/`typeof`/`!`, a test) credits nothing.
+  function namespaceUseNames(name, source, scope) {
+    const names = [];
+    walk(scope, (node) => {
+      if (node.type === 'member_expression' || node.type === 'subscript_expression') {
+        const obj = childByField(node, 'object');
+        if (!obj || obj.type !== 'identifier' || text(obj, src) !== name) return;
+        let key = null;
+        if (node.type === 'member_expression') {
+          const prop = childByField(node, 'property');
+          if (prop) key = text(prop, src);
+        } else {
+          const idx = childByField(node, 'index');
+          if (idx) key = staticSpecifier(idx, src);
+        }
+        names.push(key === null ? starName(obj) : memberName(key, obj));
+        return;
+      }
+      if (node.type === 'spread_element') {
+        const arg = node.namedChild(0);
+        if (arg && arg.type === 'identifier' && text(arg, src) === name) names.push(starName(arg));
+        return;
+      }
+      if (node.type === 'shorthand_property_identifier' && text(node, src) === name) {
+        // `{ ns }` passes the namespace as a value; `export { ns }`
+        // re-exports it. Both escape.
+        names.push(starName(node));
+        return;
+      }
+      if (node.type !== 'identifier' || text(node, src) !== name) return;
+      const parent = node.parent;
+      if (!parent) return;
+      if ((parent.type === 'member_expression' || parent.type === 'subscript_expression')
+        && sameNode(childByField(parent, 'object'), node)) return; // member read, above
+      if (parent.type === 'spread_element') return; // spread, above
+      const keyNode = childByField(parent, 'key');
+      if (keyNode && sameNode(keyNode, node)) return; // a key names, not reads
+      switch (parent.type) {
+        case 'variable_declarator': {
+          if (sameNode(childByField(parent, 'name'), node)) return;
+          const pattern = childByField(parent, 'name');
+          if (pattern && pattern.type === 'object_pattern') {
+            names.push(...patternNames(pattern, parent));
+          }
+          return; // an identifier pattern is an alias, collected separately
+        }
+        case 'assignment_expression': {
+          if (sameNode(childByField(parent, 'left'), node)) return;
+          const left = childByField(parent, 'left');
+          if (left && left.type === 'object_pattern') {
+            names.push(...patternNames(left, parent));
+            return;
+          }
+          if (left && left.type === 'identifier') return; // alias
+          names.push(starName(node));
+          return;
+        }
+        case 'assignment_pattern':
+          if (sameNode(childByField(parent, 'left'), node)) return;
+          names.push(starName(node));
+          return;
+        case 'array_pattern':
+        case 'object_pattern':
+        case 'pair_pattern':
+        case 'rest_pattern':
+        case 'formal_parameters':
+        case 'required_parameter':
+        case 'optional_parameter':
+        case 'arrow_function':
+        case 'function_declaration':
+        case 'function_expression':
+        case 'generator_function_declaration':
+        case 'import_specifier':
+        case 'namespace_import':
+        case 'labeled_statement':
+        case 'break_statement':
+        case 'continue_statement':
+        case 'type_query':
+        case 'expression_statement':
+        case 'if_statement':
+        case 'while_statement':
+        case 'do_statement':
+        case 'for_statement':
+        case 'switch_statement':
+        case 'update_expression':
+          return;
+        case 'unary_expression':
+          if (/^(void|typeof|delete|!)/.test(text(parent, src).trimStart())) return;
+          names.push(starName(node));
+          return;
+        case 'ternary_expression': {
+          const cond = childByField(parent, 'condition');
+          if (cond && sameNode(cond, node)) return;
+          names.push(starName(node));
+          return;
+        }
+        case 'binary_expression': {
+          const left = childByField(parent, 'left');
+          const right = childByField(parent, 'right');
+          const operator = left && right
+            ? src.slice(left.endIndex, right.startIndex).trim() : '';
+          // The left of `&&` is only tested (`m && m.default()`);
+          // every other logical operand may be the result value.
+          if (operator === '||' || operator === '??'
+            || (operator === '&&' && right && sameNode(right, node))) {
+            names.push(starName(node));
+          }
+          return;
+        }
+        case 'sequence_expression': {
+          const kids = parent.namedChildren;
+          if (kids.length && sameNode(kids[kids.length - 1], node)) names.push(starName(node));
+          return;
+        }
+        default:
+          names.push(starName(node));
+      }
+    });
+    return names;
+  }
+  // The namespace a `.then` callback receives: a destructured
+  // parameter binds its names, an identifier parameter is scanned
+  // like any namespace binding, and a callback that is not a
+  // function literal here (a handler passed by name) may read any
+  // export. `.then(null, onError)` reads nothing.
+  function thenCallbackNames(cb, source, origin) {
+    if (!cb) return [];
+    if (['null', 'undefined', 'number', 'string', 'true', 'false'].includes(cb.type)) return [];
+    if (!['arrow_function', 'function_expression', 'generator_function_expression'].includes(cb.type)) {
+      return [starName(origin)];
+    }
+    let param = childByField(cb, 'parameter');
+    if (!param) {
+      const params = firstNamed(cb, 'formal_parameters');
+      param = params ? params.namedChild(0) : null;
+    }
+    if (!param) return [];
+    if (param.type === 'required_parameter' || param.type === 'optional_parameter') {
+      param = param.namedChild(0);
+    }
+    if (!param) return [];
+    if (param.type === 'assignment_pattern') param = childByField(param, 'left') || param;
+    if (param.type === 'object_pattern') return patternNames(param, cb);
+    if (param.type === 'identifier') return namespaceUseNames(text(param, src), source, cb);
+    return [];
+  }
+  // What a namespace-array binding is used for: the element at
+  // the import's index is the namespace, so a member read or
+  // destructure of that element credits like a namespace binding,
+  // and the array escaping credits every export.
+  function namespaceArrayUseNames(name, source, index, scope) {
+    const names = [];
+    walk(scope || root, (node) => {
+      if (node.type === 'subscript_expression') {
+        const obj = childByField(node, 'object');
+        if (!obj || obj.type !== 'identifier' || text(obj, src) !== name) return;
+        const idx = childByField(node, 'index');
+        if (!idx || idx.type !== 'number' || Number(text(idx, src)) !== index) return;
+        const parent = node.parent;
+        if (parent && parent.type === 'member_expression'
+          && sameNode(childByField(parent, 'object'), node)) {
+          const prop = childByField(parent, 'property');
+          names.push(prop ? memberName(text(prop, src), obj) : starName(obj));
+          return;
+        }
+        if (parent && parent.type === 'subscript_expression'
+          && sameNode(childByField(parent, 'object'), node)) {
+          const key = childByField(parent, 'index');
+          const keyText = key ? staticSpecifier(key, src) : null;
+          names.push(keyText === null ? starName(obj) : memberName(keyText, obj));
+          return;
+        }
+        if (parent && parent.type === 'variable_declarator'
+          && sameNode(childByField(parent, 'value'), node)) {
+          const pattern = childByField(parent, 'name');
+          if (pattern && pattern.type === 'identifier') {
+            dynNamespaces.set(text(pattern, src), source);
+            return;
+          }
+          if (pattern && pattern.type === 'object_pattern') {
+            names.push(...patternNames(pattern, parent));
+            return;
+          }
+        }
+        if (parent && parent.type === 'expression_statement') return;
+        names.push(starName(obj));
+        return;
+      }
+      if (node.type === 'shorthand_property_identifier' && text(node, src) === name) {
+        names.push(starName(node));
+        return;
+      }
+      if (node.type !== 'identifier' || text(node, src) !== name) return;
+      const parent = node.parent;
+      if (!parent) return;
+      if (parent.type === 'subscript_expression'
+        && sameNode(childByField(parent, 'object'), node)) return; // element read, above
+      if (parent.type === 'spread_element') {
+        names.push(starName(node));
+        return;
+      }
+      const keyNode = childByField(parent, 'key');
+      if (keyNode && sameNode(keyNode, node)) return;
+      if (parent.type === 'variable_declarator' || parent.type === 'assignment_expression') {
+        const target = parent.type === 'variable_declarator'
+          ? childByField(parent, 'name') : childByField(parent, 'left');
+        if (target && sameNode(target, node)) return;
+        if (target && target.type === 'identifier') return; // alias
+        if (target && target.type === 'array_pattern') {
+          const element = target.namedChild(index);
+          if (element && element.type === 'object_pattern') {
+            names.push(...patternNames(element, parent));
+          } else if (element && element.type === 'identifier') {
+            dynNamespaces.set(text(element, src), source);
+          } else if (element && element.type === 'rest_pattern') {
+            names.push(starName(node));
+          }
+          return;
+        }
+        names.push(starName(node));
+        return;
+      }
+      if (['array_pattern', 'object_pattern', 'pair_pattern', 'rest_pattern',
+        'formal_parameters', 'required_parameter', 'optional_parameter',
+        'arrow_function', 'function_declaration', 'function_expression',
+        'generator_function_declaration', 'import_specifier', 'namespace_import',
+        'labeled_statement', 'break_statement', 'continue_statement', 'type_query',
+        'expression_statement', 'if_statement', 'while_statement', 'do_statement',
+        'for_statement', 'switch_statement', 'update_expression'].includes(parent.type)) return;
+      if (parent.type === 'assignment_pattern'
+        && sameNode(childByField(parent, 'left'), node)) return;
+      if (parent.type === 'unary_expression'
+        && /^(void|typeof|delete|!)/.test(text(parent, src).trimStart())) return;
+      if (parent.type === 'ternary_expression') {
+        const cond = childByField(parent, 'condition');
+        if (cond && sameNode(cond, node)) return;
+      }
+      if (parent.type === 'binary_expression') {
+        const left = childByField(parent, 'left');
+        const right = childByField(parent, 'right');
+        const operator = left && right
+          ? src.slice(left.endIndex, right.startIndex).trim() : '';
+        if (operator !== '||' && operator !== '??'
+          && !(operator === '&&' && right && sameNode(right, node))) return;
+      }
+      if (parent.type === 'sequence_expression') {
+        const kids = parent.namedChildren;
+        if (!kids.length || !sameNode(kids[kids.length - 1], node)) return;
+      }
+      names.push(starName(node));
+    });
+    return names;
+  }
+  // The namespace array a Promise.all `.then` callback receives:
+  // an array-pattern parameter destructures the import's index, an
+  // identifier parameter is scanned like a namespace-array
+  // binding, and a handler passed by name may read any export.
+  function allCallbackNames(cb, source, origin, index) {
+    if (!cb) return [];
+    if (['null', 'undefined', 'number', 'string', 'true', 'false'].includes(cb.type)) return [];
+    if (!['arrow_function', 'function_expression', 'generator_function_expression'].includes(cb.type)) {
+      return [starName(origin)];
+    }
+    let param = childByField(cb, 'parameter');
+    if (!param) {
+      const params = firstNamed(cb, 'formal_parameters');
+      param = params ? params.namedChild(0) : null;
+    }
+    if (!param) return [];
+    if (param.type === 'required_parameter' || param.type === 'optional_parameter') {
+      param = param.namedChild(0);
+    }
+    if (!param) return [];
+    if (param.type === 'assignment_pattern') param = childByField(param, 'left') || param;
+    if (param.type === 'identifier') {
+      return namespaceArrayUseNames(text(param, src), source, index, cb);
+    }
+    if (param.type === 'array_pattern') {
+      const element = param.namedChild(index);
+      if (!element) return [];
+      if (element.type === 'object_pattern') return patternNames(element, cb);
+      if (element.type === 'identifier') {
+        return namespaceUseNames(text(element, src), source, cb);
+      }
+      if (element.type === 'rest_pattern') return [starName(origin)];
+    }
+    return [];
+  }
+  // What a promise binding is used for: `.then` hands the
+  // namespace to its callback, `.catch`/`.finally` keep the
+  // promise flowing, `await p` is the namespace value, and the
+  // promise escaping as a value credits every export. A member
+  // read on the promise itself reads no export.
+  function promiseUseNames(name, source, allIndex = null) {
+    const names = [];
+    walk(root, (node) => {
+      if (node.type === 'shorthand_property_identifier' && text(node, src) === name) {
+        names.push(starName(node));
+        return;
+      }
+      if (node.type !== 'identifier' || text(node, src) !== name) return;
+      const parent = node.parent;
+      if (!parent) return;
+      if (parent.type === 'member_expression' || parent.type === 'subscript_expression') {
+        if (!sameNode(childByField(parent, 'object'), node)) return;
+        let cur = parent;
+        for (;;) {
+          const prop = cur.type === 'member_expression' ? childByField(cur, 'property') : null;
+          const key = prop ? text(prop, src) : null;
+          if (!['then', 'catch', 'finally'].includes(key)) return;
+          const call = cur.parent;
+          if (!call || call.type !== 'call_expression'
+            || !sameNode(childByField(call, 'function'), cur)) return;
+          if (key === 'then') {
+            const args = firstNamed(call, 'arguments');
+            const cb = args ? args.namedChild(0) : null;
+            names.push(...(allIndex === null
+              ? thenCallbackNames(cb, source, node)
+              : allCallbackNames(cb, source, node, allIndex)));
+            return;
+          }
+          const next = call.parent;
+          if (next && next.type === 'member_expression'
+            && sameNode(childByField(next, 'object'), call)) {
+            cur = next;
+            continue;
+          }
+          // The caught promise flows on: awaited, returned, bound.
+          names.push(...valueFlowNames(call, source,
+            allIndex === null ? 'promise' : 'promise-all', allIndex));
+          return;
+        }
+      }
+      if (parent.type === 'spread_element') return; // spreading a promise reads no export
+      const keyNode = childByField(parent, 'key');
+      if (keyNode && sameNode(keyNode, node)) return;
+      switch (parent.type) {
+        case 'await_expression':
+          names.push(...valueFlowNames(parent, source,
+            allIndex === null ? 'namespace' : 'namespace-array', allIndex));
+          return;
+        case 'variable_declarator':
+        case 'assignment_expression': {
+          const target = parent.type === 'variable_declarator'
+            ? childByField(parent, 'name') : childByField(parent, 'left');
+          if (target && sameNode(target, node)) return;
+          if (target && target.type === 'identifier') return; // alias
+          names.push(starName(node));
+          return;
+        }
+        case 'assignment_pattern':
+          if (sameNode(childByField(parent, 'left'), node)) return;
+          names.push(starName(node));
+          return;
+        case 'array_pattern':
+        case 'object_pattern':
+        case 'pair_pattern':
+        case 'rest_pattern':
+        case 'formal_parameters':
+        case 'required_parameter':
+        case 'optional_parameter':
+        case 'arrow_function':
+        case 'function_declaration':
+        case 'function_expression':
+        case 'generator_function_declaration':
+        case 'import_specifier':
+        case 'namespace_import':
+        case 'labeled_statement':
+        case 'break_statement':
+        case 'continue_statement':
+        case 'type_query':
+        case 'expression_statement':
+        case 'if_statement':
+        case 'while_statement':
+        case 'do_statement':
+        case 'for_statement':
+        case 'switch_statement':
+        case 'update_expression':
+          return;
+        case 'unary_expression':
+          if (/^(void|typeof|delete|!)/.test(text(parent, src).trimStart())) return;
+          names.push(starName(node));
+          return;
+        case 'ternary_expression': {
+          const cond = childByField(parent, 'condition');
+          if (cond && sameNode(cond, node)) return;
+          names.push(starName(node));
+          return;
+        }
+        case 'binary_expression': {
+          const left = childByField(parent, 'left');
+          const right = childByField(parent, 'right');
+          const operator = left && right
+            ? src.slice(left.endIndex, right.startIndex).trim() : '';
+          // The left of `&&` is only tested (`m && m.default()`);
+          // every other logical operand may be the result value.
+          if (operator === '||' || operator === '??'
+            || (operator === '&&' && right && sameNode(right, node))) {
+            names.push(starName(node));
+          }
+          return;
+        }
+        case 'sequence_expression': {
+          const kids = parent.namedChildren;
+          if (kids.length && sameNode(kids[kids.length - 1], node)) names.push(starName(node));
+          return;
+        }
+        default:
+          names.push(starName(node));
+      }
+    });
+    return names;
+  }
+  // `const x = ns` / `x = p`: the alias is the same namespace or
+  // promise under another name.
+  const collectAliases = () => {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      walk(root, (node) => {
+        let target = null;
+        let value = null;
+        if (node.type === 'variable_declarator') {
+          target = childByField(node, 'name');
+          value = childByField(node, 'value');
+        } else if (node.type === 'assignment_expression') {
+          target = childByField(node, 'left');
+          value = childByField(node, 'right');
+        } else return;
+        if (!target || target.type !== 'identifier' || !value) return;
+        let cur = value;
+        while (['parenthesized_expression', 'as_expression', 'satisfies_expression',
+          'non_null_expression'].includes(cur.type)) {
+          cur = cur.namedChild(0);
+          if (!cur) return;
+        }
+        if (cur.type !== 'identifier') return;
+        const from = text(cur, src);
+        const to = text(target, src);
+        if (dynNamespaces.has(from) && !dynNamespaces.has(to)) {
+          dynNamespaces.set(to, dynNamespaces.get(from));
+          changed = true;
+        }
+        if (dynPromises.has(from) && !dynPromises.has(to)) {
+          dynPromises.set(to, dynPromises.get(from));
+          changed = true;
+        }
+        if (dynPromiseAlls.has(from) && !dynPromiseAlls.has(to)) {
+          dynPromiseAlls.set(to, dynPromiseAlls.get(from));
+          changed = true;
+        }
+        if (dynNamespaceArrays.has(from) && !dynNamespaceArrays.has(to)) {
+          dynNamespaceArrays.set(to, dynNamespaceArrays.get(from));
+          changed = true;
+        }
+      });
+    }
+  };
+  function valueFlowNames(node, source, phase, allIndex = null) {
+    // phase: 'value' (a require() result, or one member's value),
+    // 'promise' (a dynamic import() result), 'namespace' (the
+    // awaited module object), 'promise-all' / 'namespace-array'
+    // (the import sits at allIndex of a Promise.all result).
     let imported = 'default';
     let memberSeen = false;
     const pendingBound = [];
-    const valueName = () => ({
-      imported,
-      local: syntheticLocal(node),
-      kind: imported === 'default' ? 'default' : 'named',
-    });
+    const valueName = () => (phase === 'value'
+      ? {
+        imported,
+        local: syntheticLocal(node),
+        kind: imported === 'default' ? 'default' : 'named',
+      }
+      : starName(node));
     const boundOrValue = (pattern) => {
       if (!pattern) return null;
       if (pattern.type === 'identifier') {
+        if (phase === 'namespace') {
+          dynNamespaces.set(text(pattern, src), source);
+          return [];
+        }
+        if (phase === 'promise') {
+          dynPromises.set(text(pattern, src), source);
+          return [];
+        }
+        if (phase === 'promise-all') {
+          dynPromiseAlls.set(text(pattern, src), { source, index: allIndex });
+          return [];
+        }
+        if (phase === 'namespace-array') {
+          dynNamespaceArrays.set(text(pattern, src), { source, index: allIndex });
+          return [];
+        }
         return [{
           imported,
           local: text(pattern, src),
           kind: imported === 'default' ? 'default' : 'named',
         }];
       }
-      if (pattern.type === 'object_pattern' && !memberSeen) {
+      if (pattern.type === 'object_pattern' && !memberSeen
+        && (phase === 'namespace' || phase === 'value')) {
         return patternNames(pattern, node);
       }
+      if (pattern.type === 'array_pattern' && phase === 'namespace-array') {
+        const element = pattern.namedChild(allIndex);
+        if (!element) return [];
+        if (element.type === 'object_pattern') return patternNames(element, node);
+        if (element.type === 'identifier') {
+          dynNamespaces.set(text(element, src), source);
+          return [];
+        }
+        if (element.type === 'rest_pattern') return [starName(node)];
+        return [];
+      }
+      if (pattern.type === 'array_pattern' && phase !== 'value') return [];
       return null;
     };
     let cur = node;
@@ -1108,12 +1647,41 @@ function parseJsTs(filePath, src, ext) {
       if (!parent) return [...pendingBound, valueName()];
       switch (parent.type) {
         case 'parenthesized_expression':
-        case 'await_expression':
         case 'as_expression':
         case 'satisfies_expression':
         case 'non_null_expression':
           cur = parent;
           break;
+        case 'await_expression':
+          if (phase === 'promise') phase = 'namespace';
+          else if (phase === 'promise-all') phase = 'namespace-array';
+          cur = parent;
+          break;
+        case 'array': {
+          // An import in a Promise.all/race/any argument array
+          // flows to that call's result; any other array literal
+          // is a value escape.
+          if (phase !== 'promise') return [...pendingBound, valueName()];
+          const args = parent.parent;
+          const call = args && args.type === 'arguments' ? args.parent : null;
+          const callee = call && call.type === 'call_expression'
+            ? childByField(call, 'function') : null;
+          const calleeText = callee ? text(callee, src) : '';
+          if (calleeText === 'Promise.race' || calleeText === 'Promise.any') {
+            cur = call;
+            break;
+          }
+          if (calleeText === 'Promise.all') {
+            const kids = parent.namedChildren;
+            const at = kids.findIndex((k) => sameNode(k, cur));
+            if (at < 0) return [...pendingBound, valueName()];
+            allIndex = at;
+            phase = 'promise-all';
+            cur = call;
+            break;
+          }
+          return [...pendingBound, valueName()];
+        }
         case 'binary_expression': {
           // A logical operand's value flows through (`require() ||
           // fallback` is whichever side wins); any other operator
@@ -1126,6 +1694,9 @@ function parseJsTs(filePath, src, ext) {
             cur = parent;
             break;
           }
+          // Comparing or coercing a namespace/promise reads no
+          // export; a member value is consumed where it sits.
+          if (phase !== 'value') return pendingBound;
           return [...pendingBound, valueName()];
         }
         case 'ternary_expression': {
@@ -1145,33 +1716,72 @@ function parseJsTs(filePath, src, ext) {
         case 'member_expression':
         case 'subscript_expression': {
           const obj = childByField(parent, 'object');
-          if (!obj || !sameNode(obj, cur)) return [...pendingBound, valueName()];
+          if (!obj || !sameNode(obj, cur)) {
+            if (phase !== 'value') return pendingBound;
+            return [...pendingBound, valueName()];
+          }
+          let key = null;
+          if (parent.type === 'member_expression') {
+            const prop = childByField(parent, 'property');
+            if (prop) key = text(prop, src);
+          } else {
+            const idx = childByField(parent, 'index');
+            if (idx) key = staticSpecifier(idx, src);
+          }
+          if (phase === 'promise' || phase === 'promise-all') {
+            // Only the promise methods reach the namespace; any
+            // other member of a promise is not an export.
+            if (!['then', 'catch', 'finally'].includes(key)) return pendingBound;
+            const call = parent.parent;
+            if (!call || call.type !== 'call_expression'
+              || !sameNode(childByField(call, 'function'), parent)) return pendingBound;
+            if (key === 'then') {
+              const args = firstNamed(call, 'arguments');
+              const cb = args ? args.namedChild(0) : null;
+              return [...pendingBound, ...(phase === 'promise'
+                ? thenCallbackNames(cb, source, node)
+                : allCallbackNames(cb, source, node, allIndex))];
+            }
+            cur = call; // a caught promise is still a promise
+            break;
+          }
+          if (phase === 'namespace-array') {
+            // Only the import's own index is the namespace.
+            const idx = parent.type === 'subscript_expression'
+              ? childByField(parent, 'index') : null;
+            if (idx && idx.type === 'number' && Number(text(idx, src)) === allIndex) {
+              phase = 'namespace';
+              cur = parent;
+              break;
+            }
+            if (idx && idx.type === 'number') return pendingBound;
+            return [...pendingBound, starName(node)];
+          }
           if (!memberSeen) {
             memberSeen = true;
-            let key = null;
-            if (parent.type === 'member_expression') {
-              const prop = childByField(parent, 'property');
-              if (prop) key = text(prop, src);
-            } else {
-              const idx = childByField(parent, 'index');
-              if (idx) key = staticSpecifier(idx, src);
-            }
             if (key === null) {
               // A computed key can read any export.
-              return [...pendingBound, {
-                imported: '*', local: syntheticLocal(node), kind: 'namespace',
-              }];
+              return [...pendingBound, starName(node)];
             }
             imported = key;
+            phase = 'value';
           }
           cur = parent;
           break;
         }
         case 'spread_element':
+          if (phase === 'promise' || phase === 'promise-all') return pendingBound;
           if (memberSeen) return [...pendingBound, valueName()];
-          return [...pendingBound, {
-            imported: '*', local: syntheticLocal(node), kind: 'namespace',
-          }];
+          return [...pendingBound, starName(node)];
+        case 'call_expression':
+        case 'new_expression': {
+          const callee = childByField(parent, 'function')
+            || childByField(parent, 'constructor');
+          if (callee && sameNode(callee, cur) && phase !== 'value') {
+            return pendingBound; // a namespace/promise is not callable
+          }
+          return [...pendingBound, valueName()];
+        }
         case 'variable_declarator': {
           const value = childByField(parent, 'value');
           if (!value || !sameNode(value, cur)) return [...pendingBound, valueName()];
@@ -1198,13 +1808,11 @@ function parseJsTs(filePath, src, ext) {
         case 'assignment_pattern': {
           const right = childByField(parent, 'right');
           const left = childByField(parent, 'left');
-          if (right && sameNode(right, cur) && left && left.type === 'identifier') {
-            return [...pendingBound, {
-              imported,
-              local: text(left, src),
-              kind: imported === 'default' ? 'default' : 'named',
-            }];
+          if (right && sameNode(right, cur) && left) {
+            const bound = boundOrValue(left);
+            if (bound) return [...pendingBound, ...bound];
           }
+          if (phase !== 'value') return pendingBound;
           return [...pendingBound, valueName()];
         }
         case 'expression_statement':
@@ -1218,13 +1826,14 @@ function parseJsTs(filePath, src, ext) {
           if (/^(void|typeof|delete|!)/.test(text(parent, src).trimStart())) {
             return pendingBound;
           }
+          if (phase !== 'value') return pendingBound;
           return [...pendingBound, valueName()];
         }
         default:
           return [...pendingBound, valueName()];
       }
     }
-  };
+  }
   walk(root, (node) => {
     if (node.type === 'call_expression') {
       const fn = childByField(node, 'function');
@@ -1234,7 +1843,7 @@ function parseJsTs(filePath, src, ext) {
         const firstArg = args ? args.namedChild(0) : null;
         const source = staticSpecifier(firstArg, src);
         if (source !== null) {
-          const names = requireNames(node);
+          const names = valueFlowNames(node, source, 'value');
           result.imports.push({ names, source, range: rangeOf(node.parent || node), sideEffect: names.length === 0 });
         }
       }
@@ -1275,29 +1884,13 @@ function parseJsTs(filePath, src, ext) {
     }
   });
 
-  // --- Dynamic import(): destructured names are real imports ---
-  // `const { a, b: c } = await import('./x')` imports a and c from x,
-  // exactly like `const { a, b: c } = require('./x')` — but the
-  // dynamic-import edge carries no names, so the exports looked
-  // unimported ("exported but never imported by any file in the repo",
-  // Knip 6.51.0 #2480 shape: its fixture destructures `Helpers` out of
-  // `await import('./dynamic-only')`). The namespace-member form
-  // (`const ns = await import('./x'); ns.a()`) never had this gap: the
-  // graph credits member access on any file with an import edge to x.
-  // Same for destructuring the awaited namespace object:
-  // `const ns = await import('./x'); const { a } = ns;`.
-  // A bare identifier binding (`const ns = await import('./x')`) is the
-  // module namespace, NOT the default export — it gets no import entry
-  // (member access on it is already credited by the graph). Only an
-  // awaited import binds a namespace: `const ns = import('./x')` is a
-  // promise, so it binds nothing. Rest elements (`...rest`) bind no
-  // single export and are skipped. Like the require walk above, the
-  // namespace map is name-based: a same-named unrelated object
-  // destructured in the same file can only hide a finding, never
-  // create a false SAFE.
-  const dynNamespaces = new Map(); // namespace local -> source
-  const namesFromObjectPattern = patternNames;
-  const WRAPPER_TYPES = ['await_expression', 'as_expression', 'satisfies_expression', 'parenthesized_expression'];
+  // --- Dynamic import(): credit by value flow, like require() ---
+  // The import() value is a promise of the namespace; the walker
+  // above follows it through `await`, `.then`, member reads,
+  // destructures and escapes, registering namespace/promise
+  // bindings for the scans that follow. A destructured await
+  // (`const { a } = await import('./x')`) imports a, exactly like
+  // require (Knip 6.51.0 #2480 shape).
   walk(root, (node) => {
     let source = null;
     if (node.type === 'call_expression') {
@@ -1315,47 +1908,80 @@ function parseJsTs(filePath, src, ext) {
     } else {
       return;
     }
-    // Walk up through await / as / satisfies / parens to the declarator
-    // the import feeds. The await is required: without it the value is
-    // a promise, not the module namespace.
-    let awaited = false;
-    let p = node.parent;
-    while (p && WRAPPER_TYPES.includes(p.type)) {
-      if (p.type === 'await_expression') awaited = true;
-      p = p.parent;
-    }
-    if (!awaited || !p || p.type !== 'variable_declarator') return;
-    const nameNode = childByField(p, 'name');
-    if (!nameNode) return;
-    if (nameNode.type === 'object_pattern') {
-      const names = namesFromObjectPattern(nameNode, p);
-      if (names.length > 0) {
-        result.imports.push({ names, source, range: rangeOf(p), sideEffect: false });
-      }
-    } else if (nameNode.type === 'identifier') {
-      dynNamespaces.set(text(nameNode, src), source);
-    }
-  });
-  // Destructuring an awaited namespace object: `const { a } = ns`.
-  walk(root, (node) => {
-    if (node.type !== 'variable_declarator') return;
-    const value = childByField(node, 'value');
-    if (!value) return;
-    let cur = value;
-    while (WRAPPER_TYPES.includes(cur.type)) {
-      cur = cur.namedChild(0);
-      if (!cur) return;
-    }
-    if (cur.type !== 'identifier') return;
-    const source = dynNamespaces.get(text(cur, src));
-    if (!source) return;
-    const nameNode = childByField(node, 'name');
-    if (!nameNode || nameNode.type !== 'object_pattern') return;
-    const names = namesFromObjectPattern(nameNode, node);
+    const names = valueFlowNames(node, source, 'promise');
     if (names.length > 0) {
-      result.imports.push({ names, source, range: rangeOf(node), sideEffect: false });
+      // Range over the binding the import feeds, when there is one,
+      // so an unused destructured local reports once as an unused
+      // import, not again as an unused variable.
+      let rangeNode = node;
+      let up = node.parent;
+      while (up && ['await_expression', 'parenthesized_expression', 'as_expression',
+        'satisfies_expression', 'non_null_expression', 'member_expression',
+        'subscript_expression'].includes(up.type)) {
+        rangeNode = up;
+        up = up.parent;
+      }
+      if (up && (up.type === 'variable_declarator' || up.type === 'assignment_expression')) {
+        rangeNode = up;
+      }
+      result.imports.push({ names, source, range: rangeOf(rangeNode), sideEffect: false });
     }
   });
+  // A static namespace import is scanned like an awaited one, so
+  // `ns.default()` reaches the default export's callees instead of
+  // leaving them cascading. A re-export (`export * as ns from`)
+  // binds no local and is skipped.
+  for (const imp of result.imports) {
+    if (imp.reExport) continue;
+    for (const n of imp.names || []) {
+      if (n.kind === 'namespace' && n.local && !n.local.includes('#')
+        && !dynNamespaces.has(n.local)) {
+        dynNamespaces.set(n.local, imp.source);
+      }
+    }
+  }
+  collectAliases();
+  // Scan entries carry an empty range: the uses are attributed by
+  // the synthetic locals' positions, and a whole-file range would
+  // blank the source text other module-local checks read.
+  // Promise bindings first: awaiting one registers a namespace
+  // binding, and a caught promise bound to a new name is a promise
+  // binding of its own, so scan until no new binding appears.
+  const scannedPromises = new Set();
+  for (;;) {
+    const pending = [
+      ...[...dynPromises].map(([name, source]) => [name, source, null]),
+      ...[...dynPromiseAlls].map(([name, v]) => [name, v.source, v.index]),
+    ].filter(([name, , index]) => !scannedPromises.has(`${name}\0${index}`));
+    if (pending.length === 0) break;
+    for (const [name, source, index] of pending) {
+      scannedPromises.add(`${name}\0${index}`);
+      const names = promiseUseNames(name, source, index);
+      if (names.length > 0) {
+        result.imports.push({
+          names, source, range: { startIndex: 0, endIndex: 0, startLine: 1, endLine: 1 }, sideEffect: false,
+        });
+      }
+    }
+    collectAliases();
+  }
+  collectAliases();
+  for (const [name, source] of dynNamespaces) {
+    const names = namespaceUseNames(name, source, root);
+    if (names.length > 0) {
+      result.imports.push({
+        names, source, range: { startIndex: 0, endIndex: 0, startLine: 1, endLine: 1 }, sideEffect: false,
+      });
+    }
+  }
+  for (const [name, v] of dynNamespaceArrays) {
+    const names = namespaceArrayUseNames(name, v.source, v.index, root);
+    if (names.length > 0) {
+      result.imports.push({
+        names, source: v.source, range: { startIndex: 0, endIndex: 0, startLine: 1, endLine: 1 }, sideEffect: false,
+      });
+    }
+  }
 
   // Mark exported definitions.
   // A re-export (`export { foo } from './x'`) exports the OTHER
