@@ -207,7 +207,7 @@ const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
 // must stay in step with ENTRY_PATTERNS in discover.js — the entry
 // pattern keeps the file, this keeps its symbols; either alone splits
 // file vs symbol grading (the batch-56 lesson).
-const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|(^|\/)(?:\.(?:lintstagedrc|huskyrc)|\.?(?:simple-git-hooks|nano-staged))\.(?:js|cjs|mjs)$|(^|\/)\.storybook\/(?:main|preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs)$|(^|\/)knexfile\.(?:js|cjs|mjs|ts|mts|cts)$|\.d\.ts$)/;
+const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|(^|\/)(?:\.(?:lintstagedrc|huskyrc)|\.?(?:simple-git-hooks|nano-staged))\.(?:js|cjs|mjs)$|(^|\/)\.storybook\/(?:main|preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs)$|(^|\/)knexfile\.(?:js|cjs|mjs|ts|mts|cts)$|(^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)\.(?:js|cjs|mjs|ts|mts|cts)$|\.d\.ts$)/;
 
 // A function's own local that the file-level keep does NOT cover
 // (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,
@@ -1096,6 +1096,18 @@ function gradeFindings(ctx) {
   const isStoryExport = (file, def) => storyFiles.has(file)
     && !def.local && !def.className
     && (def.exported || def.isDefault);
+  // A tool-config plugin/config export: ESLint, PostCSS, Babel,
+  // Prettier or Stylelint loads the file by the string locator
+  // in its config (discovery.toolConfigFiles) and resolves the
+  // export itself — a plugin's default export, a shared config
+  // object, Prettier's parsers/printers — so an exported
+  // top-level definition is a tool-invoked root even though
+  // nothing imports it. Only exports count: an unexported
+  // definition or a local inside the file grades normally.
+  const toolConfigFiles = discovery.toolConfigFiles || new Set();
+  const isToolConfigExport = (file, def) => toolConfigFiles.has(file)
+    && !def.local && !def.className
+    && (def.exported || def.isDefault);
   const defCascadeEligible = (info, def) => {
     if (!info || !info.parsed || info.parseError) return false;
     const lang = info.parsed.language;
@@ -1619,6 +1631,7 @@ function gradeFindings(ctx) {
         if (fwSymCached(f, info.rel, d.name, d.decorators, info.parsed.receiverAssignments, d, info.parsed.language).length > 0) conduits.add(d);
         if (frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null) conduits.add(d);
         if (isStoryExport(f, d)) conduits.add(d);
+        if (isToolConfigExport(f, d)) conduits.add(d);
         if (d.frameworkField || d.ambient) conduits.add(d);
         if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
         if (d.kind === 'method' && d.name.startsWith('__')) conduits.add(d);
@@ -3114,6 +3127,7 @@ function gradeFindings(ctx) {
         || fwSymCached(file, rel, d.name, d.decorators, parsed.receiverAssignments, d, parsed.language).length > 0
         || frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null
         || isStoryExport(file, d)
+        || isToolConfigExport(file, d)
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -3786,6 +3800,15 @@ function gradeFindings(ctx) {
       // stay live through the conduit seeding above.
       if (isStoryExport(file, def)) {
         add({ ...common, grade: 'KEEP', reason: 'Storybook story export — Storybook loads the story file by glob and renders its named exports by name' });
+        continue;
+      }
+      // A tool-config plugin/config export is resolved by the
+      // tool that loads the file by string locator, so the
+      // export is never imported and must not grade as
+      // exported-but-unused. Its callees stay live through the
+      // conduit seeding above.
+      if (isToolConfigExport(file, def)) {
+        add({ ...common, grade: 'KEEP', reason: 'tool-config plugin/config export — the tool loads this file by string locator and resolves its exports itself' });
         continue;
       }
       // Django template-tag render functions: `@register.tag(name="x")`

@@ -3117,6 +3117,17 @@ function analyze(root, discovery, opts) {
     // other path-shaped string — a comment, a connection url, a
     // models path — runs nothing.
     || /^(?:prisma7?\.config\.(?:js|cjs|mjs|ts|mts|cts)|knexfile\.(?:js|cjs|mjs|ts|mts|cts)|\.sequelizerc)$/
+      .test(path.basename(f))
+    // Tool configs (ESLint legacy, PostCSS, Babel, Prettier,
+    // Stylelint) are parsed in their own language too (see
+    // toolConfigTextEntries / toolConfigObjectEntries in
+    // src/discover.js): a locator that really loads a file
+    // registers it as an entry point, and every other
+    // path-shaped string — a comment, a settings value, a rule
+    // option — loads nothing. Flat eslint.config.* is not in
+    // this list: it is ordinary code whose imports credit
+    // normally.
+    || /^(?:\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|(?:babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json))$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper

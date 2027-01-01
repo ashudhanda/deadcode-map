@@ -1,0 +1,1 @@
+{"name":"x","main":"src/index.js","stylelint":{"plugins":["./local/plugin.js"]}}

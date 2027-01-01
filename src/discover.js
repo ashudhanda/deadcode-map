@@ -15316,6 +15316,12 @@ const ENTRY_PATTERNS = [
   // .config. segment, so without this the config file itself
   // graded file SAFE while its commands registered.
   /(^|\/)\.(?:lintstagedrc|huskyrc)\.(?:js|cjs|mjs)$/,
+  // Legacy tool rc files are loaded by name the same way:
+  // .eslintrc.js, .babelrc.js, .prettierrc.js, .stylelintrc.js
+  // and .postcssrc.js carry no .config. segment, so without this
+  // the config file itself graded file SAFE while its string
+  // locators registered through toolConfigTextEntries.
+  /(^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)\.(?:js|cjs|mjs|ts|mts|cts)$/,
   // simple-git-hooks / nano-staged JS configs are loaded by
   // name the same way, dotfile spelling or not.
   /(^|\/)\.?(?:simple-git-hooks|nano-staged)\.(?:js|cjs|mjs)$/,
@@ -17891,6 +17897,191 @@ function sequelizeRcEntries(configDir, text, codeFiles) {
         break;
       }
     }
+  }
+  return out;
+}
+
+
+// Tool-config entries: ESLint (legacy), PostCSS, Babel, Prettier
+// and Stylelint load local files named by string in their config,
+// so nothing imports them. Measured first on a 28-package probe:
+// every string-locator shape graded REVIEW only through the
+// generic string mention, indistinguishable from a package.json
+// description naming the same path, and the legacy JS rc files
+// (.eslintrc.js, .babelrc.js, .prettierrc.js, .stylelintrc.js,
+// .postcssrc.js) graded false SAFE with their plugin and helper
+// cascading, because they miss the *.config.* entry pattern.
+// ESLint v8 resolves a relative `extends` path and a `parser`
+// path against the config file (overrides included); flat
+// eslint.config.* imports its plugins as objects and its `files`
+// globs are lint scope, not entries, so flat configs are not
+// read here. postcss-load-config resolves object-form `plugins`
+// keys (and `parser`/`stringifier`/`syntax`) relative to the
+// config directory. Babel resolves relative `plugins`/`presets`
+// entries (tuple first element included, `env`/`overrides`
+// nested) and an `extends` path. Prettier passes string
+// `plugins` entries to import(), and a string `prettier` key in
+// package.json names a shared config. Stylelint resolves
+// relative `extends`/`plugins`/`customSyntax` locators. Only
+// relative (or absolute in-repo) paths register: a bare package
+// name is dependency usage, a different report. The gate is the
+// config file existing, not a tool dependency. graph.js
+// suppresses these config files in the generic string-mention
+// index so a comment or settings string registers nothing;
+// package.json is not suppressed, so a mention there stays
+// REVIEW, as with the hook configs.
+const TOOL_CONFIG_FILE = /^(?:\.(eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|(babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json))$/;
+const TOOL_CONFIG_LOCATORS = {
+  eslint: { keys: ['extends', 'parser'], label: 'ESLint config file' },
+  postcss: {
+    keys: ['plugins', 'parser', 'stringifier', 'syntax'],
+    label: 'PostCSS plugin file',
+  },
+  babel: { keys: ['plugins', 'presets', 'extends'], label: 'Babel plugin file' },
+  prettier: { keys: ['plugins'], label: 'Prettier plugin file' },
+  stylelint: {
+    keys: ['extends', 'plugins', 'customSyntax'],
+    label: 'Stylelint config file',
+  },
+};
+
+function toolConfigKind(base) {
+  const m = String(base || '').match(TOOL_CONFIG_FILE);
+  if (!m) return null;
+  return (m[1] || m[2]).replace(/rc$/, '');
+}
+
+// Register one locator value when it names an existing code file
+// by relative or absolute path; extensionless values try the
+// code extensions and index files, the way the tools' own module
+// resolution does. A bare package name registers nothing.
+function toolConfigAddLocator(configDir, raw, codeSet, label, out) {
+  const value = String(raw || '').trim().replace(/\\/g, '/');
+  if (!value || value.includes('*') || /^[A-Za-z]:\//.test(value)) return;
+  if (!value.startsWith('./') && !value.startsWith('../')
+    && !path.isAbsolute(value)) return;
+  const base = path.resolve(configDir, value);
+  const candidates = [base];
+  for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+    candidates.push(base + ext);
+    candidates.push(path.join(base, `index${ext}`));
+  }
+  for (const candidate of candidates) {
+    if (codeSet.has(candidate)) {
+      if (!out.has(candidate)) out.set(candidate, label);
+      return;
+    }
+  }
+}
+
+// Tool-config entries from a parsed config object: an rc JSON /
+// YAML / TOML file, or the tool's block embedded in package.json
+// (`eslintConfig`, `postcss`, `babel`, `prettier`, `stylelint`).
+// Locator keys count at any depth, so ESLint `overrides`, Babel
+// `env`/`overrides` and Stylelint `overrides` register the same
+// way. A locator value is a string, a list of strings or
+// [path, options] tuples, or — PostCSS object-form `plugins` —
+// an object whose keys are the locators. A string config (the
+// shared-config spelling of package.json `prettier`) is itself
+// the locator.
+function toolConfigObjectEntries(configDir, kind, config, codeFiles) {
+  const out = new Map(); // file -> label
+  const spec = TOOL_CONFIG_LOCATORS[kind];
+  if (!spec || config == null) return out;
+  const codeSet = new Set(codeFiles || []);
+  const addValue = (value) => {
+    if (typeof value === 'string') {
+      toolConfigAddLocator(configDir, value, codeSet, spec.label, out);
+    } else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string') {
+          toolConfigAddLocator(configDir, item, codeSet, spec.label, out);
+        } else if (Array.isArray(item) && typeof item[0] === 'string') {
+          toolConfigAddLocator(configDir, item[0], codeSet, spec.label, out);
+        }
+      }
+    } else if (value && typeof value === 'object') {
+      for (const key of Object.keys(value)) {
+        toolConfigAddLocator(configDir, key, codeSet, spec.label, out);
+      }
+    }
+  };
+  if (typeof config === 'string') {
+    addValue(config);
+    return out;
+  }
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 8) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (spec.keys.includes(key)) addValue(value);
+      walk(value, depth + 1);
+    }
+  };
+  walk(config, 0);
+  return out;
+}
+
+// Tool-config entries from a JS/TS config text, read without
+// executing it: comments are blanked and only literal locator
+// values count — a string, a list of strings or [path, options]
+// tuples (same-file constants and spreads included), or the
+// quoted keys of an object-form PostCSS `plugins` value. A
+// require()/import of a local plugin is ordinary code and
+// credits through the import graph, not here.
+function toolConfigTextEntries(configDir, kind, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const spec = TOOL_CONFIG_LOCATORS[kind];
+  if (!spec) return out;
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const add = (value) => toolConfigAddLocator(
+    configDir, value, codeSet, spec.label, out);
+  const addExpr = (expr) => {
+    const e = String(expr || '').trim();
+    if (e.startsWith('{')) {
+      const end = matchingBrace(e, 0);
+      const inner = end >= 0 ? e.slice(1, end) : e.slice(1);
+      for (const part of splitTopLevelExpr(inner, [','])) {
+        const pair = splitTopLevelExpr(part, [':']);
+        if (pair.length < 2) continue;
+        const key = jsStringLiteralValue(pair[0].trim(), constants);
+        if (key != null) add(key);
+      }
+      return;
+    }
+    if (e.startsWith('[')) {
+      const close = matchingBracket(e, 0);
+      const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+      for (const part of splitTopLevelExpr(inner, [','])) {
+        const item = part.trim();
+        if (item.startsWith('[')) {
+          // A [path, options] tuple: only the first element is
+          // the locator; option strings name no loaded file.
+          const itemClose = matchingBracket(item, 0);
+          const itemInner = itemClose >= 0 ? item.slice(1, itemClose) : item.slice(1);
+          const first = splitTopLevelExpr(itemInner, [','])[0];
+          if (first) {
+            for (const value of testRunnerValueStrings(
+              first.trim(), clean, constants, 0)) add(value);
+          }
+        } else {
+          for (const value of testRunnerValueStrings(
+            item, clean, constants, 0)) add(value);
+        }
+      }
+      return;
+    }
+    for (const value of testRunnerValueStrings(e, clean, constants, 0)) {
+      add(value);
+    }
+  };
+  for (const key of spec.keys) {
+    for (const expr of testRunnerKeyValues(clean, key)) addExpr(expr);
   }
   return out;
 }
@@ -25861,6 +26052,13 @@ function discover(root, opts) {
   // roots; see storybookEntries. A default story file registers
   // with or without a config — the filename is the convention
   // Storybook's own default glob reads.
+  // Tool-config plugin/config files a string locator names
+  // (ESLint legacy extends/parser, PostCSS/Babel/Prettier/
+  // Stylelint plugins and friends — registered in the dispatch
+  // below and the package.json blocks). The tool loads the file
+  // and resolves its exports itself, so the grader keeps those
+  // exports as tool-invoked roots; see toolConfigTextEntries.
+  const toolConfigFiles = new Set();
   const storyFiles = new Set();
   for (const f of codeFiles) {
     if (/\.stories\.(?:[jt]sx?|mts|cts|mjs|cjs|mdx)$/.test(path.basename(f))) {
@@ -26801,6 +26999,21 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, 'Prisma seed command');
         }
       }
+      // Tool configs embedded in package.json name local files
+      // by string the same way their rc files do; see
+      // toolConfigObjectEntries.
+      for (const [key, kind] of [
+        ['eslintConfig', 'eslint'], ['postcss', 'postcss'],
+        ['babel', 'babel'], ['prettier', 'prettier'],
+        ['stylelint', 'stylelint'],
+      ]) {
+        if (manifest[key] == null) continue;
+        for (const [p, label] of toolConfigObjectEntries(
+          dir, kind, manifest[key], codeFiles)) {
+          toolConfigFiles.add(p);
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -27300,6 +27513,23 @@ function discover(root, opts) {
       let config = null;
       try { config = JSON.parse(readText(f)); } catch (_) { /* unreadable */ }
       for (const [p, label] of nodemonEntries(dir, config)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (TOOL_CONFIG_FILE.test(base)) {
+      // Tool-config entries: ESLint legacy, PostCSS, Babel,
+      // Prettier and Stylelint load local files named by string
+      // in their rc / *.config.* files, nested packages
+      // included. A JS/TS config is read for its literal
+      // locator values, never executed; a JSON/YAML/TOML config
+      // is parsed. See toolConfigTextEntries /
+      // toolConfigObjectEntries.
+      const kind = toolConfigKind(base);
+      const found = /\.(?:js|cjs|mjs|ts|mts|cts)$/.test(base)
+        ? toolConfigTextEntries(dir, kind, readText(f), codeFiles)
+        : toolConfigObjectEntries(
+          dir, kind, parseHookConfigText(f, readText(f)), codeFiles);
+      for (const [p, label] of found) {
+        toolConfigFiles.add(p);
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
@@ -29952,7 +30182,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, toolConfigFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -29982,4 +30212,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, toolConfigTextEntries, toolConfigObjectEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

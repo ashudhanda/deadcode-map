@@ -1,0 +1,1 @@
+{"parser": "./local/plugin.js", "overrides": [{"files": ["*.js"], "extends": "./local/plugin.js"}]}
