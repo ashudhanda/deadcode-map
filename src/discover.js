@@ -25416,8 +25416,7 @@ function gradleEntries(dir, text, codeFiles, absRoot, build, layers, resourceSta
     // legacy `main =` and jar-manifest Main-Class forms keep
     // their literal reading.
     const mainClassRe = /\b(?:mainClass|getMainClass\s*\(\s*\))/g;
-    let mm;
-    while ((mm = mainClassRe.exec(scopeText))) {
+    while (mainClassRe.exec(scopeText)) {
       let i = mainClassRe.lastIndex;
       while (i < scopeText.length && (scopeText[i] === ' ' || scopeText[i] === '\t')) i++;
       let expr = null;

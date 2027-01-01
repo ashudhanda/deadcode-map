@@ -123,6 +123,26 @@ function childByField(node, field) {
   try { return node.childForFieldName(field); } catch (_) { return null; }
 }
 
+// A statically-known module specifier: a plain string, or a template
+// literal with no substitution (`require(`./plugin.js`)` names the
+// same file as the quoted spelling — reading only the string form
+// left the target with no import edge at all, grading it and its
+// helper false SAFE). A template with a substitution is computed and
+// returns null, like any other non-literal specifier.
+function staticSpecifier(node, src) {
+  if (!node) return null;
+  if (node.type === 'string') {
+    return text(node, src).replace(/^['"`]|['"`]$/g, '');
+  }
+  if (node.type === 'template_string') {
+    for (let i = 0; i < node.namedChildCount; i++) {
+      if (node.namedChild(i).type === 'template_substitution') return null;
+    }
+    return text(node, src).slice(1, -1);
+  }
+  return null;
+}
+
 // True when a function node carries generic type parameters
 // (`function _test<T>(...)`, `const f = <T>(x: T) => ...` — a
 // `type_parameters` child). A never-called generic function is often
@@ -994,6 +1014,217 @@ function parseJsTs(filePath, src, ext) {
   });
 
   // --- CommonJS: require() imports + module.exports ---
+  // What a require() credits depends on where its value goes, the
+  // same question an ESM import binding answers by name:
+  // `const plugin = require('./plugin')` binds the default export
+  // to `plugin`, and the plugin is live exactly when `plugin` is
+  // used. The inline spellings bind nothing, so they used to credit
+  // only the file: `plugins: [require('./plugin')]` in a
+  // postcss.config.js left the default export REVIEW ("never
+  // imported") with its helper cascading, unlike the ESM default
+  // import of the same plugin. A value that escapes — an array or
+  // object literal, a call argument or callee, a return, an
+  // assignment to a property (`module.exports = require(...)`) —
+  // now credits the default export through a synthetic local whose
+  // recorded use sits at the require() itself, so the conduit
+  // attribution (top-level vs inside a dead definition) works like
+  // a named binding's. A member read credits that member
+  // (`require('./x').plugin`, `require('./x').default` — the
+  // `.default` form credited the export but not its callees,
+  // because no local carried the use), a spread credits every
+  // export, and an assignment or destructuring assignment binds
+  // its target like a declarator does. A discarded value credits
+  // nothing beyond the file edge: a bare `require('./x');`
+  // statement, `void`/`typeof`/`!` operands and if/while/ternary
+  // tests load the module without using its exports. Ternary
+  // branches and logical operands flow through to whatever
+  // consumes the result, so `const p = cond ? require('./x') :
+  // null` binds `p` and an unused `p` still leaves the plugin
+  // REVIEW.
+  const syntheticUses = [];
+  let syntheticSeq = 0;
+  const syntheticLocal = (node) => {
+    const name = `require#${syntheticSeq++}`;
+    syntheticUses.push({ name, startIndex: node.startIndex });
+    return name;
+  };
+  const patternNames = (pattern, node) => {
+    const names = [];
+    for (let i = 0; i < pattern.namedChildCount; i++) {
+      const p = pattern.namedChild(i);
+      if (p.type === 'shorthand_property_identifier_pattern') {
+        names.push({ imported: text(p, src), local: text(p, src), kind: 'named' });
+      } else if (p.type === 'pair_pattern') {
+        const key = childByField(p, 'key');
+        const val = childByField(p, 'value');
+        if (!key || !val) continue;
+        const imported = key.type === 'string' || key.type === 'template_string'
+          ? staticSpecifier(key, src) : text(key, src);
+        if (imported === null) continue;
+        const kind = imported === 'default' ? 'default' : 'named';
+        if (val.type === 'identifier') {
+          names.push({ imported, local: text(val, src), kind });
+        } else if (val.type === 'assignment_pattern') {
+          const left = childByField(val, 'left');
+          if (left && left.type === 'identifier') {
+            names.push({ imported, local: text(left, src), kind });
+          }
+        } else {
+          // A nested pattern reads the member object itself.
+          names.push({ imported, local: syntheticLocal(node), kind });
+        }
+      } else if (p.type === 'rest_pattern') {
+        names.push({ imported: '*', local: syntheticLocal(node), kind: 'namespace' });
+      }
+    }
+    return names;
+  };
+  const requireNames = (node) => {
+    let imported = 'default';
+    let memberSeen = false;
+    const pendingBound = [];
+    const valueName = () => ({
+      imported,
+      local: syntheticLocal(node),
+      kind: imported === 'default' ? 'default' : 'named',
+    });
+    const boundOrValue = (pattern) => {
+      if (!pattern) return null;
+      if (pattern.type === 'identifier') {
+        return [{
+          imported,
+          local: text(pattern, src),
+          kind: imported === 'default' ? 'default' : 'named',
+        }];
+      }
+      if (pattern.type === 'object_pattern' && !memberSeen) {
+        return patternNames(pattern, node);
+      }
+      return null;
+    };
+    let cur = node;
+    for (;;) {
+      const parent = cur.parent;
+      if (!parent) return [...pendingBound, valueName()];
+      switch (parent.type) {
+        case 'parenthesized_expression':
+        case 'await_expression':
+        case 'as_expression':
+        case 'satisfies_expression':
+        case 'non_null_expression':
+          cur = parent;
+          break;
+        case 'binary_expression': {
+          // A logical operand's value flows through (`require() ||
+          // fallback` is whichever side wins); any other operator
+          // consumes the value where it sits.
+          const left = childByField(parent, 'left');
+          const right = childByField(parent, 'right');
+          const operator = left && right
+            ? src.slice(left.endIndex, right.startIndex).trim() : '';
+          if (operator === '||' || operator === '&&' || operator === '??') {
+            cur = parent;
+            break;
+          }
+          return [...pendingBound, valueName()];
+        }
+        case 'ternary_expression': {
+          const cond = childByField(parent, 'condition');
+          if (cond && sameNode(cond, cur)) return pendingBound;
+          cur = parent;
+          break;
+        }
+        case 'sequence_expression': {
+          const kids = parent.namedChildren;
+          if (kids.length && sameNode(kids[kids.length - 1], cur)) {
+            cur = parent;
+            break;
+          }
+          return pendingBound;
+        }
+        case 'member_expression':
+        case 'subscript_expression': {
+          const obj = childByField(parent, 'object');
+          if (!obj || !sameNode(obj, cur)) return [...pendingBound, valueName()];
+          if (!memberSeen) {
+            memberSeen = true;
+            let key = null;
+            if (parent.type === 'member_expression') {
+              const prop = childByField(parent, 'property');
+              if (prop) key = text(prop, src);
+            } else {
+              const idx = childByField(parent, 'index');
+              if (idx) key = staticSpecifier(idx, src);
+            }
+            if (key === null) {
+              // A computed key can read any export.
+              return [...pendingBound, {
+                imported: '*', local: syntheticLocal(node), kind: 'namespace',
+              }];
+            }
+            imported = key;
+          }
+          cur = parent;
+          break;
+        }
+        case 'spread_element':
+          if (memberSeen) return [...pendingBound, valueName()];
+          return [...pendingBound, {
+            imported: '*', local: syntheticLocal(node), kind: 'namespace',
+          }];
+        case 'variable_declarator': {
+          const value = childByField(parent, 'value');
+          if (!value || !sameNode(value, cur)) return [...pendingBound, valueName()];
+          const bound = boundOrValue(childByField(parent, 'name'));
+          if (!bound) return [...pendingBound, valueName()];
+          const decl = parent.parent;
+          if (decl && decl.parent && decl.parent.type === 'export_statement') {
+            return [...pendingBound, ...bound, valueName()];
+          }
+          return [...pendingBound, ...bound];
+        }
+        case 'assignment_expression': {
+          const right = childByField(parent, 'right');
+          if (!right || !sameNode(right, cur)) return [...pendingBound, valueName()];
+          const bound = boundOrValue(childByField(parent, 'left'));
+          if (!bound) return [...pendingBound, valueName()];
+          // The assigned value also flows upward (`[p = require()]`
+          // escapes even when `p` is never read); a discarded
+          // assignment keeps only the binding.
+          pendingBound.push(...bound);
+          cur = parent;
+          break;
+        }
+        case 'assignment_pattern': {
+          const right = childByField(parent, 'right');
+          const left = childByField(parent, 'left');
+          if (right && sameNode(right, cur) && left && left.type === 'identifier') {
+            return [...pendingBound, {
+              imported,
+              local: text(left, src),
+              kind: imported === 'default' ? 'default' : 'named',
+            }];
+          }
+          return [...pendingBound, valueName()];
+        }
+        case 'expression_statement':
+        case 'if_statement':
+        case 'while_statement':
+        case 'do_statement':
+        case 'for_statement':
+        case 'switch_statement':
+          return pendingBound;
+        case 'unary_expression': {
+          if (/^(void|typeof|delete|!)/.test(text(parent, src).trimStart())) {
+            return pendingBound;
+          }
+          return [...pendingBound, valueName()];
+        }
+        default:
+          return [...pendingBound, valueName()];
+      }
+    }
+  };
   walk(root, (node) => {
     if (node.type === 'call_expression') {
       const fn = childByField(node, 'function');
@@ -1001,27 +1232,9 @@ function parseJsTs(filePath, src, ext) {
         result.hasModuleSyntax = true;
         const args = firstNamed(node, 'arguments');
         const firstArg = args ? args.namedChild(0) : null;
-        if (firstArg && firstArg.type === 'string') {
-          const source = text(firstArg, src).replace(/^['"`]|['"`]$/g, '');
-          const names = [];
-          const declarator = node.parent && node.parent.type === 'variable_declarator' ? node.parent : null;
-          if (declarator) {
-            const nameNode = childByField(declarator, 'name');
-            if (nameNode) {
-              if (nameNode.type === 'identifier') names.push({ imported: 'default', local: text(nameNode, src), kind: 'default' });
-              else if (nameNode.type === 'object_pattern') {
-                for (let i = 0; i < nameNode.namedChildCount; i++) {
-                  const p = nameNode.namedChild(i);
-                  if (p.type === 'shorthand_property_identifier_pattern') names.push({ imported: text(p, src), local: text(p, src), kind: 'named' });
-                  else if (p.type === 'pair_pattern') {
-                    const key = childByField(p, 'key');
-                    const val = childByField(p, 'value');
-                    if (key && val) names.push({ imported: text(key, src), local: text(val, src), kind: 'named' });
-                  }
-                }
-              }
-            }
-          }
+        const source = staticSpecifier(firstArg, src);
+        if (source !== null) {
+          const names = requireNames(node);
           result.imports.push({ names, source, range: rangeOf(node.parent || node), sideEffect: names.length === 0 });
         }
       }
@@ -1083,20 +1296,7 @@ function parseJsTs(filePath, src, ext) {
   // destructured in the same file can only hide a finding, never
   // create a false SAFE.
   const dynNamespaces = new Map(); // namespace local -> source
-  const namesFromObjectPattern = (pattern) => {
-    const names = [];
-    for (let i = 0; i < pattern.namedChildCount; i++) {
-      const p = pattern.namedChild(i);
-      if (p.type === 'shorthand_property_identifier_pattern') {
-        names.push({ imported: text(p, src), local: text(p, src), kind: 'named' });
-      } else if (p.type === 'pair_pattern') {
-        const key = childByField(p, 'key');
-        const val = childByField(p, 'value');
-        if (key && val) names.push({ imported: text(key, src), local: text(val, src), kind: 'named' });
-      }
-    }
-    return names;
-  };
+  const namesFromObjectPattern = patternNames;
   const WRAPPER_TYPES = ['await_expression', 'as_expression', 'satisfies_expression', 'parenthesized_expression'];
   walk(root, (node) => {
     let source = null;
@@ -1105,13 +1305,13 @@ function parseJsTs(filePath, src, ext) {
       if (!fn || fn.type !== 'import') return;
       const args = firstNamed(node, 'arguments');
       const firstArg = args ? args.namedChild(0) : null;
-      if (!firstArg || firstArg.type !== 'string') return;
-      source = text(firstArg, src).replace(/^['"`]|['"`]$/g, '');
+      source = staticSpecifier(firstArg, src);
+      if (source === null) return;
     } else if (node.type === 'import_expression') {
       const args = firstNamed(node, 'arguments');
       const firstArg = args ? args.namedChild(0) : null;
-      if (!firstArg || firstArg.type !== 'string') return;
-      source = text(firstArg, src).replace(/^['"`]|['"`]$/g, '');
+      source = staticSpecifier(firstArg, src);
+      if (source === null) return;
     } else {
       return;
     }
@@ -1128,7 +1328,7 @@ function parseJsTs(filePath, src, ext) {
     const nameNode = childByField(p, 'name');
     if (!nameNode) return;
     if (nameNode.type === 'object_pattern') {
-      const names = namesFromObjectPattern(nameNode);
+      const names = namesFromObjectPattern(nameNode, p);
       if (names.length > 0) {
         result.imports.push({ names, source, range: rangeOf(p), sideEffect: false });
       }
@@ -1151,7 +1351,7 @@ function parseJsTs(filePath, src, ext) {
     if (!source) return;
     const nameNode = childByField(node, 'name');
     if (!nameNode || nameNode.type !== 'object_pattern') return;
-    const names = namesFromObjectPattern(nameNode);
+    const names = namesFromObjectPattern(nameNode, node);
     if (names.length > 0) {
       result.imports.push({ names, source, range: rangeOf(node), sideEffect: false });
     }
@@ -1179,6 +1379,13 @@ function parseJsTs(filePath, src, ext) {
   // `references` stays the flat file-level set; occurrences are the
   // positioned twin used to build each definition's `uses` list.
   const occurrences = [];
+  // Synthetic require() locals (above): their use is the require()
+  // call itself, positioned so the per-definition scopes attribute
+  // it to the enclosing definition or the top level.
+  for (const u of syntheticUses) {
+    result.references.add(u.name);
+    occurrences.push({ name: u.name, startIndex: u.startIndex });
+  }
   // Bare-name references: identifiers read as values, type names, JSX
   // component names and shorthand properties — never a member/property
   // name (`obj.foo` names the member `foo`, not a variable `foo`) and
@@ -1315,6 +1522,18 @@ function parseJsTs(filePath, src, ext) {
     // declarator — without this the binding reads as a reference to itself.
     if (p.type === 'pair_pattern' || p.type === 'rest_pattern' || p.type === 'array_pattern') return true;
     if (p.type === 'assignment_pattern' && sameNode(childByField(p, 'left'), node)) return true;
+    // A plain assignment target is a write, not a read:
+    // `plugin = require('./plugin')` binds the import, and counting
+    // the target as a use made an assigned-but-never-read binding
+    // look live. An augmented assignment (`x += 1`) reads first, so
+    // only the bare `=` operator is excluded. A for-in/of target is
+    // the same write-only shape.
+    if (p.type === 'assignment_expression' && sameNode(childByField(p, 'left'), node)) {
+      const right = childByField(p, 'right');
+      const between = right ? src.slice(node.endIndex, right.startIndex) : '';
+      if (/^\s*=\s*$/.test(between)) return true;
+    }
+    if (p.type === 'for_in_statement' && sameNode(childByField(p, 'left'), node)) return true;
     return false;
   };
 
@@ -1461,9 +1680,8 @@ function parseJsTs(filePath, src, ext) {
         result.dynamicReasons.push(`dynamic import() at line ${node.startPosition.row + 1}`);
         const args = firstNamed(node, 'arguments');
         const firstArg = args ? args.namedChild(0) : null;
-        if (firstArg && firstArg.type === 'string') {
-          result.dynamicImports.push(text(firstArg, src).replace(/^['"`]|['"`]$/g, ''));
-        }
+        const specifier = staticSpecifier(firstArg, src);
+        if (specifier !== null) result.dynamicImports.push(specifier);
       } else if (fn) {
         const callee = text(fn, src);
         const base = callee.split('.').pop();
@@ -1479,7 +1697,7 @@ function parseJsTs(filePath, src, ext) {
         if (base === 'require') {
           const args = firstNamed(node, 'arguments');
           const firstArg = args ? args.namedChild(0) : null;
-          if (!firstArg || firstArg.type !== 'string') {
+          if (staticSpecifier(firstArg, src) === null) {
             result.dynamic = true;
             result.dynamicReasons.push(`dynamic require() at line ${node.startPosition.row + 1}`);
           }

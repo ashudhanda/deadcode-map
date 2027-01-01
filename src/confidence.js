@@ -1345,6 +1345,13 @@ function gradeFindings(ctx) {
         return chars.join('');
       };
       const bareModuleUse = (caller) => {
+        // A synthetic require() local (`require#0`, parse-js) never
+        // appears in the source text: it is minted exactly where
+        // the module object escapes as a value (a spread, a
+        // computed member read, a rest destructure), and its
+        // recorded use already attributes it to this caller or the
+        // top level, so it widens by construction.
+        if (local.includes('#')) return true;
         const esc = local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         return new RegExp(`(?<![\\w$])${esc}(?![\\w$])(?!\\s*(?:\\.|\\[|\\?\\.))`).test(callerText(caller));
       };

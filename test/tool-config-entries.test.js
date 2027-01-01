@@ -56,11 +56,11 @@ const PACKAGES = {
   'f-postcss-pkg-plugin': { ...KEEP, entries: PLUGIN },
   'g-postcssrc-json': { ...KEEP, entries: PLUGIN },
   'h-postcss-config-object': { ...KEEP, entries: withConfig('postcss.config.js') },
-  // A require() inside a config credits the file but not its
-  // default export; that shape is unchanged by this reader.
+  // A require() inside a config credits the default export by
+  // value flow (require-entries), like the ESM import in b.
   'i-postcss-config-require': {
-    total: 2,
-    grades: { REVIEW: 2 },
+    total: 0,
+    grades: {},
     entries: ['postcss.config.js', 'src/index.js'],
   },
   'j-babelrc-json-plugin': { ...KEEP, entries: PLUGIN },
