@@ -1,0 +1,3 @@
+type: postgres
+entities:
+  - 'src/entities/*.js'

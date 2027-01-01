@@ -3118,6 +3118,17 @@ function analyze(root, discovery, opts) {
     // models path — runs nothing.
     || /^(?:prisma7?\.config\.(?:js|cjs|mjs|ts|mts|cts)|knexfile\.(?:js|cjs|mjs|ts|mts|cts)|\.sequelizerc)$/
       .test(path.basename(f))
+    // ORM configs (TypeORM ormconfig, MikroORM
+    // mikro-orm.config) are parsed in their own language too
+    // (see ormEntries in src/discover.js): an entity,
+    // migration, subscriber or seeder file the config really
+    // loads registers as an entry point, and every other
+    // path-shaped string — a comment, a connection url, a
+    // cli generation directory — loads nothing. A data-source
+    // or Nest module file is ordinary code and is not in
+    // this list.
+    || /^(?:ormconfig\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml)|mikro-orm\.config\.(?:js|cjs|mjs|ts|mts|cts))$/
+      .test(path.basename(f))
     // Tool configs (ESLint legacy, PostCSS, Babel, Prettier,
     // Stylelint) are parsed in their own language too (see
     // toolConfigTextEntries / toolConfigObjectEntries in

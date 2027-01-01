@@ -15298,6 +15298,11 @@ const ENTRY_PATTERNS = [
   // imports it. Its seeds/migrations directories register
   // through knexEntries.
   /(^|\/)knexfile\.(?:js|cjs|mjs|ts|mts|cts)$/,
+  // A TypeORM ormconfig is loaded by name by the TypeORM CLI
+  // the same way; its entities/migrations/subscribers globs
+  // register through ormEntries. mikro-orm.config.* already
+  // matches the *.config.* patterns above.
+  /(^|\/)ormconfig\.(?:js|cjs|mjs|ts|mts|cts)$/,
   // Worker entry scripts (Node worker_threads / Web Workers): loaded by
   // the runtime via a string path (new Worker('...')), never imported,
   // so without this they read as dead files with only a string mention.
@@ -17901,6 +17906,199 @@ function sequelizeRcEntries(configDir, text, codeFiles) {
   return out;
 }
 
+
+// ORM entries: TypeORM and MikroORM load entity, migration,
+// subscriber and seeder classes by glob or folder, so nothing
+// imports them. Measured first on a 16-package probe: an
+// ormconfig.json/.js/.yml entities glob, a DataSource
+// entities glob, a Nest TypeOrmModule.forRoot glob, a
+// mikro-orm.config entitiesTs folder with migrations/seeder
+// pathTs folders, a defineConfig entitiesTs folder and a
+// package.json mikro-orm configPaths file all graded false
+// SAFE (the entity/migration/seeder file and its helper),
+// exactly like the unreferenced control, and ormconfig.js
+// itself graded file SAFE. TypeORM loads the string values
+// of `entities` / `migrations` / `subscribers` as glob
+// patterns (typeorm.io data-source-options: directory paths
+// from which to load, globs supported, __dirname + glob the
+// documented spelling); `cli.entitiesDir` only names where
+// the CLI generates files and registers nothing. MikroORM
+// folder discovery reads `entities` / `entitiesTs` folders
+// or globs, `migrations.path` / `pathTs` and
+// `seeder.path` / `pathTs` folders filtered by their `glob`
+// (mikro-orm.io configuration/migrations/seeding docs).
+// The gate is the config filename (ormconfig.*,
+// mikro-orm.config.*) or, in any other file, an import of
+// the ORM plus the call that consumes the options
+// (new DataSource / createConnection /
+// TypeOrmModule.forRoot, defineConfig / MikroORM.init /
+// MikroOrmModule.forRoot) — the esbuild build-script shape.
+// Paths resolve from the file's directory and from each
+// package directory above it up to the scan root, because a
+// plain relative glob is cwd-relative while a __dirname
+// glob is file-relative; trying both can only over-credit a
+// file the config names. graph.js suppresses ormconfig.*
+// and mikro-orm.config.* in the generic string-mention
+// index so a comment or settings string registers nothing;
+// a data-source or module file is ordinary code and is not
+// suppressed. Registered files join discovery.ormFiles:
+// the ORM resolves their exported classes itself, so those
+// exports grade KEEP like a tool-config plugin export.
+const TYPEORM_CONFIG = /^ormconfig\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml)$/;
+const MIKRO_CONFIG = /^mikro-orm\.config\.(?:js|cjs|mjs|ts|mts|cts)$/;
+
+// A MikroORM migrations/seeder glob filter matched against a
+// file name: `*.seeder.js`, `*.{js,ts}`, and the documented
+// default `!(*.d).{js,ts}` (an extglob negation group
+// reads as `*` and a `.d.` name is excluded, which is
+// what the default spells).
+function ormGlobFilterMatch(glob, base) {
+  const pattern = String(glob || '').trim();
+  if (!pattern) return true;
+  if (/\.d\./.test(base) && pattern.includes('(*.d)')) return false;
+  const stripped = pattern
+    .replace(/!\([^)]*\)/g, '*')
+    .replace(/\(([^)]*)\)/g, '$1');
+  if (!stripped) return true;
+  return storybookGlobMatch(stripped, base);
+}
+
+function ormEntries(bases, kind, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const baseDirs = [...new Set((bases || []).filter(Boolean))];
+  const add = (file, label) => {
+    if (file && codeSet.has(file) && !/\.d\.[cm]?ts$/.test(file)
+      && !out.has(file)) out.set(file, label);
+  };
+  // One config value: a glob, a file path (extensionless
+  // included), or a folder whose files the ORM loads —
+  // recursively for entity discovery, directly inside for a
+  // migrations/seeder folder (glob-filtered when declared).
+  const addValue = (raw, label, folder, globFilter) => {
+    const value = String(raw || '').trim().replace(/\\/g, '/');
+    if (!value || /^[A-Za-z]:\//.test(value)) return;
+    if (/[*?{]/.test(value)) {
+      for (const file of codeSet) {
+        if (value.startsWith('/')) {
+          if (storybookGlobMatch(value, toPosix(file))) add(file, label);
+          continue;
+        }
+        for (const base of baseDirs) {
+          const rel = toPosix(path.relative(base, file));
+          if (rel && !rel.startsWith('../')
+            && storybookGlobMatch(value.replace(/^\.\//, ''), rel)) {
+            add(file, label);
+            break;
+          }
+        }
+      }
+      return;
+    }
+    for (const base of baseDirs) {
+      const resolved = value.startsWith('/')
+        ? value : path.resolve(base, value);
+      const candidates = [resolved];
+      for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+        candidates.push(resolved + ext);
+        candidates.push(path.join(resolved, `index${ext}`));
+      }
+      let named = false;
+      for (const candidate of candidates) {
+        if (codeSet.has(candidate)) { add(candidate, label); named = true; }
+      }
+      if (named || !folder) continue;
+      for (const file of codeSet) {
+        const inside = folder === 'recursive'
+          ? file.startsWith(resolved + path.sep)
+          : path.dirname(file) === resolved;
+        if (!inside) continue;
+        if (globFilter
+          && !ormGlobFilterMatch(globFilter, path.basename(file))) continue;
+        add(file, label);
+      }
+    }
+  };
+  const valuesFor = (body, key, depths) => testRunnerKeyValues(body, key, depths)
+    .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0));
+  if (kind === 'typeorm') {
+    for (const [key, label] of [
+      ['entities', 'TypeORM entity file (entities)'],
+      ['migrations', 'TypeORM migration file (migrations)'],
+      ['subscribers', 'TypeORM subscriber file (subscribers)'],
+    ]) {
+      for (const value of valuesFor(clean, key)) {
+        addValue(value, label, 'recursive', null);
+      }
+    }
+    return out;
+  }
+  for (const key of ['entities', 'entitiesTs']) {
+    for (const value of valuesFor(clean, key)) {
+      addValue(value, `MikroORM entity file (${key})`, 'recursive', null);
+    }
+  }
+  for (const [key, label] of [
+    ['migrations', 'MikroORM migration file'],
+    ['seeder', 'MikroORM seeder file'],
+  ]) {
+    for (const expr of testRunnerKeyValues(clean, key)) {
+      const e = expr.trim();
+      if (!e.startsWith('{')) continue;
+      const end = matchingBrace(e, 0);
+      if (end < 0) continue;
+      const body = e.slice(0, end + 1);
+      const glob = valuesFor(body, 'glob', [1])[0] || null;
+      for (const pathKey of ['path', 'pathTs']) {
+        for (const value of valuesFor(body, pathKey, [1])) {
+          addValue(value, `${label} (${key}.${pathKey})`, 'direct', glob);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// The same registration from a parsed ormconfig.json/.yml
+// object: only the three TypeORM list keys count, a string
+// or an array of strings; `cli` generation dirs and every
+// other key register nothing.
+function ormObjectEntries(bases, config, codeFiles) {
+  const out = new Map();
+  if (!config || typeof config !== 'object') return out;
+  const text = ['entities', 'migrations', 'subscribers']
+    .map((key) => {
+      const values = (Array.isArray(config[key]) ? config[key] : [config[key]])
+        .filter((v) => typeof v === 'string');
+      return `${key}: ${JSON.stringify(values)}`;
+    }).join(',\n');
+  for (const [file, label] of ormEntries(bases, 'typeorm', text, codeFiles)) {
+    out.set(file, label);
+  }
+  return out;
+}
+
+// Which ORM a code file configures, or null: an import (or
+// require) of the ORM plus the call that consumes the
+// options. A config filename gates on its own in the
+// dispatch below; this gate covers a data-source file, a
+// Nest module and a defineConfig module under any name.
+function ormKindForText(text) {
+  const clean = blankComments(String(text || ''));
+  const imports = (spec) => new RegExp(
+    `(?:from\\s*|require\\s*\\(\\s*|import\\s*\\(\\s*)['"]${spec}['"]`).test(clean);
+  if ((imports('typeorm') || imports('@nestjs/typeorm'))
+    && /\b(?:new\s+DataSource\s*\(|createConnection\s*\(|TypeOrmModule\s*\.\s*forRoot(?:Async)?\s*\(|:\s*DataSourceOptions\b)/.test(clean)) {
+    return 'typeorm';
+  }
+  if (/['"]@mikro-orm\/[^'"]+['"]/.test(clean)
+    && /\b(?:defineConfig\s*\(|MikroORM\s*\.\s*init(?:Sync)?\s*\(|MikroOrmModule\s*\.\s*forRoot(?:Async)?\s*\(|new\s+MikroORM\s*\()/.test(clean)) {
+    return 'mikro';
+  }
+  return null;
+}
 
 // Tool-config entries: ESLint (legacy), PostCSS, Babel, Prettier
 // and Stylelint load local files named by string in their config,
@@ -26058,6 +26256,12 @@ function discover(root, opts) {
   // and resolves its exports itself, so the grader keeps those
   // exports as tool-invoked roots; see toolConfigTextEntries.
   const toolConfigFiles = new Set();
+  // ORM entity/migration/subscriber/seeder files a TypeORM or
+  // MikroORM config names by glob or folder (registered in
+  // the dispatch below). The ORM loads them and resolves
+  // their exported classes itself, so the grader keeps those
+  // exports as ORM-invoked roots; see ormEntries.
+  const ormFiles = new Set();
   const storyFiles = new Set();
   for (const f of codeFiles) {
     if (/\.stories\.(?:[jt]sx?|mts|cts|mjs|cjs|mdx)$/.test(path.basename(f))) {
@@ -26901,6 +27105,35 @@ function discover(root, opts) {
         }
       }
     }
+    // ORM entries: a TypeORM ormconfig / DataSource /
+    // TypeOrmModule.forRoot and a MikroORM mikro-orm.config /
+    // defineConfig / MikroOrmModule.forRoot load entity,
+    // migration, subscriber and seeder files by glob or
+    // folder, nested packages included. See ormEntries /
+    // ormKindForText. The text check keeps the reader off
+    // files that cannot name an ORM file.
+    if (/\.(?:js|mjs|cjs|ts|mts|cts)$/.test(base)
+      && !base.endsWith('.d.ts')) {
+      const text = readText(f);
+      if (text && /(?:entities|migrations|subscribers|seeder)/.test(text)) {
+        const kind = TYPEORM_CONFIG.test(base) ? 'typeorm'
+          : MIKRO_CONFIG.test(base) ? 'mikro'
+            : ormKindForText(text);
+        if (kind) {
+          const bases = [dir];
+          for (let cur = dir; ; cur = path.dirname(cur)) {
+            if (fs.existsSync(path.join(cur, 'package.json'))
+              && !bases.includes(cur)) bases.push(cur);
+            if (cur === absRoot || path.dirname(cur) === cur) break;
+          }
+          if (!bases.includes(absRoot)) bases.push(absRoot);
+          for (const [p, label] of ormEntries(bases, kind, text, codeFiles)) {
+            ormFiles.add(p);
+            if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+          }
+        }
+      }
+    }
     if (/^next\.config\./.test(base)) nextDirs.add(dir);
     if (/^nuxt\.config\./.test(base)) nuxtDirs.add(dir);
     if (GATSBY_CONFIG_FILE.test(base)) {
@@ -26996,6 +27229,38 @@ function discover(root, opts) {
         hookCommandEntries(dir, dir, [prismaSeed], found);
         for (const p of found) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, 'Prisma seed command');
+        }
+      }
+      // MikroORM's CLI loads the config files a package.json
+      // `mikro-orm.configPaths` names, whatever they are
+      // called; each one is an entry and its entity/migration/
+      // seeder folders register through ormEntries, resolved
+      // from this package directory (the CLI's cwd) and from
+      // the config file's own directory.
+      const mikroPaths = manifest['mikro-orm']
+        && typeof manifest['mikro-orm'] === 'object'
+        ? manifest['mikro-orm'].configPaths : null;
+      for (const raw of (Array.isArray(mikroPaths) ? mikroPaths
+        : typeof mikroPaths === 'string' ? [mikroPaths] : [])) {
+        if (typeof raw !== 'string') continue;
+        const resolved = path.resolve(dir, raw.replace(/\\/g, '/'));
+        const candidates = [resolved];
+        for (const ext of ['.js', '.cjs', '.mjs', '.ts', '.mts', '.cts']) {
+          candidates.push(resolved + ext);
+        }
+        for (const candidate of candidates) {
+          if (!codeFiles.includes(candidate)) continue;
+          if (!pkgEntries.has(candidate)) {
+            pkgEntries.set(candidate,
+              'MikroORM config file (package.json mikro-orm.configPaths)');
+          }
+          const bases = [dir, path.dirname(candidate), absRoot];
+          for (const [p, label] of ormEntries(
+            bases, 'mikro', readText(candidate), codeFiles)) {
+            ormFiles.add(p);
+            if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+          }
+          break;
         }
       }
       // Tool configs embedded in package.json name local files
@@ -27503,6 +27768,18 @@ function discover(root, opts) {
       // loads, nested packages included. See
       // sequelizeRcEntries.
       for (const [p, label] of sequelizeRcEntries(dir, readText(f), codeFiles)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (/^ormconfig\.(?:json|ya?ml)$/.test(base)) {
+      // TypeORM entries from a parsed ormconfig: the
+      // entities/migrations/subscribers globs name the files
+      // the ORM loads, nested packages included. See
+      // ormObjectEntries. The JS/TS ormconfig spelling is
+      // read by the ORM pre-check above.
+      const config = parseHookConfigText(f, readText(f));
+      for (const [p, label] of ormObjectEntries(
+        [dir, absRoot], config, codeFiles)) {
+        ormFiles.add(p);
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (base === 'nodemon.json') {
@@ -30181,7 +30458,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, toolConfigFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, toolConfigFiles, ormFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -30211,4 +30488,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, toolConfigTextEntries, toolConfigObjectEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

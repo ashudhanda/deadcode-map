@@ -207,7 +207,7 @@ const TEST_DIR = /(^|\/)(tests?|test|__tests__)\//;
 // must stay in step with ENTRY_PATTERNS in discover.js — the entry
 // pattern keeps the file, this keeps its symbols; either alone splits
 // file vs symbol grading (the batch-56 lesson).
-const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|(^|\/)(?:\.(?:lintstagedrc|huskyrc)|\.?(?:simple-git-hooks|nano-staged))\.(?:js|cjs|mjs)$|(^|\/)\.storybook\/(?:main|preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs)$|(^|\/)knexfile\.(?:js|cjs|mjs|ts|mts|cts)$|(^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)\.(?:js|cjs|mjs|ts|mts|cts)$|\.d\.ts$)/;
+const CONFIG_FILE = /(\.config\.(?:[jt]s|mts|cts|mjs|cjs)|\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$|webpack\.config|vite\.config|jest\.config|babel\.config|tailwind\.config|(^|\/)vercel\.(?:ts|mts|js|mjs|cjs)$|(^|\/)(?:\.(?:lintstagedrc|huskyrc)|\.?(?:simple-git-hooks|nano-staged))\.(?:js|cjs|mjs)$|(^|\/)\.storybook\/(?:main|preview|manager)\.(?:[jt]sx?|mts|cts|mjs|cjs)$|(^|\/)knexfile\.(?:js|cjs|mjs|ts|mts|cts)$|(^|\/)ormconfig\.(?:js|cjs|mjs|ts|mts|cts)$|(^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)\.(?:js|cjs|mjs|ts|mts|cts)$|\.d\.ts$)/;
 
 // A function's own local that the file-level keep does NOT cover
 // (batch 81, Skylos 5.11.0 folder roles: a test runner, a framework,
@@ -1108,6 +1108,19 @@ function gradeFindings(ctx) {
   const isToolConfigExport = (file, def) => toolConfigFiles.has(file)
     && !def.local && !def.className
     && (def.exported || def.isDefault);
+  // An ORM entity/migration/subscriber/seeder export: TypeORM
+  // or MikroORM loads the file by the glob or folder in its
+  // config (discovery.ormFiles) and resolves the exported
+  // class itself, so an exported top-level definition is an
+  // ORM-invoked root even though nothing imports it. Only
+  // exports count: an unexported definition or a local
+  // inside the file grades normally, and a method of the
+  // exported class grades like a method of any imported
+  // class.
+  const ormFiles = discovery.ormFiles || new Set();
+  const isOrmExport = (file, def) => ormFiles.has(file)
+    && !def.local && !def.className
+    && (def.exported || def.isDefault);
   const defCascadeEligible = (info, def) => {
     if (!info || !info.parsed || info.parseError) return false;
     const lang = info.parsed.language;
@@ -1645,6 +1658,7 @@ function gradeFindings(ctx) {
         if (frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null) conduits.add(d);
         if (isStoryExport(f, d)) conduits.add(d);
         if (isToolConfigExport(f, d)) conduits.add(d);
+        if (isOrmExport(f, d)) conduits.add(d);
         if (d.frameworkField || d.ambient) conduits.add(d);
         if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
         if (d.kind === 'method' && d.name.startsWith('__')) conduits.add(d);
@@ -3141,6 +3155,7 @@ function gradeFindings(ctx) {
         || frameworkEntryKindKeep(gatsbyKind, d, allPacks, gatsbyShadow) !== null
         || isStoryExport(file, d)
         || isToolConfigExport(file, d)
+        || isOrmExport(file, d)
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -3822,6 +3837,15 @@ function gradeFindings(ctx) {
       // conduit seeding above.
       if (isToolConfigExport(file, def)) {
         add({ ...common, grade: 'KEEP', reason: 'tool-config plugin/config export — the tool loads this file by string locator and resolves its exports itself' });
+        continue;
+      }
+      // An ORM entity/migration/subscriber/seeder export is
+      // resolved by the ORM that loads the file by glob or
+      // folder, so the export is never imported and must not
+      // grade as exported-but-unused. Its callees stay live
+      // through the conduit seeding above.
+      if (isOrmExport(file, def)) {
+        add({ ...common, grade: 'KEEP', reason: 'ORM entity/migration/subscriber/seeder export — the ORM loads this file by glob or folder from its config and resolves its exports itself' });
         continue;
       }
       // Django template-tag render functions: `@register.tag(name="x")`
