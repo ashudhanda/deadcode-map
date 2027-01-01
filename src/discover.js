@@ -17546,6 +17546,206 @@ function esbuildEntries(scriptDir, text, codeFiles) {
   return out;
 }
 
+// PM2 ecosystem + nodemon entries: a process manager launches
+// its app script by path, so nothing imports it. Measured first
+// on an 18-package probe: every genuine shape graded REVIEW only
+// through the generic string mention, indistinguishable from a
+// control naming the file in a PM2 `name` or `env` value or a
+// nodemon `watch` list, and a deploy `post-deploy` command
+// graded false SAFE. PM2 looks for ecosystem.json, ecosystem.yml,
+// ecosystem.yaml, ecosystem.config.js/.cjs/.mjs, ecosystem.json5,
+// then package.json with `apps`/`deploy` embedded (pm2.io
+// deployment guide); `apps[].script` is the script to launch,
+// resolved from where PM2 starts or the app `cwd`, and with
+// `interpreter: 'none'` the script is a binary whose `args` name
+// the real file. The deploy lifecycle keys are shell commands.
+// Nodemon reads nodemon.json or package.json `nodemonConfig`:
+// `exec` is the command it spawns, `events` values are commands
+// run on restart/crash, `execMap` maps an extension to its
+// executable command; `watch`/`ignore` only select files and
+// register nothing. The gate is the config file existing, not a
+// pm2/nodemon dependency. graph.js suppresses these config files
+// in the generic string-mention index so a name/env/watch
+// mention does not credit either; package.json is not suppressed
+// (it carries far more than process config), so a mention there
+// stays REVIEW, as with the hook configs.
+const PM2_CONFIG = /^ecosystem(?:\.config)?\.(?:js|cjs|mjs|json5?|ya?ml)$/;
+const PM2_DEPLOY_COMMAND_KEYS = [
+  'pre-setup', 'post-setup', 'pre-deploy', 'pre-deploy-local',
+  'post-deploy',
+];
+
+// One PM2 app: register its script file, or — when the script is
+// a binary (`script: 'node'`, `interpreter: 'none'`) — whatever
+// file `script + args` runs, through the shell scan.
+function pm2AppEntry(configDir, app, codeSet, out) {
+  const script = String((app && app.script) || '').trim().replace(/\\/g, '/');
+  if (!script) return;
+  const cwdValue = String((app && app.cwd) || '').trim().replace(/\\/g, '/');
+  const cwdDir = cwdValue && !path.isAbsolute(cwdValue)
+    ? path.resolve(configDir, cwdValue) : configDir;
+  const bases = cwdDir === configDir ? [configDir] : [cwdDir, configDir];
+  if (!path.isAbsolute(script) && !script.includes('*')) {
+    for (const base of bases) {
+      const resolved = path.resolve(base, script);
+      const candidates = [resolved];
+      for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py']) {
+        candidates.push(resolved + ext);
+        candidates.push(path.join(resolved, `index${ext}`));
+      }
+      for (const candidate of candidates) {
+        if (codeSet.has(candidate)) {
+          if (!out.has(candidate)) out.set(candidate, 'PM2 app script');
+          return;
+        }
+      }
+    }
+  }
+  const args = Array.isArray(app.args)
+    ? app.args.filter((a) => typeof a === 'string').join(' ')
+    : (typeof app.args === 'string' ? app.args : '');
+  const found = new Set();
+  hookCommandEntries(configDir, cwdDir, [`${script} ${args}`.trim()], found);
+  for (const file of found) {
+    if (!out.has(file)) out.set(file, 'PM2 app command');
+  }
+}
+
+// PM2 entries from a parsed config object: ecosystem.json/.yml,
+// or the `apps`/`deploy` blocks embedded in package.json. A
+// single app object without an `apps` array (the old JSON
+// declaration shape) counts as one app.
+function pm2ObjectEntries(configDir, config, codeFiles) {
+  const out = new Map(); // file -> label
+  if (!config || typeof config !== 'object') return out;
+  const codeSet = new Set(codeFiles || []);
+  const apps = Array.isArray(config.apps)
+    ? config.apps
+    : (typeof config.script === 'string' ? [config] : []);
+  for (const app of apps) {
+    if (app && typeof app === 'object') pm2AppEntry(configDir, app, codeSet, out);
+  }
+  const deploy = config.deploy && typeof config.deploy === 'object'
+    ? config.deploy : null;
+  if (deploy) {
+    for (const env of Object.values(deploy)) {
+      if (!env || typeof env !== 'object') continue;
+      for (const key of PM2_DEPLOY_COMMAND_KEYS) {
+        if (typeof env[key] !== 'string') continue;
+        const found = new Set();
+        hookCommandEntries(configDir, configDir, [env[key]], found);
+        for (const file of found) {
+          if (!out.has(file)) out.set(file, 'PM2 deploy command');
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// PM2 entries from an ecosystem.config.js/.cjs/.mjs text, read
+// without executing it: comments are blanked and only literal
+// `script`/`cwd`/`args` values inside an `apps` array object (or
+// a same-file constant app object) and literal deploy lifecycle
+// commands count.
+function pm2TextEntries(configDir, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const keyStrings = (body, key) => testRunnerKeyValues(body, key, [1])
+    .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0));
+  const appBodies = [];
+  for (const expr of testRunnerKeyValues(clean, 'apps')) {
+    const e = expr.trim();
+    if (!e.startsWith('[')) continue;
+    const close = matchingBracket(e, 0);
+    const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+    for (const part of splitTopLevelExpr(inner, [','])) {
+      const p = part.trim();
+      if (p.startsWith('{')) {
+        const end = matchingBrace(p, 0);
+        if (end >= 0) appBodies.push(p.slice(0, end + 1));
+      } else if (/^[A-Za-z_$][\w$]*$/.test(p)) {
+        const decl = clean.match(new RegExp(
+          `\\b(?:const|let|var)\\s+${p}\\s*(?::[^=]+)?=\\s*\\{`));
+        if (decl) {
+          const open = decl.index + decl[0].length - 1;
+          const end = matchingBrace(clean, open);
+          if (end >= 0) appBodies.push(clean.slice(open, end + 1));
+        }
+      }
+    }
+  }
+  if (!appBodies.length && /\bscript\s*:/.test(clean)) {
+    // A single app object exported without an `apps` array.
+    appBodies.push(clean);
+  }
+  for (const body of appBodies) {
+    const depth = body === clean ? null : [1];
+    const read = (key) => (depth
+      ? keyStrings(body, key)
+      : testRunnerKeyValues(body, key)
+        .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0)));
+    pm2AppEntry(configDir, {
+      script: read('script')[0] || '',
+      cwd: read('cwd')[0] || '',
+      args: read('args').join(' '),
+    }, codeSet, out);
+  }
+  const deployBody = testRunnerObjectBody(clean, 'deploy');
+  if (deployBody) {
+    for (const key of PM2_DEPLOY_COMMAND_KEYS) {
+      for (const expr of testRunnerKeyValues(deployBody, key)) {
+        for (const command of testRunnerValueStrings(expr, clean, constants, 0)) {
+          const found = new Set();
+          hookCommandEntries(configDir, configDir, [command], found);
+          for (const file of found) {
+            if (!out.has(file)) out.set(file, 'PM2 deploy command');
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Nodemon entries from a parsed nodemon.json or a package.json
+// `nodemonConfig` block: the `exec` command, `events` commands
+// and `execMap` executable commands run files by path; `watch`,
+// `ignore` and `ext` only select files. A literal `cwd` is where
+// the commands run. `{{pwd}}`/`{{filename}}` template variables
+// name no repo file and are stripped before the shell scan.
+function nodemonEntries(configDir, config) {
+  const out = new Map(); // file -> label
+  if (!config || typeof config !== 'object') return out;
+  const cwdValue = typeof config.cwd === 'string'
+    ? config.cwd.trim().replace(/\\/g, '/') : '';
+  const cwdDir = cwdValue && !path.isAbsolute(cwdValue)
+    ? path.resolve(configDir, cwdValue) : configDir;
+  const commands = [];
+  if (typeof config.exec === 'string') commands.push(config.exec);
+  if (config.events && typeof config.events === 'object') {
+    for (const value of Object.values(config.events)) {
+      if (typeof value === 'string') commands.push(value);
+    }
+  }
+  if (config.execMap && typeof config.execMap === 'object') {
+    for (const value of Object.values(config.execMap)) {
+      if (typeof value === 'string') commands.push(value);
+    }
+  }
+  for (const command of commands) {
+    const found = new Set();
+    hookCommandEntries(configDir, cwdDir,
+      [command.replace(/\{\{[^}]*\}\}/g, ' ')], found);
+    for (const file of found) {
+      if (!out.has(file)) out.set(file, 'nodemon command');
+    }
+  }
+  return out;
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of a drizzle config — one path or a
 // list of paths. Returns the raw values; the caller keeps the ones
@@ -26427,6 +26627,19 @@ function discover(root, opts) {
       for (const [p, label] of bundlerPackageEntries(dir, manifest, codeFiles)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
+      // PM2 also reads its `apps`/`deploy` blocks embedded in
+      // package.json, and nodemon reads a `nodemonConfig` block;
+      // see pm2ObjectEntries / nodemonEntries.
+      if (Array.isArray(manifest.apps) || manifest.deploy) {
+        for (const [p, label] of pm2ObjectEntries(dir, manifest, codeFiles)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+      if (manifest.nodemonConfig && typeof manifest.nodemonConfig === 'object') {
+        for (const [p, label] of nodemonEntries(dir, manifest.nodemonConfig)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -26883,6 +27096,26 @@ function discover(root, opts) {
       // use. See bundlerEntries.
       const kind = base.match(BUNDLER_CONFIG)[1];
       for (const [p, label] of bundlerEntries(dir, kind, readText(f), codeFiles)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (PM2_CONFIG.test(base)) {
+      // PM2 ecosystem entries: the app scripts and deploy
+      // lifecycle commands a process manager runs by path,
+      // nested packages included. See pm2TextEntries /
+      // pm2ObjectEntries.
+      const found = /\.(?:js|cjs|mjs)$/.test(base)
+        ? pm2TextEntries(dir, readText(f), codeFiles)
+        : pm2ObjectEntries(dir, parseHookConfigText(f, readText(f)), codeFiles);
+      for (const [p, label] of found) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (base === 'nodemon.json') {
+      // Nodemon entries: the exec/events/execMap commands the
+      // dev runner spawns by path, nested packages included.
+      // See nodemonEntries.
+      let config = null;
+      try { config = JSON.parse(readText(f)); } catch (_) { /* unreadable */ }
+      for (const [p, label] of nodemonEntries(dir, config)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
@@ -29565,4 +29798,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

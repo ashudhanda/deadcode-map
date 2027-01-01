@@ -1,0 +1,1 @@
+{"ignore": ["src/runner.js"], "exec": "node src/index.js"}

@@ -3100,6 +3100,14 @@ function analyze(root, discovery, opts) {
     // path-shaped string — an output filename, a dependOn chunk
     // name, a dev-server open path, a comment — loads nothing.
     || /^(?:webpack|rspack|vite|rollup|tsup)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:js|mjs|cjs|ts|mts|cts)$/
+      .test(path.basename(f))
+    // PM2 ecosystem and nodemon configs are parsed in their own
+    // language too (see pm2TextEntries / nodemonEntries in
+    // src/discover.js): an app script or exec command that really
+    // runs a file registers it as an entry point, and every other
+    // path-shaped string — a process name, an env value, a watch
+    // or ignore pattern, a comment — runs nothing.
+    || /^(?:ecosystem(?:\.config)?\.(?:js|cjs|mjs|json5?|ya?ml)|nodemon\.json)$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper

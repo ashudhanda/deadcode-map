@@ -1,0 +1,1 @@
+{"watch": ["src"], "exec": "node src/runner.js"}

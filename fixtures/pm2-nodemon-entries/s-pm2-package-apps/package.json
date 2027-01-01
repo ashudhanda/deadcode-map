@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "apps": [{"script": "./src/runner.js"}]}
