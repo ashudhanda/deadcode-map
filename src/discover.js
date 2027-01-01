@@ -15289,7 +15289,15 @@ const ENTRY_PATTERNS = [
   // `src/foo.config.helper.ts` also matches, and a dead local/export
   // inside a variant config is hidden.
   /\.config\.[A-Za-z0-9_-]+\.(?:[jt]sx?|mts|cts|mjs|cjs)$/,
-  /\/migrations\//, /\/seeds?\//,
+  // Database migration/seed directories are run by their CLI
+  // (Knex, Sequelize, Rails-style layouts alike); seeders/ is
+  // Sequelize's default spelling. The root-level forms count
+  // too — a root seeds/ directory is Knex's default.
+  /(^|\/)(?:migrations|seeds?|seeders)\//,
+  // A knexfile is loaded by name by the Knex CLI; nothing
+  // imports it. Its seeds/migrations directories register
+  // through knexEntries.
+  /(^|\/)knexfile\.(?:js|cjs|mjs|ts|mts|cts)$/,
   // Worker entry scripts (Node worker_threads / Web Workers): loaded by
   // the runtime via a string path (new Worker('...')), never imported,
   // so without this they read as dead files with only a string mention.
@@ -17741,6 +17749,147 @@ function nodemonEntries(configDir, config) {
       [command.replace(/\{\{[^}]*\}\}/g, ' ')], found);
     for (const file of found) {
       if (!out.has(file)) out.set(file, 'nodemon command');
+    }
+  }
+  return out;
+}
+
+// Database tooling entries: Prisma, Knex and Sequelize run code
+// by path or by directory, so nothing imports it. Measured first
+// on an 18-package probe: a package.json `prisma.seed` command
+// graded REVIEW only through the generic string mention, exactly
+// like a description naming the file, while a prisma.config.ts
+// `migrations.seed` command, every Knex seeds/migrations
+// directory (custom and default, and the knexfile itself), and
+// every Sequelize .sequelizerc path (seeders-path,
+// migrations-path, config, and the default seeders/ directory)
+// graded false SAFE. Prisma runs the `seed` command from
+// package.json `prisma.seed` (ORM 6 and earlier) or from
+// `migrations.seed` in prisma.config.ts (ORM 7) on
+// `prisma db seed`. Knex loads its knexfile by name and runs
+// every file directly inside `seeds.directory` /
+// `migrations.directory` (defaults ./seeds and ./migrations),
+// honouring `loadExtensions`. Sequelize CLI reads .sequelizerc
+// for `seeders-path` / `migrations-path` directories and the
+// `config` file it loads. The gate is the config file existing,
+// not a database dependency. graph.js suppresses these config
+// files in the generic string-mention index so a comment, a url
+// or another path-shaped string registers nothing; package.json
+// is not suppressed, so a mention there stays REVIEW, as with
+// the hook configs.
+const PRISMA_CONFIG = /^prisma7?\.config\.(?:js|cjs|mjs|ts|mts|cts)$/;
+const KNEX_CONFIG = /^knexfile\.(?:js|cjs|mjs|ts|mts|cts)$/;
+
+// The code files directly inside a config-named directory: the
+// database CLIs load every file in the directory, so each one is
+// an entry and a helper beside it is loaded the same way. A
+// nested file is not loaded by the CLI and registers nothing.
+function dbDirectoryEntries(configDir, values, codeFiles, label, out, extensions) {
+  const codeSet = new Set(codeFiles || []);
+  for (const raw of values) {
+    const value = String(raw || '').trim().replace(/\\/g, '/');
+    if (!value || value.includes('*') || /^[A-Za-z]:\//.test(value)) continue;
+    const dir = path.resolve(configDir, value);
+    for (const file of codeSet) {
+      if (path.dirname(file) !== dir) continue;
+      if (extensions && extensions.length
+        && !extensions.includes(path.extname(file).toLowerCase())) continue;
+      if (!out.has(file)) out.set(file, label);
+    }
+  }
+}
+
+// Prisma seed entries from a prisma.config.* text, read without
+// executing it: only a literal `seed` command inside the
+// `migrations` object counts, and it runs through the shell scan
+// from the config directory.
+function prismaSeedEntries(configDir, text) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const body = testRunnerObjectBody(clean, 'migrations');
+  if (!body) return out;
+  for (const expr of testRunnerKeyValues(body, 'seed', [1])) {
+    for (const command of testRunnerValueStrings(expr, clean, constants, 0)) {
+      const found = new Set();
+      hookCommandEntries(configDir, configDir, [command], found);
+      for (const file of found) {
+        if (!out.has(file)) out.set(file, 'Prisma seed command');
+      }
+    }
+  }
+  return out;
+}
+
+// Knex entries from a knexfile text, read without executing it:
+// the literal `directory` values (string or array) inside each
+// environment's `seeds` / `migrations` object, or the default
+// ./seeds and ./migrations directories when an environment names
+// none. `loadExtensions` in the same object limits which files
+// the CLI loads.
+function knexEntries(configDir, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  for (const [key, fallback, label] of [
+    ['seeds', 'seeds', 'Knex seed file'],
+    ['migrations', 'migrations', 'Knex migration file'],
+  ]) {
+    const bodies = [];
+    for (const expr of testRunnerKeyValues(clean, key)) {
+      const e = expr.trim();
+      if (!e.startsWith('{')) continue;
+      const end = matchingBrace(e, 0);
+      if (end >= 0) bodies.push(e.slice(0, end + 1));
+    }
+    let named = false;
+    for (const body of bodies) {
+      const directories = testRunnerKeyValues(body, 'directory', [1])
+        .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0));
+      if (!directories.length) continue;
+      named = true;
+      const extensions = testRunnerKeyValues(body, 'loadExtensions', [1])
+        .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0))
+        .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`).toLowerCase());
+      dbDirectoryEntries(configDir, directories, codeFiles, label, out, extensions);
+    }
+    if (!named) {
+      dbDirectoryEntries(configDir, [fallback], codeFiles, label, out, null);
+    }
+  }
+  return out;
+}
+
+// Sequelize entries from a .sequelizerc text, read without
+// executing it: `seeders-path` / `migrations-path` name the
+// directories whose files the CLI runs, and `config` names the
+// config file the CLI loads. Values are string literals or the
+// documented path.resolve('db', 'seeders') spelling. `url`,
+// `env` and `models-path` run no file and register nothing.
+function sequelizeRcEntries(configDir, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const valuesFor = (key) => testRunnerKeyValues(clean, key)
+    .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0));
+  dbDirectoryEntries(configDir, valuesFor('seeders-path'), codeFiles,
+    'Sequelize seeder file', out, null);
+  dbDirectoryEntries(configDir, valuesFor('migrations-path'), codeFiles,
+    'Sequelize migration file', out, null);
+  for (const raw of valuesFor('config')) {
+    const value = String(raw || '').trim().replace(/\\/g, '/');
+    if (!value || value.includes('*') || /^[A-Za-z]:\//.test(value)) continue;
+    const base = path.resolve(configDir, value);
+    const candidates = [base];
+    for (const ext of ['.js', '.cjs', '.mjs', '.ts', '.mts', '.cts']) {
+      candidates.push(base + ext);
+    }
+    for (const candidate of candidates) {
+      if (codeSet.has(candidate)) {
+        if (!out.has(candidate)) out.set(candidate, 'Sequelize config file');
+        break;
+      }
     }
   }
   return out;
@@ -26640,6 +26789,18 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, label);
         }
       }
+      // Prisma runs the `prisma.seed` command from package.json
+      // on `prisma db seed`; see prismaSeedEntries for the
+      // prisma.config.* spelling.
+      const prismaSeed = manifest.prisma && typeof manifest.prisma === 'object'
+        ? manifest.prisma.seed : null;
+      if (typeof prismaSeed === 'string') {
+        const found = new Set();
+        hookCommandEntries(dir, dir, [prismaSeed], found);
+        for (const p of found) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, 'Prisma seed command');
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -27107,6 +27268,29 @@ function discover(root, opts) {
         ? pm2TextEntries(dir, readText(f), codeFiles)
         : pm2ObjectEntries(dir, parseHookConfigText(f, readText(f)), codeFiles);
       for (const [p, label] of found) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (PRISMA_CONFIG.test(base)) {
+      // Prisma seed entries: `migrations.seed` in the config
+      // file is the command `prisma db seed` runs, nested
+      // packages included. See prismaSeedEntries.
+      for (const [p, label] of prismaSeedEntries(dir, readText(f))) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (KNEX_CONFIG.test(base)) {
+      // Knex entries: the knexfile is loaded by name (an entry
+      // pattern) and its seeds/migrations directories name the
+      // files the CLI runs, nested packages included. See
+      // knexEntries.
+      for (const [p, label] of knexEntries(dir, readText(f), codeFiles)) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (base === '.sequelizerc') {
+      // Sequelize entries: .sequelizerc names the seeders and
+      // migrations directories and the config file the CLI
+      // loads, nested packages included. See
+      // sequelizeRcEntries.
+      for (const [p, label] of sequelizeRcEntries(dir, readText(f), codeFiles)) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (base === 'nodemon.json') {
@@ -29798,4 +29982,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

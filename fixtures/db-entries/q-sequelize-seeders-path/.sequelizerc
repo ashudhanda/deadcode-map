@@ -1,0 +1,2 @@
+const path = require('path');
+module.exports = { 'seeders-path': path.resolve('db', 'seed-data') };

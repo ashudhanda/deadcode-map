@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "prisma": {"seed": "tsx prisma/seed.ts"}}

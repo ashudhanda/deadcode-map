@@ -3108,6 +3108,15 @@ function analyze(root, discovery, opts) {
     // path-shaped string — a process name, an env value, a watch
     // or ignore pattern, a comment — runs nothing.
     || /^(?:ecosystem(?:\.config)?\.(?:js|cjs|mjs|json5?|ya?ml)|nodemon\.json)$/
+      .test(path.basename(f))
+    // Database tooling configs (Prisma, Knex, Sequelize) are
+    // parsed in their own language too (see prismaSeedEntries /
+    // knexEntries / sequelizeRcEntries in src/discover.js): a
+    // seed command or a seeds/migrations directory that really
+    // runs a file registers it as an entry point, and every
+    // other path-shaped string — a comment, a connection url, a
+    // models path — runs nothing.
+    || /^(?:prisma7?\.config\.(?:js|cjs|mjs|ts|mts|cts)|knexfile\.(?:js|cjs|mjs|ts|mts|cts)|\.sequelizerc)$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
