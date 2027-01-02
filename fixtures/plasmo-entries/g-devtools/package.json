@@ -1,0 +1,7 @@
+{
+  "name": "g-devtools",
+  "main": "src/index.js",
+  "devDependencies": {
+    "plasmo": "^0.90.5"
+  }
+}

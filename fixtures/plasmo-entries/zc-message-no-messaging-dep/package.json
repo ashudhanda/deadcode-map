@@ -1,0 +1,7 @@
+{
+  "name": "zc-message-no-messaging-dep",
+  "main": "src/index.js",
+  "devDependencies": {
+    "plasmo": "^0.90.5"
+  }
+}

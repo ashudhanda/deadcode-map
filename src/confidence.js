@@ -1133,6 +1133,32 @@ function gradeFindings(ctx) {
   const isWxtMain = (file, def) => wxtFiles.has(file)
     && def.kind === 'method' && def.name === 'main'
     && !def.local && !def.className;
+  // A Plasmo entry file's framework-resolved exports: Plasmo
+  // loads the file by its conventional name (discovery.
+  // plasmoFiles) and resolves the export itself — a page, tab
+  // page or messaging handler's default export (the component
+  // or handler it mounts/calls), and a content script's
+  // config object plus its CSUI lifecycle hooks (getStyle,
+  // the anchor getters, getRootContainer, render and friends)
+  // alongside its default-exported component. Only those
+  // exports count: a dead named export or a local inside the
+  // file grades normally, and a background / sandbox script
+  // resolves no export at all.
+  const plasmoFiles = discovery.plasmoFiles || new Map();
+  const PLASMO_CSUI_HOOKS = new Set(['config', 'getStyle',
+    'getOverlayAnchor', 'getOverlayAnchorList', 'getInlineAnchor',
+    'getInlineAnchorList', 'getRootContainer', 'getShadowHostId',
+    'mountShadowHost', 'createShadowRoot', 'render']);
+  const isPlasmoExport = (file, def) => {
+    const kind = plasmoFiles.get(file);
+    if (!kind || def.local || def.className) return false;
+    if (kind === 'page' || kind === 'handler') return Boolean(def.isDefault);
+    if (kind === 'content') {
+      return Boolean(def.isDefault)
+        || (def.exported && PLASMO_CSUI_HOOKS.has(def.name));
+    }
+    return false;
+  };
   const defCascadeEligible = (info, def) => {
     if (!info || !info.parsed || info.parseError) return false;
     const lang = info.parsed.language;
@@ -1672,6 +1698,7 @@ function gradeFindings(ctx) {
         if (isToolConfigExport(f, d)) conduits.add(d);
         if (isOrmExport(f, d)) conduits.add(d);
         if (isWxtMain(f, d)) conduits.add(d);
+        if (isPlasmoExport(f, d)) conduits.add(d);
         if (d.frameworkField || d.ambient) conduits.add(d);
         if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
         if (d.kind === 'method' && d.name.startsWith('__')) conduits.add(d);
@@ -3170,6 +3197,7 @@ function gradeFindings(ctx) {
         || isToolConfigExport(file, d)
         || isOrmExport(file, d)
         || isWxtMain(file, d)
+        || isPlasmoExport(file, d)
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -3867,6 +3895,13 @@ function gradeFindings(ctx) {
       // the conduit seeding above.
       if (isWxtMain(file, def)) {
         add({ ...common, grade: 'KEEP', reason: 'WXT entrypoint main() — WXT loads this entrypoint by path and invokes the main() of its defineBackground / defineContentScript / defineUnlistedScript options' });
+        continue;
+      }
+      // A Plasmo entry export is resolved by Plasmo itself
+      // when it loads the file by its conventional name; its
+      // callees stay live through the conduit seeding above.
+      if (isPlasmoExport(file, def)) {
+        add({ ...common, grade: 'KEEP', reason: 'Plasmo entry export — Plasmo loads this file by its conventional name and resolves this export itself' });
         continue;
       }
       // Django template-tag render functions: `@register.tag(name="x")`

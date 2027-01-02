@@ -1,0 +1,7 @@
+{
+  "name": "k-contents-ui",
+  "main": "src/index.js",
+  "devDependencies": {
+    "plasmo": "^0.90.5"
+  }
+}

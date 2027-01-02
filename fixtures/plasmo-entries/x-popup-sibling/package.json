@@ -1,0 +1,7 @@
+{
+  "name": "x-popup-sibling",
+  "main": "src/index.js",
+  "devDependencies": {
+    "plasmo": "^0.90.5"
+  }
+}

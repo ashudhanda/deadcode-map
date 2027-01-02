@@ -1,0 +1,7 @@
+{
+  "name": "c-popup-dir",
+  "main": "src/index.js",
+  "devDependencies": {
+    "plasmo": "^0.90.5"
+  }
+}

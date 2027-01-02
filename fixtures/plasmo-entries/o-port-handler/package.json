@@ -1,0 +1,8 @@
+{
+  "name": "o-port-handler",
+  "main": "src/index.js",
+  "devDependencies": {
+    "plasmo": "^0.90.5",
+    "@plasmohq/messaging": "^0.7.2"
+  }
+}
