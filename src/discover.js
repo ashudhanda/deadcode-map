@@ -15322,11 +15322,12 @@ const ENTRY_PATTERNS = [
   // graded file SAFE while its commands registered.
   /(^|\/)\.(?:lintstagedrc|huskyrc)\.(?:js|cjs|mjs)$/,
   // Legacy tool rc files are loaded by name the same way:
-  // .eslintrc.js, .babelrc.js, .prettierrc.js, .stylelintrc.js
-  // and .postcssrc.js carry no .config. segment, so without this
-  // the config file itself graded file SAFE while its string
-  // locators registered through toolConfigTextEntries.
-  /(^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)\.(?:js|cjs|mjs|ts|mts|cts)$/,
+  // .eslintrc.js, .babelrc.js, .prettierrc.js, .stylelintrc.js,
+  // .postcssrc.js, .releaserc.js and .commitlintrc.js carry no
+  // .config. segment, so without this the config file itself
+  // graded file SAFE while its string locators registered
+  // through toolConfigTextEntries.
+  /(^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc|releaserc|commitlintrc)\.(?:js|cjs|mjs|ts|mts|cts)$/,
   // simple-git-hooks / nano-staged JS configs are loaded by
   // name the same way, dotfile spelling or not.
   /(^|\/)\.?(?:simple-git-hooks|nano-staged)\.(?:js|cjs|mjs)$/,
@@ -18104,8 +18105,9 @@ function ormKindForText(text) {
   return null;
 }
 
-// Tool-config entries: ESLint (legacy), PostCSS, Babel, Prettier
-// and Stylelint load local files named by string in their config,
+// Tool-config entries: ESLint (legacy), PostCSS, Babel, Prettier,
+// Stylelint, semantic-release and commitlint load local files
+// named by string in their config,
 // so nothing imports them. Measured first on a 28-package probe:
 // every string-locator shape graded REVIEW only through the
 // generic string mention, indistinguishable from a package.json
@@ -18124,7 +18126,19 @@ function ormKindForText(text) {
 // nested) and an `extends` path. Prettier passes string
 // `plugins` entries to import(), and a string `prettier` key in
 // package.json names a shared config. Stylelint resolves
-// relative `extends`/`plugins`/`customSyntax` locators. Only
+// relative `extends`/`plugins`/`customSyntax` locators.
+// semantic-release loads each `plugins` entry (a string or a
+// [path, options] tuple) and each `extends` shareable config by
+// module resolution, from .releaserc (JSON/YAML/JS/TS/CJS/MJS),
+// release.config.(js|ts|cjs|mjs) or the package.json `release`
+// key; a plugin's option strings load nothing. commitlint loads
+// each `extends` shareable config, a string `plugins` entry, a
+// `parserPreset` (a string, or an object whose `name`/`path`
+// names the preset file) and the `formatter`, from
+// .commitlintrc (JSON/YAML/JS/TS/CJS/MJS/CTS/MTS),
+// commitlint.config.(js|cjs|mjs|ts|cts|mts) or the package.json
+// `commitlint` key; an inline plugin object and a `rules` /
+// `helpUrl` string load nothing. Only
 // relative (or absolute in-repo) paths register: a bare package
 // name is dependency usage, a different report. The gate is the
 // config file existing, not a tool dependency. graph.js
@@ -18132,7 +18146,7 @@ function ormKindForText(text) {
 // index so a comment or settings string registers nothing;
 // package.json is not suppressed, so a mention there stays
 // REVIEW, as with the hook configs.
-const TOOL_CONFIG_FILE = /^(?:\.(eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|(babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json))$/;
+const TOOL_CONFIG_FILE = /^(?:\.(eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|\.(releaserc|commitlintrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml))?|(babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json)|(release|commitlint)\.config\.(?:js|cjs|mjs|ts|mts|cts))$/;
 const TOOL_CONFIG_LOCATORS = {
   eslint: { keys: ['extends', 'parser'], label: 'ESLint config file' },
   postcss: {
@@ -18145,12 +18159,20 @@ const TOOL_CONFIG_LOCATORS = {
     keys: ['extends', 'plugins', 'customSyntax'],
     label: 'Stylelint config file',
   },
+  release: {
+    keys: ['plugins', 'extends'],
+    label: 'semantic-release plugin file',
+  },
+  commitlint: {
+    keys: ['extends', 'plugins', 'parserPreset', 'formatter'],
+    label: 'commitlint config file',
+  },
 };
 
 function toolConfigKind(base) {
   const m = String(base || '').match(TOOL_CONFIG_FILE);
   if (!m) return null;
-  return (m[1] || m[2]).replace(/rc$/, '');
+  return (m[1] || m[2] || m[3] || m[4]).replace(/rc$/, '');
 }
 
 // Register one locator value when it names an existing code file
@@ -18178,7 +18200,8 @@ function toolConfigAddLocator(configDir, raw, codeSet, label, out) {
 
 // Tool-config entries from a parsed config object: an rc JSON /
 // YAML / TOML file, or the tool's block embedded in package.json
-// (`eslintConfig`, `postcss`, `babel`, `prettier`, `stylelint`).
+// (`eslintConfig`, `postcss`, `babel`, `prettier`, `stylelint`,
+// `release`, `commitlint`).
 // Locator keys count at any depth, so ESLint `overrides`, Babel
 // `env`/`overrides` and Stylelint `overrides` register the same
 // way. A locator value is a string, a list of strings or
@@ -18191,7 +18214,19 @@ function toolConfigObjectEntries(configDir, kind, config, codeFiles) {
   const spec = TOOL_CONFIG_LOCATORS[kind];
   if (!spec || config == null) return out;
   const codeSet = new Set(codeFiles || []);
-  const addValue = (value) => {
+  const addValue = (value, key) => {
+    if (key === 'parserPreset' && value && typeof value === 'object'
+      && !Array.isArray(value)) {
+      // The object form names the preset file in `name` / `path`;
+      // its other keys (parserOpts and friends) load nothing.
+      for (const field of ['name', 'path']) {
+        if (typeof value[field] === 'string') {
+          toolConfigAddLocator(
+            configDir, value[field], codeSet, spec.label, out);
+        }
+      }
+      return;
+    }
     if (typeof value === 'string') {
       toolConfigAddLocator(configDir, value, codeSet, spec.label, out);
     } else if (Array.isArray(value)) {
@@ -18209,7 +18244,10 @@ function toolConfigObjectEntries(configDir, kind, config, codeFiles) {
     }
   };
   if (typeof config === 'string') {
-    addValue(config);
+    // A string config is the shared-config spelling only for
+    // Prettier; a string `release` / `commitlint` block is not a
+    // config either tool loads.
+    if (kind !== 'release' && kind !== 'commitlint') addValue(config);
     return out;
   }
   const walk = (node, depth) => {
@@ -18219,7 +18257,7 @@ function toolConfigObjectEntries(configDir, kind, config, codeFiles) {
       return;
     }
     for (const [key, value] of Object.entries(node)) {
-      if (spec.keys.includes(key)) addValue(value);
+      if (spec.keys.includes(key)) addValue(value, key);
       walk(value, depth + 1);
     }
   };
@@ -18243,7 +18281,7 @@ function toolConfigTextEntries(configDir, kind, text, codeFiles) {
   const codeSet = new Set(codeFiles || []);
   const add = (value) => toolConfigAddLocator(
     configDir, value, codeSet, spec.label, out);
-  const addExpr = (expr) => {
+  const addExpr = (expr, locatorKey) => {
     const e = String(expr || '').trim();
     if (e.startsWith('{')) {
       const end = matchingBrace(e, 0);
@@ -18251,8 +18289,18 @@ function toolConfigTextEntries(configDir, kind, text, codeFiles) {
       for (const part of splitTopLevelExpr(inner, [','])) {
         const pair = splitTopLevelExpr(part, [':']);
         if (pair.length < 2) continue;
-        const key = jsStringLiteralValue(pair[0].trim(), constants);
-        if (key != null) add(key);
+        const key = jsStringLiteralValue(pair[0].trim(), constants)
+          ?? pair[0].trim();
+        if (locatorKey === 'parserPreset') {
+          // The object form names the preset file in `name` /
+          // `path`; its other keys load nothing.
+          if (key === 'name' || key === 'path') {
+            for (const value of testRunnerValueStrings(
+              pair[1].trim(), clean, constants, 0)) add(value);
+          }
+        } else if (jsStringLiteralValue(pair[0].trim(), constants) != null) {
+          add(key);
+        }
       }
       return;
     }
@@ -18283,7 +18331,7 @@ function toolConfigTextEntries(configDir, kind, text, codeFiles) {
     }
   };
   for (const key of spec.keys) {
-    for (const expr of testRunnerKeyValues(clean, key)) addExpr(expr);
+    for (const expr of testRunnerKeyValues(clean, key)) addExpr(expr, key);
   }
   return out;
 }
@@ -28123,7 +28171,8 @@ function discover(root, opts) {
       for (const [key, kind] of [
         ['eslintConfig', 'eslint'], ['postcss', 'postcss'],
         ['babel', 'babel'], ['prettier', 'prettier'],
-        ['stylelint', 'stylelint'],
+        ['stylelint', 'stylelint'], ['release', 'release'],
+        ['commitlint', 'commitlint'],
       ]) {
         if (manifest[key] == null) continue;
         for (const [p, label] of toolConfigObjectEntries(
@@ -28689,7 +28738,8 @@ function discover(root, opts) {
       }
     } else if (TOOL_CONFIG_FILE.test(base)) {
       // Tool-config entries: ESLint legacy, PostCSS, Babel,
-      // Prettier and Stylelint load local files named by string
+      // Prettier, Stylelint, semantic-release and commitlint load
+      // local files named by string
       // in their rc / *.config.* files, nested packages
       // included. A JS/TS config is read for its literal
       // locator values, never executed; a JSON/YAML/TOML config

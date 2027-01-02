@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "commitlint": {"parserPreset": {"name": "./src/plugin.js"}}}

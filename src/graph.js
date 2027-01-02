@@ -3152,7 +3152,8 @@ function analyze(root, discovery, opts) {
     || /^(?:ormconfig\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml)|mikro-orm\.config\.(?:js|cjs|mjs|ts|mts|cts))$/
       .test(path.basename(f))
     // Tool configs (ESLint legacy, PostCSS, Babel, Prettier,
-    // Stylelint) are parsed in their own language too (see
+    // Stylelint, semantic-release, commitlint) are parsed in
+    // their own language too (see
     // toolConfigTextEntries / toolConfigObjectEntries in
     // src/discover.js): a locator that really loads a file
     // registers it as an entry point, and every other
@@ -3160,7 +3161,7 @@ function analyze(root, discovery, opts) {
     // option — loads nothing. Flat eslint.config.* is not in
     // this list: it is ordinary code whose imports credit
     // normally.
-    || /^(?:\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|(?:babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json))$/
+    || /^(?:\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|\.(?:releaserc|commitlintrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml))?|(?:babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json)|(?:release|commitlint)\.config\.(?:js|cjs|mjs|ts|mts|cts))$/
       .test(path.basename(f))
     // GraphQL Code Generator configs are parsed in their own
     // language too (see codegenEntries in src/discover.js): a
