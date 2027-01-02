@@ -3149,6 +3149,19 @@ function analyze(root, discovery, opts) {
     // comment — loads nothing. The `codegen` block in
     // package.json is not suppressed, like the tool configs.
     || /^codegen\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml)$/
+      .test(path.basename(f))
+    // Electron packaging configs (electron-builder.*, forge
+    // .config.*) are parsed in their own language too (see
+    // electronBuilderTextEntries / forgeTextEntries in
+    // src/discover.js): a hook or maker file the config really
+    // loads registers as an entry point, and every other
+    // path-shaped string — a comment, an icon, a files glob —
+    // loads nothing. The `build` and `config.forge` blocks in
+    // package.json are not suppressed, like the tool configs,
+    // and ordinary main-process code is not in this list: a
+    // preload string there is a real mention when the reader
+    // cannot resolve it.
+    || /^(?:electron-builder\.(?:ya?ml|json5?|toml)|(?:electron-builder|forge)\.config\.(?:js|cjs|mjs|ts|mts|cts))$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper

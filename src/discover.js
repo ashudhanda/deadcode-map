@@ -18627,6 +18627,281 @@ function codegenEntries(configDir, text, codeFiles) {
   return { entries, toolFiles };
 }
 
+// Electron entries: the main process loads preload and utility
+// scripts by path, so nothing imports them. Measured first on a
+// 15-package probe (electron-release-measure-2027-01-02): a
+// webPreferences preload (path.join(__dirname, ...) and string
+// spellings), a utilityProcess.fork target, electron-builder
+// package.json build hooks and forge.config.js maker/plugin
+// strings all graded REVIEW only through the generic string
+// mention, identical to a package.json description naming the
+// same path and to a preload key in a file that never imports
+// electron; the comment and unreferenced controls graded SAFE.
+// The readers below register, in any JS/TS file that imports or
+// requires electron (or electron/main): webPreferences `preload`
+// values, session preloads (`registerPreloadScript({ filePath })`
+// and the deprecated `setPreloads([...])`), and
+// `utilityProcess.fork(...)` first arguments — literal strings,
+// path.join/resolve around __dirname, __dirname concatenation,
+// fileURLToPath(new URL(...)) and same-file constants, read
+// without executing. Those files run top-level, so they register
+// as plain entries and a dead export inside one still flags.
+// electron-builder loads its hook files by path from the
+// package.json `build` key, electron-builder.yml/yaml/json/
+// json5/toml, or electron-builder.config.* (the documented
+// config places): the lifecycle hook keys and a mac/win `sign`
+// string register as tool-config files, because the builder
+// invokes their default export itself. Electron Forge reads
+// forge.config.* or package.json `config.forge` (an object, or a
+// relative path to a JS config file, which registers as a plain
+// entry); a local maker / publisher / plugin `name` in either
+// place registers as a tool-config file. A bare package name
+// (`@electron-forge/maker-zip`, a hook module id) is a package
+// lookup and registers nothing, and builder `files` /
+// `extraResources` are packaging scope, not loaded code.
+// graph.js suppresses electron-builder.* and forge.config.*
+// configs in the generic string-mention index so a comment or
+// settings string registers nothing; package.json and ordinary
+// main-process code are not suppressed.
+const ELECTRON_BUILDER_CONFIG = /^electron-builder\.(?:ya?ml|json5?|toml)$/;
+const ELECTRON_BUILDER_JS_CONFIG = /^electron-builder\.config\.(?:js|cjs|mjs|ts|mts|cts)$/;
+const FORGE_CONFIG = /^forge\.config\.(?:js|cjs|mjs|ts|mts|cts)$/;
+const ELECTRON_BUILDER_HOOKS = [
+  'beforeBuild', 'beforePack', 'afterPack', 'afterSign',
+  'afterAllArtifactBuild', 'artifactBuildCompleted',
+  'msiProjectCreated', 'onNodeModuleFile', 'afterExtract',
+];
+const FORGE_LIST_KEYS = ['makers', 'publishers', 'plugins'];
+
+// One Electron-loaded file: resolve a path-shaped value from
+// each base (the naming file's directory first, then its
+// package directories and the scan root, so a root-relative
+// string counts) when it names an existing code file;
+// extensionless values try the code extensions and index files.
+// A bare name with no path segment and no code extension is a
+// package lookup, not a file.
+function electronAddPath(bases, raw, codeSet, label, out, toolFiles, allowBare) {
+  const value = String(raw || '').trim().replace(/\\/g, '/');
+  if (!value || value.includes('*') || value.includes('://')
+    || /^[A-Za-z]:\//.test(value)) return;
+  const pathShaped = allowBare || value.startsWith('./')
+    || value.startsWith('../') || path.isAbsolute(value)
+    || value.includes('/')
+    || /\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$/.test(value);
+  if (!pathShaped) return;
+  for (const base of bases) {
+    const resolved = path.resolve(base, value);
+    const candidates = [resolved];
+    for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+      candidates.push(resolved + ext);
+      candidates.push(path.join(resolved, `index${ext}`));
+    }
+    for (const candidate of candidates) {
+      if (codeSet.has(candidate) && !/\.d\.[cm]?ts$/.test(candidate)) {
+        if (!out.has(candidate)) out.set(candidate, label);
+        if (toolFiles) toolFiles.add(candidate);
+        return;
+      }
+    }
+  }
+}
+
+// The literal strings one Electron path expression names,
+// following a same-file constant declared with a path
+// expression (`const PRELOAD = __dirname + '/preload.js'`)
+// as well as the plain string constants.
+function electronValueStrings(expr, clean, constants, depth) {
+  const values = testRunnerValueStrings(expr, clean, constants, depth || 0);
+  if (values.length || (depth || 0) > 4) return values;
+  const e = String(expr || '').trim();
+  if (!/^[A-Za-z_$][\w$]*$/.test(e)) return values;
+  const decl = clean.match(new RegExp(
+    `\\b(?:const|let|var)\\s+${e}\\s*(?::[^=;]+)?=\\s*`));
+  if (!decl) return values;
+  const rest = clean.slice(decl.index + decl[0].length);
+  const end = rest.search(/;\s*(?:\n|$)/);
+  const rhs = (end >= 0 ? rest.slice(0, end) : rest).trim();
+  return electronValueStrings(rhs, clean, constants, (depth || 0) + 1);
+}
+
+// The index of the `)` closing the `(` at `open`, or -1.
+function electronMatchingParen(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+    } else if (c === '(' || c === '[' || c === '{') {
+      depth++;
+    } else if (c === ')' || c === ']' || c === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// The argument text of every `name(...)` call in a clean text.
+function electronCallArgs(clean, name) {
+  const out = [];
+  const re = new RegExp(`\\b${name}\\s*\\(`, 'g');
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = electronMatchingParen(clean, open);
+    if (close >= 0) out.push(clean.slice(open + 1, close));
+  }
+  return out;
+}
+
+// Electron main-process entries from one JS/TS file's text.
+// `bases` resolves the paths it names (see electronAddPath).
+function electronEntries(bases, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  const importsElectron = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"]electron(?:\/(?:main|renderer|common))?['"]/
+    .test(clean);
+  if (!importsElectron) return out;
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const addExpr = (expr, label) => {
+    for (const value of electronValueStrings(expr, clean, constants, 0)) {
+      electronAddPath(bases, value, codeSet, label, out, null, true);
+    }
+  };
+  for (const expr of testRunnerKeyValues(clean, 'preload')) {
+    addExpr(expr, 'Electron preload script (webPreferences.preload)');
+  }
+  if (clean.includes('registerPreloadScript')) {
+    for (const expr of testRunnerKeyValues(clean, 'filePath')) {
+      addExpr(expr, 'Electron session preload script (registerPreloadScript)');
+    }
+  }
+  for (const args of electronCallArgs(clean, 'setPreloads')) {
+    addExpr(args, 'Electron session preload script (setPreloads)');
+  }
+  for (const args of electronCallArgs(clean, 'utilityProcess\\.fork')) {
+    const first = splitTopLevelExpr(args, [','])[0];
+    if (first) addExpr(first, 'Electron utility process (utilityProcess.fork)');
+  }
+  return out;
+}
+
+// electron-builder entries from a parsed config object: the
+// package.json `build` block or an electron-builder.yml/json/
+// toml file. Hook keys count at any depth (a platform block
+// carries its own), and a `sign` string is the custom signing
+// hook. Returns { entries, toolFiles }.
+function electronBuilderObjectEntries(configDir, config, codeFiles) {
+  const entries = new Map();
+  const toolFiles = new Set();
+  if (!config || typeof config !== 'object') return { entries, toolFiles };
+  const codeSet = new Set(codeFiles || []);
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 10) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (typeof value === 'string'
+        && (ELECTRON_BUILDER_HOOKS.includes(key) || key === 'sign')) {
+        electronAddPath([configDir], value, codeSet,
+          `electron-builder hook file (${key})`, entries, toolFiles);
+      }
+      walk(value, depth + 1);
+    }
+  };
+  walk(config, 0);
+  return { entries, toolFiles };
+}
+
+// electron-builder entries from a JS/TS config text, read
+// without executing it: only literal hook values count. A hook
+// imported as a function is ordinary code and credits through
+// the import graph, not here.
+function electronBuilderTextEntries(configDir, text, codeFiles) {
+  const entries = new Map();
+  const toolFiles = new Set();
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  for (const key of [...ELECTRON_BUILDER_HOOKS, 'sign']) {
+    for (const expr of testRunnerKeyValues(clean, key)) {
+      for (const value of electronValueStrings(expr, clean, constants, 0)) {
+        electronAddPath([configDir], value, codeSet,
+          `electron-builder hook file (${key})`, entries, toolFiles);
+      }
+    }
+  }
+  return { entries, toolFiles };
+}
+
+// Electron Forge entries from a parsed config object: the
+// package.json `config.forge` block. A local maker, publisher
+// or plugin `name` is a file Forge loads and instantiates.
+function forgeObjectEntries(configDir, config, codeFiles) {
+  const entries = new Map();
+  const toolFiles = new Set();
+  if (!config || typeof config !== 'object') return { entries, toolFiles };
+  const codeSet = new Set(codeFiles || []);
+  for (const key of FORGE_LIST_KEYS) {
+    const list = config[key];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const name = typeof item === 'string' ? item
+        : (item && typeof item === 'object' ? item.name : null);
+      if (typeof name === 'string') {
+        electronAddPath([configDir], name, codeSet,
+          `Electron Forge ${key.slice(0, -1)} file (${key})`,
+          entries, toolFiles);
+      }
+    }
+  }
+  return { entries, toolFiles };
+}
+
+// Electron Forge entries from a forge.config.* text, read
+// without executing it: the `name` values inside the makers /
+// publishers / plugins lists, plus a bare string item.
+function forgeTextEntries(configDir, text, codeFiles) {
+  const entries = new Map();
+  const toolFiles = new Set();
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  for (const key of FORGE_LIST_KEYS) {
+    for (const expr of testRunnerKeyValues(clean, key)) {
+      const label = `Electron Forge ${key.slice(0, -1)} file (${key})`;
+      for (const nameExpr of testRunnerKeyValues(expr, 'name')) {
+        for (const value of electronValueStrings(
+          nameExpr, clean, constants, 0)) {
+          electronAddPath([configDir], value, codeSet, label,
+            entries, toolFiles);
+        }
+      }
+      const e = expr.trim();
+      if (!e.startsWith('[')) continue;
+      const close = matchingBracket(e, 0);
+      const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+      for (const part of splitTopLevelExpr(inner, [','])) {
+        const item = part.trim();
+        if (!item || item.startsWith('{') || item.startsWith('...')) continue;
+        for (const value of electronValueStrings(item, clean, constants, 0)) {
+          electronAddPath([configDir], value, codeSet, label,
+            entries, toolFiles);
+        }
+      }
+    }
+  }
+  return { entries, toolFiles };
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of a drizzle config — one path or a
 // list of paths. Returns the raw values; the caller keeps the ones
@@ -27448,6 +27723,32 @@ function discover(root, opts) {
         }
       }
     }
+    // Electron main-process entries: a JS/TS file that imports
+    // electron and names a preload, session preload or utility
+    // process script loads that file by path, nested packages
+    // included. See electronEntries. The text check keeps the
+    // reader off files that cannot name one; the reader itself
+    // gates on the electron import. Paths resolve from the
+    // naming file's directory, then its package directories and
+    // the scan root (a root-relative string spelling).
+    if (/\.(?:js|mjs|cjs|ts|mts|cts)$/.test(base)
+      && !base.endsWith('.d.ts')) {
+      const text = readText(f);
+      if (text && text.includes('electron')
+        && /(?:preload|utilityProcess|registerPreloadScript|setPreloads)/
+          .test(text)) {
+        const bases = [dir];
+        for (let cur = dir; ; cur = path.dirname(cur)) {
+          if (fs.existsSync(path.join(cur, 'package.json'))
+            && !bases.includes(cur)) bases.push(cur);
+          if (cur === absRoot || path.dirname(cur) === cur) break;
+        }
+        if (!bases.includes(absRoot)) bases.push(absRoot);
+        for (const [p, label] of electronEntries(bases, text, codeFiles)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+    }
     // ORM entries: a TypeORM ormconfig / DataSource /
     // TypeOrmModule.forRoot and a MikroORM mikro-orm.config /
     // defineConfig / MikroOrmModule.forRoot load entity,
@@ -27626,6 +27927,38 @@ function discover(root, opts) {
       // a codegen.* file does; see codegenObjectEntries.
       if (manifest.codegen && typeof manifest.codegen === 'object') {
         const found = codegenObjectEntries(dir, manifest.codegen, codeFiles);
+        for (const p of found.toolFiles) toolConfigFiles.add(p);
+        for (const [p, label] of found.entries) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+      // electron-builder hooks embedded in package.json (`build`
+      // key) name local files by string the same way an
+      // electron-builder.yml does; see
+      // electronBuilderObjectEntries.
+      if (manifest.build && typeof manifest.build === 'object') {
+        const found = electronBuilderObjectEntries(
+          dir, manifest.build, codeFiles);
+        for (const p of found.toolFiles) toolConfigFiles.add(p);
+        for (const [p, label] of found.entries) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+      // Electron Forge config embedded in package.json
+      // (`config.forge`): an object naming local maker /
+      // publisher / plugin files, or a relative path to the JS
+      // config file Forge loads. See forgeObjectEntries.
+      const forge = manifest.config && typeof manifest.config === 'object'
+        ? manifest.config.forge : null;
+      if (typeof forge === 'string' && forge) {
+        const found = new Map();
+        electronAddPath([dir], forge, new Set(codeFiles),
+          'Electron Forge config file (config.forge)', found, null);
+        for (const [p, label] of found) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      } else if (forge && typeof forge === 'object') {
+        const found = forgeObjectEntries(dir, forge, codeFiles);
         for (const p of found.toolFiles) toolConfigFiles.add(p);
         for (const [p, label] of found.entries) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, label);
@@ -28172,6 +28505,26 @@ function discover(root, opts) {
         ? codegenEntries(dir, readText(f), codeFiles)
         : codegenObjectEntries(
           dir, parseHookConfigText(f, readText(f)), codeFiles);
+      for (const p of found.toolFiles) toolConfigFiles.add(p);
+      for (const [p, label] of found.entries) {
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (ELECTRON_BUILDER_CONFIG.test(base)
+      || ELECTRON_BUILDER_JS_CONFIG.test(base)
+      || FORGE_CONFIG.test(base)) {
+      // Electron packaging configs: electron-builder loads its
+      // hook files by path and Electron Forge loads local maker
+      // / publisher / plugin files by name, nested packages
+      // included. A JS/TS config is read for its literal values,
+      // never executed; a YAML/JSON/TOML config is parsed. See
+      // electronBuilderTextEntries / electronBuilderObjectEntries
+      // / forgeTextEntries.
+      const found = FORGE_CONFIG.test(base)
+        ? forgeTextEntries(dir, readText(f), codeFiles)
+        : ELECTRON_BUILDER_JS_CONFIG.test(base)
+          ? electronBuilderTextEntries(dir, readText(f), codeFiles)
+          : electronBuilderObjectEntries(
+            dir, parseHookConfigText(f, readText(f)), codeFiles);
       for (const p of found.toolFiles) toolConfigFiles.add(p);
       for (const [p, label] of found.entries) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
@@ -30856,4 +31209,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, electronEntries, electronBuilderObjectEntries, electronBuilderTextEntries, forgeObjectEntries, forgeTextEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

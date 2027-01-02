@@ -1,0 +1,1 @@
+{"name": "x", "main": "src/index.js", "build": {"files": ["./src/plugin.js"], "extraResources": ["./src/plugin.js"]}}
