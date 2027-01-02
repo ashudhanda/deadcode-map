@@ -15330,6 +15330,10 @@ const ENTRY_PATTERNS = [
   // simple-git-hooks / nano-staged JS configs are loaded by
   // name the same way, dotfile spelling or not.
   /(^|\/)\.?(?:simple-git-hooks|nano-staged)\.(?:js|cjs|mjs)$/,
+  // A GraphQL Code Generator config is loaded by name by the
+  // codegen CLI the same way; its plugin / preset / schema /
+  // type-locator strings register through codegenEntries.
+  /(^|\/)codegen\.(?:js|cjs|mjs|ts|mts|cts)$/,
 ];
 
 function isManualScriptPath(rel) {
@@ -18282,6 +18286,345 @@ function toolConfigTextEntries(configDir, kind, text, codeFiles) {
     for (const expr of testRunnerKeyValues(clean, key)) addExpr(expr);
   }
   return out;
+}
+
+// GraphQL Code Generator entries: codegen loads local files by
+// string from its config (codegen.ts/js/mjs/cjs/mts/cts/yml/
+// yaml/json, or the `codegen` key in package.json — the docs'
+// cosmiconfig list; .codegenrc.* and codegen.config.* are not in
+// it), so nothing imports them. Measured first on a 29-package
+// probe: a JS/TS config graded file SAFE with its imported helper
+// cascading, and a local plugin / preset / require module / hook
+// script / schema code file / type-locator file graded file SAFE
+// (export REVIEW, helper file SAFE), exactly like the comment,
+// documents, generates-output, bare-plugin and watch controls; a
+// YAML/JSON/package.json config graded the invoked file REVIEW
+// only through the generic string mention, indistinguishable from
+// a package.json description naming the same path. The readers
+// below register: `plugins` local paths (string form and the
+// object-key form `{ './plugin.js': { ... } }`), a local `preset`
+// path, `schema` code files and globs plus a schema `loader`
+// code file, and type locators (`mappers` / `enumValues` values,
+// `defaultMapper` / `contextType` / `rootValueType`, and the
+// file segment of `fieldContextTypes` / `directiveContextTypes`)
+// of the form `./models#UserModel` — all as tool-config files,
+// because codegen resolves their exports itself (a plugin's
+// `plugin` export, a preset's `buildGeneratesSection`, a schema
+// file's `schema` export, a mapped type), the same KEEP shape as
+// a tool-config plugin export. `require` modules (loaded for
+// their require handlers) and lifecycle `hooks` shell commands
+// (root and per-output) register as plain entries: their exports
+// are not invoked. Only a path-shaped value registers — `./`,
+// `../`, an in-repo absolute path, a value containing `/`, or a
+// bare file name with a code extension (`my-plugin.js`, the
+// documented YAML spelling); a bare plugin name (`typescript`)
+// is a package lookup and registers nothing. `documents` globs,
+// `generates` output keys and `watch` / `watchPattern` values are
+// scope, output and watch lists, not loaded code, and register
+// nothing (the ESLint `files` / Tailwind `content` ruling). Type
+// locator paths are documented as relative to the generated
+// file; they resolve from the config directory here, which can
+// only over-credit a file the config names when the output sits
+// in a subdirectory. graph.js suppresses codegen.* configs in
+// the generic string-mention index so a comment or settings
+// string registers nothing; package.json is not suppressed.
+const CODEGEN_CONFIG = /^codegen\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml)$/;
+const CODEGEN_HOOKS = [
+  'afterStart', 'onWatchTriggered', 'beforeAllFileWrite',
+  'beforeOneFileWrite', 'afterOneFileWrite', 'afterAllFileWrite',
+];
+const CODEGEN_TYPE_KEYS = ['defaultMapper', 'contextType', 'rootValueType'];
+const CODEGEN_TYPE_MAP_KEYS = ['mappers', 'enumValues'];
+const CODEGEN_TYPE_LIST_KEYS = ['fieldContextTypes', 'directiveContextTypes'];
+
+// One codegen locator value: resolve it from the config
+// directory when it is path-shaped and names an existing code
+// file (extensionless values try the code extensions and index
+// files, the way codegen's own module resolution does).
+function codegenAddLocator(configDir, raw, codeSet, label, out, toolFiles) {
+  const value = String(raw || '').trim().replace(/\\/g, '/');
+  if (!value || value.includes('*') || value.includes('://')
+    || /^[A-Za-z]:\//.test(value)) return;
+  const pathShaped = value.startsWith('./') || value.startsWith('../')
+    || path.isAbsolute(value) || value.includes('/')
+    || /\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$/.test(value);
+  if (!pathShaped) return;
+  const base = path.resolve(configDir, value);
+  const candidates = [base];
+  for (const ext of ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']) {
+    candidates.push(base + ext);
+    candidates.push(path.join(base, `index${ext}`));
+  }
+  for (const candidate of candidates) {
+    if (codeSet.has(candidate) && !/\.d\.[cm]?ts$/.test(candidate)) {
+      if (!out.has(candidate)) out.set(candidate, label);
+      if (toolFiles) toolFiles.add(candidate);
+      return;
+    }
+  }
+}
+
+// A schema value: a code file path, or a glob whose matched code
+// files codegen loads and merges. A .graphql / .json schema or a
+// URL names no code file and registers nothing.
+function codegenAddSchema(configDir, raw, codeSet, label, out, toolFiles) {
+  const value = String(raw || '').trim().replace(/\\/g, '/');
+  if (!value || value.includes('://')) return;
+  if (/[*?{]/.test(value)) {
+    const pattern = value.replace(/^\.\//, '');
+    for (const file of codeSet) {
+      const rel = toPosix(path.relative(configDir, file));
+      if (!rel || rel.startsWith('../')) continue;
+      if (storybookGlobMatch(pattern, rel)
+        && !/\.d\.[cm]?ts$/.test(file)) {
+        if (!out.has(file)) out.set(file, label);
+        toolFiles.add(file);
+      }
+    }
+    return;
+  }
+  codegenAddLocator(configDir, value, codeSet, label, out, toolFiles);
+}
+
+// A type locator (`./models#UserModel`, `module#namespace#type`,
+// `Field.path#./file#Type`): the path segment is the file the
+// generated code imports the type from. A bare type name
+// (`MyContext`, `Partial<{T}>`) names no file.
+function codegenAddTypeLocator(configDir, raw, codeSet, label, out, toolFiles) {
+  const parts = String(raw || '').trim().split('#');
+  if (parts.length < 2) return;
+  const segment = parts.find((p) => p.startsWith('./') || p.startsWith('../')
+    || p.includes('/'));
+  if (segment) {
+    codegenAddLocator(configDir, segment, codeSet, label, out, toolFiles);
+  }
+}
+
+// Codegen entries from a parsed config object: a codegen.json /
+// codegen.yml file, or the `codegen` block in package.json.
+// Keys count at any depth, so a per-output `schema` / `hooks` /
+// `config` registers the same way the root one does. Returns
+// { entries, toolFiles }: entries maps file -> label, toolFiles
+// is the subset whose exports codegen resolves itself.
+function codegenObjectEntries(configDir, config, codeFiles) {
+  const entries = new Map();
+  const toolFiles = new Set();
+  if (!config || typeof config !== 'object') return { entries, toolFiles };
+  const codeSet = new Set(codeFiles || []);
+  const add = (value, label, tool) => codegenAddLocator(
+    configDir, value, codeSet, label, entries, tool ? toolFiles : null);
+  const strings = (value) => (Array.isArray(value) ? value : [value])
+    .filter((v) => typeof v === 'string');
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 10) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'plugins' && Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === 'string') {
+            add(item, 'GraphQL Codegen plugin file (plugins)', true);
+          } else if (item && typeof item === 'object') {
+            for (const name of Object.keys(item)) {
+              add(name, 'GraphQL Codegen plugin file (plugins)', true);
+            }
+          }
+        }
+      } else if (key === 'preset') {
+        for (const v of strings(value)) {
+          add(v, 'GraphQL Codegen preset file (preset)', true);
+        }
+      } else if (key === 'require') {
+        for (const v of strings(value)) {
+          add(v, 'GraphQL Codegen require module (require)', false);
+        }
+      } else if (key === 'schema') {
+        for (const item of Array.isArray(value) ? value : [value]) {
+          if (typeof item === 'string') {
+            codegenAddSchema(configDir, item, codeSet,
+              'GraphQL Codegen schema file (schema)', entries, toolFiles);
+          } else if (item && typeof item === 'object') {
+            // The pointer-object form: keys are schema pointers,
+            // a `loader` value inside names the loader code file
+            // (the walk below reads it).
+            for (const pointer of Object.keys(item)) {
+              codegenAddSchema(configDir, pointer, codeSet,
+                'GraphQL Codegen schema file (schema)',
+                entries, toolFiles);
+            }
+          }
+        }
+      } else if (key === 'loader') {
+        for (const v of strings(value)) {
+          add(v, 'GraphQL Codegen schema loader file (schema loader)', true);
+        }
+      } else if (CODEGEN_TYPE_MAP_KEYS.includes(key)
+        && value && typeof value === 'object') {
+        for (const v of Object.values(value)) {
+          if (typeof v === 'string') {
+            codegenAddTypeLocator(configDir, v, codeSet,
+              `GraphQL Codegen type file (${key})`, entries, toolFiles);
+          }
+        }
+      } else if (CODEGEN_TYPE_KEYS.includes(key)) {
+        for (const v of strings(value)) {
+          codegenAddTypeLocator(configDir, v, codeSet,
+            `GraphQL Codegen type file (${key})`, entries, toolFiles);
+        }
+      } else if (CODEGEN_TYPE_LIST_KEYS.includes(key)) {
+        for (const v of strings(value)) {
+          codegenAddTypeLocator(configDir, v, codeSet,
+            `GraphQL Codegen type file (${key})`, entries, toolFiles);
+        }
+      } else if (key === 'hooks' && value && typeof value === 'object') {
+        for (const name of CODEGEN_HOOKS) {
+          const found = new Set();
+          hookCommandEntries(configDir, configDir,
+            strings(value[name]), found);
+          for (const p of found) {
+            if (codeSet.has(p) && !entries.has(p)) {
+              entries.set(p, `GraphQL Codegen hook command (hooks.${name})`);
+            }
+          }
+        }
+      }
+      walk(value, depth + 1);
+    }
+  };
+  walk(config, 0);
+  return { entries, toolFiles };
+}
+
+// Codegen entries from a JS/TS config text, read without
+// executing it: comments are blanked and only literal values
+// count (same-file constants and spreads included). A preset or
+// plugin imported as an object is ordinary code and credits
+// through the import graph, not here.
+function codegenEntries(configDir, text, codeFiles) {
+  const entries = new Map();
+  const toolFiles = new Set();
+  const clean = blankComments(String(text || ''));
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const valuesFor = (key) => testRunnerKeyValues(clean, key)
+    .flatMap((expr) => testRunnerValueStrings(expr, clean, constants, 0));
+  const add = (value, label, tool) => codegenAddLocator(
+    configDir, value, codeSet, label, entries, tool ? toolFiles : null);
+  // `plugins` items: a string, a constant, or the object-key
+  // form `{ './plugin.js': { ... } }` inside the list.
+  for (const expr of testRunnerKeyValues(clean, 'plugins')) {
+    const e = expr.trim();
+    if (!e.startsWith('[')) {
+      for (const v of testRunnerValueStrings(e, clean, constants, 0)) {
+        add(v, 'GraphQL Codegen plugin file (plugins)', true);
+      }
+      continue;
+    }
+    const close = matchingBracket(e, 0);
+    const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+    for (const part of splitTopLevelExpr(inner, [','])) {
+      const item = part.trim();
+      if (item.startsWith('{')) {
+        const end = matchingBrace(item, 0);
+        const body = end >= 0 ? item.slice(1, end) : item.slice(1);
+        for (const pairText of splitTopLevelExpr(body, [','])) {
+          const pair = splitTopLevelExpr(pairText, [':']);
+          if (pair.length < 2) continue;
+          const name = jsStringLiteralValue(pair[0].trim(), constants);
+          if (name != null) {
+            add(name, 'GraphQL Codegen plugin file (plugins)', true);
+          }
+        }
+      } else {
+        for (const v of testRunnerValueStrings(item, clean, constants, 0)) {
+          add(v, 'GraphQL Codegen plugin file (plugins)', true);
+        }
+      }
+    }
+  }
+  for (const v of valuesFor('preset')) {
+    add(v, 'GraphQL Codegen preset file (preset)', true);
+  }
+  for (const v of valuesFor('require')) {
+    add(v, 'GraphQL Codegen require module (require)', false);
+  }
+  for (const v of valuesFor('schema')) {
+    codegenAddSchema(configDir, v, codeSet,
+      'GraphQL Codegen schema file (schema)', entries, toolFiles);
+  }
+  // The schema pointer-object form: the pointer keys name schema
+  // files the same way a schema string does.
+  for (const expr of testRunnerKeyValues(clean, 'schema')) {
+    const e = expr.trim();
+    const bodies = [];
+    if (e.startsWith('{')) bodies.push(e);
+    else if (e.startsWith('[')) {
+      const close = matchingBracket(e, 0);
+      const inner = close >= 0 ? e.slice(1, close) : e.slice(1);
+      for (const part of splitTopLevelExpr(inner, [','])) {
+        if (part.trim().startsWith('{')) bodies.push(part.trim());
+      }
+    }
+    for (const body of bodies) {
+      const end = matchingBrace(body, 0);
+      const inner = end >= 0 ? body.slice(1, end) : body.slice(1);
+      for (const pairText of splitTopLevelExpr(inner, [','])) {
+        const pair = splitTopLevelExpr(pairText, [':']);
+        if (pair.length < 2) continue;
+        const pointer = jsStringLiteralValue(pair[0].trim(), constants);
+        if (pointer != null) {
+          codegenAddSchema(configDir, pointer, codeSet,
+            'GraphQL Codegen schema file (schema)', entries, toolFiles);
+        }
+      }
+    }
+  }
+  for (const v of valuesFor('loader')) {
+    add(v, 'GraphQL Codegen schema loader file (schema loader)', true);
+  }
+  for (const key of CODEGEN_TYPE_MAP_KEYS) {
+    for (const expr of testRunnerKeyValues(clean, key)) {
+      const e = expr.trim();
+      if (!e.startsWith('{')) continue;
+      const end = matchingBrace(e, 0);
+      const inner = end >= 0 ? e.slice(1, end) : e.slice(1);
+      for (const pairText of splitTopLevelExpr(inner, [','])) {
+        const pair = splitTopLevelExpr(pairText, [':']);
+        if (pair.length < 2) continue;
+        const rhs = pair.slice(1).join(':').trim();
+        for (const v of testRunnerValueStrings(rhs, clean, constants, 0)) {
+          codegenAddTypeLocator(configDir, v, codeSet,
+            `GraphQL Codegen type file (${key})`, entries, toolFiles);
+        }
+      }
+    }
+  }
+  for (const key of [...CODEGEN_TYPE_KEYS, ...CODEGEN_TYPE_LIST_KEYS]) {
+    for (const v of valuesFor(key)) {
+      codegenAddTypeLocator(configDir, v, codeSet,
+        `GraphQL Codegen type file (${key})`, entries, toolFiles);
+    }
+  }
+  for (const expr of testRunnerKeyValues(clean, 'hooks')) {
+    const e = expr.trim();
+    if (!e.startsWith('{')) continue;
+    const end = matchingBrace(e, 0);
+    const body = end >= 0 ? e.slice(0, end + 1) : e;
+    for (const name of CODEGEN_HOOKS) {
+      const commands = testRunnerKeyValues(body, name, [1])
+        .flatMap((v) => testRunnerValueStrings(v, clean, constants, 0));
+      const found = new Set();
+      hookCommandEntries(configDir, configDir, commands, found);
+      for (const p of found) {
+        if (codeSet.has(p) && !entries.has(p)) {
+          entries.set(p, `GraphQL Codegen hook command (hooks.${name})`);
+        }
+      }
+    }
+  }
+  return { entries, toolFiles };
 }
 
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
@@ -27278,6 +27621,16 @@ function discover(root, opts) {
           if (!pkgEntries.has(p)) pkgEntries.set(p, label);
         }
       }
+      // A GraphQL Code Generator config embedded in package.json
+      // (`codegen` key) names local files by string the same way
+      // a codegen.* file does; see codegenObjectEntries.
+      if (manifest.codegen && typeof manifest.codegen === 'object') {
+        const found = codegenObjectEntries(dir, manifest.codegen, codeFiles);
+        for (const p of found.toolFiles) toolConfigFiles.add(p);
+        for (const [p, label] of found.entries) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
       for (const [target, name] of subpathImportEntries(dir, manifest)) {
         if (!subpathEntries.has(target)) subpathEntries.set(target, new Set());
         subpathEntries.get(target).add(name);
@@ -27806,6 +28159,21 @@ function discover(root, opts) {
           dir, kind, parseHookConfigText(f, readText(f)), codeFiles);
       for (const [p, label] of found) {
         toolConfigFiles.add(p);
+        if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+      }
+    } else if (CODEGEN_CONFIG.test(base)) {
+      // GraphQL Code Generator entries: a codegen.* config loads
+      // local plugin, preset, schema, type-locator, require and
+      // hook files by string, nested packages included. A JS/TS
+      // config is read for its literal values, never executed; a
+      // JSON/YAML config is parsed. See codegenEntries /
+      // codegenObjectEntries.
+      const found = /\.(?:js|cjs|mjs|ts|mts|cts)$/.test(base)
+        ? codegenEntries(dir, readText(f), codeFiles)
+        : codegenObjectEntries(
+          dir, parseHookConfigText(f, readText(f)), codeFiles);
+      for (const p of found.toolFiles) toolConfigFiles.add(p);
+      for (const [p, label] of found.entries) {
         if (!pkgEntries.has(p)) pkgEntries.set(p, label);
       }
     } else if (/(^|\/)\.husky\/[^/]+$/.test(toPosix(path.relative(absRoot, f)))
@@ -30488,4 +30856,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

@@ -1,0 +1,6 @@
+schema: schema.graphql
+config:
+  contextType: ./src/plugin.js#plugin
+generates:
+  src/generated.ts:
+    plugins: [typescript-resolvers]

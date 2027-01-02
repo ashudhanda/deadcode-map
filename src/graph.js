@@ -3139,6 +3139,16 @@ function analyze(root, discovery, opts) {
     // this list: it is ordinary code whose imports credit
     // normally.
     || /^(?:\.(?:eslintrc|babelrc|prettierrc|stylelintrc|postcssrc)(?:\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml|toml))?|(?:babel|postcss|prettier|stylelint)\.config\.(?:js|cjs|mjs|ts|mts|cts|json))$/
+      .test(path.basename(f))
+    // GraphQL Code Generator configs are parsed in their own
+    // language too (see codegenEntries in src/discover.js): a
+    // plugin, preset, schema, type-locator, require or hook file
+    // the config really loads registers as an entry point, and
+    // every other path-shaped string — a documents glob, a
+    // generates output key, a watch pattern, a settings value, a
+    // comment — loads nothing. The `codegen` block in
+    // package.json is not suppressed, like the tool configs.
+    || /^codegen\.(?:js|cjs|mjs|ts|mts|cts|json|ya?ml)$/
       .test(path.basename(f));
   const PROSE_EXTS = new Set(['.md', '.txt']);
   // Config files that wire code by name: Spring XML, MyBatis mapper
