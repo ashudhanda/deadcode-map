@@ -1,0 +1,4 @@
+{
+  "name": "zb-dead-local-in-service-worker",
+  "main": "src/index.js"
+}

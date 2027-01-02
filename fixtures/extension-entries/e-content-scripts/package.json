@@ -1,0 +1,4 @@
+{
+  "name": "e-content-scripts",
+  "main": "src/index.js"
+}

@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Probe",
+  "version": "1.0",
+  "icons": {
+    "16": "src/plugin.js"
+  }
+}

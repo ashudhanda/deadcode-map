@@ -1,0 +1,8 @@
+{
+  "name": "Probe PWA",
+  "start_url": ".",
+  "display": "standalone",
+  "background": {
+    "service_worker": "src/plugin.js"
+  }
+}

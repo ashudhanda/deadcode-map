@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Probe",
+  "version": "1.0",
+  "sandbox": {
+    "pages": [
+      "sandbox.html"
+    ]
+  }
+}

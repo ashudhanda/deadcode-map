@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Probe",
+  "version": "1.0",
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "src/plugin.js"
+      ],
+      "matches": [
+        "https://example.com/*"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "name": "b-service-worker",
+  "main": "src/index.js"
+}

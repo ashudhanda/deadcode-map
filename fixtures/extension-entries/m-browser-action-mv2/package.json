@@ -1,0 +1,4 @@
+{
+  "name": "m-browser-action-mv2",
+  "main": "src/index.js"
+}

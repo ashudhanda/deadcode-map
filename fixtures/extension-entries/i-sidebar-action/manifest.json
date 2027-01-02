@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Probe",
+  "version": "1.0",
+  "sidebar_action": {
+    "default_panel": "panel.html"
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "name": "t-service-worker-ts",
+  "main": "src/index.js"
+}

@@ -18902,6 +18902,180 @@ function forgeTextEntries(configDir, text, codeFiles) {
   return { entries, toolFiles };
 }
 
+// Browser-extension entries: an extension's manifest.json is
+// its only entry declaration — the browser loads the service
+// worker, background and content scripts it names, and the
+// popup / options / side-panel / devtools / sandbox pages it
+// names load their scripts through <script src>. Measured
+// first on a 23-package probe
+// (extension-manifest-measure-2027-01-02): every genuine shape
+// graded REVIEW only through the generic string mention,
+// identical to a description, an icons value and a PWA
+// web-app manifest naming the same path, and an extension
+// with no package.json got an empty entries list.
+// The reader below parses any manifest.json gated on
+// manifest_version 2 or 3 (the key a PWA manifest of the same
+// filename never carries) and registers, relative to the
+// manifest directory: background.service_worker,
+// background.scripts, content_scripts js files, literal
+// web_accessible_resources JS (MV3 resources objects and the
+// MV2 flat array; a glob pattern registers nothing), and the
+// scripts each named HTML page loads (action / browser_action
+// / page_action default_popup, options_page, options_ui.page,
+// side_panel.default_path, sidebar_action.default_panel,
+// devtools_page, sandbox.pages, chrome_url_overrides values
+// and background.page), following <script src> relative to
+// the page (a leading slash is relative to the manifest
+// directory). Those files run top-level, so they register as
+// plain entries and a dead export or local inside one still
+// flags. Icons, permissions, matches patterns and declarative
+// net request rules name no code file and register nothing.
+// graph.js suppresses an extension manifest (content-gated
+// on manifest_version) in the string-mention index so a
+// description or icons string registers nothing; a PWA
+// manifest is not suppressed.
+// Programmatic injection is the same family:
+// chrome.scripting.executeScript({ files: [...] }) (MV3) and
+// chrome.tabs.executeScript(tab, { file: '...' }) (MV2), and
+// their browser.* spellings, inject the named files, resolved
+// from the extension root (the caller's bases). A
+// chrome.runtime.getURL(...) alone only builds a URL and
+// registers nothing beyond its string mention.
+function extensionManifestEntries(manifestDir, manifest, codeFiles, htmlFiles) {
+  const out = new Map(); // file -> label
+  if (!manifest || typeof manifest !== 'object'
+    || (manifest.manifest_version !== 2
+      && manifest.manifest_version !== 3)) return out;
+  const codeSet = new Set(codeFiles || []);
+  const htmlSet = new Set(htmlFiles || []);
+  const addJs = (raw, label) => {
+    if (typeof raw !== 'string') return;
+    const value = raw.trim().replace(/^\//, '');
+    electronAddPath([manifestDir], value, codeSet, label, out, null, true);
+  };
+  const addPage = (raw, label) => {
+    if (typeof raw !== 'string') return;
+    const value = raw.trim().replace(/^\//, '').split(/[?#]/)[0];
+    if (!value || value.includes('*') || value.includes('://')) return;
+    const page = path.resolve(manifestDir, value.replace(/\\/g, '/'));
+    if (!htmlSet.has(page)) return;
+    let text = '';
+    try { text = fs.readFileSync(page, 'utf8'); } catch (_) { return; }
+    const scriptRe = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let m;
+    while ((m = scriptRe.exec(text)) !== null) {
+      const src = (m[1] || m[2] || m[3] || '').trim().split(/[?#]/)[0];
+      if (!src || /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(src)
+        || /^(?:data|blob|chrome-extension|moz-extension):/i.test(src)) continue;
+      const base = src.startsWith('/') ? manifestDir : path.dirname(page);
+      electronAddPath([base], src.replace(/^\//, ''), codeSet,
+        label, out, null, true);
+    }
+  };
+  const bg = manifest.background;
+  if (bg && typeof bg === 'object') {
+    addJs(bg.service_worker,
+      'Browser extension service worker (background.service_worker)');
+    if (Array.isArray(bg.scripts)) {
+      for (const s of bg.scripts) {
+        addJs(s, 'Browser extension background script (background.scripts)');
+      }
+    }
+    addPage(bg.page, 'Browser extension page script (background.page)');
+  }
+  if (Array.isArray(manifest.content_scripts)) {
+    for (const cs of manifest.content_scripts) {
+      if (!cs || typeof cs !== 'object' || !Array.isArray(cs.js)) continue;
+      for (const s of cs.js) {
+        addJs(s, 'Browser extension content script (content_scripts)');
+      }
+    }
+  }
+  if (Array.isArray(manifest.web_accessible_resources)) {
+    for (const item of manifest.web_accessible_resources) {
+      const resources = typeof item === 'string' ? [item]
+        : (item && typeof item === 'object' && Array.isArray(item.resources)
+          ? item.resources : []);
+      for (const s of resources) {
+        addJs(s,
+          'Browser extension web-accessible script (web_accessible_resources)');
+      }
+    }
+  }
+  for (const key of ['action', 'browser_action', 'page_action']) {
+    const block = manifest[key];
+    if (block && typeof block === 'object') {
+      addPage(block.default_popup,
+        `Browser extension page script (${key}.default_popup)`);
+    }
+  }
+  addPage(manifest.options_page,
+    'Browser extension page script (options_page)');
+  if (manifest.options_ui && typeof manifest.options_ui === 'object') {
+    addPage(manifest.options_ui.page,
+      'Browser extension page script (options_ui.page)');
+  }
+  if (manifest.side_panel && typeof manifest.side_panel === 'object') {
+    addPage(manifest.side_panel.default_path,
+      'Browser extension page script (side_panel.default_path)');
+  }
+  if (manifest.sidebar_action && typeof manifest.sidebar_action === 'object') {
+    addPage(manifest.sidebar_action.default_panel,
+      'Browser extension page script (sidebar_action.default_panel)');
+  }
+  addPage(manifest.devtools_page,
+    'Browser extension page script (devtools_page)');
+  if (manifest.sandbox && typeof manifest.sandbox === 'object'
+    && Array.isArray(manifest.sandbox.pages)) {
+    for (const page of manifest.sandbox.pages) {
+      addPage(page, 'Browser extension page script (sandbox.pages)');
+    }
+  }
+  if (manifest.chrome_url_overrides
+    && typeof manifest.chrome_url_overrides === 'object') {
+    for (const [key, page] of Object.entries(manifest.chrome_url_overrides)) {
+      addPage(page,
+        `Browser extension page script (chrome_url_overrides.${key})`);
+    }
+  }
+  return out;
+}
+
+// Injected-script entries from one JS/TS file's text:
+// chrome/browser .scripting.executeScript files and
+// .tabs.executeScript file values, literal strings and
+// same-file constants only, read without executing. `bases`
+// resolves the extension-root-relative paths it names.
+function extensionScriptEntries(bases, text, codeFiles) {
+  const out = new Map(); // file -> label
+  const clean = blankComments(String(text || ''));
+  if (!/\b(?:chrome|browser)\s*\.\s*(?:scripting|tabs)\s*\.\s*executeScript\b/
+    .test(clean)) return out;
+  const constants = testRunnerStringConstants(clean);
+  const codeSet = new Set(codeFiles || []);
+  const addExpr = (expr, label) => {
+    for (const value of electronValueStrings(expr, clean, constants, 0)) {
+      electronAddPath(bases, value.trim().replace(/^\//, ''),
+        codeSet, label, out, null, true);
+    }
+  };
+  for (const args of electronCallArgs(clean,
+    '(?:chrome|browser)\\s*\\.\\s*scripting\\s*\\.\\s*executeScript')) {
+    for (const expr of testRunnerKeyValues(args, 'files')) {
+      addExpr(expr,
+        'Browser extension injected script (scripting.executeScript)');
+    }
+  }
+  for (const args of electronCallArgs(clean,
+    '(?:chrome|browser)\\s*\\.\\s*tabs\\s*\\.\\s*executeScript')) {
+    for (const expr of testRunnerKeyValues(args, 'file')) {
+      addExpr(expr,
+        'Browser extension injected script (tabs.executeScript)');
+    }
+  }
+  return out;
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of a drizzle config — one path or a
 // list of paths. Returns the raw values; the caller keeps the ones
@@ -27749,6 +27923,42 @@ function discover(root, opts) {
         }
       }
     }
+    // Browser-extension entries: a manifest.json gated on
+    // manifest_version 2/3 names the service worker, background
+    // and content scripts and pages the browser loads, nested
+    // manifests included; a scripting/tabs executeScript call
+    // injects its files. See extensionManifestEntries /
+    // extensionScriptEntries. Injected paths are relative to
+    // the extension root, so the scan root and package
+    // directories resolve before the naming file's directory.
+    if (base === 'manifest.json') {
+      const manifest = readJson(f);
+      if (manifest) {
+        const htmlFiles = allFiles.filter((p) => /\.html?$/i.test(p));
+        for (const [p, label] of extensionManifestEntries(
+          dir, manifest, codeFiles, htmlFiles)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+    }
+    if (/\.(?:js|mjs|cjs|ts|mts|cts)$/.test(base)
+      && !base.endsWith('.d.ts')) {
+      const text = readText(f);
+      if (text && text.includes('executeScript')) {
+        const bases = [];
+        for (let cur = dir; ; cur = path.dirname(cur)) {
+          if (fs.existsSync(path.join(cur, 'package.json'))
+            && !bases.includes(cur)) bases.push(cur);
+          if (cur === absRoot || path.dirname(cur) === cur) break;
+        }
+        if (!bases.includes(absRoot)) bases.push(absRoot);
+        if (!bases.includes(dir)) bases.push(dir);
+        for (const [p, label] of extensionScriptEntries(
+          bases, text, codeFiles)) {
+          if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+        }
+      }
+    }
     // ORM entries: a TypeORM ormconfig / DataSource /
     // TypeOrmModule.forRoot and a MikroORM mikro-orm.config /
     // defineConfig / MikroOrmModule.forRoot load entity,
@@ -31209,4 +31419,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, electronEntries, electronBuilderObjectEntries, electronBuilderTextEntries, forgeObjectEntries, forgeTextEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, electronEntries, extensionManifestEntries, extensionScriptEntries, electronBuilderObjectEntries, electronBuilderTextEntries, forgeObjectEntries, forgeTextEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

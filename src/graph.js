@@ -3055,7 +3055,29 @@ function analyze(root, discovery, opts) {
   // a files pattern, a comment — runs nothing. The generic
   // mention scan must not also credit those, or a file named
   // only there would grade REVIEW instead of SAFE.
-  const isPreCommitFile = (f) => /^\.pre-commit-(?:config|hooks)\.ya?ml$/
+  // A browser-extension manifest.json is parsed in its own
+  // language too (see extensionManifestEntries in
+  // src/discover.js): a script or page it really loads
+  // registers as an entry point, and every other path-shaped
+  // string — a description, an icons value, a matches pattern
+  // — loads nothing. The gate is the content, not the name: a
+  // PWA web-app manifest of the same filename carries no
+  // manifest_version and is not suppressed.
+  const extensionManifestCache = new Map();
+  const isExtensionManifest = (f) => {
+    if (path.basename(f) !== 'manifest.json') return false;
+    if (extensionManifestCache.has(f)) return extensionManifestCache.get(f);
+    let result = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+      result = parsed && (parsed.manifest_version === 2
+        || parsed.manifest_version === 3);
+    } catch (_) { result = false; }
+    extensionManifestCache.set(f, result);
+    return result;
+  };
+  const isPreCommitFile = (f) => isExtensionManifest(f)
+    || /^\.pre-commit-(?:config|hooks)\.ya?ml$/
     .test(path.basename(f))
     // Git-hook runner configs (husky, lefthook, lint-staged,
     // simple-git-hooks, nano-staged) are
