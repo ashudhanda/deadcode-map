@@ -1,0 +1,7 @@
+{
+  "name": "zc-named-export",
+  "main": "src/index.js",
+  "devDependencies": {
+    "wxt": "^0.20.0"
+  }
+}

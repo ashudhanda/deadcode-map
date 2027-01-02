@@ -1,0 +1,7 @@
+{
+  "name": "w-modules",
+  "main": "src/index.js",
+  "devDependencies": {
+    "wxt": "^0.20.0"
+  }
+}

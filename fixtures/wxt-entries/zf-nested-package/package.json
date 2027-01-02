@@ -1,0 +1,4 @@
+{
+  "name": "zf-nested-package",
+  "main": "src/index.js"
+}

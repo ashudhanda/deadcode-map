@@ -19124,6 +19124,105 @@ function extensionScriptEntries(bases, text, codeFiles) {
   return out;
 }
 
+// WXT entries: WXT (the browser-extension framework) generates
+// the manifest from files, so there is no manifest.json naming
+// them — every file directly inside the entrypoints directory
+// is an entrypoint (background, content and {name}.content
+// scripts, popup / options / sidepanel / newtab / history /
+// bookmarks / devtools / sandbox pages, and unlisted pages and
+// scripts alike), either as a single file or as
+// {name}/index.{ext} one level deep; deeper nesting is not
+// discovered, and files beside an index file are related code,
+// not entrypoints. Measured first on a 36-package probe
+// (wxt-measure-2027-01-02): every genuine shape graded false
+// SAFE, identical to a package with no WXT signal at all, and
+// the main() method of a defineBackground / defineContentScript
+// / defineUnlistedScript options object graded REVIEW even in
+// a file that was already an entry by its index basename.
+// The gate is a wxt dependency or a wxt.config.* file in the
+// package (the caller collects both, nested packages included);
+// an entrypoints/ directory alone registers nothing. The config
+// is read without executing: literal srcDir (default the
+// package root), entrypointsDir (default {srcDir}/entrypoints,
+// resolved against srcDir) and modulesDir (default modules,
+// resolved against the package root) values only. HTML
+// entrypoints register the scripts they load through
+// <script src>, relative to the page. Local modules in the
+// modules directory are auto-discovered and loaded by WXT the
+// same way. JS entrypoints and modules also join wxtFiles so
+// the grader keeps their main() method as a framework-invoked
+// root; a dead named export or local inside one still flags.
+function wxtEntries(pkgDir, configText, codeFiles, htmlFiles) {
+  const entries = new Map(); // file -> label
+  const wxtFiles = new Set();
+  const codeSet = new Set(codeFiles || []);
+  const clean = blankComments(String(configText || ''));
+  const constants = testRunnerStringConstants(clean);
+  const configValue = (key) => {
+    for (const expr of testRunnerKeyValues(clean, key)) {
+      const values = electronValueStrings(expr, clean, constants, 0);
+      if (values.length) return values[0];
+    }
+    return null;
+  };
+  const resolveDir = (base, value) => (value
+    ? path.resolve(base, value.replace(/\\/g, '/'))
+    : base);
+  const srcDir = resolveDir(pkgDir, configValue('srcDir'));
+  const entrypointsDir = configValue('entrypointsDir')
+    ? resolveDir(srcDir, configValue('entrypointsDir'))
+    : path.join(srcDir, 'entrypoints');
+  const modulesDir = configValue('modulesDir')
+    ? resolveDir(pkgDir, configValue('modulesDir'))
+    : path.join(pkgDir, 'modules');
+  const relLabel = (file) => toPosix(path.relative(pkgDir, file));
+  const isJs = (file) => /\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs)$/.test(file)
+    && !/\.d\.(?:ts|mts|cts)$/.test(file);
+  const addJs = (file, label) => {
+    if (!codeSet.has(file)) return;
+    if (!entries.has(file)) entries.set(file, label);
+    wxtFiles.add(file);
+  };
+  const addPage = (page) => {
+    let text = '';
+    try { text = fs.readFileSync(page, 'utf8'); } catch (_) { return; }
+    const scriptRe = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let m;
+    while ((m = scriptRe.exec(text)) !== null) {
+      const src = (m[1] || m[2] || m[3] || '').trim().split(/[?#]/)[0];
+      if (!src || /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(src)
+        || /^(?:data|blob|chrome-extension|moz-extension):/i.test(src)) continue;
+      const base = src.startsWith('/') ? pkgDir : path.dirname(page);
+      electronAddPath([base], src.replace(/^\//, ''), codeSet,
+        `WXT page script (${relLabel(page)})`, entries, null, true);
+    }
+  };
+  for (const file of codeFiles || []) {
+    if (!isJs(file)) continue;
+    const dir = path.dirname(file);
+    const base = path.basename(file);
+    if (dir === entrypointsDir) {
+      addJs(file, `WXT entrypoint (${relLabel(file)})`);
+    } else if (path.dirname(dir) === entrypointsDir
+      && /^index\.(?:js|jsx|ts|tsx|mts|cts|mjs|cjs)$/.test(base)) {
+      addJs(file, `WXT entrypoint (${relLabel(file)})`);
+    } else if (dir === modulesDir) {
+      addJs(file, `WXT local module (${relLabel(file)})`);
+    }
+  }
+  for (const page of htmlFiles || []) {
+    const dir = path.dirname(page);
+    const base = path.basename(page);
+    if (dir === entrypointsDir && /\.html?$/i.test(base)) {
+      addPage(page);
+    } else if (path.dirname(dir) === entrypointsDir
+      && /^index\.html?$/i.test(base)) {
+      addPage(page);
+    }
+  }
+  return { entries, wxtFiles };
+}
+
 // Drizzle schema values (Knip packages/knip/src/plugins/drizzle/
 // index.ts): the `schema` key of a drizzle config — one path or a
 // list of paths. Returns the raw values; the caller keeps the ones
@@ -27103,6 +27202,14 @@ function discover(root, opts) {
   // exports as ORM-invoked roots; see ormEntries.
   const ormFiles = new Set();
   const storyFiles = new Set();
+  // WXT packages (a wxt dependency or a wxt.config.* file,
+  // collected in the dispatch below, nested packages included)
+  // and the JS entrypoint / local-module files WXT loads from
+  // them; see wxtEntries. wxtFiles rides to the grader so a
+  // defineBackground / defineContentScript / defineUnlistedScript
+  // main() method grades as a framework-invoked root.
+  const wxtPackages = new Map(); // package dir -> config text or null
+  const wxtFiles = new Set();
   for (const f of codeFiles) {
     if (/\.stories\.(?:[jt]sx?|mts|cts|mjs|cjs|mdx)$/.test(path.basename(f))) {
       storyFiles.add(f);
@@ -27989,6 +28096,12 @@ function discover(root, opts) {
         }
       }
     }
+    // A wxt.config.* file marks its package as a WXT package
+    // and carries the literal srcDir / entrypointsDir /
+    // modulesDir values wxtEntries reads after the loop.
+    if (/^wxt\.config\.(?:js|ts|mjs|cjs|mts|cts)$/.test(base)) {
+      wxtPackages.set(dir, readText(f) || '');
+    }
     if (/\.(?:js|mjs|cjs|ts|mts|cts)$/.test(base)
       && !base.endsWith('.d.ts')) {
       const text = readText(f);
@@ -28231,6 +28344,7 @@ function discover(root, opts) {
         subpathImports.push({ dir, imports: manifest.imports });
       }
       const deps = { ...(manifest.dependencies || {}), ...(manifest.devDependencies || {}) };
+      if ('wxt' in deps && !wxtPackages.has(dir)) wxtPackages.set(dir, null);
       if ('next' in deps) nextDirs.add(dir);
       if ([...ROUTE_FRAMEWORK_DEPS].some((d) => d in deps)) routeDirs.add(dir);
       if ([...REMIX_DEPS].some((d) => d in deps)) remixDirs.add(dir);
@@ -31087,6 +31201,17 @@ function discover(root, opts) {
       }
     }
   }
+  // WXT entrypoints and local modules register once every
+  // package's wxt signal (dependency or config) is collected;
+  // see wxtEntries.
+  for (const [dir, configText] of wxtPackages) {
+    const htmlFiles = allFiles.filter((p) => /\.html?$/i.test(p));
+    const found = wxtEntries(dir, configText, codeFiles, htmlFiles);
+    for (const p of found.wxtFiles) wxtFiles.add(p);
+    for (const [p, label] of found.entries) {
+      if (!pkgEntries.has(p)) pkgEntries.set(p, label);
+    }
+  }
   for (const f of codeFiles) {
     const rel = toPosix(path.relative(absRoot, f));
     const r = looksLikeEntry(rel, f, pkgEntries, isNextJsForFile(f), isRouteFrameworkForFile(f), isRemixForFile(f), isSvelteKitForFile(f), isEmberForFile(f), isEmberAddonForFile(f), configEntryReasonForFile(f));
@@ -31439,7 +31564,7 @@ function discover(root, opts) {
       }
     }
   }
-  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, toolConfigFiles, ormFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
+  return { root: absRoot, allFiles, codeFiles, textFiles, pkg, pkgEntries, subpathEntries, subpathImports, isLibrary, entries, fileKind, manifestDirs, pyPackageDirs, pyWorkspacePackages, configEntryDirs, configEntryFiles, storyFiles, toolConfigFiles, ormFiles, wxtFiles, nuxtPackages, nuxtModulePackages, gatsbyEntryKinds, gatsbyShadowExports, kotlinModules, ktorModules, androidComponents, mainClasses, springFactoriesClasses: springFactoriesClassNames, nativeImageClasses: nativeImageClassMembers, testServiceClasses, metadataCompleteDirs, jvmModuleDirs, sourceRoots, osgiRegistrations, dsInheritDirs };
 }
 
 const PROJECT_ROOT_MARKERS = [
@@ -31469,4 +31594,4 @@ function resolveProjectRoot(filePath) {
   }
 }
 
-module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, electronEntries, extensionManifestEntries, extensionScriptEntries, electronBuilderObjectEntries, electronBuilderTextEntries, forgeObjectEntries, forgeTextEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };
+module.exports = { discover, isCodeFile, CODE_EXTS, readJson, FIXTURE_DIRS, isManualScriptPath, toPosix, resolveProjectRoot, pyPackageRootsFromPyproject, pyPackageRootsFromSetupCfg, buildPyWorkspacePackages, netlifyFunctionsDir, netlifyEdgeFunctionsDir, netlifyBuildCommands, netlifyServerEntryFile, netlifyIncludedGroups, netlifyGlobMatch, netlifyInlineConfigIncludedFiles, netlifyServerConfigIncludedFiles: netlifyInlineConfigIncludedFiles, drizzleSchemaValues, wranglerMainValues, wranglerBuildValues, wranglerAssetsValues, astroEntrypointValues, workflowEntries, parseWorkflowSteps, actionEntries, parseAction, makefileEntries, gitlabCiEntries, parseGitlabCi, preCommitEntries, parsePreCommitHooks, huskyHookEntries, lefthookEntries, lintStagedEntries, hookMapEntries, nanoStagedEntries, vscodeEntries, storybookEntries, storybookStoriesGlobs, testRunnerEntries, jestPackageEntries, bundlerEntries, bundlerPackageEntries, esbuildEntries, pm2TextEntries, pm2ObjectEntries, nodemonEntries, prismaSeedEntries, knexEntries, sequelizeRcEntries, ormEntries, ormObjectEntries, ormKindForText, toolConfigTextEntries, toolConfigObjectEntries, codegenEntries, codegenObjectEntries, electronEntries, extensionManifestEntries, extensionScriptEntries, wxtEntries, electronBuilderObjectEntries, electronBuilderTextEntries, forgeObjectEntries, forgeTextEntries, parseSimpleYaml, parseHookConfigText, jsConfigCommandStrings, vercelCommands, vercelConfigCommands, vercelTomlCommands, vercelJsonServices, vercelTomlServices, vercelConfigServices, resolveVercelEntrypoint, procfileEntries, renderEntries, flyEntries, justfileEntries, containerFileEntries, earthfileDockerfileRefs, parseEarthfile, netlifyDevCommands, netlifyLocalPlugins, netlifyLocalPluginEntry, parseTaskfile, taskfileEntries, denoTaskCommands, composeEntries, parseComposeYaml, circleCiEntries, azurePipelinesEntries, bitbucketPipelinesEntries, travisEntries, appveyorEntries, jenkinsEntries, buildkiteEntries, droneEntries, resolveHandlerFile, serverlessHandlerValues, samHandlerEntries, azureFunctionEntries, firebaseConfigEntries, terraformHandlerEntries, cdkFunctionEntries, sstFunctionEntries, pulumiFunctionEntries, pulumiYamlFunctionEntries, nuxtConfigValues, nuxtModuleRegistrations, parseAngularJson, angularWorkspaceEntries, nxProjectEntries, ngPackageEntries, gatsbyConfigObject, gatsbyConfigPlugins, gatsbyNodeComponentFiles, gatsbyExportNames, mavenEntries, mavenParentRef, mavenPomCoordinates, mavenPackaging, mavenLifecycleBindings, mergeXmlConfig, parseMavenConfig, parseMavenArgs, mavenJvmProperties, mavenSettingsProperties, mavenWrapperMajorVersion, gradleEntries, gradleSettingsProjects, parseGradleArgs, parseGradleProperties, gradlePropertyLayersFor, mavenPomSourceDirs, applyGradleSourceOps, gradleProjectSourceRoots, kotlinModuleProofs, resolveJavaMainClass, ktorModuleNames, resolveKtorModule, androidManifestComponents, manifestLaunchClasses, parseManifestHeaders, antManifestEntries, webXmlClasses, webXmlMetadataComplete, osgiComponentDescriptors, serviceComponentClauses, serviceComponentMatches, dsAnnotationsInherit, dsAnnotationsInheritValue };

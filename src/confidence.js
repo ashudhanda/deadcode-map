@@ -1121,6 +1121,18 @@ function gradeFindings(ctx) {
   const isOrmExport = (file, def) => ormFiles.has(file)
     && !def.local && !def.className
     && (def.exported || def.isDefault);
+  // A WXT entrypoint's main() method: WXT loads the entrypoint
+  // file by its path in the entrypoints directory and invokes
+  // the main() of the defineBackground / defineContentScript /
+  // defineUnlistedScript options object it default-exports, so
+  // the method is a framework-invoked root even though nothing
+  // calls it. Only an object-literal main method counts: a
+  // class method or a local sharing the name grades normally,
+  // and so does every other export in the file.
+  const wxtFiles = discovery.wxtFiles || new Set();
+  const isWxtMain = (file, def) => wxtFiles.has(file)
+    && def.kind === 'method' && def.name === 'main'
+    && !def.local && !def.className;
   const defCascadeEligible = (info, def) => {
     if (!info || !info.parsed || info.parseError) return false;
     const lang = info.parsed.language;
@@ -1659,6 +1671,7 @@ function gradeFindings(ctx) {
         if (isStoryExport(f, d)) conduits.add(d);
         if (isToolConfigExport(f, d)) conduits.add(d);
         if (isOrmExport(f, d)) conduits.add(d);
+        if (isWxtMain(f, d)) conduits.add(d);
         if (d.frameworkField || d.ambient) conduits.add(d);
         if (info.parsed.dunder && info.parsed.dunder.has(d.name)) conduits.add(d);
         if (d.kind === 'method' && d.name.startsWith('__')) conduits.add(d);
@@ -3156,6 +3169,7 @@ function gradeFindings(ctx) {
         || isStoryExport(file, d)
         || isToolConfigExport(file, d)
         || isOrmExport(file, d)
+        || isWxtMain(file, d)
         || d.frameworkField || d.ambient || overloadedNames.has(d.name)
         || (parsed.dunder && parsed.dunder.has(d.name))
         || (d.kind === 'method' && d.name.startsWith('__'))
@@ -3846,6 +3860,13 @@ function gradeFindings(ctx) {
       // through the conduit seeding above.
       if (isOrmExport(file, def)) {
         add({ ...common, grade: 'KEEP', reason: 'ORM entity/migration/subscriber/seeder export — the ORM loads this file by glob or folder from its config and resolves its exports itself' });
+        continue;
+      }
+      // A WXT entrypoint main() method is invoked by WXT when
+      // the entrypoint loads; its callees stay live through
+      // the conduit seeding above.
+      if (isWxtMain(file, def)) {
+        add({ ...common, grade: 'KEEP', reason: 'WXT entrypoint main() — WXT loads this entrypoint by path and invokes the main() of its defineBackground / defineContentScript / defineUnlistedScript options' });
         continue;
       }
       // Django template-tag render functions: `@register.tag(name="x")`

@@ -1,0 +1,7 @@
+{
+  "name": "x-history-bookmarks",
+  "main": "src/index.js",
+  "devDependencies": {
+    "wxt": "^0.20.0"
+  }
+}
